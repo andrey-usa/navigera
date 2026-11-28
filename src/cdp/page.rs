@@ -4319,24 +4319,48 @@ pub struct Page {
     listeners_started: Arc<std::sync::Mutex<Option<Started>>>,
     /// An event loop turn asked for ahead (see [`Page::turn_start`]).
     turn_started: Arc<std::sync::Mutex<Option<Started>>>,
-    /// navigera's own functions as objects in the top document, by their
-    /// text's hash (see [`Page::function_object`]), with the navigation
-    /// generation they belong to.
-    functions: Arc<std::sync::Mutex<(u64, std::collections::HashMap<u64, KeptFn>)>>,
+    /// Where navigera's own functions are kept in the top document (see
+    /// [`Page::call_fn`]).
+    functions: Arc<std::sync::Mutex<KeptFns>>,
 }
 
-/// One of navigera's functions in a document (see [`Page::function_object`]).
-enum KeptFn {
-    /// Called once there, as text.
-    Seen,
-    /// Called twice: asked for as an object.
-    Asked(Started),
-    /// The function's object id.
-    Have(String),
+/// navigera's own functions in the top document (see [`Page::call_fn`]):
+/// kept on an object only navigera holds (`store`, asked for with the
+/// document's global object), under their text's hash, for the
+/// navigation generation they belong to.
+#[derive(Default)]
+struct KeptFns {
+    generation: u64,
+    store: Option<String>,
+    kept: std::collections::HashSet<u64>,
 }
 
-/// Calls the function object it is called on (see [`Page::function_object`]).
-const CALL_THIS: &str = "function (...a) { return this(...a); }";
+/// The object navigera keeps its functions on: one of its own, with no
+/// prototype, so no property a page puts on `Object.prototype` is in it.
+const FN_STORE: &str = "({ __proto__: null })";
+
+/// What [`by_key`] throws where the store has no such function.
+const FN_MISSING: &str = "navigera: the function is not kept in this document";
+
+/// A call of `function` that keeps it on the store (the call's first
+/// argument) under `key`, for [`by_key`].
+fn keep_and_call(function: &str, key: u64) -> String {
+    format!("function (s, ...a) {{ const f = s.k{key:x} = ({function}); return f(...a); }}")
+}
+
+/// A call of the function [`keep_and_call`] kept under `key`, without its
+/// text.
+fn by_key(key: u64) -> String {
+    format!(
+        "function (s, ...a) {{ const f = s.k{key:x}; if (typeof f !== 'function') throw new Error({}); return f(...a); }}",
+        json!(FN_MISSING)
+    )
+}
+
+/// The answer of a [`by_key`] call whose function was not there.
+fn fn_missing(answer: &Value) -> bool {
+    answer.get("exceptionDetails").is_some_and(|d| exception_message(d).contains(FN_MISSING))
+}
 
 /// A command already written to the browser, its answer still to be read
 /// (see [`Page::start`]).
@@ -5380,6 +5404,14 @@ impl Page {
     /// per document; one from a document since replaced is refused by
     /// Chrome before anything runs, and asked for again. Where it can't
     /// be had, the call is written out as text, as before.
+    ///
+    /// The first call in a document also keeps the function on an object
+    /// only navigera holds (see [`KeptFns`]), and the calls after it send
+    /// none of its text: they run that same function, warm. Sending a
+    /// 53 KB function again cost 2.9 ms even with V8's code cached, and
+    /// asking for it as an object 5-6 ms more, since Chrome describes a
+    /// function by its whole source (Chrome 153, local, the bench's click
+    /// shape: a document's second click 13.6 -> 9.1 ms server side).
     fn call_fn(&self, function: &str, args: &[Value], await_promise: bool, timeout: Duration) -> Result<Value> {
         let written = |page: &Self| {
             let list: Vec<String> = args.iter().map(|v| plain_arg(v).to_string()).collect();
@@ -5396,36 +5428,15 @@ impl Page {
         if !const_calls() || self.shared.is_single_target() {
             return written(self);
         }
-        let arguments: Vec<Value> = args.iter().map(call_arg).collect();
         let key = text_key(function);
-        if let Some(object) = self.function_object(key) {
-            let answer = self.send(
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": object,
-                    "functionDeclaration": CALL_THIS,
-                    "arguments": arguments,
-                    "returnByValue": true,
-                    "awaitPromise": await_promise,
-                }),
-                timeout,
-            );
-            match answer {
-                Err(e) if global_gone(&e) => {
-                    // The function, or an object passed to it, is gone.
-                    drop(self.functions.lock().unwrap().1.remove(&key));
-                    *self.gel.lock().unwrap() = None;
-                }
-                other => return other,
-            }
-        }
-        for _ in 0..2 {
+        for _ in 0..3 {
             let Some(global) = self.kept_global(false, timeout)? else { break };
+            let (declaration, arguments, kept) = self.fn_call(function, key, args);
             let answer = self.send(
                 "Runtime.callFunctionOn",
                 json!({
                     "objectId": global,
-                    "functionDeclaration": function,
+                    "functionDeclaration": declaration,
                     "arguments": arguments,
                     "returnByValue": true,
                     "awaitPromise": await_promise,
@@ -5434,9 +5445,10 @@ impl Page {
             );
             match answer {
                 Err(e) if global_gone(&e) => self.forget_global(),
+                Ok(v) if kept == Some(true) && fn_missing(&v) => self.keep_fn(key, false),
                 other => {
-                    if other.is_ok() {
-                        self.function_used(key, function, timeout);
+                    if kept == Some(false) && other.is_ok() {
+                        self.keep_fn(key, true);
                     }
                     return other;
                 }
@@ -5445,70 +5457,34 @@ impl Page {
         written(self)
     }
 
-    /// The object of the function whose text hashes to `key`, in the top
-    /// document: calling it there sends no text at all (a 40 KB function
-    /// sent as text costs about 0.8 ms a call even when V8 has it
-    /// compiled: the text is carried, hashed and looked up each time).
-    /// A function is asked for as an object the second time a document
-    /// calls it ([`Self::function_used`]), so a page acted on once pays
-    /// nothing for it. None while there is none.
-    fn function_object(&self, key: u64) -> Option<String> {
+    /// The declaration and arguments that call `function` (hashed to
+    /// `key`) on the document's global object: by key where it is kept
+    /// (`Some(true)`), with its text and kept by the call where there is a
+    /// store for it (`Some(false)`), else its text alone (`None`).
+    fn fn_call(&self, function: &str, key: u64, args: &[Value]) -> (String, Vec<Value>, Option<bool>) {
         let generation = self.nav_generation();
-        let asked = {
-            let mut kept = self.functions.lock().unwrap();
-            if kept.0 != generation {
-                *kept = (generation, Default::default());
+        let fns = self.functions.lock().unwrap();
+        match fns.store.as_ref().filter(|_| fns.generation == generation) {
+            Some(store) => {
+                let kept = fns.kept.contains(&key);
+                let arguments =
+                    std::iter::once(json!({ "objectId": store })).chain(args.iter().map(call_arg)).collect();
+                (if kept { by_key(key) } else { keep_and_call(function, key) }, arguments, Some(kept))
             }
-            match kept.1.remove(&key)? {
-                KeptFn::Have(object) => {
-                    kept.1.insert(key, KeptFn::Have(object.clone()));
-                    return Some(object);
-                }
-                KeptFn::Seen => {
-                    kept.1.insert(key, KeptFn::Seen);
-                    return None;
-                }
-                KeptFn::Asked(asked) => asked,
-            }
-        };
-        let object = self
-            .finish(asked)
-            .ok()
-            .and_then(|r| r.pointer("/result/objectId").and_then(Value::as_str).map(str::to_string))?;
-        let mut kept = self.functions.lock().unwrap();
-        if kept.0 == generation {
-            kept.1.insert(key, KeptFn::Have(object.clone()));
+            None => (function.to_string(), args.iter().map(call_arg).collect(), None),
         }
-        Some(object)
     }
 
-    /// `function` was called as text in this document: the second time,
-    /// it is asked for as an object (see [`Self::function_object`]).
-    fn function_used(&self, key: u64, function: &str, timeout: Duration) {
+    /// The function hashed to `key` is (`on`), or is not, kept in this
+    /// document's store.
+    fn keep_fn(&self, key: u64, on: bool) {
         let generation = self.nav_generation();
-        let again = {
-            let mut kept = self.functions.lock().unwrap();
-            if kept.0 != generation {
-                *kept = (generation, Default::default());
-            }
-            match kept.1.get(&key) {
-                None => {
-                    kept.1.insert(key, KeptFn::Seen);
-                    false
-                }
-                Some(KeptFn::Seen) => true,
-                Some(_) => false,
-            }
-        };
-        if again {
-            let asked = self.start(
-                "Runtime.evaluate",
-                json!({ "expression": format!("({function})"), "objectGroup": "nv-global" }),
-                timeout,
-            );
-            let mut kept = self.functions.lock().unwrap();
-            if kept.0 == generation {
-                kept.1.insert(key, KeptFn::Asked(asked));
+        let mut fns = self.functions.lock().unwrap();
+        if fns.generation == generation {
+            if on {
+                fns.kept.insert(key);
+            } else {
+                fns.kept.remove(&key);
             }
         }
     }
@@ -5522,10 +5498,15 @@ impl Page {
             return Ok(Some(id));
         }
         let asked = gel.then(|| self.start("Runtime.evaluate", gel_params(), timeout));
+        // The store for navigera's functions, in the same round trip.
+        let store =
+            self.start("Runtime.evaluate", json!({ "expression": FN_STORE, "objectGroup": "nv-global" }), timeout);
         let global = self.kept_object(&self.global, "globalThis", timeout);
         if let Some(asked) = asked {
             *self.gel.lock().unwrap() = Some((generation, object_id(self.finish(asked))));
         }
+        let store = object_id(self.finish(store));
+        *self.functions.lock().unwrap() = KeptFns { generation, store, kept: Default::default() };
         global
     }
 
@@ -5534,6 +5515,7 @@ impl Page {
     fn forget_global(&self) {
         *self.global.lock().unwrap() = None;
         *self.gel.lock().unwrap() = None;
+        *self.functions.lock().unwrap() = KeptFns::default();
     }
 
     /// DevTools' `getEventListeners` in the top document, as an object
@@ -5608,20 +5590,18 @@ impl Page {
             return None;
         }
         let generation = self.nav_generation();
-        let arguments: Vec<Value> = args.iter().map(call_arg).collect();
+        let (_, global) = self.global.lock().unwrap().clone().filter(|(g, _)| *g == generation)?;
         let key = text_key(function);
-        let (object, declaration) = match self.function_object(key) {
-            Some(object) => (object, CALL_THIS),
-            None => {
-                let (_, global) = self.global.lock().unwrap().clone().filter(|(g, _)| *g == generation)?;
-                self.function_used(key, function, timeout);
-                (global, function)
-            }
-        };
+        let (declaration, arguments, kept) = self.fn_call(function, key, args);
+        if kept == Some(false) {
+            // Kept as the page runs the call, before anything written
+            // after it.
+            self.keep_fn(key, true);
+        }
         Some(self.start(
             "Runtime.callFunctionOn",
             json!({
-                "objectId": object,
+                "objectId": global,
                 "functionDeclaration": declaration,
                 "arguments": arguments,
                 "returnByValue": true,

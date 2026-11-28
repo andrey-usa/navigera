@@ -3361,3 +3361,74 @@ fn actions_follow_the_document_and_values_arrive_as_written() {
     s.ok(&["click", "--text", "Go 1"]);
     assert_eq!(s.ok(&["eval", read]), "x");
 }
+
+/// navigera's page functions are kept on an object of its own in each
+/// document: the first call there sends a function and keeps it on that
+/// store, the calls after run it by key. The store is asked for in the
+/// round trip that asks for the document's global object, never after a
+/// call (as an object ask for one function was: Chrome answers that with
+/// the function's whole source), and every call names it first. A new
+/// document gets a store of its own, and clicks count right in both.
+#[test]
+fn page_functions_are_kept_on_a_store_of_each_document() {
+    if !chrome() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("cdp.jsonl");
+    let session = dir.path().join("kept.sock").display().to_string();
+    let run = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env("NAVIGERA_CDP_TRACE", &trace)
+            .env_remove("NAVIGERA_OUTPUT")
+            .args(["--session", &session])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&["start"]);
+    let page = "data:text/html,<button id=b onclick=\"this.textContent=Number(this.textContent)%2B1\">0</button>";
+    for (doc, clicks) in [(0, 3), (1, 2)] {
+        run(&["goto", &format!("{page}<i>{doc}</i>")]);
+        for _ in 0..clicks {
+            run(&["click", "--selector", "#b"]);
+        }
+        assert_eq!(run(&["eval", "document.getElementById('b').textContent"]), clicks.to_string(), "document {doc}");
+    }
+    run(&["quit", "--close-browser"]);
+    let lines: Vec<Value> =
+        std::fs::read_to_string(&trace).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let is_global = |l: &Value| l["method"] == "Runtime.evaluate" && l["params"]["expression"] == "globalThis";
+    // An object asked for the session's own use: neither the global object
+    // nor DevTools' getEventListeners.
+    let asks: Vec<usize> = (0..lines.len())
+        .filter(|&i| {
+            let l = &lines[i];
+            l["method"] == "Runtime.evaluate"
+                && l["params"]["objectGroup"] == "nv-global"
+                && !is_global(l)
+                && l["params"].get("includeCommandLineAPI").is_none()
+        })
+        .collect();
+    assert_eq!(asks.len(), 2, "one store per document: {asks:?}");
+    for i in asks {
+        assert!(
+            lines.get(i + 1).is_some_and(is_global),
+            "the store asked with the global object: {:?}",
+            lines.get(i + 1)
+        );
+    }
+    let calls: Vec<&Value> = lines.iter().filter(|l| l["method"] == "Runtime.callFunctionOn").collect();
+    assert!(calls.len() >= 5, "{} calls", calls.len());
+    for call in calls {
+        assert!(call["params"]["arguments"][0].get("objectId").is_some(), "the store named first: {call}");
+    }
+}
