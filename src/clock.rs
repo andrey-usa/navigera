@@ -32,7 +32,8 @@ pub fn install_script(cfg: &serde_json::Value) -> String {
 /// document that has it was not yet open) starts it, `cfg.paused` holds it.
 /// Again in a document that has one: the clock is set to `cfg` (timers
 /// kept). Returns its state.
-pub const CLOCK_JS: &str = r#"(cfg) => {
+pub const CLOCK_JS: &str = crate::page_js!(
+    r#"(cfg) => {
     const W = window;
     if (W.__nvClock) return W.__nvClock.configure(cfg);
     const RD = W.Date, rnow = RD.now.bind(RD), P = W.performance, rperf = P.now.bind(P);
@@ -218,7 +219,8 @@ pub const CLOCK_JS: &str = r#"(cfg) => {
     };
     Object.defineProperty(W, '__nvClock', { value: api, configurable: true, enumerable: false });
     return api.configure(cfg);
-}"#;
+}"#
+);
 
 /// A `clock` length: `500ms`, `10s`, `30m`, `1h`, `2d`, `mm:ss`, `hh:mm:ss`,
 /// or a number of milliseconds.

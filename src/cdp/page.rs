@@ -242,7 +242,8 @@ impl Target {
 /// frames are out of reach here (their elements are in `ax` with refs).
 /// `host >>> inner` is a path across shadow boundaries: `inner` inside the
 /// shadow root of an element `host` matches (or a shadow root under it).
-pub const DEEP: &str = r#"(() => {
+pub const DEEP: &str = crate::page_js!(
+    r#"(() => {
     // Where the search starts: the page, or the frame a `--frame` names
     // (`__nvStart`, defined around a scoped finder; null while that frame
     // isn't there yet).
@@ -354,7 +355,8 @@ pub const DEEP: &str = r#"(() => {
             return t;
         },
     };
-})()"#;
+})()"#
+);
 
 /// The `invalid` listener of a navigation watch (`n`, its `on` and window
 /// `w` in scope): which fields failed their checks, the first three named
@@ -578,7 +580,7 @@ pub(crate) use element_index_js;
 /// element and its ancestors (`__nvPath`), to tell whether anything
 /// listened for the click (see [`Page::wired_later`]); with `gel` (see
 /// [`GEL`]), counted as the press comes.
-const CLICK_PREP: &str = concat!(
+const CLICK_PREP: &str = crate::page_js!(concat!(
     r#"async function (el, force, settleMs, strict, button, effects, youngMs, gel, enabledMs) {
     const deadline = Date.now() + (force ? 0 : settleMs);
     // navigera's own listeners, told from the page's by PATH_LISTENERS.
@@ -1222,7 +1224,7 @@ const CLICK_PREP: &str = concat!(
     }
     return { synthetic: true, covered: !!hit && !force, covered_by: hit && hit !== el ? describe(hit) : null, nav: mayNavigate(el) };
 }"#
-);
+));
 
 /// Armed by [`Page::mark_action`] before an action runs: the DOM-change
 /// count's baseline for the settle proof (see [`Page::action_settle_wait`]),
@@ -1238,7 +1240,8 @@ const CLICK_PREP: &str = concat!(
 /// action there sends [`SETTLE_REARM`] instead: a page compiles a script
 /// sent by `Runtime.evaluate` each time it gets one, and this one costs it
 /// about 0.1 ms to compile against 4 us to run.
-const SETTLE_ARM: &str = r#"(() => {
+const SETTLE_ARM: &str = crate::page_js!(
+    r#"(() => {
     let c = window.__nvMut;
     if (!c) {
         c = { n: 0, w: null, w2: null, t: performance.now() };
@@ -1278,7 +1281,8 @@ const SETTLE_ARM: &str = r#"(() => {
     return 0;
     };
     return c.arm();
-})()"#;
+})()"#
+);
 
 /// `[location.href, document.title, also, doc]`: the state an action's
 /// answer reports, what the expression `also` gives (null if it throws),
@@ -1421,7 +1425,8 @@ fn from_ascii_safe(value: Value) -> Result<Value> {
 /// another origin, `:host` rules, nested selectors, more than the caps)
 /// leaves the journal broken: the page is read again. Arming costs a walk
 /// for shadow roots; the rest is paid only before an entry.
-const JOURNAL_ARM: &str = r#"(id) => {
+const JOURNAL_ARM: &str = crate::page_js!(
+    r#"(id) => {
     const W = window, ROOTS_MAX = 2000, CONTROLS_MAX = 5000, RECORDS_MAX = 5000;
     const old = W.__nvJournal;
     if (old) { try { old.stop(); } catch (_) {} }
@@ -1563,7 +1568,8 @@ const JOURNAL_ARM: &str = r#"(id) => {
     }
     Object.defineProperty(W, '__nvJournal', { value: j, configurable: true, enumerable: false, writable: true });
     return { id, docs: j.docs.length, broken: j.broken };
-}"#;
+}"#
+);
 
 /// Just before a text entry, what the journal (see [`JOURNAL_ARM`]) needs
 /// to judge it by: the state-dependent style rules and what each matches,
@@ -1584,7 +1590,8 @@ const JOURNAL_ARM: &str = r#"(id) => {
 /// prime fails then, whatever comes after), and a sheet it stopped in
 /// remembers how many it had, so a later prime in the document fails
 /// without walking it again.
-const JOURNAL_PRIME: &str = r#"(id, entry, rest) => {
+const JOURNAL_PRIME: &str = crate::page_js!(
+    r#"(id, entry, rest) => {
     const W = window, SELECTORS_MAX = 400, MATCHED_MAX = 20000;
     const j = W.__nvJournal;
     if (!j || j.id !== id) return 'gone';
@@ -1749,7 +1756,8 @@ const JOURNAL_PRIME: &str = r#"(id, entry, rest) => {
     if (!rest) setTimeout(() => { if (hooks.length) { unhook(); j.cssom = true; } }, 10000);
     j.primed = true;
     return '';
-}"#;
+}"#
+);
 
 /// What changed since the journal (see [`JOURNAL_ARM`]) was armed with a
 /// tree read, for patching that read's snapshot instead of capturing the
@@ -1800,7 +1808,8 @@ const JOURNAL_PRIME: &str = r#"(id, entry, rest) => {
 /// disc, circle, square, decimal or a disclosure triangle, a text
 /// transform but upper or lower case, text security, a frame, a slot, a
 /// shadow root) is why not.
-const JOURNAL_DELTA: &str = r#"(id, max) => {
+const JOURNAL_DELTA: &str = crate::page_js!(
+    r#"(id, max) => {
     const j = window.__nvJournal;
     if (!j || j.id !== id) return 'gone';
     if (j.broken) return j.broken;
@@ -2223,7 +2232,8 @@ const JOURNAL_DELTA: &str = r#"(id, max) => {
     }
     Object.defineProperty(W, '__nvDeltaRoots', { value: objs, configurable: true, enumerable: false, writable: true });
     return { ops, n: total };
-}"#;
+}"#
+);
 
 /// Asks the journal (see [`JOURNAL_ARM`]) whether anything the tree shows
 /// changed since it was armed, other than what the entry itself did: with
@@ -2233,7 +2243,8 @@ const JOURNAL_DELTA: &str = r#"(id, max) => {
 /// option of the controls it moved: `{ changes }`, one per control, the
 /// controls themselves left in `changed` for their node ids ("" when it
 /// moved none).
-const JOURNAL_CHECK: &str = r#"(id, typed) => {
+const JOURNAL_CHECK: &str = crate::page_js!(
+    r#"(id, typed) => {
     const j = window.__nvJournal;
     if (!j || j.id !== id) return 'gone';
     if (j.broken) return j.broken;
@@ -2344,7 +2355,8 @@ const JOURNAL_CHECK: &str = r#"(id, typed) => {
     if (!changes.length) return '';
     j.changed = [...own];
     return { changes };
-}"#;
+}"#
+);
 
 /// A script sent to a document that a navigation then replaced gets this
 /// long after the new document commits to answer (see `Page::send`).
@@ -2987,7 +2999,8 @@ const IDENTITY: &str = "function (el) { return el; }";
 /// Auto-wait: resolve the first match for `sel`, polling every 50 ms for up
 /// to `ms` (SPAs render after load; an agent shouldn't have to poll). The
 /// top document first, then open shadow roots and same-origin frames.
-const WAIT_FOR: &str = r#"async function (sel, ms, what, deepFn) {
+const WAIT_FOR: &str = crate::page_js!(
+    r#"async function (sel, ms, what, deepFn) {
     const end = Date.now() + ms;
     let deep = null;
     // Not CSS at all (`35.75`, `Total:`): said at once, not after the wait.
@@ -3024,12 +3037,14 @@ const WAIT_FOR: &str = r#"async function (sel, ms, what, deepFn) {
         }
         await (deep = deep || deepFn()).wake(50);
     }
-}"#;
+}"#
+);
 
 /// Auto-wait by role / accessible name / label / placeholder / test id /
 /// CSS, then pick the nth match. Visible elements come first; text matches
 /// are case-insensitive, exact before contains. Walks open shadow roots.
-const WAIT_LOCATOR: &str = r#"async function (spec, ms, what, deep) {
+const WAIT_LOCATOR: &str = crate::page_js!(
+    r#"async function (spec, ms, what, deep) {
     const norm = (s) => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
     const all = () => { const out = []; for (const r of deep.roots()) out.push(...r.querySelectorAll('*')); return out; };
     const implicitRole = (el) => {
@@ -3159,14 +3174,16 @@ const WAIT_LOCATOR: &str = r#"async function (spec, ms, what, deep) {
         }
         await deep.wake(50);
     }
-}"#;
+}"#
+);
 
 /// `locate`: the locators that find this element again, most stable first
 /// (test id, role and name, label, placeholder, text, CSS), each kept only
 /// when the finder the op would use picks this very element on the page as
 /// it is now. Inside a same-origin frame each one names it with `--frame`;
 /// inside a cross-origin one there is none (`xframe`).
-const LOCATE_EL: &str = r#"async function (el, asFrame) {
+const LOCATE_EL: &str = crate::page_js!(
+    r#"async function (el, asFrame) {
     const deep = __DEEP__;
     const byLocator = __WAIT_LOCATOR__;
     const byText = __WAIT_TEXT__;
@@ -3274,7 +3291,8 @@ const LOCATE_EL: &str = r#"async function (el, asFrame) {
     const secret = el.tagName === 'INPUT'
         && (el.type === 'password' || /(current|new)-password|one-time-code/.test(el.getAttribute('autocomplete') || ''));
     return { locators: out, ...(up.cut ? { xframe: true } : {}), ...(secret ? { secret: true } : {}) };
-}"#;
+}"#
+);
 
 /// `locate`'s page function, `async function (el)` resolving to
 /// `{locators}` (a recorder in the page calls it as elements are used).
@@ -3293,7 +3311,8 @@ pub fn locate_fn() -> &'static str {
 /// text or value matches `text` — exact (case-insensitive) beats contains,
 /// actionable elements beat plain ones, visible beats hidden. Walks open
 /// shadow roots.
-const WAIT_TEXT: &str = r#"async function (text, ms, what, deep, mode) {
+const WAIT_TEXT: &str = crate::page_js!(
+    r#"async function (text, ms, what, deep, mode) {
     const norm = (s) => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
     const want = norm(text);
     // The longest word is the cheap pre-filter for text nodes.
@@ -3411,7 +3430,8 @@ const WAIT_TEXT: &str = r#"async function (text, ms, what, deep, mode) {
         if (Date.now() >= end) throw new Error(what + ': no element with text ' + JSON.stringify(text) + ' within ' + ms + ' ms (run `ax` to see the page and act on a ref from it)');
         await deep.wake(100);
     }
-}"#;
+}"#
+);
 
 /// Key name -> (key, code, windowsVirtualKeyCode, text) for `press`.
 fn key_info(name: &str) -> Option<(String, String, u32, Option<String>)> {
@@ -3506,7 +3526,8 @@ fn shifted_char(c: char) -> char {
 /// session, median of 11); 4-5 ms of it is the search for roots, which no
 /// faster walk changes (a tree walker, `getElementsByTagName('*')`,
 /// `querySelectorAll('*')` and a child-by-child recursion: 4-8 ms each).
-const FLAT_TEXT: &str = r#"(el, byTag) => {
+const FLAT_TEXT: &str = crate::page_js!(
+    r#"(el, byTag) => {
   if (!el) return '';
   const MAX = 2000, hosts = [], scopes = [el];
   if (el.shadowRoot) { hosts.push(el); scopes.push(el.shadowRoot); }
@@ -3723,7 +3744,8 @@ const FLAT_TEXT: &str = r#"(el, byTag) => {
   }
   if (out.length) trim();
   return out.join('');
-}"#;
+}"#
+);
 
 /// FLAT_TEXT's tag on the window's copy: a hash of its source, so a newer
 /// navigera never runs an older copy.
@@ -3775,7 +3797,8 @@ fn flat_text_kept() -> String {
 /// live region: `{host, tag, role, name, value?, checked?, level?}`, `host`
 /// numbering the shadow roots in document order. `scope` limits it to roots
 /// under the element a selector names.
-const SHADOW_AX: &str = r#"(scope, withFrames) => {
+const SHADOW_AX: &str = crate::page_js!(
+    r#"(scope, withFrames) => {
   const top = scope ? document.querySelector(scope) : document;
   if (!top) return [];
   const out = [];
@@ -3856,9 +3879,10 @@ const SHADOW_AX: &str = r#"(scope, withFrames) => {
   };
   visit(top, 0, '', null);
   return out;
-}"#;
+}"#
+);
 
-const ENTER_MAY_NAVIGATE: &str = concat!(
+const ENTER_MAY_NAVIGATE: &str = crate::page_js!(concat!(
     r#"(() => {
     let e = document.activeElement;
     for (;;) {
@@ -3939,7 +3963,7 @@ const ENTER_MAY_NAVIGATE: &str = concat!(
     setTimeout(hash.off, 10000);
     return 'hash';
 })()"#
-);
+));
 
 fn modifier_bit(name: &str) -> Option<u32> {
     match name.to_ascii_lowercase().as_str() {

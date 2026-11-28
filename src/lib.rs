@@ -18,6 +18,8 @@ mod help_examples;
 #[cfg(feature = "http")]
 pub mod http;
 pub mod install;
+#[doc(hidden)]
+pub mod jsmin;
 pub mod mcp;
 pub mod passkey;
 pub mod proc;

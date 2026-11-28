@@ -172,7 +172,7 @@ const POINT_EL: &str = r#"function (el, force) {
 /// document unless the page cancels it (a router's link, a form a script
 /// sends itself, a form that fails validation); anything else navigates
 /// only by script, which the Navigation API reports as it happens.
-const ARM_NAV: &str = concat!(
+const ARM_NAV: &str = crate::page_js!(concat!(
     r#"function (el, key) {
     const K = Symbol.for('navigera.nav');
     if (window[K]) window[K].off();
@@ -306,7 +306,7 @@ const ARM_NAV: &str = concat!(
     // For Enter: whether it can load a document from here at all.
     return !!(el.form || el.closest('a[href], button, [role=button], [role=link]'));
 }"#
-);
+));
 
 /// After the click: the verdict of [`ARM_NAV`], and the page's URL and
 /// title (the page's state when no navigation follows), read once the
