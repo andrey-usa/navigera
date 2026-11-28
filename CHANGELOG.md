@@ -119,12 +119,15 @@ All notable changes to this project are documented here. The format follows
   kept in the page so later calls run it warm. The bench's large page with
   40 roots reads in 16-19 ms (24-26 ms on the first calls in a document)
   against 12-13 for the bare `innerText`; reading each row on its own took
-  19-29 ms every call. End to end, a `text` call costs more than before
-  ([run 46118641222](https://github.com/andrey-usa/navigera/actions/runs/46118641222),
-  the released static build against the build before it on one runner,
-  median of 60 calls each): the large page 20.2 -> 26.9 ms on Chrome and
-  9.7 -> 19.5 ms on Lightpanda, and a 2,000-element page with no root
-  2.2 -> 2.5 and 1.9 -> 2.4 ms.
+  19-29 ms every call. After a document's first `text`, the reader is
+  called by name instead of being sent again (9 KB a call). End to end, a
+  `text` call costs more than before shadow roots were read
+  ([run 46124046488](https://github.com/andrey-usa/navigera/actions/runs/46124046488),
+  static builds as released, on one runner, median of 150 calls each): the
+  large page 19.4 -> 24.9 ms on Chrome and 9.4 -> 17.9 ms on Lightpanda,
+  where finding the roots means visiting all 60,051 elements (no faster
+  walk was found on either engine); a 2,000-element page with no root
+  2.2 -> 2.3 and 2.0 -> 2.3 ms.
 - A navigation the browser refuses names that browser: on Lightpanda the
   unsafe-port error said "Chrome refuses to open that port".
 - `network` over chromedriver 158's WebDriver BiDi could list a redirect's
