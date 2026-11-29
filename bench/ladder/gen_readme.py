@@ -103,8 +103,8 @@ if doc.get("mem_reps"):
         f"Browser memory is the whole process tree in {doc['mem_reps']} more runs of the\n"
         "session, apart from the timed ones: every browser process's PSS (shared pages\n"
         f"split, so each counts once) read together every {doc.get('pss_ms', 50)} ms; the median of\n"
-        "the runs' peaks. (Summing readings taken at different moments counted shared\n"
-        "pages twice whenever the browser started a process, and missed short peaks.)")
+        "the runs' peaks. (Readings taken at different moments and summed, as before,\n"
+        "can count shared pages twice when the browser starts a process, and miss short peaks.)")
 else:
     mem_method = (
         "Browser memory is the whole process tree, sampled as summed PSS every\n"

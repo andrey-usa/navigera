@@ -107,22 +107,22 @@ browsers](https://andrey-usa.github.io/navigera/concepts/browsers.html).
 
 One scripted session (goto, evals, fill and click, a screenshot, a second
 tab) driven by each tool against the same headless Chrome, in one CI run
-([bench run 46123280668](https://github.com/andrey-usa/navigera/actions/runs/46123280668), 2026-11-28, GitHub's `ubuntu-24.04, image 20261122.23.1`); each
+([bench run 46222912180](https://github.com/andrey-usa/navigera/actions/runs/46222912180), 2026-11-29, GitHub's `ubuntu-24.04, image 20261122.23.1`); each
 driver's extracted data is checked identical:
 
 | driver | session | cold start | warm eval | its own memory |
 |---|---|---|---|---|
-| navigera (chrome-headless-shell) | 0.26 s | 0.08 s | 0.29 ms | 8 MB |
-| go-rod 0.116.2 (Go, chrome-headless-shell) | 0.36 s | 0.09 s | 0.28 ms | 12 MB |
-| navigera (Chrome) | 0.44 s | 0.21 s | 0.37 ms | 8 MB |
-| go-rod 0.116.2 (Go) | 0.57 s | 0.24 s | 0.33 ms | 12 MB |
-| puppeteer-core 25.19.0 (Node) | 0.72 s | 0.43 s | 0.39 ms | 81 MB |
-| playwright-core 1.65.1 (Bun 1.4.5) | 0.89 s | 0.53 s | 0.78 ms | 111 MB |
-| playwright-core 1.65.1 (Node) | 0.96 s | 0.58 s | 0.88 ms | 142 MB |
+| navigera (chrome-headless-shell) | 0.21 s | 0.06 s | 0.17 ms | 8 MB |
+| go-rod 0.116.2 (Go, chrome-headless-shell) | 0.29 s | 0.07 s | 0.14 ms | 12 MB |
+| navigera (Chrome) | 0.36 s | 0.17 s | 0.27 ms | 8 MB |
+| go-rod 0.116.2 (Go) | 0.47 s | 0.19 s | 0.16 ms | 12 MB |
+| puppeteer-core 25.19.0 (Node) | 0.58 s | 0.34 s | 0.45 ms | 81 MB |
+| playwright-core 1.65.1 (Bun 1.4.5) | 0.71 s | 0.44 s | 0.75 ms | 113 MB |
+| playwright-core 1.65.1 (Node) | 0.79 s | 0.49 s | 0.88 ms | 141 MB |
 
-Through an agent's tool calls, one step takes 22 ms with navigera, 93 ms with agent-browser 0.45.0, 191 ms with Chrome DevTools MCP 1.14.0, 375 ms with Playwright MCP 0.0.86, 665 ms with playwright-cli 0.1.25 (same run).
+Through an agent's tool calls, one step takes 19 ms with navigera, 69 ms with agent-browser 0.45.0, 178 ms with Chrome DevTools MCP 1.14.0, 358 ms with Playwright MCP 0.0.86, 614 ms with playwright-cli 0.1.25 (same run).
 
-Where another tool did better in this run (by more than 2%): warm eval: go-rod 0.116.2 (Go) 0.33 ms, navigera 0.37 ms; browser memory: puppeteer-core 25.19.0 (Node) 333 MB, navigera 358 MB; warm eval on chrome-headless-shell: go-rod 0.116.2 (Go, chrome-headless-shell) 0.28 ms, navigera 0.29 ms; click per call: agent-browser 0.45.0 6.4 ms, navigera 7.0 ms; click-submit per call: agent-browser 0.45.0 5.0 ms, navigera 5.4 ms; goto per call on Firefox: Vibium Firefox API 28.3 ms, navigera Firefox 41.7 ms; read-text per call on Firefox: Puppeteer Firefox BiDi API 0.8 ms, navigera Firefox 1.5 ms; snapshot per call on Firefox: Vibium Firefox API 10.4 ms, navigera Firefox 11.9 ms; screenshot-720 per call on Firefox (mean): Puppeteer Firefox BiDi API 13.6 ms (48 KB PNG), navigera Firefox 13.9 ms (48 KB PNG).
+Where another tool did better in this run (by more than 2%): warm eval: go-rod 0.116.2 (Go) 0.16 ms, navigera 0.27 ms; warm eval on chrome-headless-shell: go-rod 0.116.2 (Go, chrome-headless-shell) 0.14 ms, navigera 0.17 ms; screenshot-720 per call (mean): Chrome DevTools MCP 1.14.0 18.8 ms (49 KB PNG), navigera 19.3 ms (49 KB PNG); form-batch per call: agent-browser 0.45.0 18.2 ms, navigera 19.6 ms; goto per call on Firefox: Vibium Firefox API 21.5 ms, navigera Firefox 30.1 ms; read-text per call on Firefox: Vibium Firefox API 1.0 ms, navigera Firefox 1.4 ms; snapshot per call on Firefox: Vibium Firefox API 8.9 ms, navigera Firefox 10.5 ms; screenshot-720 per call on Firefox (mean): Puppeteer Firefox BiDi API 10.4 ms (48 KB PNG), navigera Firefox 10.7 ms (48 KB PNG).
 
 Every table, the method and how to rerun it: [Benchmarks](https://andrey-usa.github.io/navigera/benchmarks/results.html).
 
