@@ -302,7 +302,11 @@ impl Launch {
             let kind = kind.unwrap_or(if cmd.contains("--type=") { "?" } else { "browser" });
             out += &format!("\n  {pid} {kind}");
         }
-        out += &format!("\nlast CDP commands sent:\n{}", tail(&self.dir.path().join("cdp-trace.jsonl"), 15));
+        // The CI job's own trace file where it set one (see `command`).
+        let trace = std::env::var_os("NAVIGERA_CDP_TRACE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| self.dir.path().join("cdp-trace.jsonl"));
+        out += &format!("\nlast CDP commands sent:\n{}", tail(&trace, 15));
         let mut logs: Vec<_> =
             walk(self.dir.path()).into_iter().filter(|p| p.extension().is_some_and(|e| e == "log")).collect();
         logs.sort();

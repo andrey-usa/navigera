@@ -947,9 +947,16 @@ fn launch_chrome(
         eprintln!("{NO_SANDBOX_WARNING}");
         flags.push(NO_SANDBOX.into());
     }
+    let started = std::time::Instant::now();
     let browser = match launch(flags.clone()) {
         Ok(browser) => browser,
         Err(e) if !flags.iter().any(|f| f == NO_SANDBOX) && sandbox_unavailable(&format!("{e:#}")) => {
+            // How long the browser took to refuse: Edge on GitHub's Ubuntu
+            // runners takes seconds to reach the sandbox check that aborts it.
+            crate::timing::log(&format!(
+                "[browser] the launch with a sandbox failed after {:.1} s; again with {NO_SANDBOX}",
+                started.elapsed().as_secs_f64()
+            ));
             eprintln!("{NO_SANDBOX_WARNING}");
             if let Some(note) = &note {
                 // The session directory is ours alone (0700, checked),
@@ -962,8 +969,9 @@ fn launch_chrome(
         Err(e) => return Err(e),
     };
     crate::timing::log(&format!(
-        "[browser] engine=chrome launched {} via {exe} (headless={headless})",
+        "[browser] engine=chrome launched {} via {exe} (headless={headless}) in {:.1} s",
         browser.ws_url(),
+        started.elapsed().as_secs_f64()
     ));
     Ok((browser, exe))
 }
