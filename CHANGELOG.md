@@ -99,6 +99,28 @@ All notable changes to this project are documented here. The format follows
   submits 5.98 and 5.21, the large page's later click 46.60 and 46.59
   ([bench 45984473497](https://github.com/andrey-usa/navigera/actions/runs/45984473497));
   on a slower machine each of the two took 0.6-0.7 ms.
+- navigera's page functions are sent to a document once: the first call
+  keeps the function on an object only navigera holds, and later calls
+  run that same function, warm, by name. Before, the second call sent
+  the text again (the click's was 53 KB) and asked for it as an object,
+  whose answer carries the whole source, ahead of the click's own mouse
+  events. The scripts also leave out comment lines, blank lines and
+  indentation, stripped when navigera is compiled (the click's is now
+  about 30 KB). On one runner, against the build before, in two
+  documents of five clicks each, each of the first three clicks was
+  faster in both: the second 7.5 and 7.3 ms vs 14.5 and 12.8, the first
+  15.7 and 18.1 vs 23.0 and 20.9. Over all ten the median is 7.8 vs
+  9.8 ms (agent-browser 7.8), a difference inside that run's noise, and
+  no other action's median moved beyond it
+  ([bench 46175896970](https://github.com/andrey-usa/navigera/actions/runs/46175896970)).
+  The first click of a document is still slower than agent-browser's
+  (10.1 and 13.4 ms there).
+- A `start` whose session server is not listening after 60 s gives the
+  last 20 lines of the session's log with its path, as one whose server
+  exits during startup does; it gave only the path. With
+  `NAVIGERA_VERBOSE` set the log also says how long the browser took to
+  start, and how long a launch with a sandbox took to fail before
+  navigera tried again without one.
 
 ### Fixed
 
