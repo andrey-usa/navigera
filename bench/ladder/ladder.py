@@ -390,6 +390,9 @@ class BrowserSampler(threading.Thread):
         self.interval = interval
         self.cpu_s = 0.0
         self.peak_pss_kb = 0
+        # Ticks that read a fresh PSS (smaps_rollup) of any browser process:
+        # how many chances the peak had to be seen (a short session gets few).
+        self.pss_reads = 0
         self._stop_event = threading.Event()
         self._prev: dict[int, float] = {}
         self._pss: dict[int, int] = {}  # last PSS reading per pid
@@ -403,6 +406,7 @@ class BrowserSampler(threading.Thread):
             with_pss = tick % 5 == 0
             tick += 1
             pids = browser_pids(self.root_pid)
+            read = False
             for pid in pids:
                 sample = read_proc_stat(pid)
                 if sample is None:
@@ -421,6 +425,8 @@ class BrowserSampler(threading.Thread):
                     v = pss_kb(pid)
                     if v is not None:
                         self._pss[pid] = v
+                        read = True
+            self.pss_reads += read
             live = set(pids)
             total = sum(v for p, v in self._pss.items() if p in live)
             self.peak_pss_kb = max(self.peak_pss_kb, total)
@@ -559,6 +565,7 @@ def run_once(argv, env, timeout_s, chrome_tag=None, detail=None) -> tuple[float,
         detail["phases"] = parse_phases(bufs["err"].decode(errors="replace"))
         detail["browser_cpu_s"] = browser.cpu_s
         detail["browser_pss_kb"] = browser.peak_pss_kb
+        detail["browser_pss_reads"] = browser.pss_reads
         detail["cpu_reaped_s"] = reaped_cpu
         detail["wait4_cpu_s"] = ru.ru_utime + ru.ru_stime
         detail["wait4_maxrss_kb"] = ru.ru_maxrss
@@ -618,10 +625,13 @@ def bench_session(name: str, argv: list[str], env: dict, out_dir: Path,
             "phases": detail.get("phases") or {},
             "browser_cpu_s": detail.get("browser_cpu_s", float("nan")),
             "browser_pss_kb": detail.get("browser_pss_kb", 0),
+            "browser_pss_reads": detail.get("browser_pss_reads", 0),
             "counts": counts, "extract": str(extract),
         })
         print(f"  [session] {name} rep {rep + 1}: "
-              f"wall {wall:.2f}s driver-cpu {cpu:.2f}s", flush=True)
+              f"wall {wall:.2f}s driver-cpu {cpu:.2f}s "
+              f"browser-pss {detail.get('browser_pss_kb', 0) / 1024:.0f} MB "
+              f"({detail.get('browser_pss_reads', 0)} reads)", flush=True)
     best = min(runs, key=lambda r: r["wall_s"])
     return {"runs": runs, "best": best}
 
@@ -1302,6 +1312,10 @@ def write_publish_json(out_dir: Path, results: dict, contenders: dict,
                 "driver_rss_mb": r3(sb["maxrss_kb"] / 1024),
                 "browser_cpu_s": r3(sb["browser_cpu_s"]),
                 "browser_pss_mb": r3(r["session"]["browser_pss_kb"] / 1024),
+                # Each rep's peak and how many PSS readings it got: the
+                # spread says how far one reading of the median can be trusted.
+                "browser_pss_runs_mb": [r3(x.get("browser_pss_kb", 0) / 1024) for x in r["session"]["runs"]],
+                "browser_pss_reads": [x.get("browser_pss_reads", 0) for x in r["session"]["runs"]],
             },
         }
         if sb.get("phases"):
