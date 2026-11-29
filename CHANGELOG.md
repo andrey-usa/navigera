@@ -30,6 +30,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- A document's first click by selector, text or locator that comes after
+  another action there by selector, text or locator (a `fill`, say) takes
+  one round trip less. A click on a page that loaded under 10 s ago
+  counts what listens as its press comes, with DevTools'
+  `getEventListeners`, and asked for it in a round trip of its own when
+  an earlier action had already set the document up. That action now
+  asks for it in the evaluation it makes anyway. Locally (Chrome 153,
+  raw CDP, 100 fresh documents each) that evaluation takes 1.78 ms
+  instead of 1.43, and the click's own 1.60 ms round trip is gone. Reads,
+  actions by ref and older documents don't ask for it, since a click by
+  ref counts none. The read after each click and the state read at the
+  end of each action also leave out comment lines and indentation now,
+  like navigera's other page scripts: 6,048 -> 4,244 bytes and 5,477 ->
+  3,777.
 - The Moli engine now starts `moli serve --layout --realtime` (Moli
   1.1.28+, which rejects the flag before that): with realtime layout the
   probe finds Moli's layout live, so navigera takes no 1x1 screenshot

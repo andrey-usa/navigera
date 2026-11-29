@@ -4152,7 +4152,7 @@ const HISTORY_MAX: usize = 1000;
 /// alert messages showing, each one line of up to 120 characters.
 /// The candidates come from the document's element index (`nvFind`): a
 /// query of the whole document on the first entry, then only what changed.
-const PAGE_SAYS: &str = concat!(
+const PAGE_SAYS: &str = crate::page_js!(concat!(
     "(() => {",
     crate::cdp::page::element_index_js!(),
     r#"
@@ -4164,7 +4164,7 @@ const PAGE_SAYS: &str = concat!(
   const said = says.filter((e) => e.matches(live) && shown(e)).map(line).filter(Boolean);
   return { title: document.title, h1: line(h1), status: [...new Set(said)].slice(0, 3) };
 })()"#
-);
+));
 
 /// One op's result plus side effects the agent should know about.
 pub struct Outcome {

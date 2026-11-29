@@ -578,10 +578,12 @@ pub(crate) use element_index_js;
 /// With `effects`, it also starts watching what the click will change (see
 /// [`Page::click_effect`]), and on a page younger than `youngMs` keeps the
 /// element and its ancestors (`__nvPath`), to tell whether anything
-/// listened for the click (see [`Page::wired_later`]); with `gel` (see
-/// [`GEL`]), counted as the press comes.
+/// listened for the click (see [`Page::wired_later`]); with `gel`
+/// (DevTools' `getEventListeners`, or navigera's store holding it: see
+/// [`Page::kept_gel`]), counted as the press comes.
 const CLICK_PREP: &str = crate::page_js!(concat!(
     r#"async function (el, force, settleMs, strict, button, effects, youngMs, gel, enabledMs) {
+    if (gel && typeof gel === 'object') gel = gel.gel;
     const deadline = Date.now() + (force ? 0 : settleMs);
     // navigera's own listeners, told from the page's by PATH_LISTENERS.
     const ours = (f) => { f.__nv = true; return f; };
@@ -2433,7 +2435,8 @@ fn wiring_check() -> bool {
 /// came, when the page counted all of it (CLICK_PREP's `gel`), else what
 /// listens now; and the path ends when anything did: a click something
 /// heard is never sent again. Without it: what listens now.
-const PATH_LISTENERS: &str = r#"((press) => {
+const PATH_LISTENERS: &str = crate::page_js!(
+    r#"((press) => {
     const p = window.__nvPath;
     if (!p) return null;
     // A page's own global of that name hides DevTools' one: no count then.
@@ -2442,19 +2445,27 @@ const PATH_LISTENERS: &str = r#"((press) => {
     const n = press && p.done ? p.heard : p.count(getEventListeners);
     if (press && n) p.end();
     return n;
-})(PRESS)"#;
+})(PRESS)"#
+);
 
 /// [`PATH_LISTENERS`] with its flag.
 fn path_listeners(press: bool) -> String {
     PATH_LISTENERS.replace("PRESS", &press.to_string())
 }
 
-/// DevTools' `getEventListeners` as an object of the document, asked for
-/// with its global object (see [`Page::kept_global`]): CLICK_PREP takes it
-/// as an argument, so that a young page's path counts what listens as each
-/// event of the press comes. Null where a page's own global of that name
-/// hides it.
-const GEL: &str = "(typeof getEventListeners === 'function' && String(getEventListeners).includes('[Command Line API]')) ? getEventListeners : null";
+/// DevTools' `getEventListeners` as an object of the document: CLICK_PREP
+/// takes it as an argument, so that a young page's path counts what
+/// listens as each event of the press comes. Null where a page's own
+/// global of that name hides it.
+macro_rules! gel_js {
+    () => {
+        "(typeof getEventListeners === 'function' && String(getEventListeners).includes('[Command Line API]')) ? getEventListeners : null"
+    };
+}
+
+/// [`gel_js`] asked for on its own, in a document whose store was made
+/// without it (see [`Page::kept_gel`]).
+const GEL: &str = gel_js!();
 
 /// [`GEL`]'s object, if the page gave one, with the navigation generation
 /// it was asked for in.
@@ -4357,11 +4368,31 @@ struct KeptFns {
     generation: u64,
     store: Option<String>,
     kept: std::collections::HashSet<u64>,
+    /// The store was asked for with `getEventListeners` on it
+    /// ([`FN_STORE_GEL`]).
+    gel: bool,
 }
 
 /// The object navigera keeps its functions on: one of its own, with no
 /// prototype, so no property a page puts on `Object.prototype` is in it.
 const FN_STORE: &str = "({ __proto__: null })";
+
+/// [`FN_STORE`] with DevTools' `getEventListeners` on it as `gel` (see
+/// [`gel_js`]), asked for with `includeCommandLineAPI`: on a young
+/// document whose first call is an action on an element (see
+/// [`Page::gel_first`]), one evaluation instead of one more round trip
+/// for the click that may follow. Nothing of the page's reaches the store,
+/// and the store never reaches the page.
+const FN_STORE_GEL: &str = concat!("({ __proto__: null, gel: ", gel_js!(), " })");
+
+/// The request for the store, with [`FN_STORE_GEL`]'s `gel` or without.
+fn store_params(gel: bool) -> Value {
+    if gel {
+        json!({ "expression": FN_STORE_GEL, "includeCommandLineAPI": true, "objectGroup": "nv-global" })
+    } else {
+        json!({ "expression": FN_STORE, "objectGroup": "nv-global" })
+    }
+}
 
 /// What [`by_key`] throws where the store has no such function.
 const FN_MISSING: &str = "navigera: the function is not kept in this document";
@@ -5513,25 +5544,52 @@ impl Page {
         }
     }
 
-    /// The document's global object ([`Self::kept_object`]); with `gel`,
-    /// DevTools' `getEventListeners` ([`GEL`]) is asked for in the same
-    /// round trip and kept beside it ([`Self::kept_gel`]).
+    /// The document's global object ([`Self::kept_object`]), and the store
+    /// for navigera's functions in the same round trip; with `gel`,
+    /// DevTools' `getEventListeners` on the store ([`FN_STORE_GEL`]).
     fn kept_global(&self, gel: bool, timeout: Duration) -> Result<Option<String>> {
         let generation = self.nav_generation();
         if let Some((_, id)) = self.global.lock().unwrap().clone().filter(|(g, _)| *g == generation) {
             return Ok(Some(id));
         }
-        let asked = gel.then(|| self.start("Runtime.evaluate", gel_params(), timeout));
-        // The store for navigera's functions, in the same round trip.
-        let store =
-            self.start("Runtime.evaluate", json!({ "expression": FN_STORE, "objectGroup": "nv-global" }), timeout);
+        let store = self.start("Runtime.evaluate", store_params(gel), timeout);
         let global = self.kept_object(&self.global, "globalThis", timeout);
-        if let Some(asked) = asked {
-            *self.gel.lock().unwrap() = Some((generation, object_id(self.finish(asked))));
+        let mut store = object_id(self.finish(store));
+        let mut gel = gel;
+        if gel && store.is_none() {
+            // An engine that gives no object for it: the plain store.
+            store = object_id(self.send("Runtime.evaluate", store_params(false), timeout));
+            gel = false;
         }
-        let store = object_id(self.finish(store));
-        *self.functions.lock().unwrap() = KeptFns { generation, store, kept: Default::default() };
+        *self.functions.lock().unwrap() = KeptFns { generation, store, kept: Default::default(), gel };
         global
+    }
+
+    /// Whether a click on this document by selector, text or locator
+    /// counts what listens as its press comes (CLICK_PREP's `gel`; see
+    /// [`Page::click_once`]): its effects are watched, a click nothing
+    /// heard is sent again, and the document may be young.
+    fn counts_press(&self) -> bool {
+        const_calls()
+            && !self.shared.is_single_target()
+            && std::env::var_os("NAVIGERA_NO_CLICK_CHECK").is_none()
+            && wiring_check()
+            && self.shared.nav_state(&self.session_id).committed_at.is_none_or(|t| t.elapsed() < YOUNG_PAGE)
+    }
+
+    /// Before an action on an element of the top document found by
+    /// selector, text or locator (`what`; not `locate`, a read): where
+    /// it is the document's first call and a click there would count what
+    /// listens ([`Self::counts_press`]), the store is asked for with
+    /// `getEventListeners` on it ([`FN_STORE_GEL`]). A script that acts by
+    /// selector most often clicks by selector too, and that click then
+    /// needs no round trip of its own for it (1.4 ms here); asking costs
+    /// the page about 0.3 ms, so it is not done for reads, refs (a click by
+    /// ref counts none) or documents past [`YOUNG_PAGE`].
+    fn gel_first(&self, what: &str, timeout: Duration) {
+        if what != "locate" && self.counts_press() {
+            let _ = self.kept_global(true, timeout);
+        }
     }
 
     /// The document's objects navigera kept are gone ([`global_gone`]):
@@ -5542,24 +5600,31 @@ impl Page {
         *self.functions.lock().unwrap() = KeptFns::default();
     }
 
-    /// DevTools' `getEventListeners` in the top document, as an object
-    /// (see [`GEL`]), asked for once per document a click needs it in:
-    /// with the document's global object when that is not at hand yet.
-    /// None where the engine or the page gives none.
+    /// DevTools' `getEventListeners` in the top document for CLICK_PREP's
+    /// `gel`: the store holding it ([`FN_STORE_GEL`]; asked for with the
+    /// document's global object when that is not at hand yet), else it as
+    /// an object of its own ([`GEL`]), asked for once per document a click
+    /// needs it in. None where the engine gives none.
     fn kept_gel(&self, timeout: Duration) -> Option<String> {
         if !const_calls() || self.shared.is_single_target() {
             return None;
         }
         let generation = self.nav_generation();
+        let in_store = || {
+            let fns = self.functions.lock().unwrap();
+            fns.store.clone().filter(|_| fns.gel && fns.generation == generation)
+        };
+        let has_global = self.global.lock().unwrap().as_ref().is_some_and(|(g, _)| *g == generation);
+        if !has_global {
+            self.kept_global(true, timeout).ok()?;
+        }
+        if let Some(store) = in_store() {
+            return Some(store);
+        }
         let kept = || self.gel.lock().unwrap().clone().filter(|(g, _)| *g == generation);
         if kept().is_none() {
-            let has_global = self.global.lock().unwrap().as_ref().is_some_and(|(g, _)| *g == generation);
-            if has_global {
-                let asked = self.send("Runtime.evaluate", gel_params(), timeout);
-                *self.gel.lock().unwrap() = Some((generation, object_id(asked)));
-            } else {
-                self.kept_global(true, timeout).ok()?;
-            }
+            let asked = self.send("Runtime.evaluate", gel_params(), timeout);
+            *self.gel.lock().unwrap() = Some((generation, object_id(asked)));
         }
         kept().and_then(|(_, id)| id)
     }
@@ -6160,6 +6225,7 @@ impl Page {
             }
             return Ok(v);
         }
+        self.gel_first(what, timeout);
         // The same in the page's own document, the target and the values
         // as call arguments (see `call_fn`): the script text is then the
         // same whatever is acted on.

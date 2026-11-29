@@ -1180,6 +1180,18 @@ fn a_click_before_the_page_wired_the_element_is_sent_again() {
     let (waited, w) = late.run(&["wait", "--js", "window.hits > 0"]);
     assert!(waited && w["ok"] == true, "ms=150, read late: the click never counted: {w}\nclick: {r}");
     assert_eq!(late.ok(&["eval", "window.hits"]), 1, "ms=150, read late: {r}");
+    // The same after another action on the button: that action asked for
+    // the document's objects, the counter with them, and the click counts
+    // with what it asked for.
+    std::fs::write(
+        &steps,
+        format!("goto {}/wired-late?ms=150\nfocus --selector #go\nclick --selector #go\n", site.url),
+    )
+    .unwrap();
+    let r = late.ok(&["batch", &steps_arg]);
+    let (waited, w) = late.run(&["wait", "--js", "window.hits > 0"]);
+    assert!(waited && w["ok"] == true, "ms=150, focus first, read late: the click never counted: {w}\nclick: {r}");
+    assert_eq!(late.ok(&["eval", "window.hits"]), 1, "ms=150, focus first, read late: {r}");
     let _ = std::fs::remove_file(&steps);
 }
 
@@ -3396,8 +3408,13 @@ fn page_functions_are_kept_on_a_store_of_each_document() {
     };
     run(&["start"]);
     let page = "data:text/html,<button id=b onclick=\"this.textContent=Number(this.textContent)%2B1\">0</button>";
-    for (doc, clicks) in [(0, 3), (1, 2)] {
+    // The third document is acted on before its click: that action sets
+    // the document up, and the click asks for nothing of its own.
+    for (doc, clicks, focus) in [(0, 3, false), (1, 2, false), (2, 1, true)] {
         run(&["goto", &format!("{page}<i>{doc}</i>")]);
+        if focus {
+            run(&["focus", "--selector", "#b"]);
+        }
         for _ in 0..clicks {
             run(&["click", "--selector", "#b"]);
         }
@@ -3407,24 +3424,24 @@ fn page_functions_are_kept_on_a_store_of_each_document() {
     let lines: Vec<Value> =
         std::fs::read_to_string(&trace).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     let is_global = |l: &Value| l["method"] == "Runtime.evaluate" && l["params"]["expression"] == "globalThis";
-    // An object asked for the session's own use: neither the global object
-    // nor DevTools' getEventListeners.
+    // An object asked for the session's own use, other than the global
+    // object: the store, with DevTools' getEventListeners on it in a
+    // document that loaded a moment ago, where a click counts what listens
+    // as its press comes. No round trip of the click's own for that.
     let asks: Vec<usize> = (0..lines.len())
         .filter(|&i| {
             let l = &lines[i];
-            l["method"] == "Runtime.evaluate"
-                && l["params"]["objectGroup"] == "nv-global"
-                && !is_global(l)
-                && l["params"].get("includeCommandLineAPI").is_none()
+            l["method"] == "Runtime.evaluate" && l["params"]["objectGroup"] == "nv-global" && !is_global(l)
         })
         .collect();
-    assert_eq!(asks.len(), 2, "one store per document: {asks:?}");
+    assert_eq!(asks.len(), 3, "one store per document, nothing else: {asks:?}");
     for i in asks {
         assert!(
             lines.get(i + 1).is_some_and(is_global),
             "the store asked with the global object: {:?}",
             lines.get(i + 1)
         );
+        assert!(lines[i]["params"].get("includeCommandLineAPI").is_some(), "the store with the counter: {}", lines[i]);
     }
     let calls: Vec<&Value> = lines.iter().filter(|l| l["method"] == "Runtime.callFunctionOn").collect();
     assert!(calls.len() >= 5, "{} calls", calls.len());
