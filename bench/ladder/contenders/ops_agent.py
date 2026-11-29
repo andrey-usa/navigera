@@ -63,10 +63,13 @@ Firefox library arms (pwff-node, pwff-bun, ppff, wdioff, vibiumff) use a
 persistent Node/Bun endpoint. Wall time includes the JSON-line control pipe;
 setup and verification remain untimed. Their form-batch is four library calls
 in one control request, not four CLI starts. --tool nv --engine firefox uses
-the same navigera CLI checks as Chrome.
+the same navigera CLI checks as Chrome, on NAVIGERA_FIREFOX or the binary
+--firefox names (the ladder passes VIBIUM_FIREFOX for the arm on Vibium's
+build).
 
 Env: LADDER_BASE (fixture server base URL), CHROME_BIN, NAVIGERA,
-NAVIGERA_FIREFOX (runner Firefox; Playwright and Vibium use managed builds).
+NAVIGERA_FIREFOX (runner Firefox; Playwright and Vibium use managed builds),
+VIBIUM_FIREFOX (the Firefox Vibium manages, to name that build).
 """
 import argparse
 import json
@@ -474,7 +477,7 @@ class Tool:
             exe = self.args.navigera or os.environ["NAVIGERA"]
             if self.args.engine == "firefox":
                 argv = [exe, "--session", self.session, "start", "--engine", "firefox",
-                        "--executable", os.environ["NAVIGERA_FIREFOX"]]
+                        "--executable", self.firefox_binary()]
             else:
                 chrome = self.args.chrome or os.environ["CHROME_BIN"]
                 argv = [exe, "--session", self.session, "start", "--chromium", chrome]
@@ -556,6 +559,8 @@ class Tool:
                         self.peer.wait()
             elif self.name == "nv":
                 exe = self.args.navigera or os.environ["NAVIGERA"]
+                if self.args.engine == "firefox":
+                    self.record_firefox_build()
                 ms, _ = self.cli([exe, "--session", self.session, "quit"],
                                  dict(os.environ), "close")
                 self.log("setup", "close", ms, True, "")
@@ -584,6 +589,32 @@ class Tool:
                 self._bu_stop()
         except Exception as e:
             self.log("setup", "close", None, False, str(e))
+
+    def firefox_binary(self) -> str:
+        return getattr(self.args, "firefox", "") or os.environ["NAVIGERA_FIREFOX"]
+
+    def record_firefox_build(self):
+        """browser_info for a navigera Firefox arm, like the library arms'.
+
+        Read after the timed ops, at close, so the arm's timed path is the
+        same with or without it: the user agent (what Vibium's arm records)
+        and the binary's own version (the user agent drops the patch level).
+        """
+        binary = self.firefox_binary()
+        build = ("Vibium managed Firefox" if binary == os.environ.get("VIBIUM_FIREFOX")
+                 else "runner Firefox" if binary == os.environ.get("NAVIGERA_FIREFOX")
+                 else "Firefox given by --firefox")
+        info = {"browser_build": build}
+        try:
+            info["browser"] = str(self.eval_value("navigator.userAgent"))
+        except Exception as e:
+            info["browser_error"] = " ".join(str(e).split())[:200]
+        try:
+            r = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30)
+            info["binary_version"] = (r.stdout or r.stderr).strip()
+        except Exception as e:
+            info["binary_version_error"] = " ".join(str(e).split())[:200]
+        self.browser_info = info
 
     # -- browser-use (harness CLI) session --------------------------------
     def _bu_start(self):
@@ -1507,6 +1538,8 @@ def main() -> int:
                          "overwrite each other's transcript in one round dir.")
     ap.add_argument("--navigera", default="")
     ap.add_argument("--engine", choices=["chrome", "firefox"], default="chrome")
+    ap.add_argument("--firefox", default="",
+                    help="--engine firefox: the Firefox binary (default NAVIGERA_FIREFOX)")
     ap.add_argument("--chrome", default="")
     ap.add_argument("--browser-use", default="")
     ap.add_argument("--own-browser", action="store_true")

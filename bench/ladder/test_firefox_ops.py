@@ -29,6 +29,79 @@ class FirefoxOps(unittest.TestCase):
         self.assertEqual(cli.call_args.args[0], ['/bin/navigera', '--session', 'test', 'start',
                                                '--engine', 'firefox', '--executable', '/bin/firefox'])
 
+    def test_navigera_on_vibiums_firefox_passes_that_binary(self):
+        a = args()
+        a.firefox = '/vibium/firefox'
+        tool = ops_agent.Tool(a, 'http://fixture', {}, Path('/tmp'))
+        with patch.dict('os.environ', {'NAVIGERA_FIREFOX': '/bin/firefox'}), patch.object(tool, 'cli', return_value=(1, '')) as cli:
+            tool.start()
+        self.assertEqual(cli.call_args.args[0][-2:], ['--executable', '/vibium/firefox'])
+
+    def test_navigera_firefox_records_its_build_at_close_only(self):
+        a = args()
+        a.firefox = '/vibium/firefox'
+        tool = ops_agent.Tool(a, 'http://fixture', {}, Path('/tmp'))
+        ua = 'Mozilla/5.0 (X11; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0'
+        version = SimpleNamespace(stdout='Mozilla Firefox 159.0.1\n', stderr='')
+        env = {'NAVIGERA_FIREFOX': '/bin/firefox', 'VIBIUM_FIREFOX': '/vibium/firefox'}
+        with patch.dict('os.environ', env), patch.object(tool, 'cli', return_value=(1, '')), \
+                patch.object(tool, 'eval_value', return_value=ua) as ev, \
+                patch.object(ops_agent.subprocess, 'run', return_value=version) as run:
+            tool.start()
+            self.assertEqual(tool.browser_info, {})
+            ev.assert_not_called()
+            tool.close()
+        self.assertEqual(tool.browser_info, {'browser_build': 'Vibium managed Firefox',
+                                             'browser': ua,
+                                             'binary_version': 'Mozilla Firefox 159.0.1'})
+        self.assertEqual(run.call_args.args[0], ['/vibium/firefox', '--version'])
+        tool = ops_agent.Tool(args(), 'http://fixture', {}, Path('/tmp'))
+        with patch.dict('os.environ', env), patch.object(tool, 'cli', return_value=(1, '')), \
+                patch.object(tool, 'eval_value', return_value=ua), \
+                patch.object(ops_agent.subprocess, 'run', return_value=version):
+            tool.close()
+        self.assertEqual(tool.browser_info['browser_build'], 'runner Firefox')
+
+    def test_ladder_adds_navigera_on_vibiums_firefox_and_only_narrows_ops(self):
+        seen = []
+
+        def fake_run(cmd, env, timeout, tag):
+            seen.append(cmd)
+            dest = Path(cmd[cmd.index('--out') + 1])
+            slug = cmd[cmd.index('--tag') + 1]
+            (dest / f'ops-{slug}.json').write_text(json.dumps({'ops': {}}))
+            return 0, 0, 0, b'{}'
+        with tempfile.TemporaryDirectory() as d:
+            ff = Path(d) / 'firefox'
+            ff.write_text('')
+            env = {'NAVIGERA_FIREFOX': '/bin/firefox', 'VIBIUM_FIREFOX': str(ff)}
+            with patch.dict('os.environ', env), patch('shutil.which', return_value=None), \
+                    patch.object(ladder, 'run_once', side_effect=fake_run), \
+                    patch.object(ladder, 'kill_stray_chrome'), patch.object(ladder, 'kill_agent_daemons'):
+                results, _ = ladder.bench_ops({'nv-serve': {}}, {}, Path(d), 'test', {})
+                self.assertIn(ladder.NV_VIBIUM_FIREFOX, results)
+                for label in ('navigera', 'navigera Firefox', 'Vibium Firefox API',
+                              'Puppeteer Firefox BiDi API', 'WebdriverIO Firefox BiDi API'):
+                    self.assertIn(label, results)
+                cmd = next(c for c in seen if c[c.index('--tag') + 1] == 'navigera-firefox-vibium-build')
+                self.assertEqual(cmd[cmd.index('--firefox') + 1], str(ff))
+                old = next(c for c in seen if c[c.index('--tag') + 1] == 'navigera-firefox')
+                self.assertNotIn('--firefox', old)
+                seen.clear()
+                only = {'navigera-firefox', 'navigera-firefox-vibium-build', 'vibium-firefox-api',
+                        'puppeteer-firefox-bidi-api'}
+                self.assertLessEqual(only, ladder.OPS_ARM_SLUGS)
+                results, _ = ladder.bench_ops({'nv-serve': {}}, {}, Path(d), 'test', {}, only)
+        self.assertEqual(set(results), {'navigera Firefox', ladder.NV_VIBIUM_FIREFOX,
+                                        'Vibium Firefox API', 'Puppeteer Firefox BiDi API'})
+        self.assertEqual({c[c.index('--tag') + 1] for c in seen}, only)
+
+    def test_no_vibium_firefox_is_skipped_with_the_reason(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict('os.environ', {'NAVIGERA_FIREFOX': '/bin/firefox', 'VIBIUM_FIREFOX': ''}), patch('shutil.which', return_value=None), patch.object(ladder, 'run_once', side_effect=RuntimeError('no')), patch.object(ladder, 'kill_stray_chrome'), patch.object(ladder, 'kill_agent_daemons'):
+            results, _ = ladder.bench_ops({'nv-serve': {}}, {}, Path(d), 'test', {})
+        self.assertNotIn(ladder.NV_VIBIUM_FIREFOX, results)
+        self.assertIn('VIBIUM_FIREFOX', ladder.SKIPPED[ladder.NV_VIBIUM_FIREFOX])
+
     def test_vibium_uses_exact_css_not_description_or_model_lookup(self):
         source = (HERE / 'contenders' / 'firefox_library.mjs').read_text()
         self.assertIn('page.find({ css: selector }).fill(value)', source)
