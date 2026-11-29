@@ -378,6 +378,12 @@ def pss_kb(pid: int) -> int | None:
     return sample[1] if sample else None
 
 
+# LADDER_PSS_MS: how often the browser's PSS is read (a multiple of the
+# 50 ms tick). 250 keeps the reads' cost off the timed runs; 50 reads every
+# tick, for a run that measures memory only (its timings carry the cost).
+PSS_MS = max(50, int(os.environ.get("LADDER_PSS_MS") or 250))
+
+
 class BrowserSampler(threading.Thread):
     """Samples every browser process of one driver run (see browser_pids):
     summed CPU deltas and peak summed PSS, every 50 ms. Same rule for every
@@ -403,7 +409,7 @@ class BrowserSampler(threading.Thread):
             # CPU (/proc/<pid>/stat) is cheap; PSS (smaps_rollup) walks the
             # target's mappings under its mmap lock, so read it every 5th
             # tick (250 ms) to keep the observer effect off the browser.
-            with_pss = tick % 5 == 0
+            with_pss = tick % max(1, round(PSS_MS / 50)) == 0
             tick += 1
             pids = browser_pids(self.root_pid)
             read = False
@@ -1361,6 +1367,8 @@ def write_publish_json(out_dir: Path, results: dict, contenders: dict,
         "skipped": SKIPPED,
         "build_failed": BUILD_FAILED,
         **({"ops_rest": OPS_REST} if OPS_REST else {}),
+        # Not the default: PSS read more often than the timed runs' 250 ms.
+        **({"pss_ms": PSS_MS} if PSS_MS != 250 else {}),
         "agent_cli": [
             {"name": name,
              "ok": bool(r["best"].get("ok")),
