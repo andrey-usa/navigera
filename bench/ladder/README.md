@@ -116,8 +116,11 @@ Each screenshot cell records the PNG's size and the dpr it was taken at.
   VmHWM (the `navigera` binary for `nv-*`, node for the JS contenders).
   Not `wait4`: its rusage includes every child the driver reaped, Chrome
   included.
-* **browser CPU / memory** — the whole browser process tree, sampled from
-  `/proc` (CPU every 50 ms, PSS every 250 ms); approximate, marked `*`.
+* **browser CPU / memory** — the whole browser process tree, from `/proc`:
+  CPU every 50 ms in the timed runs; memory in separate runs of the session
+  (`--mem-reps`, 5), every process's PSS read in one sweep every 50 ms, the
+  median of the runs' peak sweeps (each run's sweeps, process by process, in
+  `pss-<contender>-m<rep>.json`); approximate, marked `*`.
 * **correctness** — every contender must produce identical normalized
   `extract_a.json` and identical counts (titles, card counts, filter result,
   row count); the ladder fails otherwise.

@@ -30,9 +30,14 @@ on:
         description: "optional stages besides the session gate: eval,cold,realworld,browse,agent,parallel,ops"
         required: false
         default: 'eval,cold,realworld,browse,agent,parallel,ops'
+      mem_reps:
+        description: 'Browser memory runs per contender (sessions apart from the timed reps)'
+        required: false
+        default: '5'
       pss_ms:
-        description: "browser PSS read interval, ms (multiple of 50); 50 = every tick, for a memory-only run whose timings carry the reads' cost"
-        default: '250'
+        description: "browser memory runs: how often every browser process's PSS is read together, ms (multiple of 50)"
+        required: false
+        default: '50'
       baseline_ref:
         description: "A/B: also run navigera built from this ref (branch, tag or FULL commit SHA) as nv-baseline; same machine, same run"
         required: false
@@ -56,7 +61,8 @@ jobs:
     timeout-minutes: 90
     env:
       REPS: ${{ inputs.reps || '3' }}
-      LADDER_PSS_MS: ${{ inputs.pss_ms || '250' }}
+      MEM_REPS: ${{ inputs.mem_reps || '5' }}
+      LADDER_PSS_MS: ${{ inputs.pss_ms || '50' }}
       # build_contender.py's records; ladder.py measures a compiled
       # contender only from the binary its record describes.
       LADDER_BUILDS: ${{ github.workspace }}/bench/ladder/out/builds
@@ -268,7 +274,7 @@ jobs:
           export CHROME_BIN
           mkdir -p bench/ladder/out
           python3 bench/ladder/ladder.py --out-dir bench/ladder/out \
-            --reps "$REPS" --only "$ONLY" \
+            --reps "$REPS" --mem-reps "$MEM_REPS" --only "$ONLY" \
             --scenarios "$SCENARIOS" 2>&1 | tee bench/ladder/out/ladder.log
 
       - name: Table as annotations (readable via the checks API)

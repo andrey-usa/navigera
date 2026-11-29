@@ -98,6 +98,19 @@ low_cpu = min(r["session"]["driver_cpu_s"] for r in chrome)
 low_rss = min(r["session"]["driver_rss_mb"] for r in chrome)
 
 
+if doc.get("mem_reps"):
+    mem_method = (
+        f"Browser memory is the whole process tree in {doc['mem_reps']} more runs of the\n"
+        "session, apart from the timed ones: every browser process's PSS (shared pages\n"
+        f"split, so each counts once) read together every {doc.get('pss_ms', 50)} ms; the median of\n"
+        "the runs' peaks. (Summing readings taken at different moments counted shared\n"
+        "pages twice whenever the browser started a process, and missed short peaks.)")
+else:
+    mem_method = (
+        "Browser memory is the whole process tree, sampled as summed PSS every\n"
+        f"{doc.get('pss_ms', 250)} ms (shared pages counted once); the median of the reps' peaks.")
+
+
 def mem(v):
     # 0 = the run ended between PSS samples (fixed in the ladder since).
     return f"{v:.0f} MB" if v else "n/a"
@@ -194,9 +207,7 @@ lines += [
     "read from its zombie's `/proc/<pid>/stat` before reaping (`waitid` with",
     "`WNOWAIT`), and its own VmHWM; the kernel's 10 ms ticks make anything under",
     "~50 ms a tie (`wait4` would add in every reaped child, the artifact earlier",
-    "versions of this table reported). Browser memory is the whole process tree,",
-    "sampled as summed PSS every 250 ms (shared pages counted once); the median",
-    "of the reps' peaks, since one short session's peak is caught or missed by phase.",
+    "versions of this table reported). " + mem_method,
     "",
 ]
 # A contender whose build failed in this run has no row: say so, not nothing.

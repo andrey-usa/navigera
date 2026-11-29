@@ -39,10 +39,14 @@ Accounting (house style, cf. gruppera bench-200m.yml):
     20 ms from /proc (VmHWM is monotonic, so the last sample is the peak up
     to <=20 ms before exit). For nv-* the driver is the `navigera` child
     of contenders/nv_serve.py, measured the same way there.
-  * browser CPU / memory: the browser process tree below each driver run
-    (found by parent links, so helpers like go-rod's leakless are crossed),
-    sampled every 50 ms (PSS every 250 ms): summed CPU deltas and peak summed
-    PSS (shared pages split, not double counted). Approximate; labeled as such.
+  * browser CPU: the browser process tree below each driver run (found by
+    parent links, so helpers like go-rod's leakless are crossed), sampled
+    every 50 ms in the timed runs: summed CPU deltas. Approximate.
+  * browser memory: the same tree in separate runs of the same session
+    (--mem-reps, interleaved like the timed ones), whose timings are not
+    used: every process's PSS (shared pages split, not double counted) read
+    in one sweep every 50 ms, the run's peak sweep, the median over runs.
+    Each run's sweeps, process by process, go to pss-<name>-m<rep>.json.
 
 Correctness: every contender must produce identical normalized
 `extract_a.json` and identical `counts` (titles, card counts, filter
@@ -364,55 +368,104 @@ def browser_pids(root: int) -> list[int]:
     return sorted(pids)
 
 
-def pss_kb(pid: int) -> int | None:
-    """Proportional set size: shared pages split across the processes that
-    map them, so summing a process tree doesn't double count (RSS does)."""
+ROLLUP_KEYS = {b"Rss": "rss", b"Pss": "pss", b"Pss_Anon": "pss_anon", b"Pss_File": "pss_file",
+               b"Pss_Shmem": "pss_shmem", b"Private_Clean": "private", b"Private_Dirty": "private"}
+
+
+def rollup_kb(pid: int) -> dict[str, int] | None:
+    """pid's /proc/<pid>/smaps_rollup in kB: pss (shared pages split across
+    the processes that map them, so a tree's sum counts each page once; RSS
+    double counts) and its anon/file/shmem parts, private (pages no other
+    process maps: what the process's exit would free) and rss. None when it
+    can't be read (gone, or a kernel without smaps_rollup)."""
+    out = {"private": 0}
     try:
         with open(f"/proc/{pid}/smaps_rollup", "rb") as f:
             for line in f:
-                if line.startswith(b"Pss:"):
-                    return int(line.split()[1])
+                key, _, rest = line.partition(b":")
+                name = ROLLUP_KEYS.get(key)
+                if name:  # Private_Clean and Private_Dirty add up
+                    out[name] = out.get(name, 0) + int(rest.split()[0])
     except (OSError, ValueError, IndexError):
-        pass
+        return None
+    return out if "pss" in out else None
+
+
+def pss_kb(pid: int) -> int | None:
+    """PSS of pid in kB (rollup_kb), else its RSS, else None."""
+    rollup = rollup_kb(pid)
+    if rollup is not None:
+        return rollup["pss"]
     sample = read_proc_stat(pid)
     return sample[1] if sample else None
 
 
-# LADDER_PSS_MS: how often the browser's PSS is read (a multiple of the
-# 50 ms tick). 250 keeps the reads' cost off the timed runs; 50 reads every
-# tick, for a run that measures memory only (its timings carry the cost).
-PSS_MS = max(50, int(os.environ.get("LADDER_PSS_MS") or 250))
+def process_type(pid: int) -> str:
+    """Chromium's --type of pid (renderer, gpu-process, zygote...), the
+    utility's --utility-sub-type last part (network, storage...), or
+    browser for the main process (and single-process engines)."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            # Chromium may rewrite its argv into one space-joined string.
+            args = f.read().replace(b"\0", b" ").decode(errors="replace").split()
+    except OSError:
+        return "?"
+    kind = next((a.split("=", 1)[1] for a in args if a.startswith("--type=")), "browser")
+    if kind == "utility":
+        sub = next((a.split("=", 1)[1] for a in args if a.startswith("--utility-sub-type=")), "")
+        if sub:
+            kind += ":" + sub.split(".")[0]
+    return kind
+
+
+# LADDER_PSS_MS: how often the memory runs sweep every browser process's PSS
+# (a multiple of the 50 ms tick). The timed runs read no PSS at all: a read
+# walks the target's mappings under its mmap lock.
+PSS_MS = max(50, int(os.environ.get("LADDER_PSS_MS") or 50))
 
 
 class BrowserSampler(threading.Thread):
-    """Samples every browser process of one driver run (see browser_pids):
-    summed CPU deltas and peak summed PSS, every 50 ms. Same rule for every
-    contender (the old name-matching sampler saw only Chrome's main process,
-    but every msedge/brave process, with RSS double counting)."""
+    """Samples every browser process of one driver run (see browser_pids)
+    every 50 ms: summed CPU deltas, and with `pss` the peak summed PSS. Same
+    rule for every contender (the old name-matching sampler saw only
+    Chrome's main process, but every msedge/brave process, with RSS double
+    counting).
 
-    def __init__(self, root_pid: int, interval: float = 0.05):
+    PSS is summed only within one sweep, which reads every live process on
+    the same tick: a process's PSS falls when another starts mapping its
+    shared pages, so a newcomer's reading added to older readings of the
+    rest counts those pages twice. (The sampler before read PSS every 250 ms
+    and a newcomer at first sight, and summed the mix: up to tens of MB too
+    high for a browser that starts processes mid-session.) A sweep runs every
+    PSS_MS, and whenever a browser process appears, so a short run (e.g.
+    Lightpanda's ~0.2 s session) still gets one."""
+
+    def __init__(self, root_pid: int, interval: float = 0.05, pss: bool = False,
+                 trace: list | None = None):
         super().__init__(daemon=True)
         self.root_pid = root_pid
         self.interval = interval
+        self.pss = pss
+        # With a list: each sweep as {"t": s since start, "procs": [[pid,
+        # type, pss, pss_anon, pss_file, pss_shmem, private, rss] kB...]}.
+        self.trace = trace
         self.cpu_s = 0.0
         self.peak_pss_kb = 0
-        # Ticks that read a fresh PSS (smaps_rollup) of any browser process:
-        # how many chances the peak had to be seen (a short session gets few).
+        # Sweeps that read any process: how many chances the peak had to be
+        # seen (a short session gets few).
         self.pss_reads = 0
         self._stop_event = threading.Event()
         self._prev: dict[int, float] = {}
-        self._pss: dict[int, int] = {}  # last PSS reading per pid
+        self._types: dict[int, str] = {}
 
     def run(self):
+        t0 = time.perf_counter()
+        stride = max(1, round(PSS_MS / 50))
         tick = 0
         while not self._stop_event.is_set():
-            # CPU (/proc/<pid>/stat) is cheap; PSS (smaps_rollup) walks the
-            # target's mappings under its mmap lock, so read it every 5th
-            # tick (250 ms) to keep the observer effect off the browser.
-            with_pss = tick % max(1, round(PSS_MS / 50)) == 0
-            tick += 1
             pids = browser_pids(self.root_pid)
-            read = False
+            sweep = self.pss and (tick % stride == 0 or any(p not in self._types for p in pids))
+            tick += 1
             for pid in pids:
                 sample = read_proc_stat(pid)
                 if sample is None:
@@ -424,18 +477,25 @@ class BrowserSampler(threading.Thread):
                 elif prev is None:
                     self.cpu_s += cpu  # first sight: count what it already used
                 self._prev[pid] = cpu
-                # Read PSS on the slow tick, and at first sight of a process
-                # so short runs (e.g. Lightpanda's ~0.2 s session) still get
-                # a reading; between readings each pid keeps its last value.
-                if with_pss or pid not in self._pss:
-                    v = pss_kb(pid)
-                    if v is not None:
-                        self._pss[pid] = v
-                        read = True
-            self.pss_reads += read
-            live = set(pids)
-            total = sum(v for p, v in self._pss.items() if p in live)
-            self.peak_pss_kb = max(self.peak_pss_kb, total)
+            if sweep:
+                t = time.perf_counter() - t0
+                procs = []
+                for pid in pids:
+                    if pid not in self._types:
+                        self._types[pid] = process_type(pid) if self.trace is not None else ""
+                    r = rollup_kb(pid)
+                    if r is None:
+                        v = pss_kb(pid)  # no smaps_rollup: RSS stands in
+                        if v is None:
+                            continue
+                        r = {"pss": v, "rss": v, "private": 0}
+                    procs.append([pid, self._types[pid], r["pss"], r.get("pss_anon", 0),
+                                  r.get("pss_file", 0), r.get("pss_shmem", 0), r["private"], r.get("rss", 0)])
+                if procs:
+                    self.pss_reads += 1
+                    self.peak_pss_kb = max(self.peak_pss_kb, sum(p[2] for p in procs))
+                    if self.trace is not None:
+                        self.trace.append({"t": round(t, 4), "procs": procs})
             self._stop_event.wait(self.interval)
 
     def stop(self):
@@ -490,7 +550,7 @@ class HwmSampler(threading.Thread):
         self.join()
 
 
-def run_once(argv, env, timeout_s, chrome_tag=None, detail=None) -> tuple[float, float, int, bytes]:
+def run_once(argv, env, timeout_s, chrome_tag=None, detail=None, pss_trace=None) -> tuple[float, float, int, bytes]:
     """Run argv with a hard timeout; return (wall_s, cpu_s, maxrss_kb, stdout).
 
     cpu_s is the driver's OWN CPU (zombie /proc read, see module doc);
@@ -504,7 +564,8 @@ def run_once(argv, env, timeout_s, chrome_tag=None, detail=None) -> tuple[float,
                             stderr=subprocess.PIPE)
     hwm = HwmSampler(proc.pid)
     hwm.start()
-    browser = BrowserSampler(proc.pid)
+    # pss_trace (a list): a memory run, whose sweeps go into the list.
+    browser = BrowserSampler(proc.pid, pss=pss_trace is not None, trace=pss_trace)
     browser.start()
     # Drain pipes concurrently so a chatty driver can't block on a full pipe.
     bufs = {"out": b"", "err": b""}
@@ -586,14 +647,17 @@ def percentile(xs: list[float], q: float) -> float:
 
 
 def bench_session(name: str, argv: list[str], env: dict, out_dir: Path,
-                  reps, chrome_tag: str, timeout_s: int) -> dict:
+                  reps, chrome_tag: str, timeout_s: int, memory: bool = False) -> dict:
     """`reps`: how many, or which rep numbers to run (the ladder interleaves
-    contenders one rep at a time); likewise `rep_ids` below."""
+    contenders one rep at a time); likewise `rep_ids` below. `memory`: runs
+    that sweep the browser's PSS (their files are -m<rep>, not -r<rep>);
+    the timed runs read none."""
     runs = []
     for rep in (range(reps) if isinstance(reps, int) else reps):
-        extract = out_dir / f"extract_a-{name}-r{rep}.json"
-        shot = out_dir / f"shot-{name}-r{rep}.png"
-        stats = out_dir / f"stats-{name}-r{rep}.json"
+        rid = f"m{rep}" if memory else f"r{rep}"
+        extract = out_dir / f"extract_a-{name}-{rid}.json"
+        shot = out_dir / f"shot-{name}-{rid}.png"
+        stats = out_dir / f"stats-{name}-{rid}.json"
         run_env = {
             **env,
             "LADDER_EXTRACT_OUT": str(extract),
@@ -608,7 +672,11 @@ def bench_session(name: str, argv: list[str], env: dict, out_dir: Path,
         else:
             cmd = argv
         detail: dict = {}
-        wall, cpu, rss, out = run_once(cmd, run_env, timeout_s, chrome_tag, detail)
+        trace: list | None = [] if memory else None
+        wall, cpu, rss, out = run_once(cmd, run_env, timeout_s, chrome_tag, detail, trace)
+        if memory:
+            with open(out_dir / f"pss-{name}-{rid}.json", "w", encoding="utf-8") as f:
+                json.dump({"contender": name, "rep": rep, "pss_ms": PSS_MS, "sweeps": trace}, f)
         if is_nv(name):
             # navigera's own CPU/RSS come from nv_serve.py, which measures
             # its navigera child exactly like run_once measures drivers.
@@ -634,10 +702,13 @@ def bench_session(name: str, argv: list[str], env: dict, out_dir: Path,
             "browser_pss_reads": detail.get("browser_pss_reads", 0),
             "counts": counts, "extract": str(extract),
         })
-        print(f"  [session] {name} rep {rep + 1}: "
-              f"wall {wall:.2f}s driver-cpu {cpu:.2f}s "
-              f"browser-pss {detail.get('browser_pss_kb', 0) / 1024:.0f} MB "
-              f"({detail.get('browser_pss_reads', 0)} reads)", flush=True)
+        if memory:
+            print(f"  [memory] {name} rep {rep + 1}: "
+                  f"browser-pss {detail.get('browser_pss_kb', 0) / 1024:.0f} MB "
+                  f"({detail.get('browser_pss_reads', 0)} sweeps)", flush=True)
+        else:
+            print(f"  [session] {name} rep {rep + 1}: "
+                  f"wall {wall:.2f}s driver-cpu {cpu:.2f}s", flush=True)
     best = min(runs, key=lambda r: r["wall_s"])
     return {"runs": runs, "best": best}
 
@@ -1295,7 +1366,7 @@ def _passed(stage: dict) -> str:
 def write_publish_json(out_dir: Path, results: dict, contenders: dict,
                        reps: int, env_text: str, agent_results: dict | None = None,
                        versions: dict | None = None, parallel_results: dict | None = None,
-                       ops_results: dict | None = None) -> None:
+                       ops_results: dict | None = None, mem_reps: int = 0) -> None:
     """Compact, chart-ready results (publish.json): what a results page or a
     remote agent needs, small enough to ship as check-run annotations."""
     def r3(x):
@@ -1317,11 +1388,13 @@ def write_publish_json(out_dir: Path, results: dict, contenders: dict,
                 "reaped_child_cpu_s": r3(sb.get("cpu_reaped_s")),
                 "driver_rss_mb": r3(sb["maxrss_kb"] / 1024),
                 "browser_cpu_s": r3(sb["browser_cpu_s"]),
-                "browser_pss_mb": r3(r["session"]["browser_pss_kb"] / 1024),
-                # Each rep's peak and how many PSS readings it got: the
-                # spread says how far one reading of the median can be trusted.
-                "browser_pss_runs_mb": [r3(x.get("browser_pss_kb", 0) / 1024) for x in r["session"]["runs"]],
-                "browser_pss_reads": [x.get("browser_pss_reads", 0) for x in r["session"]["runs"]],
+                # From the memory runs (none: 0): the median peak, each run's
+                # peak and its number of sweeps (the spread says how far one
+                # reading of the median can be trusted).
+                "browser_pss_mb": r3(r.get("memory", {}).get("browser_pss_kb", 0) / 1024),
+                "browser_pss_runs_mb": [r3(x.get("browser_pss_kb", 0) / 1024)
+                                        for x in r.get("memory", {}).get("runs", [])],
+                "browser_pss_reads": [x.get("browser_pss_reads", 0) for x in r.get("memory", {}).get("runs", [])],
             },
         }
         if sb.get("phases"):
@@ -1367,8 +1440,9 @@ def write_publish_json(out_dir: Path, results: dict, contenders: dict,
         "skipped": SKIPPED,
         "build_failed": BUILD_FAILED,
         **({"ops_rest": OPS_REST} if OPS_REST else {}),
-        # Not the default: PSS read more often than the timed runs' 250 ms.
-        **({"pss_ms": PSS_MS} if PSS_MS != 250 else {}),
+        # Browser memory: separate runs of the session, PSS swept this often.
+        "mem_reps": mem_reps,
+        "pss_ms": PSS_MS,
         "agent_cli": [
             {"name": name,
              "ok": bool(r["best"].get("ok")),
@@ -1423,6 +1497,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--mem-reps", type=int, default=5,
+                    help="separate session runs that measure browser memory (PSS swept every "
+                         "LADDER_PSS_MS, default 50); the timed runs read none")
     # Cold start and the live sites are ranked by median: one lucky run
     # decided a best-of-5 row (cold 2026-11-06: go-rod best 0.225 s vs
     # navigera 0.230 s, medians 0.251 vs 0.240 s), and the live rows carry
@@ -1605,9 +1682,9 @@ def main() -> int:
     # drifts during the run (a noisy neighbour, throttling) then shifts every
     # contender alike, instead of whichever ran during the slow minutes.
     def run_stage(key: str, name: str, argv: list[str], tag: str, rep: int) -> list:
-        if key == "session":
+        if key in ("session", "memory"):
             return bench_session(name, argv + (["session"] if not is_nv(name) else []),
-                                 env, out_dir, [rep], tag, 180)["runs"]
+                                 env, out_dir, [rep], tag, 180, memory=key == "memory")["runs"]
         if key == "eval":
             return bench_eval(name, argv, env, out_dir, tag, 180, [rep])["sessions"]
         if key == "cold":
@@ -1623,24 +1700,21 @@ def main() -> int:
             ok_runs = [r for r in runs if r["ok"]]
             return {"runs": runs,
                     "best": min(ok_runs, key=lambda r: r["wall_s"]) if ok_runs else runs[0]}
-        out = {"runs": runs, "best": min(runs, key=lambda r: r["wall_s"])}
-        if key == "session":
-            # Browser memory is the median of each rep's sampled peak, not the
-            # fastest rep's: PSS is read every 250 ms, so a ~0.4 s session's
-            # peak is caught or missed by phase, and one rep flipped the
-            # navigera/puppeteer order between CI runs (nv-serve 341-400 MB,
-            # puppeteer 365-396 MB).
+        if key == "memory":
+            # The median of the memory runs' peak sweeps: a ~0.4 s session
+            # gets ~6-8 sweeps, so its peak still moves run to run.
             pss = [r["browser_pss_kb"] for r in runs if r.get("browser_pss_kb")]
-            out["browser_pss_kb"] = statistics.median(pss) if pss else 0
-        return out
+            return {"runs": runs, "browser_pss_kb": statistics.median(pss) if pss else 0}
+        return {"runs": runs, "best": min(runs, key=lambda r: r["wall_s"])}
 
-    stages = [("session", "session", args.reps), ("eval", "eval micro", 3),
+    stages = [("session", "session", args.reps), ("memory", "session memory", args.mem_reps),
+              ("eval", "eval micro", 3),
               ("cold", "cold start", args.cold_reps), ("realworld", "realworld example.com", args.live_reps),
               ("browse", "browse github", args.live_reps)]
     parts: dict[str, dict[str, list]] = {name: {} for name in contenders}
     failed: set[tuple[str, str]] = set()
     for key, label, n in stages:
-        if key != "session" and key not in scenarios:
+        if key not in ("session", "memory") and key not in scenarios:
             continue
         for rep in range(n):
             order = list(contenders) if rep % 2 == 0 else list(reversed(list(contenders)))
@@ -1813,7 +1887,7 @@ def main() -> int:
             f"| {label} | {b['wall_s']:.2f}s | {b['cpu_s']:.3f}s | "
             f"{b.get('cpu_reaped_s', float('nan')):.2f}s | "
             f"{b['browser_cpu_s']:.2f}s | {b['maxrss_kb'] / 1024:.0f} MB | "
-            f"{results[name]['session']['browser_pss_kb'] / 1024:.0f} MB | {runs}s |")
+            f"{results[name].get('memory', {}).get('browser_pss_kb', 0) / 1024:.0f} MB | {runs}s |")
     lines.extend(build_failed_rows(failed_builds, 7))
     lines.append("")
     lines.append("\\* browser numbers: whole browser process tree, /proc-sampled every 50 ms (approximate). "
@@ -2070,7 +2144,7 @@ def main() -> int:
     (out_dir / "table.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     versions = collect_versions(build_records)
     write_publish_json(out_dir, results, contenders, args.reps, env_line(""), agent_results, versions,
-                       parallel_results, ops_results)
+                       parallel_results, ops_results, args.mem_reps)
     print("\n".join(lines), flush=True)
 
     server.shutdown()
