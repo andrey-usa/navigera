@@ -23,7 +23,7 @@ on:
         required: false
         default: 'false'
       only:
-        description: "comma-separated contenders (empty = all), e.g. nv-serve,gorod — fast narrow runs"
+        description: "comma-separated contenders (empty = all), e.g. nv-serve,gorod — fast narrow runs; ops arm slugs (navigera-firefox, vibium-firefox-api) narrow the ops stage"
         required: false
         default: ''
       scenarios:
@@ -253,6 +253,16 @@ jobs:
         run: |
           npx playwright install --with-deps firefox
           npx vibium install --engine firefox
+          # The Firefox Vibium's arm runs, for navigera's arm on the same
+          # build; without it that arm is recorded as skipped.
+          vibium_ff=$(npx vibium --engine firefox paths --json \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"].get("firefox", ""))' || true)
+          if [ -x "$vibium_ff" ]; then
+            echo "VIBIUM_FIREFOX=$vibium_ff" >> "$GITHUB_ENV"
+            "$vibium_ff" --version
+          else
+            echo "::warning title=Vibium Firefox::vibium paths named no Firefox binary ('$vibium_ff')"
+          fi
 
       - name: Check ladder harness
         run: |

@@ -1087,8 +1087,36 @@ def finish_ops_cell(merged: dict, expected_reps: int, round_errors: list[str],
         merged.pop("errors")
 
 
+# navigera on the Firefox Vibium manages (VIBIUM_FIREFOX): the same build
+# as Vibium's arm, so navigera against Vibium compares one browser build.
+NV_VIBIUM_FIREFOX = "navigera Firefox (Vibium build)"
+OPS_FIREFOX_LIBS = (("Playwright Firefox Node API", "pwff-node"),
+                    ("Playwright Firefox Bun API", "pwff-bun"),
+                    ("Puppeteer Firefox BiDi API", "ppff"),
+                    ("WebdriverIO Firefox BiDi API", "wdioff"),
+                    ("Vibium Firefox API", "vibiumff"))
+OPS_CLI_TOOLS = (
+    ("agent-browser", "ab", "AGENT_BROWSER", "agent-browser", "npm i -g agent-browser"),
+    ("playwright-cli", "pw", "PLAYWRIGHT_CLI", "playwright-cli", "npm i -g @playwright/cli"),
+    ("Playwright MCP", "pwmcp", "PLAYWRIGHT_MCP", "playwright-mcp", "npm i -g @playwright/mcp"),
+    ("Chrome DevTools MCP", "cdmcp", "CHROME_DEVTOOLS_MCP", "chrome-devtools-mcp",
+     "npm i -g chrome-devtools-mcp"),
+    ("browser-use", "bu", "BROWSER_USE", "browser-use", "pip install 'browser-use[cli]'"),
+)
+
+
+def ops_slug(label: str) -> str:
+    """An ops arm's tag: its transcript name and its name in --only."""
+    return label.lower().replace(" ", "-").replace("(", "").replace(")", "")
+
+
+OPS_ARM_SLUGS = {ops_slug(label) for label in (
+    "navigera", "navigera (baseline)", "navigera Firefox", NV_VIBIUM_FIREFOX,
+    *(t[0] for t in OPS_CLI_TOOLS), *(t[0] for t in OPS_FIREFOX_LIBS))}
+
+
 def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
-              expected: dict) -> tuple[dict, dict]:
+              expected: dict, ops_only: set[str] | None = None) -> tuple[dict, dict]:
     """Matched-operation per-call stage: one call per op, warm
     session, median of 10 per cell.
 
@@ -1104,6 +1132,9 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
     expected reps and no round errors. Partial samples stay in the cell
     (runs_ms, incomplete=true) and are shown as 'incomplete (n/N)' in the
     table, but are left out of rankings, ratios and the losses page.
+
+    ops_only (arm slugs from --only, e.g. navigera-firefox): run only those
+    arms; empty runs every arm available.
     """
     import shutil
 
@@ -1113,14 +1144,7 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
         if "nv-baseline" in contenders:
             tools["navigera (baseline)"] = ["--tool", "nv", "--navigera",
                                             NAVIGERA_BINARY["nv-baseline"]]
-    for label, tool, env_var, binary, hint in [
-        ("agent-browser", "ab", "AGENT_BROWSER", "agent-browser", "npm i -g agent-browser"),
-        ("playwright-cli", "pw", "PLAYWRIGHT_CLI", "playwright-cli", "npm i -g @playwright/cli"),
-        ("Playwright MCP", "pwmcp", "PLAYWRIGHT_MCP", "playwright-mcp", "npm i -g @playwright/mcp"),
-        ("Chrome DevTools MCP", "cdmcp", "CHROME_DEVTOOLS_MCP", "chrome-devtools-mcp",
-         "npm i -g chrome-devtools-mcp"),
-        ("browser-use", "bu", "BROWSER_USE", "browser-use", "pip install 'browser-use[cli]'"),
-    ]:
+    for label, tool, env_var, binary, hint in OPS_CLI_TOOLS:
         found = os.environ.get(env_var) or shutil.which(binary)
         if found:
             env[env_var] = found
@@ -1130,14 +1154,25 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
     if os.environ.get("NAVIGERA_FIREFOX"):
         if "nv-serve" in contenders:
             tools["navigera Firefox"] = ["--tool", "nv", "--engine", "firefox"]
-        for label, code in (("Playwright Firefox Node API", "pwff-node"),
-                            ("Playwright Firefox Bun API", "pwff-bun"),
-                            ("Puppeteer Firefox BiDi API", "ppff"),
-                            ("WebdriverIO Firefox BiDi API", "wdioff"),
-                            ("Vibium Firefox API", "vibiumff")):
+            vibium_ff = os.environ.get("VIBIUM_FIREFOX", "")
+            if vibium_ff and Path(vibium_ff).exists():
+                tools[NV_VIBIUM_FIREFOX] = ["--tool", "nv", "--engine", "firefox",
+                                            "--firefox", vibium_ff]
+            else:
+                SKIPPED[NV_VIBIUM_FIREFOX] = (f"no binary (VIBIUM_FIREFOX={vibium_ff}; "
+                                              "`npx vibium --engine firefox paths --json` names it)")
+        for label, code in OPS_FIREFOX_LIBS:
             tools[label] = ["--tool", code]
     else:
         SKIPPED["Firefox operations"] = "NAVIGERA_FIREFOX is not set"
+    if ops_only:
+        for label in list(tools):
+            if ops_slug(label) not in ops_only:
+                tools.pop(label)
+        for slug in sorted(ops_only - {ops_slug(label) for label in tools}):
+            # A navigera arm needs nv-serve among the contenders too.
+            print(f"== matched operations: --only {slug} not available "
+                  "(not installed, no binary, or nv-serve not in --only)", flush=True)
     print("== matched operations: " + ", ".join(tools), flush=True)
     # Per-tool state, created up front so the round loop can fill it.
     # Per-label slug for the transcript tag: two tools can share one
@@ -1145,7 +1180,7 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
     # is what keeps their transcripts apart in one round dir.
     state: dict[str, dict] = {}
     for label, extra in tools.items():
-        slug = label.lower().replace(" ", "-").replace("(", "").replace(")", "")
+        slug = ops_slug(label)
         state[label] = {
             "extra": extra, "slug": slug,
             "cells": {op: {"runs_ms": [], "calls": 1, "ok": True,
@@ -1251,7 +1286,8 @@ def collect_versions(records: dict[str, dict] | None = None) -> dict[str, str]:
         if os.environ.get("NAVIGERA_BASELINE_COMMIT"):
             v["nv-baseline"] += f" at {os.environ['NAVIGERA_BASELINE_COMMIT']}"
     for label, env_var in (("chrome", "CHROME_BIN"), ("edge", "EDGE_BIN"), ("brave", "BRAVE_BIN"),
-                           ("chrome-headless-shell", "SHELL_BIN"), ("firefox", "NAVIGERA_FIREFOX")):
+                           ("chrome-headless-shell", "SHELL_BIN"), ("firefox", "NAVIGERA_FIREFOX"),
+                           ("firefox-vibium", "VIBIUM_FIREFOX")):
         binary = os.environ.get(env_var)
         if binary and Path(binary).exists():
             v[label] = first_line([binary, "--version"])
@@ -1509,12 +1545,22 @@ def main() -> int:
                     help="reps of the live-site stages (realworld, browse)")
     ap.add_argument("--only", default="",
                     help="comma-separated contenders to run (default: all), "
-                         "e.g. nv-serve,gorod — for fast, narrow CI iterations")
+                         "e.g. nv-serve,gorod — for fast, narrow CI iterations; "
+                         "ops arm slugs (navigera-firefox, vibium-firefox-api, ...) "
+                         "narrow the ops stage to those arms")
     ap.add_argument("--scenarios", default=",".join(OPTIONAL_SCENARIOS),
                     help="optional stages besides the always-on session gate: "
                          + ",".join(OPTIONAL_SCENARIOS))
     args = ap.parse_args()
     only = {x.strip() for x in args.only.split(",") if x.strip()}
+    # --only may also name ops arms by slug (navigera-firefox,
+    # vibium-firefox-api, ...): those narrow the ops stage, the rest name
+    # contenders.
+    ops_only = only & OPS_ARM_SLUGS
+    only -= ops_only
+    if ops_only and not only:
+        ap.error("--only names ops arms but no contender; add one, e.g. nv-serve "
+                 "(the navigera ops arms need it)")
     scenarios = {x.strip() for x in args.scenarios.split(",") if x.strip()}
     unknown = scenarios - set(OPTIONAL_SCENARIOS)
     if unknown:
@@ -1816,7 +1862,7 @@ def main() -> int:
 
     ops_results: dict = {}
     if "ops" in scenarios:
-        ops_results, _ = bench_ops(contenders, env, out_dir, chrome_tag, expected)
+        ops_results, _ = bench_ops(contenders, env, out_dir, chrome_tag, expected, ops_only)
 
     summary = {
         "contenders": list(contenders),
@@ -2061,6 +2107,7 @@ def main() -> int:
                      "verification reads are not. Form-batch uses four sequential library "
                      "calls in one control request. Playwright Node and Bun use its bundled "
                      "patched Firefox; Puppeteer and WebdriverIO use NAVIGERA_FIREFOX, and Vibium uses its managed Firefox. "
+                     f"`{NV_VIBIUM_FIREFOX}` is navigera on that managed Firefox (VIBIUM_FIREFOX). "
                      "Puppeteer disables its extra two-frame bounding-box stability wait "
                      "on these static fixtures; visibility/enabled checks remain. "
                      "These are different interfaces and browser builds, not an engine-only A/B.")
@@ -2077,7 +2124,7 @@ def main() -> int:
                     lines.append(f"- `{label}` `{op}` failed: "
                                  + "; ".join(dict.fromkeys(cell["errors"])))
         lines.append("")
-        for baseline in ("navigera", "navigera Firefox"):
+        for baseline in ("navigera", "navigera Firefox", NV_VIBIUM_FIREFOX):
             if baseline not in ops_results:
                 continue
             losses = []
@@ -2088,7 +2135,9 @@ def main() -> int:
                 if not own.get("complete"):
                     continue
                 for other in ops_cols:
-                    if other == baseline:
+                    # navigera on another Firefox build is not a rival.
+                    if other == baseline or (NV_VIBIUM_FIREFOX in (other, baseline)
+                                             and other.startswith("navigera")):
                         continue
                     cell = ops_results[other]["cells"][op]
                     stat = "mean " if op in OPS_MEAN_RANKED else ""
