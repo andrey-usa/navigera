@@ -1038,11 +1038,9 @@ mod tests {
     /// in `n` and runs `body` with the port it was given in `$port`.
     #[cfg(unix)]
     fn fake_driver(dir: &std::path::Path, body: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let exe = dir.join("driver");
         let script = format!("#!/bin/sh\nport=${{1#--port=}}\necho x >> '{}'\n{body}\n", dir.join("n").display());
-        std::fs::write(&exe, script).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::proc::write_script(&exe, &script);
         exe.display().to_string()
     }
 

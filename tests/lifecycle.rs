@@ -260,21 +260,28 @@ fn a_caller_whose_tab_another_one_moved_is_told() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_script_that_reads_answers_through_subshells_is_one_caller() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
     if !chrome() {
         return;
     }
     let dir = Dir::new();
     dir.ok(&["-s", "three", "start"]);
     let script = dir.root.path().join("steps.sh");
-    std::fs::write(
-        &script,
-        // `; :` keeps the subshell: alone, a command in `$(...)` may take
-        // its place (dash), and then its parent is the script itself.
-        "#!/bin/sh\n\"$NV\" -s three goto 'data:text/html,<title>one</title>'\nout=$(\"$NV\" -s three get title; :)\n\"$NV\" -s three get title\nprintf '%s\\n' \"$out\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Written by `sh`, not this process: another test's spawn while this
+    // process held the file open for writing would give its child a copy
+    // of that descriptor, and the script's exec would fail with "Text file
+    // busy" while the child kept it.
+    let mut sh = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(&script)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // `; :` keeps the subshell: alone, a command in `$(...)` may take
+    // its place (dash), and then its parent is the script itself.
+    let body = "#!/bin/sh\n\"$NV\" -s three goto 'data:text/html,<title>one</title>'\nout=$(\"$NV\" -s three get title; :)\n\"$NV\" -s three get title\nprintf '%s\\n' \"$out\"\n";
+    sh.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+    assert!(sh.wait().unwrap().success());
     let mut cmd = dir.command();
     let out = Command::new(&script)
         .envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned()))))

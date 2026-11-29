@@ -1283,9 +1283,7 @@ mod tests {
         {
             let _ = windows_script;
             let bin = dir.join("fake-moli");
-            std::fs::write(&bin, unix_script).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::proc::write_script(&bin, unix_script);
             bin
         }
         #[cfg(windows)]

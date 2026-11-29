@@ -262,6 +262,26 @@ pub fn tree_kb(table: &std::collections::HashMap<u32, (u32, u64)>, root: u32, sk
     total
 }
 
+/// Tests: an executable script at `path`, written by `/bin/sh` so that
+/// this process never holds it open for writing. A test thread that spawns
+/// while another has a script open for writing hands its child a copy of
+/// that descriptor until the child's exec, and the script's own exec in
+/// that window fails with "Text file busy" (ETXTBSY). Once `sh` has exited,
+/// no descriptor that writes the file is left anywhere.
+#[cfg(all(test, unix))]
+pub(crate) fn write_script(path: &std::path::Path, body: &str) {
+    use std::io::Write;
+    let mut sh = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn /bin/sh to write a script");
+    sh.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+    let status = sh.wait().unwrap();
+    assert!(status.success(), "writing {}: sh {status}", path.display());
+}
+
 #[cfg(test)]
 mod tests {
     /// A child that exits is gone once reaped (not a zombie counted as
