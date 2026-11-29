@@ -91,17 +91,16 @@ page says, only on what the agent asks.
 
 ## Supported browsers
 
-Chrome and Chromium, Edge, Brave, chrome-headless-shell, Electron apps, and
-Lightpanda (`--engine lightpanda`, experimental). Obscura and Moli
-(`--engine obscura`, `--engine moli`) are experimental too. Firefox (`--engine firefox`,
-over WebDriver BiDi), Safari (`--engine safari`, through safaridriver) and any
-browser behind a WebDriver server (`--webdriver <url>`) run the core ops,
-experimental too. CI runs the end-to-end
-suite on the current Chrome Stable and the three milestones before it,
-chrome-headless-shell, Chrome Beta, the runner's Chrome on Linux and
-Windows, and Lightpanda and Moli; every CDP call navigera makes is checked against
-the protocol each browser serves. Details: [Supported
-browsers](https://andrey-usa.github.io/navigera/concepts/browsers.html).
+Chrome and Chromium, Edge, Brave, chrome-headless-shell and Electron apps.
+Experimental: Lightpanda, Obscura and Moli (`--engine lightpanda`,
+`obscura`, `moli`), and Firefox (`--engine firefox`, over WebDriver BiDi),
+Safari (`--engine safari`, through safaridriver) and any browser behind a
+WebDriver server (`--webdriver <url>`), which run the core ops. CI runs the
+end-to-end suite on the current Chrome Stable and the three milestones
+before it, chrome-headless-shell, Chrome Beta, the runner's Chrome on
+Linux, macOS and Windows, Lightpanda and Moli, and checks every CDP call
+navigera makes against the protocol each browser serves. Details:
+[Supported browsers](https://andrey-usa.github.io/navigera/concepts/browsers.html).
 
 ## Benchmarks
 

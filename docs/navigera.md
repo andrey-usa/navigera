@@ -109,6 +109,30 @@ Other names the parser takes, for agents used to other tools' names: `navigate`
 (`goto`), `drag-drop` (`drag`), `cookie` (`cookies`), `emulate` (`set`),
 `addinitscript` (`init-script`), `close-page` (`tab-close`).
 
+- **Windows sessions.** The session file holds `127.0.0.1:<port> <token>`;
+  the server listens on that loopback port and drops any client whose first
+  line isn't the token (a web page posting to localhost can't drive it).
+  `start` detaches the server from the console, the caller's job and its
+  stdio handles, so the shell that ran `start` returns at once. It returns
+  once the browser is up (no need to sleep after it); the first Chrome
+  launch on a fresh Windows machine takes 4–6 s, later ones under 1 s.
+- **A session that stopped.** A client call to a session that isn't running
+  quotes the end of its server's log (`<socket>.log`, kept after the server
+  exits), which says why it stopped: `idle for 600s`, `process <pid>
+  (--parent) exited`, a browser crash, or `quit`.
+- **One session name, one browser.** A session name is shared by every
+  process that uses it: two agents on one name drive one browser (wrong
+  pages, missing refs, one's `quit` ends the other's session). A command
+  that came in while another client's command was running on the session
+  gets a `note` saying so. So does a command from a different process than
+  the session's last one (within 10 minutes), and that last one's next
+  command is told whether its tab was moved and from where to where. The
+  process is the first one up the tree that isn't a shell, a wrapper or
+  navigera's npm/Python launcher (Linux), so an agent that runs each
+  command in a fresh shell counts as one; `NAVIGERA_CALLER=<name>` names
+  it explicitly (and turns it on elsewhere). Give each agent its own
+  `-s <name>`.
+
 ## Commands: read the page
 
 | command | args | result |
@@ -121,7 +145,7 @@ Other names the parser takes, for agents used to other tools' names: `navigate`
 | `is` | `visible\|hidden\|enabled\|disabled\|checked\|editable\|focused` target | `true`/`false` (a missing element is not visible, after 500 ms) |
 | `console` | `--level error\|warn\|info\|log\|debug`, `--limit <n>` (200), `--clear`, `--json` | `[level] text  (url:line)` per line: console calls, uncaught exceptions (`[exception]`), failed loads and CSP reports; `--clear` prints them, then empties the list |
 | `errors` | `--limit`, `--clear`, `--json` | `console --level error` |
-| `network` | `--filter <text>`, `--type fetch\|xhr\|document\|…`, `--failed`, `--since <n>` (only requests after #n), `--limit <n>` (100), `--clear`; `--har <file>` | `#n METHOD STATUS type url size time` per line (same-origin URLs as paths; 200 characters of each URL, `network <n>` has the rest); `network <n>`: the request's record and response body. The log keeps 1000 requests a tab, 16 KiB of a URL, of a request's body and of each set of headers (a `navigera-left-out` header counts those left out); `--har` writes HAR 1.2 with the response bodies the browser still holds (what `route --har` replays); `--clear` prints them, then empties the list. On Firefox and over WebDriver BiDi the log starts at the session's first `network`, which says so (a browser listened to slows every load): run it once before the load you want to see |
+| `network` | `--filter <text>`, `--type fetch\|xhr\|document\|…`, `--failed`, `--since <n>` (only requests after #n), `--limit <n>` (100), `--clear`; `--har <file>` | `#n METHOD STATUS type url size time` per line (same-origin URLs as paths; 200 characters of each URL, `network <n>` has the rest). The log keeps 1000 requests a tab, 16 KiB of a URL, of a request's body and of each set of headers (a `navigera-left-out` header counts those left out); `--har` writes HAR 1.2 with the response bodies the browser still holds (what `route --har` replays); `--clear` prints them, then empties the list. On Firefox and over WebDriver BiDi the log starts at the session's first `network`, which says so (a browser listened to slows every load): run it once before the load you want to see |
 | `network <n>` | `--body-file <file>` | one request in full: headers, post data, response body (8 KB shown; the file gets all of it) |
 | `locate` | target (a ref, usually) | `{locators: [{kind, flags}]}`: the flags that find the element again, most stable first (`testid`, `role` + name, `label`, `placeholder`, `text`, `css`), each kept only when the op's own finder picks this element on the page as it is; inside a frame each has `--frame` (a cross-origin frame named from the page that holds it); `secret: true` for a password field (`type=password`, `autocomplete` current/new-password or one-time-code) |
 | `title` / `url` | — | string / state |
@@ -148,10 +172,10 @@ page "Cart — Acme Supply" http://127.0.0.1:8765/cart (tab 0 of 2)
   Same-origin and in-process iframes are spliced in under their `Iframe`
   node, and open shadow roots are included.
 - A page of more than 3,000 DOM nodes is read from that one DOM snapshot
-  instead: the tree is built from it (roles, names, states and values as
-  Chrome computes them) and printed the same way, refs included, in about a
-  fifth of the time (a 2,000-row table: 325 ms for the whole tree, where
-  Chrome's tree took 1.8 s). What it does not model: a modal `<dialog>`'s
+  instead (roles, names, states and values as Chrome computes them),
+  printed the same way, refs included, in about a fifth of the time (a
+  2,000-row table: 325 ms, where Chrome's tree took 1.8 s). What it does
+  not model: a modal `<dialog>`'s
   modality, the inner fields of date and time inputs, and closed shadow
   roots. `NAVIGERA_AX_SOURCE=chrome` (or `dom`) picks one source for every
   page; `both` prints Chrome's tree, then the snapshot's, of one page load.
@@ -166,45 +190,42 @@ page "Cart — Acme Supply" http://127.0.0.1:8765/cart (tab 0 of 2)
   snapshot that cut anything says so once, under its first line, with the
   totals (`… 150 texts cut short here (11,553 chars left out): …`). Nothing
   is cut when the whole snapshot, every text in full, stays under 32,000
-  characters: then the cuts save less than reading them back would cost.
-  `ax --full-text` (MCP: `full_text`) prints every word; `text` with no
-  selector prints the page's whole text as it reads (`innerText`).
+  characters (the cuts would save less than reading them back costs).
+  `ax --full-text` (MCP: `full_text`) prints every word.
 - A named node with one same-named actionable child is printed on one line,
   for example `heading "X": link [ref=7]`.
 - A ref outlives a re-render of its element: when an op finds its element
-  gone (a list redrawn, a button replaced after a state change), the
-  element is looked for again by the role and name the snapshot printed,
-  among those of that role and name in the snapshot's scope, and acted on
-  when there are as many of them as the snapshot had and the document and
-  URL are the same. The result's note says so (`ref 17 was re-rendered:
-  this acted on button "Save", now ref 48`). Otherwise the op fails as
-  before (`that ref is stale … run ax for fresh refs`).
-- `[ref=N]` (a backend DOM node id) appears on actionable nodes: interactive
-  roles and focusable elements, and what the page made clickable without
+  gone (a list redrawn, a button replaced after a state change), it is
+  looked for again by the role and name the snapshot printed, in the
+  snapshot's scope, and acted on when as many of that role and name are
+  there as the snapshot had and the document and URL are the same; the
+  note says so (`ref 17 was re-rendered: this acted on button "Save", now
+  ref 48`). Otherwise the op fails (`that ref is stale … run ax for fresh
+  refs`).
+- `[ref=N]` (a backend DOM node id) marks actionable nodes: interactive
+  roles, focusable elements, and what the page made clickable without
   saying so (an element with a click, mousedown or mouseup handler of its
-  own, or the outermost element of a `cursor: pointer` area, where a user's
-  click can land: a box of some size, not `pointer-events: none`, not fully
-  transparent, not in another site's frame such as an ad): a `<div>` row
-  or card prints as `clickable [ref=N]: <its text>`, a role it has (`row`)
-  keeps it. A container that holds other actionable nodes isn't one, and a
-  list or table that listens for its items' clicks gives each item or row
-  the ref instead (one ref on the list would click its middle item). What
-  is inside a link or button, or under `aria-hidden` or `inert`, isn't
+  own, or the outermost element of a `cursor: pointer` area a click can
+  land on: some size, not `pointer-events: none`, not fully transparent,
+  not in another site's frame such as an ad), so a `<div>` row or card
+  prints as `clickable [ref=N]: <its text>` (a role it has, `row`, stays).
+  A container of other actionable nodes gets none, and a list or table
+  that listens for its items' clicks gives each item or row the ref
+  instead (one ref on the list would click its middle item). What is
+  inside a link or button, or under `aria-hidden` or `inert`, isn't
   marked, nor is an element with nothing to tell it by; a label whose
   control is hidden is. An actionable node with no name or text shows its
-  `#id` or `.class`, and what the page marks it with: a tooltip attribute
+  `#id` or `.class` and what the page marks it with: a tooltip attribute
   (`data-tooltip`, `title`, …), its icon (an icon font's class, an SVG
   sprite's symbol, `data-icon`), its image's file name, or the
   `aria-describedby` text
   (`clickable #send-forward [ref=19]`, `button .icon-btn icon="fa-trash" [ref=7]`,
-  `link .nav img="home.png" [ref=9]`). Use `--refs all` to get one on every
-  node.
+  `link .nav img="home.png" [ref=9]`). `--refs all` puts one on every node.
 - States are shown in brackets: `checked`, `disabled`, `expanded` or
   `collapsed`, `selected`, `required`, `invalid`, `level=N`.
-- Inputs show `value="…"`, links show `url=` (shortened to the path on the
-  same origin, and to `#fragment` for a link to a part of the page itself,
-  read against the URL on the first line), and `<select>` lists its
-  `options:` inline.
+- Inputs show `value="…"`, links show `url=` (the path on the same origin,
+  `#fragment` for a link into the page itself, read against the URL on the
+  first line), and `<select>` lists its `options:` inline.
 - Collapsed content (closed `<details>`, menus that open on hover) is not in
   the tree until it is opened.
 
@@ -237,50 +258,48 @@ page "Cart — Acme Supply" http://127.0.0.1:8765/cart (tab 0 of 2)
 
 | command | args | result |
 |---|---|---|
-| `http` | `[GET\|POST\|PUT\|PATCH\|DELETE\|HEAD] <url> [--json <body> \| --body <text> \| --form <name=value>]... [--header 'Name: value']... [--max <bytes>] [--insecure] [--as-json]` | one request outside the page, for an API the page can't call (another origin without CORS, or a POST a link can't make): it carries the cookies the browser holds for that URL (HttpOnly too, never printed), and the cookies the answers set go into the browser, so a sign-in through an API carries to the pages. Redirects are followed one hop at a time, each checked against `--allow-domains` and sent its own cookies. Prints `HTTP <status> · <ms> · <type>` and the body (16 KB, `--max`); `--as-json`: `{status, ms, url, content_type, body, more_bytes, cookies_sent, cookies_stored}`. Proxies and certificates as `--attach wss://` reads them |
-| `cookies` | `[--all] [--url <u>] [--values] [--json]`; `set <name> <value> [--url <u> \| --domain <d>] [--path] [--expires <unix s>] [--http-only] [--secure] [--same-site Lax\|Strict\|None]`; `delete <name>`; `clear` | one cookie per line (`--all`: every cookie in the browser), an HttpOnly cookie's value hidden unless `--values` or `--json`: it is usually a session's key, which an agent never needs to read and which, once printed, is in its context; `set` → `{set}`, `delete` → `{deleted}`, `clear` → `{cleared: true}` |
+| `http` | `[GET\|POST\|PUT\|PATCH\|DELETE\|HEAD] <url> [--json <body> \| --body <text> \| --form <name=value>]... [--header 'Name: value']... [--max <bytes>] [--insecure] [--as-json]` | one request outside the page, for an API the page can't call (another origin without CORS, or a POST a link can't make): it sends the browser's cookies for that URL (HttpOnly too, never printed) and puts the cookies the answers set into the browser, so a sign-in through an API carries to the pages. Redirects are followed one hop at a time, each checked against `--allow-domains` and sent its own cookies. Prints `HTTP <status> · <ms> · <type>` and the body (16 KB, `--max`); `--as-json`: `{status, ms, url, content_type, body, more_bytes, cookies_sent, cookies_stored}`. Proxies and certificates as `--attach wss://` reads them |
+| `cookies` | `[--all] [--url <u>] [--values] [--json]`; `set <name> <value> [--url <u> \| --domain <d>] [--path] [--expires <unix s>] [--http-only] [--secure] [--same-site Lax\|Strict\|None]`; `delete <name>`; `clear` | one cookie per line (`--all`: every cookie in the browser), an HttpOnly cookie's value hidden unless `--values` or `--json` (usually a session's key, which an agent never needs and which, once printed, stays in its context); `set` → `{set}`, `delete` → `{deleted}`, `clear` → `{cleared: true}` |
 | `storage` | `[local\|session] [get [<key>] \| set <key> <value> \| remove <key> \| clear]` | the value, or the whole store as an object |
-| `state` | `save\|load <file.json>` | every cookie (HttpOnly too), the open tabs' localStorage and the passkeys of a `passkey on` authenticator to a file, or back: `{saved\|loaded, cookies, origins}` (+ `passkeys`). The file is the common storage-state JSON, so one saved by another browser tool loads here, and back. `load` sets the cookies at once and gives each origin's keys to documents of that origin that lack them |
-| `totp` | `<ENV_NAME>` | no session needed: the current code of a sign-in's authenticator app (RFC 6238, what Google Authenticator or 1Password shows), from the secret in that environment variable: its base32 key or the `otpauth://totp/...` URI of the site's QR code (`digits`, `period` read from it; SHA1, which nearly every site uses). The secret is never an argument, which would land in the shell history. A code with under 3 s left waits for the next one, so it can't run out before the site checks it. `fill --label "Authentication code" "$(navigera totp SHOP_TOTP)"` |
-| `set` | `viewport <w> <h> [--scale <dpr>] [--mobile]`, `device <name>` (55 devices: iPhone SE to 17 Pro Max, Pixel 5 to 10 Pro XL, Galaxy S, A, Z Flip, Z Fold and Tab models, iPads, Laptop, Desktop, Desktop HD, Desktop HD HiDPI; a phone's or tablet's user agent is the session's one, as `ua` sets it: the last of them wins, and `device off` or a device without one takes back only a device's), `media dark\|light\|print\|reduced-motion\|forced-colors`, `geo <lat> <lon> [--accuracy <m>]` (with the location permission, except in your own browser with a window, `--attach`, where it would reach your own tabs too: a page asks you there), `offline on\|off`, `network slow-3g\|fast-3g\|4g` or `network <latency ms> <down kbit/s> [<up kbit/s>]` (Chrome DevTools' presets; one setting with `offline`: the later wins), `cpu <slowdown>` (`4`: four times slower; `mid-tier` is 4, `low-end` 6, DevTools' presets for phones), `permissions grant\|deny\|reset <name>…` (geolocation, notifications, camera, microphone, clipboard, midi, sensors, background-sync), `headers 'Name: value'…` (or a JSON object), `ua <string>`, `locale <tag>`, `timezone <zone>`, `credentials <user> <password>`; `off` resets one | what was set. Applies to every tab and to tabs opened later |
-| `route` | `<url glob>` (`*`, `?` over the whole URL), then `--abort` (default), `--status <n> [--body <text> \| --body-file <f>] [--content-type <t>] [--header 'Name: value']…`, or `--modify [--set-header 'Name: value']… [--replace <from> <to>]…` (the request reaches the server and its response is changed: headers set, `'Name:'` removes one; text replaced in the body); or `[<url glob>] --har <file> [--not-found abort\|continue]`: answer from a HAR (one `network --har` wrote, or a browser's): the first unused entry with the request's method and URL, then the last one again; requests it has no entry for fail (`abort`, the default) or go to the network (`continue`); no glob = every request. No argument lists the rules with their hit counts | `{route, action}`. Only matching URLs are intercepted |
+| `state` | `save\|load <file.json>` | every cookie (HttpOnly too), the open tabs' localStorage and the passkeys of a `passkey on` authenticator to a file, or back: `{saved\|loaded, cookies, origins}` (+ `passkeys`). The file is the common storage-state JSON other browser tools save and load. `load` sets the cookies at once and gives each origin's keys to documents of that origin that lack them |
+| `totp` | `<ENV_NAME>` | no session needed: the current code of a sign-in's authenticator app (RFC 6238, what Google Authenticator or 1Password shows) from the secret in that environment variable (never an argument, which would land in the shell history): its base32 key or the `otpauth://totp/...` URI of the site's QR code (its `digits` and `period` read; SHA1, as nearly every site uses). A code with under 3 s left waits for the next, so it can't expire before the site checks it. `fill --label "Authentication code" "$(navigera totp SHOP_TOTP)"` |
+| `set` | `viewport <w> <h> [--scale <dpr>] [--mobile]`, `device <name>` (55 devices: iPhone SE to 17 Pro Max, Pixel 5 to 10 Pro XL, Galaxy S, A, Z Flip, Z Fold and Tab models, iPads, Laptop, Desktop, Desktop HD, Desktop HD HiDPI; a phone's or tablet's user agent is set as `ua` sets it, the later of the two winning; `device off`, or a device without one, takes back only a device's), `media dark\|light\|print\|reduced-motion\|forced-colors`, `geo <lat> <lon> [--accuracy <m>]` (granting the location permission, except in your own windowed browser, `--attach`, where that would reach your tabs too: the page asks you), `offline on\|off`, `network slow-3g\|fast-3g\|4g` or `network <latency ms> <down kbit/s> [<up kbit/s>]` (Chrome DevTools' presets; one setting with `offline`: the later wins), `cpu <slowdown>` (`4`: four times slower; `mid-tier` is 4 and `low-end` 6, DevTools' phone presets), `permissions grant\|deny\|reset <name>…` (geolocation, notifications, camera, microphone, clipboard, midi, sensors, background-sync), `headers 'Name: value'…` (or a JSON object), `ua <string>`, `locale <tag>`, `timezone <zone>`, `credentials <user> <password>`; `off` resets one | what was set; applies to every tab, later ones too |
+| `route` | `<url glob>` (`*`, `?` over the whole URL), then `--abort` (default), `--status <n> [--body <text> \| --body-file <f>] [--content-type <t>] [--header 'Name: value']…`, or `--modify [--set-header 'Name: value']… [--replace <from> <to>]…` (the request reaches the server; its response gets headers set, `'Name:'` removing one, and text replaced in the body); or `[<url glob>] --har <file> [--not-found abort\|continue]`: answer from a HAR (one `network --har` wrote, or a browser's): the first unused entry with the request's method and URL, then the last one again; requests it has no entry for fail (`abort`, the default) or go to the network (`continue`); no glob = every request. No argument lists the rules with their hit counts | `{route, action}`. Only matching URLs are intercepted |
 | `unroute` | `[<url glob>]` | `{removed}` (all rules without a glob) |
-| `clock` | `install [--time <t>] [--paused]`, `set <t>`, `run-for <length>`, `fast-forward <length>`, `pause-at <t>`, `resume`, `uninstall`; no action shows it. `<t>`: a date (`2024-02-02T08:00:00`, local unless it says `Z` or an offset) or epoch ms; `<length>`: `500ms`, `30s`, `5m`, `1h`, `2d`, `mm:ss`, `hh:mm:ss` | `{now, time, paused, timers}` (+ `fired` for the ones that run timers). From `install` on, `Date`, `performance.now`, `setTimeout`/`setInterval` and `Intl.DateTimeFormat` without a date read a clock of navigera's in every document of every tab: it starts at `--time` (default now) and flows with real time, or stands still (`--paused`, `pause-at`). `set` moves the date only (timers keep their delays); `run-for` advances, firing each timer due on the way at its own time (an interval as often as it comes); `fast-forward` jumps, firing each that came due once; `pause-at` runs to a time and stops there. A new document (a reload, a link, a new tab) goes on from where the clock is. Animation frames keep real time, and so do navigera's own scripts in the page (its waits): code `eval` runs is the page's. `reset` takes the clock away |
+| `clock` | `install [--time <t>] [--paused]`, `set <t>`, `run-for <length>`, `fast-forward <length>`, `pause-at <t>`, `resume`, `uninstall`; no action shows it. `<t>`: a date (`2024-02-02T08:00:00`, local unless it says `Z` or an offset) or epoch ms; `<length>`: `500ms`, `30s`, `5m`, `1h`, `2d`, `mm:ss`, `hh:mm:ss` | `{now, time, paused, timers}` (+ `fired` for the ones that run timers). From `install` on, `Date`, `performance.now`, `setTimeout`/`setInterval` and `Intl.DateTimeFormat` without a date read navigera's clock in every document of every tab, a new one (a reload, a link, a new tab) going on from where it is: it starts at `--time` (default now) and flows with real time, or stands still (`--paused`, `pause-at`). `set` moves the date only (timers keep their delays); `run-for` advances, firing each timer due on the way at its own time (an interval as often as it comes); `fast-forward` jumps, firing each that came due once; `pause-at` runs to a time and stops there. Animation frames and navigera's own scripts in the page (its waits) keep real time; code `eval` runs is the page's. `reset` takes the clock away |
 | `init-script` | `<js>`, `--file <path.js>`, `--clear`; no argument lists them | runs before the page's own scripts in every document of every tab; adding returns `{init_scripts: n}`, `--clear` `{removed}` |
 | `webmcp-list` | — | the tools the page registered with WebMCP (`document.modelContext.registerTool`): `{tools: [{name, description, read_only, input_schema?, consequential?, untrusted_content?}], untrusted}` sorted by name. See [WebMCP](#webmcp) |
 | `webmcp-call` | `<name> [--params '{json}'] [--confirm] [--timeout-ms <n>]` | runs the tool in the frame that registered it and waits for its answer: state + `{tool, output, untrusted}`; a tool the page doesn't mark read-only is refused without `--confirm` |
-| `cdp` | `<Domain.method> ['{json}'] [--browser] [--listen <Domain.event,...> [--for <ms>]]`, `--list [<Domain>[.<name>]]` | any Chrome DevTools Protocol command on the tab (`--browser`: the browser's connection): `{result}` as Chrome answers, plus `{events}` with `--listen`; `--list` reads the running browser's own protocol. Commands that would cut navigera off from its tabs (`Page.disable`, `Browser.close`) are refused, so is every command with `--allow-domains` and over MCP unless `NAVIGERA_MCP_ALLOW_CDP=1`; `help cdp` has the rest |
-| `passkey` (`webauthn`) | `on [--authenticator internal\|usb\|nfc\|ble\|hybrid] [--no-user-verification] [--no-resident-key]`, `off`, `list` (the default), `load <file.json>`, `remove <id>`, `clear`, `verify on\|off` | `on`: a virtual WebAuthn authenticator (Chrome's) in every tab and in tabs opened later, so the page's `navigator.credentials.create()` and `.get()` (passkey sign-up and sign-in) are answered with no person, phone or security key: by default the device's own (`internal`), making discoverable passkeys with user verification, as a password manager does; `--authenticator` makes it a security key or a phone. Turn it on before the page asks: without it, headless Chrome leaves the request pending. A tab opened later starts with the passkeys the others hold. `list`: `{passkeys: [{id, rp_id, user, sign_count}]}`, never a private key. `state save` keeps them under `credentials` (private keys included, in the shape Playwright's `credentials.get()` gives: `id`, `rpId`, `userHandle`, `privateKey`, `publicKey`, `signCount`, base64url) and `state load` puts them back, turning the authenticator on; `load` takes one such passkey, a list, or a state file. `verify off`: the next ceremonies fail as a fingerprint that doesn't match would (`NotAllowedError`). `reset` keeps the authenticator and drops its passkeys (they belonged to the old context, as cookies do); `reset --all` drops both. Chrome only |
-| `a11y` (`accessibility`, `audit`) | `[--selector <css>] [--tags <list>] [--ignore <rule>,…]` | an accessibility audit with axe-core 4.14 (built in), run in an isolated world of the page, which never sees a `window.axe`: `{violations, by_impact, rules: [{rule, impact, help, count, nodes: [{ref, selector, html}], more}], tags, axe}`, the worst rules first, up to 5 elements each with its ref (act on it, or `ax <ref>` around it). WCAG 2.0, 2.1 and 2.2 A and AA by default (`wcag2a,wcag2aa,wcag21a,wcag21aa,wcag22aa`); `--tags best-practice` adds axe's own advice; `--ignore color-contrast,region` leaves rules out; `--selector form` audits one part. The top document and frames of its origin; a cross-origin frame is not audited. Not on Lightpanda |
-| `vitals` (`web-vitals`) | — | the current document's web vitals as the browser measured them, read from its own performance entries (nothing injected before): `{ttfb, fcp, lcp, load}` in ms from the navigation's start, `cls` (the largest session window of layout shifts no input caused), `inp` (ms: the slowest interaction, one in 50 left out as Google counts it) and `interactions`; `lcp_element`, `cls_elements` (up to 3) and `inp_element` with `inp_event` name what to fix, as CSS selectors; `rating` says `good`, `needs-improvement` or `poor` for each by Google's thresholds (LCP 2.5/4 s, FCP 1.8/3 s, TTFB 0.8/1.8 s, CLS 0.1/0.25, INP 200/500 ms). The browser keeps only interactions of 104 ms or more, so when all of them were quicker `inp` is `null` with `inp_under_ms: 104` (rated good). LCP stops at the first input, as in Chrome. Measure as a phone would with `set cpu 4` and `set network fast-3g` first. Not on Lightpanda |
+| `cdp` | `<Domain.method> ['{json}'] [--browser] [--listen <Domain.event,...> [--for <ms>]]`, `--list [<Domain>[.<name>]]` | any Chrome DevTools Protocol command on the tab (`--browser`: the browser's connection): Chrome's `{result}`, plus `{events}` with `--listen`; `--list` reads the running browser's own protocol. Commands that would cut navigera off from its tabs (`Page.disable`, `Browser.close`) are refused, so is every command with `--allow-domains` and over MCP unless `NAVIGERA_MCP_ALLOW_CDP=1`; `help cdp` has the rest |
+| `passkey` (`webauthn`) | `on [--authenticator internal\|usb\|nfc\|ble\|hybrid] [--no-user-verification] [--no-resident-key]`, `off`, `list` (the default), `load <file.json>`, `remove <id>`, `clear`, `verify on\|off` | `on`: a virtual WebAuthn authenticator (Chrome's) in every tab (one opened later starts with the passkeys the others hold), so the page's `navigator.credentials.create()` and `.get()` (passkey sign-up and sign-in) are answered with no person, phone or security key; by default it is the device's own (`internal`), making discoverable passkeys with user verification, and `--authenticator` makes it a security key or a phone. Turn it on before the page asks: without it, headless Chrome leaves the request pending. `list`: `{passkeys: [{id, rp_id, user, sign_count}]}`, never a private key. `state save` keeps them under `credentials` (private keys included, in the shape Playwright's `credentials.get()` gives: `id`, `rpId`, `userHandle`, `privateKey`, `publicKey`, `signCount`, base64url); `state load` puts them back and turns the authenticator on; `load` takes one such passkey, a list, or a state file. `verify off`: the next ceremonies fail as an unmatched fingerprint would (`NotAllowedError`). `reset` drops the passkeys, as it does cookies, and keeps the authenticator; `reset --all` drops both. Chrome only |
+| `a11y` (`accessibility`, `audit`) | `[--selector <css>] [--tags <list>] [--ignore <rule>,…]` | an accessibility audit with axe-core 4.14 (built in), run in an isolated world of the page, which never sees a `window.axe`: `{violations, by_impact, rules: [{rule, impact, help, count, nodes: [{ref, selector, html}], more}], tags, axe}`, the worst rules first, up to 5 elements each with its ref (act on it, or `ax <ref>` around it). WCAG 2.0–2.2 A and AA by default (`wcag2a,wcag2aa,wcag21a,wcag21aa,wcag22aa`); `--tags best-practice` adds axe's own advice; `--ignore color-contrast,region` leaves rules out; `--selector form` audits one part. Audits the top document and its same-origin frames, not cross-origin ones. Not on Lightpanda |
+| `vitals` (`web-vitals`) | — | the current document's web vitals from the browser's own performance entries (nothing injected before): `{ttfb, fcp, lcp, load}` in ms from the navigation's start, `cls` (the largest session window of layout shifts no input caused), `inp` (ms: the slowest interaction, one in 50 left out as Google counts it) and `interactions`; `lcp_element`, `cls_elements` (up to 3) and `inp_element` with `inp_event` name what to fix, as CSS selectors; `rating`: `good`, `needs-improvement` or `poor` for each by Google's thresholds (LCP 2.5/4 s, FCP 1.8/3 s, TTFB 0.8/1.8 s, CLS 0.1/0.25, INP 200/500 ms). The browser keeps only interactions of 104 ms or more; when all were quicker `inp` is `null` with `inp_under_ms: 104` (rated good). LCP stops at the first input, as in Chrome. For a phone's numbers, `set cpu 4` and `set network fast-3g` first. Not on Lightpanda |
 
 ## Behaviour
 
 - **Snapshots wait for fetched data.** Before `ax` and `screenshot`,
   navigera waits until the tab has had no `fetch`/XHR in flight for 500 ms
-  (the usual network-idle window), at most 3 s; requests open longer
-  than 5 s (long polls, streams) don't count. A page that has been quiet,
-  as it usually is while an agent thinks, is read at once. So
-  `goto … && … ax` shows a single-page app's list, not its "Loading…"
-  placeholder. A request to a URL the page has already fetched twice at a
-  steady interval is a poll and doesn't count, so a dashboard that refreshes
-  every few hundred milliseconds is read at once. After an action whose
-  own requests have started (a click that fetches), the snapshot waits for
-  those requests and 100 ms more, not the whole window: a click that loads
+  (the usual network-idle window), at most 3 s, so `goto … && … ax` shows a
+  single-page app's list, not its "Loading…" placeholder. Requests open
+  longer than 5 s (long polls, streams) don't count, nor does a poll (a URL
+  the page has fetched twice at a steady interval); a page that has been
+  quiet, as it usually is while an agent thinks, is read at once. After an
+  action whose own requests have started (a click that fetches), the
+  snapshot waits for those requests and 100 ms more: a click that loads
   data for 200 ms is read about 300 ms later, with the data. A window set
   with `set network-quiet <ms>` holds after actions too. `--no-wait` (on
   `ax`, `screenshot` and `ax --grep`) skips the wait.
 - **Clicks** are trusted mouse events at the element's centre after
   scrolling it into view, once the element has stopped moving: CSS
-  animations and transitions running on it or an ancestor (a dialog sliding
-  in) finish first, as a user waits for them, and pages often wire a
-  dialog's buttons only once it has opened. With nothing animating this
-  costs nothing. navigera checks that the press reached the page:
-  Chrome occasionally acknowledges mouse events it never delivers (seen
-  right after a tab switch), and then the click is sent once more, or as
-  DOM events if it still doesn't arrive (`synthetic_click` says so). Same-origin iframe offsets are added in the page;
-  inside a cross-origin iframe (refs only) the box comes from
-  `DOM.getContentQuads`.
+  animations and transitions on it or an ancestor (a dialog sliding in)
+  finish first, as a user waits for them (pages often wire a dialog's
+  buttons only once it has opened); with nothing animating this costs
+  nothing. navigera checks that the press reached the page: Chrome
+  occasionally acknowledges mouse events it never delivers (seen right
+  after a tab switch), and then the click is sent once more, or as DOM
+  events if it still doesn't arrive (`synthetic_click` says so).
+  Same-origin iframe offsets are added in the page; inside a cross-origin
+  iframe (refs only) the box comes from `DOM.getContentQuads`.
   - A styled checkbox or radio (the `<input>` hidden or covered by its own
     label's box) is clicked through its label, as a user would.
   - An element that never holds still (a perpetual drift) gets a second
@@ -288,13 +307,13 @@ page "Cart — Acme Supply" http://127.0.0.1:8765/cart (tab 0 of 2)
   - If something else covers the element's centre (a toast, a sticky
     header, an overlay), the element is tried at the edges of the viewport,
     then the click waits for the cover to go (up to the element wait). If it
-    stays covered the click fails and names the covering element and its
-    controls: a user would have clicked that instead. A cover that stays put
-    with controls of its own (a cookie banner, a dialog) is reported after a
-    second, unless the page is still fetching (a loading overlay with a
-    Cancel button goes when its data arrives). `click --force` sends DOM events to the
-    element regardless (`synthetic_click`). `fill` likewise scrolls a field
-    out from under a panel before setting it.
+    stays covered the click fails, naming the cover and its controls (a
+    user would have clicked that instead); a cover with controls of its own
+    (a cookie banner, a dialog) is reported after a second, unless the page
+    is still fetching (a loading overlay with a Cancel button goes when its
+    data arrives). `click --force` sends DOM events to the element
+    regardless (`synthetic_click`). `fill` likewise scrolls a field out
+    from under a panel before setting it.
   - A disabled control is waited for (up to the element wait) and then
     refused; `fill` does the same for a disabled or read-only field.
   - An element a user can't see where it is (zero size, clipped, or under
@@ -328,33 +347,31 @@ page "Cart — Acme Supply" http://127.0.0.1:8765/cart (tab 0 of 2)
     `effect_trace` to click results (what was seen).
   - **A click before the page wired the element up is sent again.** On a
     page whose document started loading less than 10 s ago, the click
-    also counts what listens for it (click, mouse, pointer and touch
-    listeners, handlers set as properties or attributes included,
-    navigera's own left out) on the element, its ancestors, its document
-    and its window, in the page as each event of the press arrives (a
-    listener added a moment after the press did not hear it). When
-    nothing did and the click changed nothing, no
-    script of the page ran for it: navigera watches the page while it has
-    scripts or data requests in flight, and until 500 ms after the click
-    without any (never past the element wait, at most 5 s), and if the
-    page adds such a listener there (a script after load, hydration of a
-    container or of the whole document), it clicks once more; the result
-    carries `clicked_again` with how long the page took. A click anything
-    heard is never sent again: analytics on the document, or a script
-    that records early clicks to replay them once the page is wired, may
-    act on it later where navigera can't see. A dead button on a page
-    that just loaded reports `no_effect` about 300 ms later than before.
-    Not covered: a page that listens on the document from the start
-    (`no_effect` as before), an element inside a frame, a handler wired
-    more than 500 ms after the click with nothing loading.
+    also counts the listeners that heard it as each event of the press
+    arrived (click, mouse, pointer and touch listeners, property and
+    attribute handlers included, navigera's own left out) on the element,
+    its ancestors, its document and its window. When none did and the
+    click changed nothing, no script of the page ran for it: navigera
+    watches the page while it has scripts or data requests in flight, and
+    until 500 ms after the click without any (never past the element wait,
+    at most 5 s), and if the page adds such a listener (a script after
+    load, hydration), it clicks once more; the result carries
+    `clicked_again` with how long the page took. A click anything heard is
+    never sent again: analytics on the document, or a script that replays
+    early clicks once the page is wired, may act on it later where
+    navigera can't see. A dead button on a page that just loaded reports
+    `no_effect` about 300 ms later than elsewhere. Not covered: a page that
+    listens on the document from the start (`no_effect` as before), an
+    element inside a frame, a handler wired more than 500 ms after the
+    click with nothing loading.
   - **A click the page moved away from says so.** A page that answers the
     press itself, by moving the element (a banner put in above it on
     pointerdown) or replacing it (a button rendered anew on mousedown),
-    has the release land elsewhere: the click event goes to the parent
-    the press and the release share, or the browser sends none, and the
-    element's own handler never runs. The result carries `click_missed`
-    with where the click went. The page saw the press, so navigera
-    doesn't press again: check what the click should do first.
+    has the release land elsewhere: the click goes to the parent the press
+    and the release share, or nowhere, and the element's own handler never
+    runs. The result carries `click_missed` with where the click went; the
+    page saw the press, so navigera doesn't press again: check what the
+    click should do first.
 - **Page errors are reported.** An uncaught exception while a command ran
   adds one line to its `notes` (`the page threw TypeError: …; \`errors\`
   lists them`), so a click whose handler crashed doesn't look like a click
@@ -583,29 +600,6 @@ MCP Registry, as `io.github.andrey-usa/navigera`.
   (or `$NAVIGERA_CDP_TRANSPORT=ws`) opens a DevTools WebSocket port instead, for
   attaching other tools. Windows always uses `ws`; Chrome runs in a
   kill-on-close job object there, so it still exits with navigera.
-- **Windows sessions.** The session file holds `127.0.0.1:<port> <token>`;
-  the server listens on that loopback port and drops any client whose first
-  line isn't the token (a web page posting to localhost can't drive it).
-  `start` detaches the server from the console, the caller's job and its
-  stdio handles, so the shell that ran `start` returns at once. It returns
-  once the browser is up (no need to sleep after it); the first Chrome
-  launch on a fresh Windows machine takes 4–6 s, later ones under 1 s.
-- **A session that stopped.** A client call to a session that isn't running
-  quotes the end of its server's log (`<socket>.log`, kept after the server
-  exits), which says why it stopped: `idle for 600s`, `process <pid>
-  (--parent) exited`, a browser crash, or `quit`.
-- **One session name, one browser.** A session name is shared by every
-  process that uses it: two agents on one name drive one browser (wrong
-  pages, missing refs, one's `quit` ends the other's session). A command
-  that came in while another client's command was running on the session
-  gets a `note` saying so. So does a command from a different process than
-  the session's last one (within 10 minutes), and that last one's next
-  command is told whether its tab was moved and from where to where. The
-  process is the first one up the tree that isn't a shell, a wrapper or
-  navigera's npm/Python launcher (Linux), so an agent that runs each
-  command in a fresh shell counts as one; `NAVIGERA_CALLER=<name>` names
-  it explicitly (and turns it on elsewhere). Give each agent its own
-  `-s <name>`.
 - **Shared browser.** Named sessions (and `navigera mcp`) share one
   browser, each in a browser context of its own: tabs, popups, cookies,
   local storage, cache, downloads (each session's own directory),
