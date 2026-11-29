@@ -1,6 +1,8 @@
 """Compiled-contender build records: a failed build is reported, never
 measured from an older binary. No compiler, browser or network needed."""
+import contextlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sys
@@ -23,8 +25,18 @@ CARGO_LINES = "\n".join([
 ])
 
 
+def quiet(test):
+    """What a fake build prints stays in the test. build() echoes each
+    command and its stderr, and on CI setup-go's problem matcher turns a
+    line with `main.go:5:2: ...` in it into an error annotation on a run
+    whose tests passed."""
+    test.enterContext(contextlib.redirect_stdout(io.StringIO()))
+    test.enterContext(contextlib.redirect_stderr(io.StringIO()))
+
+
 class Builds(unittest.TestCase):
     def setUp(self):
+        quiet(self)
         self.tmp = Path(tempfile.mkdtemp())
         self.builds = self.tmp / 'builds'
         self.binary = self.tmp / 'ladder-chromey'
@@ -103,6 +115,7 @@ class Lockfiles(unittest.TestCase):
     or stale one fails the build with the command that refreshes it."""
 
     def setUp(self):
+        quiet(self)
         self.tmp = Path(tempfile.mkdtemp())
         self.builds = self.tmp / 'builds'
         self.binary = self.tmp / 'ladder-chromey'
