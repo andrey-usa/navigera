@@ -485,6 +485,13 @@ class Tool:
                 argv.append("--own-browser")
             ms, _ = self.cli(argv, dict(os.environ), "start")
             self.log("setup", "start", ms, True, "navigera session start")
+            # Every other arm's start opens page_a (a library goto,
+            # agent-browser and playwright-cli open, the MCPs' navigate,
+            # browser-use new_tab), so the browser's first navigation is
+            # their untimed setup. navigera's start opens nothing: without
+            # this its first timed goto per round was that first navigation,
+            # not a goto in a warm session with the page already loaded.
+            self.goto_setup(f"{self.base}/page_a.html")
         elif self.name == "ab":
             exe = os.environ.get("AGENT_BROWSER", "agent-browser")
             env = dict(os.environ)

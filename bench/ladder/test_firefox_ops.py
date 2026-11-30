@@ -26,8 +26,23 @@ class FirefoxOps(unittest.TestCase):
         tool = ops_agent.Tool(args(), 'http://fixture', {}, Path('/tmp'))
         with patch.dict('os.environ', {'NAVIGERA_FIREFOX': '/bin/firefox'}), patch.object(tool, 'cli', return_value=(1, '')) as cli:
             tool.start()
-        self.assertEqual(cli.call_args.args[0], ['/bin/navigera', '--session', 'test', 'start',
-                                               '--engine', 'firefox', '--executable', '/bin/firefox'])
+        self.assertEqual(cli.call_args_list[0].args[0], ['/bin/navigera', '--session', 'test', 'start',
+                                                       '--engine', 'firefox', '--executable', '/bin/firefox'])
+
+    def test_navigera_start_opens_page_a_untimed_like_every_other_arm(self):
+        # The goto op is "warm session, page already loaded": the browser's
+        # first navigation belongs to setup, as in the other arms' starts.
+        for engine in ('firefox', 'chrome'):
+            tool = ops_agent.Tool(args(engine=engine), 'http://fixture', {}, Path('/tmp'))
+            with patch.dict('os.environ', {'NAVIGERA_FIREFOX': '/bin/firefox'}), \
+                    patch.object(tool, 'cli', return_value=(1, '')) as cli:
+                tool.start()
+            self.assertEqual(len(cli.call_args_list), 2, engine)
+            self.assertEqual(cli.call_args_list[0].args[0][3], 'start', engine)
+            self.assertEqual(cli.call_args_list[1].args[0],
+                             ['/bin/navigera', '--session', 'test', 'goto', 'http://fixture/page_a.html'],
+                             engine)
+            self.assertEqual(cli.call_args_list[1].args[2], 'setup', engine)
 
     def test_navigera_on_vibiums_firefox_passes_that_binary(self):
         a = args()
@@ -35,7 +50,7 @@ class FirefoxOps(unittest.TestCase):
         tool = ops_agent.Tool(a, 'http://fixture', {}, Path('/tmp'))
         with patch.dict('os.environ', {'NAVIGERA_FIREFOX': '/bin/firefox'}), patch.object(tool, 'cli', return_value=(1, '')) as cli:
             tool.start()
-        self.assertEqual(cli.call_args.args[0][-2:], ['--executable', '/vibium/firefox'])
+        self.assertEqual(cli.call_args_list[0].args[0][-2:], ['--executable', '/vibium/firefox'])
 
     def test_navigera_firefox_records_its_build_at_close_only(self):
         a = args()
