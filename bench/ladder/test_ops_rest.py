@@ -163,5 +163,75 @@ class OpsRounds(unittest.TestCase):
         self.assertIn('from 1 to 12', r.stderr)
 
 
+class ClickFirst(unittest.TestCase):
+    """click-first: per rep a fresh page_a (untimed goto), the tool's own
+    fill (untimed), click's reset, then the one timed click on #search."""
+
+    def nv(self):
+        t = tool('nv')
+        t.expected = {'visible_after_filter_widget': 12}
+        page = {'seen': False}
+
+        def cli(argv, env, op, **kw):
+            if argv[3] == 'goto':
+                page['seen'] = False
+            t.log('timed' if op in ops_agent.OPS else op, op, 1.0, True, ' '.join(argv[3:]))
+            return 1.0, ''
+
+        def eval_value(expr):
+            if expr == ops_agent.FIRST_STATE:
+                new = 0 if page['seen'] else 1
+                page['seen'] = True
+                return f'12|{new}'
+            return 1
+        t.cli, t.eval_value = cli, eval_value
+        return t, page
+
+    def test_order_and_only_the_click_timed(self):
+        t, _ = self.nv()
+        with patch.object(ops_agent.time, 'sleep'):
+            cell = t.run_op('click-first', 3)
+        self.assertTrue(cell['ok'], cell)
+        self.assertEqual(len(cell['runs_ms']), 3)
+        rep = [(c['kind'], c['detail']) for c in t.calls[:3]]
+        self.assertEqual(rep, [('setup', 'goto http://fixture/page_a.html'),
+                               ('setup', 'fill --selector #q --value widget'),
+                               ('timed', 'click --selector #search')])
+        self.assertEqual([c['kind'] for c in t.calls].count('timed'), 3)
+
+    def test_a_document_seen_before_fails_the_rep(self):
+        t, page = self.nv()
+        real = t.cli
+
+        def no_goto(argv, env, op, **kw):
+            ms, out = real(argv, env, op, **kw)
+            if argv[3] == 'goto':
+                page['seen'] = True  # the old document stayed
+            return ms, out
+        t.cli = no_goto
+        with patch.object(ops_agent.time, 'sleep'):
+            cell = t.run_op('click-first', 2)
+        self.assertFalse(cell['ok'])
+        self.assertIn('new document', cell['errors'][0])
+
+    def test_library_fill_is_setup_and_click_timed(self):
+        t = tool('pwff-node')
+        t.expected = {'visible_after_filter_widget': 12}
+        with patch.object(t, 'library_call', return_value=(2.0, None)) as call, \
+                patch.object(t, 'eval_value', return_value='12|1'), \
+                patch.object(ops_agent.time, 'sleep'):
+            self.assertEqual(t.op_click_first(0), (2.0, 1, ''))
+        names = [(c.args, c.kwargs) for c in call.call_args_list]
+        self.assertEqual(names[0], (('goto',), {'url': 'http://fixture/page_a.html', 'phase': 'setup'}))
+        self.assertEqual(names[1], (('fill',), {'selector': '#q', 'value': 'widget', 'phase': 'setup'}))
+        self.assertEqual(names[-1], (('click',), {'selector': '#search'}))
+
+    def test_on_page_a_before_the_page_c_ops(self):
+        self.assertIn('click-first', ops_agent.OWN_REST_OPS)
+        self.assertIn('click-first', ladder.OPS)
+        first = ops_agent.OPS.index('click-first')
+        self.assertTrue(all(ops_agent.OPS.index(op) > first for op in ops_agent.LARGE_OPS))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -9,6 +9,9 @@ Ops (all on the ladder fixtures, page_a unless noted):
   fill          fill #q with "widget"
   click         click #search (client-side filter, no navigation)
   click-submit  click #place (form submit, handled by the page script)
+  click-first   the same click as click, as the first click in a freshly
+                loaded page_a: untimed goto, the tool's own fill of #q and
+                click's reset before each rep, then the timed click
   read-text     eval the h1 text ("Search results")
   snapshot      accessibility snapshot of page_a (default output)
   screenshot    screenshot to a file, at the tool's own default viewport
@@ -298,11 +301,12 @@ SETUP_REST_S = 0.15
 FRAME_S = 1 / 60
 
 OPS = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
-       "screenshot", "screenshot-720", "form-batch", "click-large", "click-large-first")
+       "screenshot", "screenshot-720", "form-batch", "click-first", "click-large",
+       "click-large-first")
 # The ops whose timed call follows a rest of their own (a reset's, a
 # resize's or a load's); the others get the rep's offset as their rest.
 OWN_REST_OPS = ("fill", "click", "click-submit", "screenshot-720", "form-batch",
-                "click-large", "click-large-first")
+                "click-first", "click-large", "click-large-first")
 # The ops on page_c; the session goes back to page_a (untimed) after each.
 # They run last: after a visit to page_c, every tool's snapshot of page_a
 # took longer (locally navigera 8.3 -> 21.9 ms, agent-browser 33.6 -> 57.0),
@@ -324,6 +328,10 @@ Q_VALUE = "(() => document.getElementById('q').value)()"
 VISIBLE = "(() => document.querySelectorAll('.card:not(.hidden)').length)()"
 PLACED = "(() => window.__placed || 0)()"
 URL = "(() => location.href)()"
+# click-first's check: the filtered count, then 1 when the document holds
+# no mark from an earlier rep (a new document), 0 when it does; marks it.
+FIRST_STATE = ("(() => [document.querySelectorAll('.card:not(.hidden)').length, "
+               "window.__clickFirstSeen ? 0 : (window.__clickFirstSeen = 1)].join('|'))()")
 # page_c's state in one read: title, element count, open shadow roots,
 # #status, whether #more's row is marked, path. Single quotes only: the
 # browser-use route passes the expression inside a double-quoted string.
@@ -915,69 +923,101 @@ class Tool:
             raise RuntimeError(f"goto verify: title {title!r} != {self.expected['title_a']!r}")
         return ms, 1, ""
 
-    def op_fill(self, rep: int):
-        # Same starting state every rep: clear the box first (untimed setup).
-        self.setup("document.getElementById('q').value=''")
+    def fill_q(self, op: str) -> float:
+        """Fill #q with "widget", each tool's own fill; timed when op is."""
         if self.library:
-            ms, _ = self.library_call("fill", selector="#q", value="widget")
+            ms, _ = self.library_call("fill", selector="#q", value="widget",
+                                      **({} if op in OPS else {"phase": op}))
         elif self.name == "nv":
             exe = self.args.navigera or os.environ["NAVIGERA"]
             ms, _ = self.cli([exe, "--session", self.session, "fill",
                               "--selector", "#q", "--value", "widget"],
-                             dict(os.environ), "fill")
+                             dict(os.environ), op)
         elif self.name == "ab":
             exe = os.environ.get("AGENT_BROWSER", "agent-browser")
             ms, _ = self.cli([exe, "--session", self.session,
-                              "fill", "#q", "widget"], dict(os.environ), "fill")
+                              "fill", "#q", "widget"], dict(os.environ), op)
         elif self.name == "pw":
             exe = os.environ.get("PLAYWRIGHT_CLI", "playwright-cli")
             ms, out = self.cli([exe, f"-s={self.session}", "fill", "#q", "widget"],
-                               dict(os.environ), "fill", cwd=self.cwd)
+                               dict(os.environ), op, cwd=self.cwd)
         elif self.name in ("pwmcp", "cdmcp"):
-            ms = self._mcp_fill("q", "widget", "fill")
+            ms = self._mcp_fill("q", "widget", op)
         else:  # bu
             # Timed work is the fill only; the value read is the shared
-            # untimed verification below, like every other tool.
-            ms, _ = self._bu_exec('fill_input("#q", "widget")\n', "fill")
+            # untimed verification, like every other tool.
+            ms, _ = self._bu_exec('fill_input("#q", "widget")\n', op)
+        return ms
+
+    def op_fill(self, rep: int):
+        # Same starting state every rep: clear the box first (untimed setup).
+        self.setup("document.getElementById('q').value=''")
+        ms = self.fill_q("fill")
         value = self.eval_value(Q_VALUE)
         if value != "widget":
             raise RuntimeError(f"fill verify: value {value!r} != 'widget'")
         return ms, 1, ""
 
-    def op_click(self, rep: int):
-        # Same starting state every rep (untimed setup): the box holds
-        # "widget" and every card shows, so the click filters the list each
-        # time. Left filtered from the rep before, the click changed nothing
-        # on the page, and a tool that reports that (navigera: "nothing
-        # changed" after its 200 ms watch) was timed on a wait the others do
-        # not make: 19 ms on the first rep, 215 on the rest (run 43068761390).
-        self.setup("document.getElementById('q').value='widget';"
-                   "for (const c of document.querySelectorAll('.card.hidden')) "
-                   "c.classList.remove('hidden')")
+    def click_search(self, op: str) -> float:
+        """Click #search, each tool's own click; timed when op is."""
         if self.library:
-            ms, _ = self.library_call("click", selector="#search")
+            ms, _ = self.library_call("click", selector="#search",
+                                      **({} if op in OPS else {"phase": op}))
         elif self.name == "nv":
             exe = self.args.navigera or os.environ["NAVIGERA"]
             ms, _ = self.cli([exe, "--session", self.session, "click",
-                              "--selector", "#search"], dict(os.environ), "click")
+                              "--selector", "#search"], dict(os.environ), op)
         elif self.name == "ab":
             exe = os.environ.get("AGENT_BROWSER", "agent-browser")
             ms, _ = self.cli([exe, "--session", self.session,
-                              "click", "#search"], dict(os.environ), "click")
+                              "click", "#search"], dict(os.environ), op)
         elif self.name == "pw":
             exe = os.environ.get("PLAYWRIGHT_CLI", "playwright-cli")
             ms, out = self.cli([exe, f"-s={self.session}", "click", "#search"],
-                               dict(os.environ), "click", cwd=self.cwd)
+                               dict(os.environ), op, cwd=self.cwd)
         elif self.name in ("pwmcp", "cdmcp"):
-            ms = self._mcp_click("search", "click")
+            ms = self._mcp_click("search", op)
         else:  # bu
             # Timed work is the click only; the visible-count read is the
-            # shared untimed verification below, like every other tool.
-            ms, _ = self._bu_exec(BU_CLICK + 'click_named("Search")\n', "click")
+            # shared untimed verification, like every other tool.
+            ms, _ = self._bu_exec(BU_CLICK + 'click_named("Search")\n', op)
+        return ms
+
+    # Same starting state for every timed click on #search (untimed setup):
+    # the box holds "widget" and every card shows, so the click filters the
+    # list each time. Left filtered from the rep before, the click changed
+    # nothing on the page, and a tool that reports that (navigera: "nothing
+    # changed" after its 200 ms watch) was timed on a wait the others do
+    # not make: 19 ms on the first rep, 215 on the rest (run 43068761390).
+    SEARCH_RESET = ("document.getElementById('q').value='widget';"
+                    "for (const c of document.querySelectorAll('.card.hidden')) "
+                    "c.classList.remove('hidden')")
+
+    def op_click(self, rep: int):
+        self.setup(self.SEARCH_RESET)
+        ms = self.click_search("click")
         visible = self.eval_value(VISIBLE)
         if visible != self.expected["visible_after_filter_widget"]:
             raise RuntimeError(
                 f"click verify: visible {visible} != {self.expected['visible_after_filter_widget']}")
+        return ms, 1, ""
+
+    def op_click_first(self, rep: int):
+        # The first click in a freshly loaded page_a, after the tool's own
+        # fill: an agent's fill-then-click on a new document, so the
+        # per-document cost of a page's first click is in every rep, not
+        # only in each round's first rep of click. The goto, the fill and
+        # the reset are untimed; the click is the same as click's.
+        self.goto_setup(f"{self.base}/page_a.html")
+        self.fill_q("setup")
+        self.setup(self.SEARCH_RESET)
+        ms = self.click_search("click-first")
+        # One untimed read: the filtered count, and whether this document
+        # is new (no mark from an earlier rep), then the mark is set.
+        got = str(self.eval_value(FIRST_STATE))
+        want = f"{self.expected['visible_after_filter_widget']}|1"
+        if got != want:
+            raise RuntimeError(f"click-first verify: visible|new document {got!r} != {want!r}")
         return ms, 1, ""
 
     def op_click_submit(self, rep: int):
@@ -1434,7 +1474,7 @@ class Tool:
 
     OP_METHODS = {
         "goto": op_goto, "fill": op_fill, "click": op_click,
-        "click-submit": op_click_submit, "click-large": op_click_large,
+        "click-first": op_click_first, "click-submit": op_click_submit, "click-large": op_click_large,
         "click-large-first": op_click_large_first, "read-text": op_read_text,
         "snapshot": op_snapshot, "screenshot": op_screenshot,
         "screenshot-720": op_screenshot_720, "form-batch": op_form_batch,
