@@ -209,8 +209,11 @@ OPS = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
 OPS_NOT_RANKED = ("screenshot",)
 # Two rounds of 5 reps each, second round in reverse tool order: a slow
 # minute shifts every tool alike, and the cell is the median of 10.
+# --ops-rounds raises the rounds (alternating order, 5 reps each) for a
+# noisy cell; the bound keeps the stage's time in hand.
 OPS_ROUNDS = 2
 OPS_REPS_PER_ROUND = 5
+OPS_ROUNDS_MAX = 12
 # A capture answers on Chrome's 60 Hz frame grid: one frame (~17 ms) or two
 # (~31 ms), by the phase the request lands on. ops_agent.py jitters each
 # rest by a seeded offset in [0, 1/60 s), the same for every tool, so every
@@ -233,6 +236,17 @@ def ops_rest_seed() -> int:
         if os.environ.get(key, "").isdigit():
             return int(os.environ[key])
     return random.SystemRandom().randrange(2 ** 31)
+
+
+def ops_rounds_arg(text: str) -> int:
+    """--ops-rounds: a whole number of rounds from 1 to OPS_ROUNDS_MAX."""
+    n = int(text) if text.strip().isdigit() else 0
+    if not 1 <= n <= OPS_ROUNDS_MAX:
+        raise argparse.ArgumentTypeError(
+            f"{text!r}: give a whole number of rounds from 1 to {OPS_ROUNDS_MAX} "
+            f"({OPS_REPS_PER_ROUND} reps per op each, so n = rounds x {OPS_REPS_PER_ROUND}; "
+            f"default {OPS_ROUNDS})")
+    return n
 
 
 def ops_rank_ms(op: str, cell: dict):
@@ -1116,19 +1130,20 @@ OPS_ARM_SLUGS = {ops_slug(label) for label in (
 
 
 def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
-              expected: dict, ops_only: set[str] | None = None) -> tuple[dict, dict]:
+              expected: dict, ops_only: set[str] | None = None,
+              rounds: int = OPS_ROUNDS) -> tuple[dict, dict]:
     """Matched-operation per-call stage: one call per op, warm
-    session, median of 10 per cell.
+    session, median of rounds x 5 (default 10) per cell.
 
-    Rounds are the OUTER loop and tools the inner loop: round 1 runs the
-    tools in order, round 2 in REVERSED tool order, so no tool always runs
+    Rounds are the OUTER loop and tools the inner loop: odd rounds run the
+    tools in order, even rounds in REVERSED tool order, so no tool always runs
     first or last and a slow first round cannot bias one tool. Each tool
     runs contenders/ops_agent.py once per round (5 reps a round); the cell
-    merges both rounds. A tool that is not installed, or whose session will
+    merges every round. A tool that is not installed, or whose session will
     not start, is recorded in the skipped map with the reason — never as a
     zero.
 
-    Completeness: a cell is complete only with all 10
+    Completeness: a cell is complete only with all rounds x 5
     expected reps and no round errors. Partial samples stay in the cell
     (runs_ms, incomplete=true) and are shown as 'incomplete (n/N)' in the
     table, but are left out of rankings, ratios and the losses page.
@@ -1189,9 +1204,12 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
         }
     seed = ops_rest_seed()
     OPS_REST.clear()
-    OPS_REST.update({"seed": seed, "frame_ms": round(1000 / 60, 3), "offsets_ms": {}})
+    # The rounds go with the offsets: rep k's offset is the same whatever
+    # the rounds, so a longer run extends a shorter one's sequence.
+    OPS_REST.update({"seed": seed, "frame_ms": round(1000 / 60, 3),
+                     "rounds": rounds, "reps_per_round": OPS_REPS_PER_ROUND, "offsets_ms": {}})
     print(f"== matched operations: rest offsets seeded {seed}", flush=True)
-    for rnd in range(OPS_ROUNDS):
+    for rnd in range(rounds):
         order = list(tools) if rnd % 2 == 0 else list(reversed(list(tools)))
         for label in order:
             st = state[label]
@@ -1212,7 +1230,7 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
                 doc = json.loads(out.decode().strip().splitlines()[-1])
             except Exception as e:
                 round_errors.append(f"round {rnd}: {' '.join(str(e).split())[-400:]}")
-                print(f"  [ops] {label} round {rnd + 1}/{OPS_ROUNDS}: FAILED ({e})",
+                print(f"  [ops] {label} round {rnd + 1}/{rounds}: FAILED ({e})",
                       flush=True)
                 continue
             if doc.get("error"):
@@ -1227,7 +1245,7 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
             except Exception as e:
                 round_errors.append(f"round {rnd}: transcript ops-{slug}.json "
                                     f"unreadable: {' '.join(str(e).split())[-200:]}")
-                print(f"  [ops] {label} round {rnd + 1}/{OPS_ROUNDS}: FAILED "
+                print(f"  [ops] {label} round {rnd + 1}/{rounds}: FAILED "
                       f"(no transcript)", flush=True)
                 continue
             st.setdefault("browser_info", []).append(tdoc.get("browser_info", {}))
@@ -1238,9 +1256,9 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
                 offs = OPS_REST["offsets_ms"].setdefault(op, [])
                 if len(offs) == rnd * OPS_REPS_PER_ROUND and cell.get("rest_offsets_ms"):
                     offs.extend(cell["rest_offsets_ms"])
-            print(f"  [ops] {label} round {rnd + 1}/{OPS_ROUNDS}: done", flush=True)
+            print(f"  [ops] {label} round {rnd + 1}/{rounds}: done", flush=True)
     results: dict[str, dict] = {}
-    expected_reps = OPS_ROUNDS * OPS_REPS_PER_ROUND
+    expected_reps = rounds * OPS_REPS_PER_ROUND
     for label, st in state.items():
         cells = st["cells"]
         round_errors = st["round_errors"]
@@ -1548,6 +1566,9 @@ def main() -> int:
                          "e.g. nv-serve,gorod — for fast, narrow CI iterations; "
                          "ops arm slugs (navigera-firefox, vibium-firefox-api, ...) "
                          "narrow the ops stage to those arms")
+    ap.add_argument("--ops-rounds", type=ops_rounds_arg, default=OPS_ROUNDS,
+                    help=f"rounds of the ops stage, {OPS_REPS_PER_ROUND} reps per op each "
+                         f"(1-{OPS_ROUNDS_MAX}, default {OPS_ROUNDS}): more for a noisy cell")
     ap.add_argument("--scenarios", default=",".join(OPTIONAL_SCENARIOS),
                     help="optional stages besides the always-on session gate: "
                          + ",".join(OPTIONAL_SCENARIOS))
@@ -1862,7 +1883,8 @@ def main() -> int:
 
     ops_results: dict = {}
     if "ops" in scenarios:
-        ops_results, _ = bench_ops(contenders, env, out_dir, chrome_tag, expected, ops_only)
+        ops_results, _ = bench_ops(contenders, env, out_dir, chrome_tag, expected, ops_only,
+                                   args.ops_rounds)
 
     summary = {
         "contenders": list(contenders),
@@ -2041,7 +2063,10 @@ def main() -> int:
                      "browser-use"]
         ops_cols = [n for n in ops_order if n in ops_results]
         ops_cols += [n for n in ops_results if n not in ops_order]
-        lines.append("### matched operations: one call per op, warm session (median of 10, mean beside it)")
+        rounds = OPS_REST.get("rounds", OPS_ROUNDS)
+        n_reps = rounds * OPS_REPS_PER_ROUND
+        rounds_text = {1: "One round", 2: "Two rounds"}.get(rounds, f"{rounds} rounds")
+        lines.append(f"### matched operations: one call per op, warm session (median of {n_reps}, mean beside it)")
         lines.append("")
         lines.append("One CLI process (or one MCP `tools/call`) per op, against a warm "
                      "session, on the same fixture page. `goto` re-navigates to the "
@@ -2061,12 +2086,12 @@ def main() -> int:
                      "fills two fields, clicks submit and reads the status — one call "
                      "for tools with a batch command, four calls otherwise. "
                      "Per-call time includes process start (CLI) or JSON-RPC (MCP) "
-                     "and the daemon hop. Two rounds of 5 reps: rounds are the outer "
-                     "loop and tools the inner loop, with the second round in "
+                     f"and the daemon hop. {rounds_text} of {OPS_REPS_PER_ROUND} reps: rounds are the outer "
+                     "loop and tools the inner loop, with every second round in "
                      "reversed tool order. Each tool runs in its default output "
                      "mode (MCP tools over JSON-RPC, their only interface); no tool "
                      "is switched into a machine mode. A cell is complete only with "
-                     "all 10 reps and no round error; a partial cell is shown as "
+                     f"all {n_reps} reps and no round error; a partial cell is shown as "
                      "`incomplete (n/N)` and left out of the per-op losses below. "
                      "Each rest before a timed call (and each rep of an op without "
                      "one) adds an offset in [0, 1/60 s), one seeded sequence per op "

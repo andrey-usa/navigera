@@ -30,6 +30,10 @@ on:
         description: "optional stages besides the session gate: eval,cold,realworld,browse,agent,parallel,ops"
         required: false
         default: 'eval,cold,realworld,browse,agent,parallel,ops'
+      ops_rounds:
+        description: 'ops stage: rounds of 5 reps per op (1-12; 6 gives n=30 for a noisy cell)'
+        required: false
+        default: '2'
       mem_reps:
         description: 'Browser memory runs per contender (sessions apart from the timed reps)'
         required: false
@@ -62,6 +66,7 @@ jobs:
     env:
       REPS: ${{ inputs.reps || '3' }}
       MEM_REPS: ${{ inputs.mem_reps || '5' }}
+      OPS_ROUNDS: ${{ inputs.ops_rounds || '2' }}
       LADDER_PSS_MS: ${{ inputs.pss_ms || '50' }}
       # build_contender.py's records; ladder.py measures a compiled
       # contender only from the binary its record describes.
@@ -74,6 +79,15 @@ jobs:
           # the local objects, and GitHub does not serve a bare SHA fetch
           # (`git fetch origin <sha>` -> "couldn't find remote ref").
           fetch-depth: 0
+
+      - name: Check inputs
+        # Before the builds: a bad value fails in seconds, not at the ladder.
+        run: |
+          case "$OPS_ROUNDS" in
+            [1-9]|1[0-2]) ;;
+            *) echo "::error title=ops_rounds::ops_rounds must be a whole number from 1 to 12 (rounds of 5 reps per op, default 2); got '${OPS_ROUNDS//[^0-9A-Za-z.+-]/?}'"
+               exit 1 ;;
+          esac
 
       - name: Set up Rust
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
@@ -284,7 +298,7 @@ jobs:
           export CHROME_BIN
           mkdir -p bench/ladder/out
           python3 bench/ladder/ladder.py --out-dir bench/ladder/out \
-            --reps "$REPS" --mem-reps "$MEM_REPS" --only "$ONLY" \
+            --reps "$REPS" --mem-reps "$MEM_REPS" --ops-rounds "$OPS_ROUNDS" --only "$ONLY" \
             --scenarios "$SCENARIOS" 2>&1 | tee bench/ladder/out/ladder.log
 
       - name: Table as annotations (readable via the checks API)

@@ -90,5 +90,78 @@ class OpsCells(unittest.TestCase):
         self.assertEqual(ladder.ops_rank_ms('click', other), 6.0)
 
 
+class OpsRounds(unittest.TestCase):
+    def bench(self, **kw):
+        """bench_ops on one arm with a fake ops_agent run: returns the cell,
+        each round's --rep-offset and publish.json."""
+        import json
+        import tempfile
+        offsets = []
+
+        def fake_run(cmd, env, timeout, tag):
+            dest = Path(cmd[cmd.index('--out') + 1])
+            reps = int(cmd[cmd.index('--reps') + 1])
+            first = int(cmd[cmd.index('--rep-offset') + 1])
+            offsets.append(first)
+            seed = int(cmd[cmd.index('--rest-seed') + 1])
+            doc = {'ops': {op: {'runs_ms': [float(first + i) for i in range(reps)], 'ok': True,
+                                'calls': 1, 'rest_offsets_ms': [
+                                    round(x * 1000, 3) for x in
+                                    ops_agent.rest_offsets(seed, op, first + reps)[first:]]}
+                           for op in ladder.OPS}}
+            (dest / f'ops-{cmd[cmd.index("--tag") + 1]}.json').write_text(json.dumps(doc))
+            return 0, 0, 0, b'{}'
+        with tempfile.TemporaryDirectory() as d, \
+                patch.dict('os.environ', {'LADDER_REST_SEED': '17'}), \
+                patch('shutil.which', return_value=None), \
+                patch.object(ladder, 'run_once', side_effect=fake_run), \
+                patch.object(ladder, 'kill_stray_chrome'), patch.object(ladder, 'kill_agent_daemons'):
+            results, _ = ladder.bench_ops({'nv-serve': {}}, {}, Path(d), 'test', {},
+                                          {'navigera'}, **kw)
+            ladder.write_publish_json(Path(d), {}, {}, 1, 'test', ops_results=results)
+            doc = json.loads((Path(d) / 'publish.json').read_text())
+        return results['navigera']['cells']['goto'], offsets, doc
+
+    def test_default_is_two_rounds_of_five(self):
+        self.assertEqual(ladder.OPS_ROUNDS, 2)
+        cell, offsets, doc = self.bench()
+        self.assertEqual(offsets, [0, 5])
+        self.assertEqual(cell['reps'], 10)
+        self.assertTrue(cell['complete'])
+        self.assertEqual(doc['ops_rest']['rounds'], 2)
+        self.assertEqual(doc['ops_rest']['reps_per_round'], 5)
+        self.assertEqual(doc['ops_rest']['offsets_ms']['goto'],
+                         [round(x * 1000, 3) for x in ops_agent.rest_offsets(17, 'goto', 10)])
+
+    def test_more_rounds_extend_the_same_reps(self):
+        two, _, doc2 = self.bench()
+        six, offsets, doc6 = self.bench(rounds=6)
+        self.assertEqual(offsets, [0, 5, 10, 15, 20, 25])
+        self.assertEqual(six['reps'], 30)
+        self.assertTrue(six['complete'])
+        self.assertEqual(six['runs_ms'][:10], two['runs_ms'])
+        self.assertEqual(doc6['ops_rest']['rounds'], 6)
+        # Rep k rests the same whatever the rounds.
+        offs6 = doc6['ops_rest']['offsets_ms']['goto']
+        self.assertEqual(len(offs6), 30)
+        self.assertEqual(offs6[:10], doc2['ops_rest']['offsets_ms']['goto'])
+
+    def test_rounds_bound(self):
+        import argparse
+        import subprocess
+        self.assertEqual(ladder.ops_rounds_arg('1'), 1)
+        self.assertEqual(ladder.ops_rounds_arg(str(ladder.OPS_ROUNDS_MAX)), 12)
+        for bad in ('0', '13', '-1', '2.5', 'six', ''):
+            with self.assertRaises(argparse.ArgumentTypeError, msg=bad) as e:
+                ladder.ops_rounds_arg(bad)
+            self.assertIn('from 1 to 12', str(e.exception))
+        # The CLI refuses it before it needs a browser or a binary.
+        r = subprocess.run([sys.executable, str(HERE / 'ladder.py'), '--out-dir', '/nonexistent',
+                            '--ops-rounds', '13'], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('--ops-rounds', r.stderr)
+        self.assertIn('from 1 to 12', r.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()
