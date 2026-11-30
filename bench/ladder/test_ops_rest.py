@@ -233,5 +233,70 @@ class ClickFirst(unittest.TestCase):
         self.assertTrue(all(ops_agent.OPS.index(op) > first for op in ops_agent.LARGE_OPS))
 
 
+class SnapshotFirst(unittest.TestCase):
+    """snapshot-first: per rep a fresh page_a (untimed goto and rest), then
+    the snapshot op's own timed call and checks."""
+    SNAP = '- heading "Search results" [level=1]\n- button "Search"\n' + '- generic\n' * 40
+
+    def nv(self, keep_document=False):
+        t = tool('nv')
+        page = {'seen': False}
+
+        def cli(argv, env, op, **kw):
+            if argv[3] == 'goto' and not keep_document:
+                page['seen'] = False
+            t.log('timed' if op in ops_agent.OPS else op, op, 1.0, True, ' '.join(argv[3:]))
+            return 1.0, self.SNAP if argv[3] == 'ax' else ''
+
+        def eval_value(expr):
+            self.assertEqual(expr, ops_agent.SNAP_FIRST_STATE)
+            new = 0 if page['seen'] else 1
+            page['seen'] = True
+            return new
+        t.cli, t.eval_value = cli, eval_value
+        return t
+
+    def test_goto_untimed_then_the_snapshot_timed(self):
+        t = self.nv()
+        with patch.object(ops_agent.time, 'sleep'):
+            cell = t.run_op('snapshot-first', 3)
+        self.assertTrue(cell['ok'], cell)
+        self.assertEqual(cell['detail'], f'{len(self.SNAP.encode())} bytes')
+        self.assertEqual([(c['kind'], c['detail']) for c in t.calls[:2]],
+                         [('setup', 'goto http://fixture/page_a.html'), ('timed', 'ax')])
+        self.assertEqual([c['kind'] for c in t.calls].count('timed'), 3)
+
+    def test_a_document_seen_before_fails_the_rep(self):
+        t = self.nv(keep_document=True)
+        with patch.object(ops_agent.time, 'sleep'):
+            cell = t.run_op('snapshot-first', 2)
+        self.assertFalse(cell['ok'])
+        self.assertEqual(len(cell['runs_ms']), 1)
+        self.assertIn('new document', cell['errors'][0])
+
+    def test_library_without_a_snapshot_api_is_not_run(self):
+        for code in ('ppff', 'wdioff'):
+            cell = tool(code).run_op('snapshot-first', 10)
+            self.assertIsNone(cell['median_ms'])
+            self.assertIn('snapshot API', cell['not_run'])
+
+    def test_library_snapshot_timed_goto_setup(self):
+        t = tool('pwff-node')
+        with patch.object(t, 'library_call', return_value=(2.0, self.SNAP)) as call, \
+                patch.object(t, 'eval_value', return_value=1), \
+                patch.object(ops_agent.time, 'sleep'):
+            self.assertEqual(t.op_snapshot_first(0), (2.0, 1, f'{len(self.SNAP.encode())} bytes'))
+        self.assertEqual([(c.args, c.kwargs) for c in call.call_args_list],
+                         [(('goto',), {'url': 'http://fixture/page_a.html', 'phase': 'setup'}),
+                          (('snapshot',), {})])
+
+    def test_next_to_click_first_before_the_page_c_ops(self):
+        self.assertIn('snapshot-first', ops_agent.OWN_REST_OPS)
+        self.assertEqual(ladder.OPS, ops_agent.OPS)
+        i = ops_agent.OPS.index('snapshot-first')
+        self.assertEqual(ops_agent.OPS[i - 1], 'click-first')
+        self.assertTrue(all(ops_agent.OPS.index(op) > i for op in ops_agent.LARGE_OPS))
+
+
 if __name__ == '__main__':
     unittest.main()

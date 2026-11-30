@@ -367,8 +367,8 @@ if ops:
     ops_cols.sort(key=lambda o: ops_order.index(o["name"]))
     ops_cols += [o for o in ops if o["name"] not in ops_order]
     op_names = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
-                "screenshot", "screenshot-720", "form-batch", "click-first", "click-large",
-                "click-large-first")
+                "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
+                "click-large", "click-large-first")
     ops_label = {**label,
                  "navigera (baseline)": "`navigera` (baseline build)",
                  "browser-use": f"`browser-use` {ver('browser-use', '')} (exec model)".replace("  ", " ")}
@@ -389,7 +389,8 @@ if ops:
         "(untimed), and `click-large-first` is the same click as the first action on the",
         "freshly loaded page: a cost that grows with the page shows there;",
         "`read-text` reads the heading; `snapshot` is each tool's default",
-        "accessibility output; `screenshot` writes a PNG at the tool's own default",
+        "accessibility output, and `snapshot-first` the same read as the first on a",
+        "freshly loaded listing (goto untimed); `screenshot` writes a PNG at the tool's own default",
         "viewport (the PNG's size in the cell); `screenshot-720` is the same capture after",
         "the tool's own resize command set a 1280x720 viewport (untimed, undone after), so",
         "every tool captures the same pixels; `form-batch` fills two fields,",
@@ -617,8 +618,8 @@ nav_arms = [o for o in ops if o["name"].startswith("navigera")]
 for nav_ops in nav_arms:
     engine = ops_engine(nav_ops)
     for op in ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
-               "screenshot-720", "form-batch", "click-first", "click-large",
-               "click-large-first"):
+               "screenshot-720", "form-batch", "click-first", "snapshot-first",
+               "click-large", "click-large-first"):
         mine = (nav_ops.get("cells") or {}).get(op) or {}
         mine_ms, mine_calls = rank_ms(op, mine), mine.get("calls")
         if mine_ms is None or mine.get("incomplete"):

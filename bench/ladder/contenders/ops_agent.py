@@ -14,6 +14,9 @@ Ops (all on the ladder fixtures, page_a unless noted):
                 click's reset before each rep, then the timed click
   read-text     eval the h1 text ("Search results")
   snapshot      accessibility snapshot of page_a (default output)
+  snapshot-first
+                the same snapshot as the first read of a freshly loaded
+                page_a (untimed goto and rest before each rep)
   screenshot    screenshot to a file, at the tool's own default viewport
   screenshot-720
                 the same capture after the tool's own resize command set a
@@ -301,12 +304,12 @@ SETUP_REST_S = 0.15
 FRAME_S = 1 / 60
 
 OPS = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
-       "screenshot", "screenshot-720", "form-batch", "click-first", "click-large",
-       "click-large-first")
+       "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
+       "click-large", "click-large-first")
 # The ops whose timed call follows a rest of their own (a reset's, a
 # resize's or a load's); the others get the rep's offset as their rest.
 OWN_REST_OPS = ("fill", "click", "click-submit", "screenshot-720", "form-batch",
-                "click-first", "click-large", "click-large-first")
+                "click-first", "snapshot-first", "click-large", "click-large-first")
 # The ops on page_c; the session goes back to page_a (untimed) after each.
 # They run last: after a visit to page_c, every tool's snapshot of page_a
 # took longer (locally navigera 8.3 -> 21.9 ms, agent-browser 33.6 -> 57.0),
@@ -332,6 +335,9 @@ URL = "(() => location.href)()"
 # no mark from an earlier rep (a new document), 0 when it does; marks it.
 FIRST_STATE = ("(() => [document.querySelectorAll('.card:not(.hidden)').length, "
                "window.__clickFirstSeen ? 0 : (window.__clickFirstSeen = 1)].join('|'))()")
+# snapshot-first's check: 1 when the document holds no mark from an earlier
+# rep (a new document), 0 when it does; marks it.
+SNAP_FIRST_STATE = "(() => window.__snapFirstSeen ? 0 : (window.__snapFirstSeen = 1))()"
 # page_c's state in one read: title, element count, open shadow roots,
 # #status, whether #more's row is marked, path. Single quotes only: the
 # browser-use route passes the expression inside a double-quoted string.
@@ -1175,29 +1181,46 @@ class Tool:
         return ms, 1, ""
 
     def op_snapshot(self, rep: int):
+        return self.snapshot_call("snapshot")
+
+    def op_snapshot_first(self, rep: int):
+        # The first snapshot of a freshly loaded page_a: an agent's goto
+        # then snapshot. The goto and its rest are untimed; the snapshot is
+        # the snapshot op's call, checked the same way.
+        self.goto_setup(f"{self.base}/page_a.html")
+        ms, calls, detail = self.snapshot_call("snapshot-first")
+        # Untimed: the document read is a new one (no mark from an earlier
+        # rep), then the mark is set.
+        new = str(self.eval_value(SNAP_FIRST_STATE))
+        if new != "1":
+            raise RuntimeError(f"snapshot-first verify: new document {new!r} != '1'")
+        return ms, calls, detail
+
+    def snapshot_call(self, op: str):
+        """One snapshot, each tool's default output; timed when op is."""
         if self.library:
-            ms, out = self.library_call("snapshot")
+            ms, out = self.library_call("snapshot", **({} if op in OPS else {"phase": op}))
             nbytes = len(out.encode())
         elif self.name == "nv":
             exe = self.args.navigera or os.environ["NAVIGERA"]
             # Default (compact) output: what an agent reads.
             snap_env = {k: v for k, v in os.environ.items() if k != "NAVIGERA_OUTPUT"}
             ms, out = self.cli([exe, "--session", self.session, "ax"],
-                               snap_env, "snapshot")
+                               snap_env, op)
             nbytes = len(out.encode())
         elif self.name == "ab":
             exe = os.environ.get("AGENT_BROWSER", "agent-browser")
             ms, out = self.cli([exe, "--session", self.session, "snapshot"],
-                               dict(os.environ), "snapshot")
+                               dict(os.environ), op)
             nbytes = len(out.encode())
         elif self.name == "pw":
             exe = os.environ.get("PLAYWRIGHT_CLI", "playwright-cli")
             ms, out = self.cli([exe, f"-s={self.session}", "snapshot"],
-                               dict(os.environ), "snapshot", cwd=self.cwd)
+                               dict(os.environ), op, cwd=self.cwd)
             nbytes = len(out.encode())
         elif self.name in ("pwmcp", "cdmcp"):
             t0 = time.perf_counter()
-            text = self._mcp_snapshot_text("snapshot")
+            text = self._mcp_snapshot_text(op)
             ms = (time.perf_counter() - t0) * 1000
             nbytes = len(text.encode())
         else:  # bu: no built-in snapshot; the documented raw cdp() route.
@@ -1206,7 +1229,7 @@ class Tool:
                 'def _nm(n):\n    v = n.get("name")\n    return v.get("value") if isinstance(v, dict) else v\n'
                 'def _rl(n):\n    v = n.get("role")\n    return v.get("value") if isinstance(v, dict) else v\n'
                 'print("\\n".join(f"{_rl(n)} {_nm(n) or \'\'}" for n in nodes))\n',
-                "snapshot")
+                op)
             nbytes = len(out.encode())
         if nbytes < 100:
             raise RuntimeError(f"snapshot verify: only {nbytes} bytes")
@@ -1474,14 +1497,14 @@ class Tool:
 
     OP_METHODS = {
         "goto": op_goto, "fill": op_fill, "click": op_click,
-        "click-first": op_click_first, "click-submit": op_click_submit, "click-large": op_click_large,
+        "click-first": op_click_first, "snapshot-first": op_snapshot_first, "click-submit": op_click_submit, "click-large": op_click_large,
         "click-large-first": op_click_large_first, "read-text": op_read_text,
         "snapshot": op_snapshot, "screenshot": op_screenshot,
         "screenshot-720": op_screenshot_720, "form-batch": op_form_batch,
     }
 
     def run_op(self, op: str, reps: int, seed: int = 0, rep_offset: int = 0) -> dict:
-        if self.library and op == "snapshot" and self.name in ("ppff", "wdioff"):
+        if self.library and op in ("snapshot", "snapshot-first") and self.name in ("ppff", "wdioff"):
             reason = ("Puppeteer BiDi has no accessibility snapshot API" if self.name == "ppff"
                       else "WebdriverIO has no Firefox accessibility snapshot API")
             return {"runs_ms": [], "median_ms": None, "calls": 0, "ok": False,
