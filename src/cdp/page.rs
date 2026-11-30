@@ -4428,6 +4428,9 @@ struct Kept {
     /// The journal was primed with its arming (see [`JOURNAL_PRIME`]'s
     /// `rest`): the next read is patched, an action before it or not.
     rested: bool,
+    /// The navigation generation it was read in (taken before the journal
+    /// was armed): a read after a navigation patches nothing from it.
+    generation: u64,
 }
 
 /// A journal armed in the page: its id, how many documents it watches,
@@ -9138,6 +9141,7 @@ impl Page {
         if !delta_reads() || !rest_prime() || self.shared.is_single_target() {
             return "off";
         }
+        let generation = self.nav_generation();
         let Some(nodes) = self.dom_nodes(timeout) else { return "no node count" };
         if nodes <= JOURNAL_NODES {
             return "small page";
@@ -9149,6 +9153,10 @@ impl Page {
         if !rested {
             return "not primed";
         }
+        // The read that patches this asks for the document's listeners with
+        // its first command: its handle is asked for here, while the client
+        // pauses.
+        let _ = self.kept_object(&self.document, "document", timeout);
         let started = std::time::Instant::now();
         let Some(text) = self.dom_snapshot(timeout) else { return "no snapshot" };
         let Some(snap) = snap_from_text(&text) else { return "no document" };
@@ -9157,7 +9165,7 @@ impl Page {
         if watched < snap.docs.len() as u64 || has_closed_shadow_root(&snap) {
             return "not watched whole";
         }
-        *self.kept.lock().unwrap() = Some(Kept { journal: id, snap, rested: true });
+        *self.kept.lock().unwrap() = Some(Kept { journal: id, snap, rested: true, generation });
         self.pre_journal.store(id, std::sync::atomic::Ordering::Relaxed);
         ""
     }
@@ -9199,7 +9207,12 @@ impl Page {
         // Only a read that arms a journal leaves one standing for itself,
         // and its snapshot.
         *self.journal.lock().unwrap() = None;
-        let prior = self.kept.lock().unwrap().take();
+        // A snapshot kept in another document is no base for this one: its
+        // journal is gone with that document, so a patch could only fail
+        // (after asking for the listeners and sending the delta function
+        // with the arming, 27 KB on a new document) and capture whole.
+        let generation = self.nav_generation();
+        let prior = self.kept.lock().unwrap().take().filter(|k| k.generation == generation);
         let tree_opts = !opts.json && opts.max_depth.is_none() && !self.shared.is_single_target();
         // A large page's tree is built from the DOM snapshot; anything that
         // path can't serve falls back to Chrome's tree below.
@@ -9280,6 +9293,9 @@ impl Page {
     /// The text tree built from the DOM snapshot (see `domax`): one
     /// snapshot serves the tree and the clickable elements.
     fn ax_tree_dom(&self, timeout: Duration, opts: &AxOptions, prior: Option<Kept>) -> Result<Value> {
+        // Taken before anything is armed: a navigation from here on leaves
+        // what this read keeps older than the next read's document.
+        let generation = self.nav_generation();
         // A scope is found first: only its subtree is built.
         let root_backend_id = match &opts.scope {
             Some(target) => Some(self.backend_id(target, DEFAULT_ELEMENT_WAIT, timeout)?),
@@ -9314,7 +9330,25 @@ impl Page {
                 // Armed before the capture: a change between the two leaves the
                 // journal dirty (a read again), never unseen.
                 if opts.journal && armed.is_none() {
+                    // The next read here is patched, and asks for the
+                    // document's listeners with its first command: the
+                    // document's handle comes in the arming's first round
+                    // trip, not one of its own then.
+                    let known = self.document.lock().unwrap().as_ref().is_some_and(|(g, _)| *g == generation);
+                    let document = (!known).then(|| {
+                        self.start(
+                            "Runtime.evaluate",
+                            json!({ "expression": "document", "objectGroup": "nv-global" }),
+                            timeout,
+                        )
+                    });
                     armed = self.arm_journal(timeout);
+                    let id = document
+                        .and_then(|d| self.finish(d).ok())
+                        .and_then(|v| v.pointer("/result/objectId").and_then(Value::as_str).map(str::to_string));
+                    if let Some(id) = id {
+                        *self.document.lock().unwrap() = Some((generation, id));
+                    }
                 }
                 let started = std::time::Instant::now();
                 let text = self.dom_snapshot(timeout).ok_or_else(|| anyhow::anyhow!("no DOM snapshot"))?;
@@ -9392,7 +9426,7 @@ impl Page {
         // way to the answer.
         std::thread::spawn(move || drop((built, render_opts)));
         match journal {
-            Some((journal, rested)) => *self.kept.lock().unwrap() = Some(Kept { journal, snap, rested }),
+            Some((journal, rested)) => *self.kept.lock().unwrap() = Some(Kept { journal, snap, rested, generation }),
             None => drop(std::thread::spawn(move || drop(snap))),
         }
         self.remember_refs(&rendered.refs, &url, root_backend_id);

@@ -44,6 +44,21 @@ All notable changes to this project are documented here. The format follows
   end of each action also leave out comment lines and indentation now,
   like navigera's other page scripts: 6,048 -> 4,244 bytes and 5,477 ->
   3,777.
+- The first `ax` on a new document no longer tries to patch the last
+  document's tree. A read keeps its snapshot, so the read after an action
+  captures only what changed; on a new document that snapshot's change
+  journal went with the old page, yet the read still asked for the
+  document's listeners and sent the 27 KB patch function before it
+  captured the page whole. It now captures straight away, arming a
+  journal with the 11 KB function alone, and fetches the document's
+  handle in the same round trip, so the patched read after it asks for
+  the listeners with its first command. On a page large enough for a
+  journal (the bench's page_a, Chrome 153, CDP trace) a document's first
+  read makes 4 round trips before its capture instead of 6, and the
+  second read 3 as before. The patch function now goes with the first
+  read that patches, once per document, so that read's call carries
+  27 KB instead of 0.2 KB: locally the first read's call took 0.5 ms less
+  and the second's 0.56 ms more.
 - The Moli engine now starts `moli serve --layout --realtime` (Moli
   1.1.28+, which rejects the flag before that): with realtime layout the
   probe finds Moli's layout live, so navigera takes no 1x1 screenshot

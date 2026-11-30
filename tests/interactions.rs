@@ -2658,6 +2658,63 @@ fn the_first_read_after_a_paused_goto_was_read_ahead() {
     let _ = std::fs::remove_file(&trace);
 }
 
+/// The first read of a new document doesn't try to patch the last
+/// document's snapshot (its journal went with that document): it asks for
+/// no listeners and arms a journal of its own, fetching the document's
+/// handle in the same round trip. The read after it is patched and asks for
+/// the listeners with its first command, the handle already there.
+#[test]
+fn a_new_documents_first_read_patches_nothing_from_the_last_one() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let trace = std::env::temp_dir().join(format!("nv-interactions-newdoc-{}.jsonl", std::process::id()));
+    let name =
+        std::env::temp_dir().join(format!("nv-interactions-newdoc-{}.sock", std::process::id())).display().to_string();
+    let _ = std::fs::remove_file(&trace);
+    let out = Command::new(tool_exe())
+        .env("NAVIGERA_CDP_TRACE", &trace)
+        .env_remove("NAVIGERA_PRE_READ")
+        .env_remove("NAVIGERA_REST_PRIME")
+        .env_remove("NAVIGERA_DELTA_READ")
+        .args(["--session", &name, "start"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run navigera");
+    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stdout));
+    let run = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .args(["--session", &name])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let lines = || std::fs::read_to_string(&trace).unwrap_or_default().lines().map(str::to_string).collect::<Vec<_>>();
+    let count = |part: &[String], what: &str| part.iter().filter(|l| l.contains(what)).count();
+    let page = format!("{}/clicks", site.url);
+    // Sent at once, as a script does: no read ahead between them.
+    run(&["goto", &page]);
+    assert!(run(&["ax"]).contains("SKU-00000"));
+    run(&["goto", &page]);
+    let at_goto = lines().len();
+    assert!(run(&["ax"]).contains("SKU-00000"));
+    let after_first = lines();
+    assert!(run(&["ax"]).contains("SKU-00000"));
+    let after_second = lines();
+    run(&["quit"]);
+    let _ = std::fs::remove_file(&trace);
+    let first = &after_first[at_goto..];
+    let second = &after_second[after_first.len()..];
+    let (listeners, document) = ("\"DOMDebugger.getEventListeners\"", "\"expression\":\"document\"");
+    assert_eq!(count(first, listeners), 0, "the new document's first read tried a patch: {first:#?}");
+    assert_eq!(count(first, document), 1, "the first read fetches the document's handle as it arms: {first:#?}");
+    assert_eq!(count(first, "\"DOMSnapshot.captureSnapshot\""), 1, "the first read captures: {first:#?}");
+    assert_eq!(count(second, listeners), 1, "the second read is patched: {second:#?}");
+    assert_eq!(count(second, document), 0, "the second read had the handle: {second:#?}");
+    assert_eq!(count(second, "\"DOMSnapshot.captureSnapshot\""), 0, "the second read is patched: {second:#?}");
+}
+
 /// After a click whose fetch has started, the snapshot waits for that fetch
 /// and a short settle, not the whole quiet window: the read ends about
 /// 110 ms after the list is drawn, where waiting out the 500 ms window ends
