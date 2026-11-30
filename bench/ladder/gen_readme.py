@@ -573,6 +573,27 @@ def ops_engine(o):
     return "Firefox" if "Firefox" in o["name"] else "Chrome"
 
 
+def ops_build(o):
+    """The browser build an ops arm recorded (publish.json browser_info), or None."""
+    info = o.get("browser_info") or []
+    info = info[0] if isinstance(info, list) and info else info
+    return info.get("browser_build") if isinstance(info, dict) else None
+
+
+def nav_partner(o, nav_arms):
+    """The navigera arm a rival is ranked against: the one on the rival's own
+    browser build when the run has one (Vibium against navigera on Vibium's
+    Firefox), else the plain arm for its engine (navigera / navigera Firefox)."""
+    engine = ops_engine(o)
+    same = [n for n in nav_arms if ops_engine(n) == engine]
+    build = ops_build(o)
+    for n in same:
+        if build and ops_build(n) == build:
+            return n
+    plain = "navigera Firefox" if engine == "Firefox" else "navigera"
+    return next((n for n in same if n["name"] == plain), same[0] if same else None)
+
+
 def rank_ms(op, cell):
     if op in MEAN_RANKED and cell.get("mean_ms") is not None:
         return cell["mean_ms"]
@@ -587,7 +608,10 @@ def rank_ms(op, cell):
 # left out entirely: a partial median is not a ranking, for navigera or for
 # a rival. The screenshot is ranked at one viewport (screenshot-720): the
 # default-viewport row captures each tool's own size, unequal pixel counts.
-for nav_ops in [o for o in ops if o["name"].startswith("navigera")]:
+# A Firefox tool on another build than navigera's is ranked against
+# navigera on that same build when the run has such an arm (nav_partner).
+nav_arms = [o for o in ops if o["name"].startswith("navigera")]
+for nav_ops in nav_arms:
     engine = ops_engine(nav_ops)
     for op in ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
                "screenshot-720", "form-batch", "click-large", "click-large-first"):
@@ -597,7 +621,8 @@ for nav_ops in [o for o in ops if o["name"].startswith("navigera")]:
             continue
         rivals = []
         for o in ops:
-            if o["name"].startswith("navigera") or not o.get("cells") or ops_engine(o) != engine:
+            if (o["name"].startswith("navigera") or not o.get("cells") or ops_engine(o) != engine
+                    or nav_partner(o, nav_arms) is not nav_ops):
                 continue
             cell = o["cells"].get(op) or {}
             if (rank_ms(op, cell) is not None and not cell.get("incomplete")
@@ -623,7 +648,8 @@ if page_path:
             "other driver on the same Chrome, navigera on chrome-headless-shell against",
             "go-rod on it, navigera against every other agent tool, and each op",
             "against the tools on the same browser (Chrome, or Firefox for navigera",
-            "Firefox). Closer",
+            "Firefox; a Firefox tool against navigera on that tool's own Firefox build",
+            "when the run has navigera on it). Closer",
             "than 2% is a tie. Driver CPU is left out: the kernel counts it in 10 ms",
             "ticks, so every native driver ties.", ""]
     lose += [f"- {x[0].upper() + x[1:]}." for x in losses] or ["- None in this run."]
