@@ -203,7 +203,8 @@ OPTIONAL_SCENARIOS = ("eval", "cold", "realworld", "browse", "agent", "parallel"
 
 # Matched-operation per-call stage: one call per op, warm session.
 OPS = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
-       "screenshot", "screenshot-720", "form-batch", "click-large", "click-large-first")
+       "screenshot", "screenshot-720", "form-batch", "click-first", "click-large",
+       "click-large-first")
 # The default-viewport screenshot captures each tool's own viewport (different
 # pixel counts), so the losses compare screenshot-720 (one viewport) instead.
 OPS_NOT_RANKED = ("screenshot",)
@@ -2046,7 +2047,9 @@ def main() -> int:
         lines.append("One CLI process (or one MCP `tools/call`) per op, against a warm "
                      "session, on the same fixture page. `goto` re-navigates to the "
                      "listing; `fill` fills the search box; `click` clicks Search "
-                     "(client-side filter, no navigation); `click-submit` clicks the "
+                     "(client-side filter, no navigation); `click-first` is the same "
+                     "click as the first click on a freshly loaded listing, after the "
+                     "tool's own fill (untimed); `click-submit` clicks the "
                      "order form's submit, which a script handles (no navigation); "
                      "`click-large` clicks a button on a large page (~60,000 elements, "
                      "40 open shadow roots; no navigation) after the page was loaded and "

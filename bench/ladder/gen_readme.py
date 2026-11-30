@@ -367,7 +367,8 @@ if ops:
     ops_cols.sort(key=lambda o: ops_order.index(o["name"]))
     ops_cols += [o for o in ops if o["name"] not in ops_order]
     op_names = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
-                "screenshot", "screenshot-720", "form-batch", "click-large", "click-large-first")
+                "screenshot", "screenshot-720", "form-batch", "click-first", "click-large",
+                "click-large-first")
     ops_label = {**label,
                  "navigera (baseline)": "`navigera` (baseline build)",
                  "browser-use": f"`browser-use` {ver('browser-use', '')} (exec model)".replace("  ", " ")}
@@ -380,6 +381,8 @@ if ops:
         "One CLI process (or one MCP `tools/call`) per op, against a warm session,",
         "on the same fixture page. `goto` re-navigates to the listing; `fill` fills",
         "the search box; `click` clicks Search (client-side filter, no navigation);",
+        "`click-first` is the same click as the first click on a freshly loaded listing,",
+        "after the tool's own fill (untimed);",
         "`click-submit` clicks the order form's submit, which a script handles (no",
         "navigation); `click-large` clicks a button on a large page (~60,000 elements,",
         "40 open shadow roots; no navigation) that was loaded and clicked once before",
@@ -614,7 +617,8 @@ nav_arms = [o for o in ops if o["name"].startswith("navigera")]
 for nav_ops in nav_arms:
     engine = ops_engine(nav_ops)
     for op in ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
-               "screenshot-720", "form-batch", "click-large", "click-large-first"):
+               "screenshot-720", "form-batch", "click-first", "click-large",
+               "click-large-first"):
         mine = (nav_ops.get("cells") or {}).get(op) or {}
         mine_ms, mine_calls = rank_ms(op, mine), mine.get("calls")
         if mine_ms is None or mine.get("incomplete"):
