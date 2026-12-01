@@ -2,11 +2,13 @@
     // The page read as DOMSnapshot.captureSnapshot's columns, so the tree
     // builder and the printer that read Chrome's snapshot read this one the
     // same way. Node ids come from a page-side table (kept per window):
-    // short integers that later ops look up again (see REF_EL).
-    const T = window[Symbol.for('navigera.ids')] || (window[Symbol.for('navigera.ids')] = { next: 1, byNode: new WeakMap(), byId: new Map() });
+    // short integers that later ops look up again. Node to id only: an op
+    // by ref finds its node by walking the page (REF_EL), so a read pays
+    // for no id-to-node map (3,040 nodes on Firefox: ~1.6 ms).
+    const T = window[Symbol.for('navigera.ids')] || (window[Symbol.for('navigera.ids')] = { next: 1, byNode: new WeakMap() });
     const idOf = (n) => {
         let id = T.byNode.get(n);
-        if (id === undefined) { id = T.next++; T.byNode.set(n, id); T.byId.set(id, new WeakRef(n)); }
+        if (id === undefined) { id = T.next++; T.byNode.set(n, id); }
         return id;
     };
     const listening = window[Symbol.for('navigera.listen')];
@@ -30,10 +32,15 @@
                 shadowRootType: rare(), inputValue: rare(), textValue: rare(), contentDocumentIndex: rare(),
                 inputChecked: flags(), optionSelected: flags(), isClickable: flags(),
             },
-            layout: { nodeIndex: [], styles: [], bounds: [], text: [] },
+            // Not Chrome's styles and bounds columns: a row's styles as one
+            // index into a table of the distinct tuples (a page has a
+            // handful), boxes only for elements' rows, four numbers each in
+            // one list (page_a: 79 KB of 185 -> 40).
+            layout: { nodeIndex: [], styleIndex: [], styleTable: [], boxes: [], text: [] },
         };
         documents.push(d);
         const N = d.nodes, L = d.layout;
+        const tuples = new Map();
         const view = doc.defaultView || window;
         const sx = view.scrollX || 0, sy = view.scrollY || 0;
         const frames = [];
@@ -78,8 +85,17 @@
                         L.nodeIndex.push(i);
                         // cursor, pointer-events, opacity, visibility,
                         // display, content, content-visibility.
-                        L.styles.push([str(cs.cursor), str(cs.pointerEvents), str(cs.opacity), str(cs.visibility), str(display), str(cs.content), str(cs.contentVisibility)]);
-                        L.bounds.push([r.left + sx, r.top + sy, r.width, r.height]);
+                        const cursor = cs.cursor, pe = cs.pointerEvents, op = cs.opacity, vis = cs.visibility, content = cs.content, cv = cs.contentVisibility;
+                        // (A serialized style value never holds U+0000.)
+                        const key = cursor + '\0' + pe + '\0' + op + '\0' + vis + '\0' + display + '\0' + content + '\0' + cv;
+                        let k = tuples.get(key);
+                        if (k === undefined) {
+                            k = L.styleTable.length;
+                            L.styleTable.push([str(cursor), str(pe), str(op), str(vis), str(display), str(content), str(cv)]);
+                            tuples.set(key, k);
+                        }
+                        L.styleIndex.push(k);
+                        L.boxes.push(r.left + sx, r.top + sy, r.width, r.height);
                         L.text.push(-1);
                     }
                     // A <select>'s options draw in its own box: no layout of their own.
@@ -97,8 +113,7 @@
                     else if (ptt === 'lowercase') t = t.toLowerCase();
                     else if (ptt === 'capitalize') t = t.replace(/(^|\s)(\S)/g, (_, a, b) => a + b.toUpperCase());
                     L.nodeIndex.push(i);
-                    L.styles.push([]);
-                    L.bounds.push([0, 0, 0, 0]);
+                    L.styleIndex.push(-1);
                     L.text.push(str(t));
                 }
             } else if (n.nodeType === 9) {
