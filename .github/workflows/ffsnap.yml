@@ -1,11 +1,14 @@
 name: ffsnap probe
 
-# A fresh document's first snapshot over raw WebDriver BiDi on Firefox:
-# navigera's page script against Vibium's, split into round trip, walk and
-# JSON text. Runs on pushes to its experiment branch only.
+# The WebDriver engines' ax on Firefox, this build against the one before
+# it: navigera's own ax by phase (two static musl builds, round robin),
+# the raw page script over WebDriver BiDi (walk, JSON text, round trip),
+# the price of finding a node by ref, and the same ax printed from both
+# scripts' answers on the bench's three pages. Runs on pushes to its
+# experiment branch only.
 on:
   push:
-    branches: [experiment-58]
+    branches: [experiment-60]
 
 permissions:
   contents: read
@@ -13,7 +16,7 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -27,7 +30,31 @@ jobs:
           /opt/bench-firefox/firefox --version
       - name: Fixtures
         run: python3 bench/ladder/gen_fixtures.py
-      - name: Probe ids (round 1)
-        run: node bench/probe/ffsnap.mjs --firefox /opt/bench-firefox/firefox --docs 30 --only noop,nav-split,noids-split,idstrong-split,idnorev-split,idarr-split,fast-split
-      - name: Probe ids (round 2, a new browser)
-        run: node bench/probe/ffsnap.mjs --firefox /opt/bench-firefox/firefox --docs 30 --only noop,nav-split,noids-split,idstrong-split,idnorev-split,idarr-split,fast-split
+      - uses: ./.github/actions/apt-install
+        with:
+          packages: musl-tools
+      - name: Build navigera, this build (static musl, as released)
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked --bin navigera --target x86_64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/navigera /tmp/nv-new
+      - name: Build navigera, the build before (its parent, same timing lines)
+        run: |
+          base=815fa0a02435c4dfa514638dcc1ec48910dbfaf3
+          git fetch --no-tags --depth=1 origin "$base"
+          git worktree add /tmp/base "$base"
+          git -C /tmp/base apply "$PWD/bench/probe/axt-base.patch"
+          CARGO_TARGET_DIR="$PWD/target-base" cargo build --release --locked --bin navigera --target x86_64-unknown-linux-musl --manifest-path /tmp/base/Cargo.toml
+          cp target-base/x86_64-unknown-linux-musl/release/navigera /tmp/nv-base
+      - name: navigera ax by phase, the build before (round 1)
+        run: python3 bench/probe/nvax.py /tmp/nv-base "$PWD/bench/ladder/fixtures" 30 -- --engine firefox --executable /opt/bench-firefox/firefox
+      - name: navigera ax by phase, this build (round 1)
+        run: python3 bench/probe/nvax.py /tmp/nv-new "$PWD/bench/ladder/fixtures" 30 -- --engine firefox --executable /opt/bench-firefox/firefox
+      - name: Raw BiDi probe, and pairs of answers
+        run: node bench/probe/ffsnap.mjs --firefox /opt/bench-firefox/firefox --docs 30 --only noop,nav,base-nav,nav-split,base-split,orig-split,ref-walk --pairs /tmp/pairs
+      - name: navigera ax by phase, this build (round 2)
+        run: python3 bench/probe/nvax.py /tmp/nv-new "$PWD/bench/ladder/fixtures" 30 -- --engine firefox --executable /opt/bench-firefox/firefox
+      - name: navigera ax by phase, the build before (round 2)
+        run: python3 bench/probe/nvax.py /tmp/nv-base "$PWD/bench/ladder/fixtures" 30 -- --engine firefox --executable /opt/bench-firefox/firefox
+      - name: The same ax from both scripts' answers (Firefox)
+        run: NAVIGERA_WD_SNAP_PAIRS=/tmp/pairs cargo test --release --locked --lib the_page_scripts_formats_print_the_same -- --ignored --nocapture

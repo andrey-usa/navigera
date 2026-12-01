@@ -12,7 +12,7 @@
 // Prints one line per call (JSON) and a summary table: medians over the
 // documents after the browser's first.
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -56,74 +56,34 @@ const split = (fn, key, args) =>
   `const s = JSON.stringify({ ok: v }); const t3 = performance.now(); ` +
   `return JSON.stringify([t1 - t0, t2 - t1, t3 - t2, s.length]); })()`;
 
-// The walk with the layout reads stubbed: the JavaScript's own share.
-const STYLE_STUB = "({ display: 'block', textTransform: 'none', cursor: 'auto', pointerEvents: 'auto', opacity: '1', visibility: 'visible', content: 'normal', contentVisibility: 'visible' })";
-const NOLAYOUT = SNAPSHOT
-  .replace('view.getComputedStyle(n)', STYLE_STUB)
-  .replace('n.getBoundingClientRect()', '({ left: 0, top: 0, width: 1, height: 1 })');
-if (NOLAYOUT === SNAPSHOT) throw new Error('snapshot.js changed: the stubs no longer apply');
-// The layout reads alone, as the walk makes them, on every element.
-const LAYOUT_ONLY = `(max) => { let c = 0; const view = window;
-  for (const n of document.querySelectorAll('*')) { const cs = view.getComputedStyle(n); const d = cs.display; c += cs.textTransform.length;
-    if (d !== 'none' && d !== 'contents') { const r = n.getBoundingClientRect();
-      c += r.left + r.top + r.width + r.height + cs.cursor.length + cs.pointerEvents.length + cs.opacity.length + cs.visibility.length + d.length + cs.content.length + cs.contentVisibility.length; } }
-  return c; }`;
 // Vibium 26.11.16's page.a11yTree script (clicker/internal/api/handlers_a11y.go),
 // read from the file beside this one.
 const VIBIUM = readFileSync(join(here, 'vibium_a11y.js'), 'utf8').replace(/^\/\/.*\n/gm, '').trim();
 
-// One change each to snapshot.js, then all of them: each must give the same
-// JSON text as the original (checked on one document at the end).
-const swap = (src, from, to) => { if (!src.includes(from)) throw new Error(`snapshot.js changed: ${from.slice(0, 60)}`); return src.split(from).join(to); };
-const KIDS_FROM = `const kids = n.childNodes;
-            for (let k = kids.length - 1; k >= 0; k--) {
-                const c = kids[k];
-                if (c.nodeType === 1 || c.nodeType === 3 || c.nodeType === 10) stack.push([c, i, rendered, tt]);
-            }`;
-const KIDS_TO = `for (let c = n.lastChild; c; c = c.previousSibling) {
-                const ct = c.nodeType;
-                if (ct === 1 || ct === 3 || ct === 10) stack.push([c, i, rendered, tt]);
-            }`;
-const ATTR_FROM = 'for (const a of n.attributes) attrs.push(str(a.name), str(a.value));';
-const ATTR_TO = 'const at = n.attributes; for (let k = 0; k < at.length; k++) { const a = at[k]; attrs.push(str(a.name), str(a.value)); }';
-const NAMES_TO = 'for (const an of n.getAttributeNames()) attrs.push(str(an), str(n.getAttribute(an)));';
-const soa = (src) => swap(swap(src,
-  "const stack = [[doc, -1, true, 'none']];\n        while (stack.length) {\n            const [n, parent, shown, ptt] = stack.pop();",
-  "const sn = [doc], sp = [-1], ss = [true], st = ['none'];\n        while (sn.length) {\n            const n = sn.pop(), parent = sp.pop(), shown = ss.pop(), ptt = st.pop();"),
-  'stack.push([c, i, rendered, tt])', 'sn.push(c), sp.push(i), ss.push(rendered), st.push(tt)');
-const soaShadow = (src) => swap(src, 'stack.push([n.shadowRoot, i, rendered, tt])', '(sn.push(n.shadowRoot), sp.push(i), ss.push(rendered), st.push(tt))');
-const SIB = swap(SNAPSHOT, KIDS_FROM, KIDS_TO);
-const ATTR = swap(SNAPSHOT, ATTR_FROM, ATTR_TO);
-const NAMES = swap(SNAPSHOT, ATTR_FROM, NAMES_TO);
-const SOA = soaShadow(soa(SNAPSHOT));
-const NOIDS = swap(SNAPSHOT, 'N.backendNodeId.push(idOf(n));', 'N.backendNodeId.push(i + 1);');
-const FAST = soaShadow(soa(swap(swap(SNAPSHOT, KIDS_FROM, KIDS_TO), ATTR_FROM, NAMES_TO)));
-const FAST_ATTR = soaShadow(soa(swap(swap(SNAPSHOT, KIDS_FROM, KIDS_TO), ATTR_FROM, ATTR_TO)));
-// The id table's parts, one at a time (on the original walk).
-const ID_FROM = 'if (id === undefined) { id = T.next++; T.byNode.set(n, id); T.byId.set(id, new WeakRef(n)); }';
-const IDSTRONG = swap(SNAPSHOT, ID_FROM, 'if (id === undefined) { id = T.next++; T.byNode.set(n, id); T.byId.set(id, n); }');
-const IDNOREV = swap(SNAPSHOT, ID_FROM, 'if (id === undefined) { id = T.next++; T.byNode.set(n, id); }');
-const IDARR = swap(SNAPSHOT, ID_FROM, 'if (id === undefined) { id = T.next++; T.byNode.set(n, id); (T.arr || (T.arr = [])).push(n); }');
-const SAME = { sib: SIB, attr: ATTR, names: NAMES, soa: SOA, fast: FAST, 'fast-attr': FAST_ATTR };
+// The page script before this build's (an id-to-node map per read,
+// Chrome's style and bounds columns; shadow trees as Chrome lists them)
+// against this build's; and next 0bffd18's (shadow roots as nodes).
+const BASE = readFileSync(join(here, 'snapshot.base.js'), 'utf8');
+const ORIG = readFileSync(join(here, 'snapshot.orig.js'), 'utf8');
+const baseExpr = `(${wrap(kept(BASE))})(${JSON.stringify(JSON.stringify([MAX]))})`;
+// The ref lookup (src/wd/mod.rs REF_EL) after a snapshot, timed in the
+// page over 50 lookups with its kept entries dropped each time (Firefox's
+// timer has 1 ms steps): [last node's id, a middle one's, a kept hit].
+const REF_EL = readFileSync(join(root, 'src', 'wd', 'mod.rs'), 'utf8').match(/const REF_EL: &str = r#"([\s\S]*?)"#;/)[1];
+const refExpr = `(() => { (${SNAPSHOT})(${MAX}); const T = window[Symbol.for('navigera.ids')]; const f = (${REF_EL});
+  const time = (id, drop) => { const t0 = performance.now(); for (let k = 0; k < 50; k++) { if (drop) T.found = null; f(id, 'probe'); } return (performance.now() - t0) / 50; };
+  return JSON.stringify([0, time(T.next - 1, true), time(Math.floor(T.next / 2), true), time(T.next - 1, false)]); })()`;
 
 const VARIANTS = {
-  'idstrong-split': { kind: 'eval', expr: split(IDSTRONG, 'probe.idstrong', MAX), split: true },
-  'idnorev-split': { kind: 'eval', expr: split(IDNOREV, 'probe.idnorev', MAX), split: true },
-  'idarr-split': { kind: 'eval', expr: split(IDARR, 'probe.idarr', MAX), split: true },
-  'sib-split': { kind: 'eval', expr: split(SIB, 'probe.sib', MAX), split: true },
-  'attr-split': { kind: 'eval', expr: split(ATTR, 'probe.attr', MAX), split: true },
-  'names-split': { kind: 'eval', expr: split(NAMES, 'probe.names', MAX), split: true },
-  'soa-split': { kind: 'eval', expr: split(SOA, 'probe.soa', MAX), split: true },
-  'noids-split': { kind: 'eval', expr: split(NOIDS, 'probe.noids', MAX), split: true },
-  'fast-split': { kind: 'eval', expr: split(FAST, 'probe.fast', MAX), split: true },
-  'fast-attr-split': { kind: 'eval', expr: split(FAST_ATTR, 'probe.fastattr', MAX), split: true },
   noop: { kind: 'eval', expr: '1' },
   nav: { kind: 'eval', expr: navExpr },
+  'base-nav': { kind: 'eval', expr: baseExpr },
   'nav-split': { kind: 'eval', expr: split(SNAPSHOT, 'probe.nav', MAX), split: true },
-  'nolayout-split': { kind: 'eval', expr: split(NOLAYOUT, 'probe.nolayout', MAX), split: true },
-  'layout-split': { kind: 'eval', expr: split(LAYOUT_ONLY, 'probe.layout', MAX), split: true },
+  'base-split': { kind: 'eval', expr: split(BASE, 'probe.base', MAX), split: true },
+  'orig-split': { kind: 'eval', expr: split(ORIG, 'probe.orig', MAX), split: true },
+  // make = 0; walk = last id; json = middle id; bytes slot = a kept hit.
+  'ref-walk': { kind: 'eval', expr: refExpr, split: true },
   vibium: { kind: 'call', fn: VIBIUM },
-  'vibium-split': { kind: 'eval', expr: split(VIBIUM, 'probe.vibium', "true, ''"), split: true },
 };
 const names = Object.keys(VARIANTS).filter((n) => !ONLY || ONLY.split(',').includes(n));
 
@@ -219,14 +179,22 @@ for (let d = 0; d < total; d++) {
   }
 }
 
-// Same output: the original's JSON text and each variant's on one new document.
-await send('browsingContext.navigate', { context, url: `${base}/page_a.html`, wait: 'complete' });
-const text = async (fn) => (await evaluate(`JSON.stringify((${fn})(${MAX}))`)).result.value;
-const want = await text(SNAPSHOT);
-const same = [];
-for (const [k, src] of Object.entries(SAME)) same.push(`${k} ${(await text(src)) === want ? 'same' : 'DIFFERENT'}`);
-console.log(`output vs snapshot.js (${want.length} bytes): ${same.join(', ')}`);
-if (process.env.GITHUB_ACTIONS) console.log(`::notice title=ffsnap same output::${same.join(', ')}`);
+// Pairs for the print check (wd tests: the_page_scripts_formats_print_the_same):
+// the base script's answer and this build's on one document, page_a/b/c.
+const PAIRS = arg('pairs', '');
+if (PAIRS) {
+  mkdirSync(PAIRS, { recursive: true });
+  for (const page of ['page_a', 'page_b', 'page_c']) {
+    await send('browsingContext.navigate', { context, url: `${base}/${page}.html`, wait: 'complete' });
+    const text = async (fn) => (await evaluate(`JSON.stringify((${fn})(${MAX}))`)).result.value;
+    const old = await text(BASE), now = await text(SNAPSHOT);
+    writeFileSync(join(PAIRS, `${page}.old.json`), old);
+    writeFileSync(join(PAIRS, `${page}.new.json`), now);
+    const line = `${page}: answer ${old.length} -> ${now.length} B`;
+    console.log(line);
+    if (process.env.GITHUB_ACTIONS) console.log(`::notice title=ffsnap answer bytes::${line}`);
+  }
+}
 
 const med = (xs) => { const s = [...xs].sort((a, b) => a - b); const n = s.length; return n ? (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2) : NaN; };
 console.log(`\nbrowser: ${ua} | docs per variant: ${DOCS} | medians, ms (round trip; in page: make / walk / json)`);
