@@ -13,7 +13,7 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -27,7 +27,16 @@ jobs:
           /opt/bench-firefox/firefox --version
       - name: Fixtures
         run: python3 bench/ladder/gen_fixtures.py
-      - name: Probe (round 1)
-        run: node bench/probe/ffsnap.mjs --firefox /opt/bench-firefox/firefox --docs 30
-      - name: Probe (round 2, a new browser)
-        run: node bench/probe/ffsnap.mjs --firefox /opt/bench-firefox/firefox --docs 30
+      - uses: ./.github/actions/apt-install
+        with:
+          packages: musl-tools
+      - name: Build navigera (static musl, as released)
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked --bin navigera --target x86_64-unknown-linux-musl
+      - name: navigera ax by phase (round 1)
+        run: python3 bench/probe/nvax.py "$PWD/target/x86_64-unknown-linux-musl/release/navigera" "$PWD/bench/ladder/fixtures" 30 -- --engine firefox --executable /opt/bench-firefox/firefox
+      - name: Raw BiDi probe, same runner
+        run: node bench/probe/ffsnap.mjs --firefox /opt/bench-firefox/firefox --docs 30 --only noop,nav,nav-split,noids-split,fast-split,vibium,vibium-split
+      - name: navigera ax by phase (round 2)
+        run: python3 bench/probe/nvax.py "$PWD/target/x86_64-unknown-linux-musl/release/navigera" "$PWD/bench/ladder/fixtures" 30 -- --engine firefox --executable /opt/bench-firefox/firefox

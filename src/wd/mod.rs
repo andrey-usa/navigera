@@ -71,6 +71,16 @@ fn kept(function: &str) -> String {
     )
 }
 
+/// Experiment only: one line per `ax` phase to the file `NV_EXP_AXT` names.
+fn exp_axt(line: String) {
+    if let Some(path) = std::env::var_os("NV_EXP_AXT") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
 /// The console entries a session keeps between `console --clear`s.
 const CONSOLE_KEPT: usize = 1000;
 
@@ -1074,6 +1084,7 @@ impl Driver {
         let snapshot = KEPT_SNAPSHOT.get_or_init(|| kept(SNAPSHOT));
         let answer = self.wire.call(snapshot, &json!([SNAPSHOT_MAX_NODES]).to_string(), self.timeout)?;
         crate::timing::record("ax_wd_page", started);
+        let t_page = started.elapsed().as_secs_f64() * 1000.0;
         let text = ok_text(&answer).context("ax")?;
         // The page's own script made this: checked before it is indexed.
         let snap = crate::cdp::snap::Snap::from_page_json(&text)
@@ -1082,6 +1093,8 @@ impl Driver {
             anyhow!("ax: the page's snapshot {why}; the page may have changed the built-ins its reader uses: try `text`, or --engine chrome")
         })?;
         crate::timing::record("ax_wd_snapshot", started);
+        let t_parse = started.elapsed().as_secs_f64() * 1000.0;
+        let answer_len = answer.len();
         let root = match (scope, root) {
             (Some(t), None) => {
                 let v = self.on(
@@ -1101,6 +1114,11 @@ impl Driver {
         .map_err(|_| {
             anyhow!("ax: the page's snapshot could not be printed; the page may have changed the built-ins its reader uses: try `text`, or --engine chrome")
         })??;
+        exp_axt(format!(
+            "AXT page={t_page:.3} parse={:.3} print={:.3} bytes={answer_len}",
+            t_parse - t_page,
+            started.elapsed().as_secs_f64() * 1000.0 - t_parse
+        ));
         let mut text = match printed {
             Ok(list) => return Ok(list),
             Err(text) => text,
