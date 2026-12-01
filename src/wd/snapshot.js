@@ -37,11 +37,12 @@
         const view = doc.defaultView || window;
         const sx = view.scrollX || 0, sy = view.scrollY || 0;
         const frames = [];
-        // (node, parent index, rendered, the parent's text-transform): a
-        // stack, so a deep page can't overflow the call stack.
-        const stack = [[doc, -1, true, 'none']];
-        while (stack.length) {
-            const [n, parent, shown, ptt] = stack.pop();
+        // A stack, so a deep page can't overflow the call stack, in four
+        // columns (node, parent index, rendered, the parent's text-transform):
+        // no array per node, no destructuring.
+        const sn = [doc], sp = [-1], ss = [true], st = ['none'];
+        while (sn.length) {
+            const n = sn.pop(), parent = sp.pop(), shown = ss.pop(), ptt = st.pop();
             if (count >= max) { truncated = true; break; }
             count++;
             const i = N.parentIndex.length;
@@ -53,7 +54,8 @@
             const attrs = [];
             let rendered = false, tt = 'none';
             if (n.nodeType === 1) {
-                for (const a of n.attributes) attrs.push(str(a.name), str(a.value));
+                const at = n.attributes;
+                for (let k = 0; k < at.length; k++) { const a = at[k]; attrs.push(str(a.name), str(a.value)); }
                 const tag = n.tagName;
                 if (tag === 'INPUT') {
                     N.inputValue.index.push(i); N.inputValue.value.push(str(n.value));
@@ -105,14 +107,14 @@
             if (n.nodeType === 11 && n.host) {
                 N.shadowRootType.index.push(i); N.shadowRootType.value.push(str(n.mode || 'open'));
             }
-            // Children in order: pushed last to first. A shadow root comes
+            // Children in order: pushed last to first (siblings, not the childNodes
+            // list a node would make for it). A shadow root comes
             // before the light children it slots.
-            const kids = n.childNodes;
-            for (let k = kids.length - 1; k >= 0; k--) {
-                const c = kids[k];
-                if (c.nodeType === 1 || c.nodeType === 3 || c.nodeType === 10) stack.push([c, i, rendered, tt]);
+            for (let c = n.lastChild; c; c = c.previousSibling) {
+                const ct = c.nodeType;
+                if (ct === 1 || ct === 3 || ct === 10) sn.push(c), sp.push(i), ss.push(rendered), st.push(tt);
             }
-            if (n.nodeType === 1 && n.shadowRoot) stack.push([n.shadowRoot, i, rendered, tt]);
+            if (n.nodeType === 1 && n.shadowRoot) sn.push(n.shadowRoot), sp.push(i), ss.push(rendered), st.push(tt);
         }
         return frames;
     };

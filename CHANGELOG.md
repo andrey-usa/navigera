@@ -69,6 +69,17 @@ All notable changes to this project are documented here. The format follows
   it on the same runner) a document's first `ax` took 20.70 ms instead of
   22.20 by median, 1.50 ms less by mean (95% interval 1.14-1.86), and an
   `ax` repeated on one document 5.90 vs 5.97 by median.
+- `ax` on Firefox, Safari and WebDriver servers reads the page with less
+  work in the page's own script: children by sibling instead of each
+  node's `childNodes` list, attributes by index, and its stack in four
+  columns instead of an array per node. The snapshot is the same, byte
+  for byte (the bench's three pages, Chrome; its listing, Firefox). On
+  Firefox 161 (raw WebDriver BiDi, 30 freshly loaded listings in each of
+  four browsers,
+  [run 46641870036](https://github.com/andrey-usa/navigera/actions/runs/46641870036)
+  and [run 46644432671](https://github.com/andrey-usa/navigera/actions/runs/46644432671))
+  a document's first read took 14.2-15.0 ms by median instead of
+  15.2-17.5, and its second 9.6-11.0 instead of 12.5-16.0.
 - The Moli engine now starts `moli serve --layout --realtime` (Moli
   1.1.28+, which rejects the flag before that): with realtime layout the
   probe finds Moli's layout live, so navigera takes no 1x1 screenshot
