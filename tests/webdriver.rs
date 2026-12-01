@@ -75,6 +75,17 @@ addEventListener('hashchange', () => {
 
 const FRAME: &str = r#"<!doctype html><html><head><title>Inner</title></head><body><button onclick="this.textContent = 'pressed'">In frame</button></body></html>"#;
 
+/// Elements to act on by ref: in the page, in an open shadow root (with a
+/// light child in its slot), in a same-origin frame, and one the page
+/// removes.
+const REFS: &str = r#"<!doctype html><html><head><title>Refs</title></head><body>
+<button id="alpha" onclick="this.textContent = 'alpha pressed'">Alpha</button>
+<div id="host"><span slot="s">Slotted words</span></div>
+<p id="box"><button id="going" onclick="this.textContent = 'going pressed'">Going</button></p>
+<iframe id="inner" src="/frame.html" style="width:300px;height:80px"></iframe>
+<script>document.getElementById('host').attachShadow({ mode: 'open' }).innerHTML = '<button onclick="this.textContent = \'shadow pressed\'">Shadowed</button><p><slot name="s"></slot></p>';</script>
+</body></html>"#;
+
 /// A file the server sends as a download.
 const CSV: &str = "a,b\n1,2\n";
 
@@ -172,6 +183,7 @@ fn serve() -> String {
                         "/more.html" => ("200 OK", MORE),
                         "/nav.html" => ("200 OK", NAV),
                         "/hash.html" => ("200 OK", HASH),
+                        "/refs.html" => ("200 OK", REFS),
                         "/report.csv" => ("200 OK", CSV),
                         _ => ("404 Not Found", "not found"),
                     };
@@ -236,6 +248,97 @@ fn session_in(args: &[&str], env: &[(&str, &std::path::Path)], script: &[Value])
         std::thread::sleep(Duration::from_millis(50));
     }
     answers
+}
+
+/// A session asked one command at a time, for steps that use an earlier
+/// answer (a ref from `ax`).
+struct Live {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    out: BufReader<std::process::ChildStdout>,
+}
+
+impl Live {
+    fn start(args: &[&str]) -> Live {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_navigera"))
+            .args(args)
+            .arg("serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("navigera starts");
+        let stdin = child.stdin.take().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        Live { child, stdin, out }
+    }
+
+    fn ask(&mut self, cmd: Value) -> Value {
+        writeln!(self.stdin, "{cmd}").unwrap();
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        assert!(!line.is_empty(), "navigera ended before answering {cmd}");
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"))
+    }
+
+    fn ok(&mut self, cmd: Value) -> Value {
+        let a = self.ask(cmd.clone());
+        assert_eq!(a["ok"], true, "{cmd}: {a}");
+        a["result"].clone()
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let _ = writeln!(self.stdin, "{}", json!({ "op": "quit" }));
+        let started = Instant::now();
+        while self.child.try_wait().ok().flatten().is_none() && started.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+    }
+}
+
+/// The ref `ax` printed for `line` (e.g. `button "Alpha"`).
+fn ref_in(tree: &str, line: &str) -> u64 {
+    let at = tree.find(&format!("{line} [ref=")).unwrap_or_else(|| panic!("no {line} with a ref in\n{tree}"));
+    let rest = &tree[at + line.len() + 6..];
+    rest[..rest.find(']').unwrap()].parse().unwrap()
+}
+
+/// Ops by ref: an element in the page, in an open shadow root, in a
+/// same-origin frame, one the page moved, the same ref twice, and one the
+/// page removed (an error that says to read again).
+fn refs(args: &[&str], engine: &str) {
+    let site = serve();
+    let mut s = Live::start(args);
+    s.ok(json!({ "op": "goto", "url": format!("{site}/refs.html") }));
+    let tree = s.ok(json!({ "op": "ax", "format": "text" })).as_str().unwrap().to_string();
+    assert!(tree.contains("Slotted words"), "{engine}: the slotted child\n{tree}");
+    let (alpha, shadowed) = (ref_in(&tree, "button \"Alpha\""), ref_in(&tree, "button \"Shadowed\""));
+    let (framed, going) = (ref_in(&tree, "button \"In frame\""), ref_in(&tree, "button \"Going\""));
+    let read = "() => [document.getElementById('alpha').textContent, document.getElementById('host').shadowRoot.querySelector('button').textContent, document.getElementById('inner').contentDocument.querySelector('button').textContent]";
+    for r in [alpha, shadowed, framed] {
+        s.ok(json!({ "op": "click", "ref": r }));
+    }
+    assert_eq!(s.ok(json!({ "op": "eval", "expression": read })), json!(["alpha pressed", "shadow pressed", "pressed"]), "{engine}");
+    // Moved within the page: the same node, so the same ref.
+    s.ok(json!({ "op": "eval", "expression": "document.body.appendChild(document.getElementById('alpha')); 0" }));
+    s.ok(json!({ "op": "eval", "expression": "document.getElementById('alpha').textContent = 'Alpha'; 0" }));
+    s.ok(json!({ "op": "click", "ref": alpha }));
+    s.ok(json!({ "op": "click", "ref": alpha }));
+    assert_eq!(s.ok(json!({ "op": "eval", "expression": "document.getElementById('alpha').textContent" })), "alpha pressed", "{engine}");
+    s.ok(json!({ "op": "eval", "expression": "document.getElementById('box').remove(); 0" }));
+    let gone = s.ask(json!({ "op": "click", "ref": going }));
+    let says = gone["error"].as_str().unwrap_or_default();
+    assert!(gone["ok"] == false && says.contains(&format!("ref {going} is not on the page any more")), "{engine}: {gone}");
+    // A ref no read gave.
+    let never = s.ask(json!({ "op": "click", "ref": 999_999 }));
+    assert!(never["error"].as_str().unwrap_or_default().contains("is not on the page any more"), "{engine}: {never}");
+    // A new document's refs start again: the old one's are not found in it.
+    s.ok(json!({ "op": "goto", "url": format!("{site}/refs.html") }));
+    let stale = s.ask(json!({ "op": "click", "ref": alpha }));
+    assert!(stale["error"].as_str().unwrap_or_default().contains("is not on the page any more"), "{engine}: {stale}");
 }
 
 fn ok(answers: &[Value], id: u64) -> &Value {
@@ -1067,6 +1170,7 @@ fn firefox_over_bidi_reads_acts_and_navigates() {
         return;
     };
     scenario(&["--engine", "firefox", "--executable", &firefox], "firefox");
+    refs(&["--engine", "firefox", "--executable", &firefox], "firefox");
     more_ops(&["--engine", "firefox", "--executable", &firefox], "firefox", true);
     emulate_ops(&["--engine", "firefox", "--executable", &firefox], "firefox");
     lone_surrogates(&["--engine", "firefox", "--executable", &firefox], "firefox");
@@ -1262,6 +1366,7 @@ fn safari_over_safaridriver_reads_acts_and_navigates() {
         return;
     }
     scenario(&["--engine", "safari"], "safari");
+    refs(&["--engine", "safari"], "safari");
     more_ops(&["--engine", "safari"], "safari", false);
     nav_clicks(&["--engine", "safari"], "safari");
     hash_links(&["--engine", "safari"], "safari");
@@ -1305,6 +1410,8 @@ fn a_webdriver_server_is_driven_over_classic_webdriver_and_over_bidi() {
     let caps = caps.to_string();
     scenario(&["--webdriver", &url, "--capabilities", &caps], "webdriver");
     scenario(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver");
+    refs(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic");
+    refs(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi");
     more_ops(&["--webdriver", &url, "--capabilities", &caps], "webdriver", false);
     more_ops(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver", true);
     nav_clicks(&["--webdriver", &url, "--capabilities", &caps], "webdriver");
