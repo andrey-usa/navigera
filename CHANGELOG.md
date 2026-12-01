@@ -58,7 +58,12 @@ All notable changes to this project are documented here. The format follows
   second read 3 as before. The patch function now goes with the first
   read that patches, once per document, so that read's call carries
   27 KB instead of 0.2 KB: locally the first read's call took 0.5 ms less
-  and the second's 0.56 ms more.
+  and the second's 0.56 ms more. In
+  [bench 46481746483](https://github.com/andrey-usa/navigera/actions/runs/46481746483)
+  (Chrome 158, 20 freshly loaded listings each, against the build before
+  it on the same runner) a document's first `ax` took 20.70 ms instead of
+  22.20 by median, 1.50 ms less by mean (95% interval 1.14-1.86), and an
+  `ax` repeated on one document 5.90 vs 5.97 by median.
 - The Moli engine now starts `moli serve --layout --realtime` (Moli
   1.1.28+, which rejects the flag before that): with realtime layout the
   probe finds Moli's layout live, so navigera takes no 1x1 screenshot
