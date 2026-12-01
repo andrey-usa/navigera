@@ -80,6 +80,23 @@ All notable changes to this project are documented here. The format follows
   and [run 46644432671](https://github.com/andrey-usa/navigera/actions/runs/46644432671))
   a document's first read took 14.2-15.0 ms by median instead of
   15.2-17.5, and its second 9.6-11.0 instead of 12.5-16.0.
+- `ax` on Firefox, Safari and WebDriver servers makes no map from ids to
+  nodes as it reads: an action by ref finds its element by walking the
+  page, as the read does, until it meets the node with that id, and keeps
+  up to 64 it found for later actions. The read's answer is smaller
+  too: a layout row's computed styles as one index into a table of the
+  page's few distinct sets, and boxes only for elements, four numbers each
+  in one list (the bench's listing on Firefox 161: 205,876 -> 165,721
+  bytes). The tree printed is the same, byte for byte (the bench's three
+  pages, Chrome and Firefox). In
+  [run 46711016503](https://github.com/andrey-usa/navigera/actions/runs/46711016503)
+  (Firefox 161, 60 freshly loaded listings per build, against the build
+  before it on the same runner) a document's first `ax` took 26.13 ms
+  instead of 28.66 by median (the difference's 95% interval 1.07-3.97 ms,
+  p 0.0001), reading the answer 0.91 ms instead of 1.27, and a third `ax`
+  on one document 19.03 instead of 20.50. Finding an element by ref costs
+  the page 0.40 ms for the listing's last node, 0.20 for one halfway, and
+  0.01 for the same ref again.
 - The Moli engine now starts `moli serve --layout --realtime` (Moli
   1.1.28+, which rejects the flag before that): with realtime layout the
   probe finds Moli's layout live, so navigera takes no 1x1 screenshot

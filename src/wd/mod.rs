@@ -134,12 +134,42 @@ pub const DIALOG_HOOK: &str = r#"(accept, promptText) => {
     window.prompt = function (m, d) { return answer('prompt', m, d); };
 }"#;
 
-/// The element a ref names, from the snapshot's table.
+/// The element a ref names: the node the snapshot gave that id, found by
+/// walking what the snapshot walks (the page, open shadow roots,
+/// same-origin frames), so only an op by ref pays for the lookup, not
+/// every read. The last few found are kept (weakly) for the next op on
+/// the same ref.
 const REF_EL: &str = r#"function (id, what) {
     const T = window[Symbol.for('navigera.ids')];
-    const n = T && T.byId.get(id);
-    const el = n && n.deref();
-    if (!el || !el.isConnected) throw new Error(what + ': ref ' + id + ' is not on the page any more; run `ax` again for fresh refs');
+    let el = null;
+    if (T) {
+        const hit = T.found && T.found.get(id);
+        const kept = hit && hit.deref();
+        if (kept && kept.isConnected && T.byNode.get(kept) === id) el = kept;
+        const docs = [document];
+        while (!el && docs.length) {
+            const stack = [docs.pop()];
+            while (stack.length) {
+                const n = stack.pop();
+                if (T.byNode.get(n) === id) { el = n; break; }
+                if (n.nodeType === 1) {
+                    const tag = n.tagName;
+                    if (tag === 'IFRAME' || tag === 'FRAME') {
+                        let cd = null;
+                        try { cd = n.contentDocument; } catch (_) {}
+                        if (cd) docs.push(cd);
+                    }
+                    if (n.shadowRoot) stack.push(n.shadowRoot);
+                }
+                for (let c = n.lastChild; c; c = c.previousSibling) stack.push(c);
+            }
+        }
+        if (el && el !== kept) {
+            if (!T.found || T.found.size >= 64) T.found = new Map();
+            T.found.set(id, new WeakRef(el));
+        }
+    }
+    if (!el) throw new Error(what + ': ref ' + id + ' is not on the page any more; run `ax` again for fresh refs');
     return el.nodeType === 1 ? el : el.parentElement;
 }"#;
 
@@ -1067,31 +1097,7 @@ impl Driver {
         // Chrome's tree builder trusts Chrome's capture. This one is the
         // page's: whatever the check above let through that it cannot
         // print is an error here, not the end of the session.
-        let printed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Result<Value, String>> {
-            let built = match root {
-                Some(r) => crate::cdp::domax::build_scoped(&snap, r),
-                None => crate::cdp::domax::build(&snap),
-            }
-            .ok_or_else(|| anyhow!("ax: the snapshot has no document"))?;
-            if opts.json_list {
-                return Ok(Ok(flat_list(&built, opts.limit)));
-            }
-            let url = built.url.clone();
-            let (origin, page) = crate::cdp::ax::origin_and_page(&url);
-            let header = format!("page {} {url}", serde_json::to_string(&built.title).unwrap_or_default());
-            let render_opts = crate::cdp::ax::Options {
-                full_text: opts.full_text,
-                all_refs: opts.all_refs,
-                limit: opts.limit,
-                root_backend_id: root,
-                origin,
-                page,
-                clicks: crate::cdp::page::clickables_of(&snap),
-                lazy_budget: None,
-            };
-            let rendered = crate::cdp::ax::render_nodes(&header, &built.nodes, &built.frames, &render_opts);
-            Ok(Err(rendered.text))
-        }))
+        let printed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| print_snapshot(&snap, root, opts)))
         .map_err(|_| {
             anyhow!("ax: the page's snapshot could not be printed; the page may have changed the built-ins its reader uses: try `text`, or --engine chrome")
         })??;
@@ -2012,6 +2018,34 @@ const LIST_SKIP: &[&str] = &["generic", "none", "presentation", "InlineTextBox",
 
 /// The flat list of a built tree's nodes (the serve protocol's original
 /// `ax` answer).
+/// What `ax` prints of a page's snapshot: the list (`Ok`), or the tree's
+/// text (`Err`), from `root` down when given.
+fn print_snapshot(snap: &crate::cdp::snap::Snap, root: Option<u64>, opts: &AxView) -> Result<Result<Value, String>> {
+    let built = match root {
+        Some(r) => crate::cdp::domax::build_scoped(snap, r),
+        None => crate::cdp::domax::build(snap),
+    }
+    .ok_or_else(|| anyhow!("ax: the snapshot has no document"))?;
+    if opts.json_list {
+        return Ok(Ok(flat_list(&built, opts.limit)));
+    }
+    let url = built.url.clone();
+    let (origin, page) = crate::cdp::ax::origin_and_page(&url);
+    let header = format!("page {} {url}", serde_json::to_string(&built.title).unwrap_or_default());
+    let render_opts = crate::cdp::ax::Options {
+        full_text: opts.full_text,
+        all_refs: opts.all_refs,
+        limit: opts.limit,
+        root_backend_id: root,
+        origin,
+        page,
+        clicks: crate::cdp::page::clickables_of(snap),
+        lazy_budget: None,
+    };
+    let rendered = crate::cdp::ax::render_nodes(&header, &built.nodes, &built.frames, &render_opts);
+    Ok(Err(rendered.text))
+}
+
 fn flat_list(built: &crate::cdp::domax::Built, limit: usize) -> Value {
     let mut out = Vec::new();
     let nodes = built.nodes.iter().chain(built.frames.iter().flat_map(|f| f.nodes.iter()));
@@ -2106,6 +2140,57 @@ mod tests {
         assert_eq!(list[0]["value"], "\u{E009}");
         assert_eq!(list[3]["value"], "\u{E009}");
         assert_eq!(press_actions("+").unwrap()[0]["actions"][0]["value"], "+");
+    }
+
+    /// The page script's answer and the one before it (Chrome's style and
+    /// bounds columns), read on one document, print the same `ax` in every
+    /// view: `<name>.old.json` and `<name>.new.json` pairs in
+    /// `NAVIGERA_WD_SNAP_PAIRS` (run with --ignored).
+    #[test]
+    #[ignore]
+    fn the_page_scripts_formats_print_the_same() {
+        let dir = std::env::var("NAVIGERA_WD_SNAP_PAIRS").expect("NAVIGERA_WD_SNAP_PAIRS");
+        let mut olds: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().ends_with(".old.json"))
+            .collect();
+        olds.sort();
+        assert!(!olds.is_empty(), "no pairs in {dir}");
+        let views = [
+            AxView { full_text: false, all_refs: false, limit: crate::protocol::DEFAULT_AX_LIMIT, json_list: false },
+            AxView { full_text: true, all_refs: true, limit: 1_000_000, json_list: false },
+            AxView { full_text: false, all_refs: false, limit: 1_000_000, json_list: true },
+        ];
+        for old in olds {
+            let new = old.to_string_lossy().replace(".old.json", ".new.json");
+            let read = |p: &str| crate::cdp::snap::Snap::from_page_json(&std::fs::read_to_string(p).unwrap()).unwrap();
+            let (a, b) = (read(&old.to_string_lossy()), read(&new));
+            for (k, v) in views.iter().enumerate() {
+                let (x, y) = (print_snapshot(&a, None, v).unwrap(), print_snapshot(&b, None, v).unwrap());
+                let size = match &x {
+                    Ok(list) => list.to_string().len(),
+                    Err(text) => text.len(),
+                };
+                if x != y {
+                    let show = |v: &std::result::Result<Value, String>| match v {
+                        Ok(list) => serde_json::to_string_pretty(list).unwrap_or_default(),
+                        Err(text) => text.clone(),
+                    };
+                    let (sx, sy) = (show(&x), show(&y));
+                    let at = sx.lines().zip(sy.lines()).position(|(p, q)| p != q).unwrap_or(0);
+                    let near = |t: &str| t.lines().skip(at.saturating_sub(2)).take(6).collect::<Vec<_>>().join("\n");
+                    panic!(
+                        "{}: view {k} differs at line {}:\nold:\n{}\nnew:\n{}",
+                        old.display(),
+                        at + 1,
+                        near(&sx),
+                        near(&sy)
+                    );
+                }
+                eprintln!("{}: view {k} same ({size} B)", old.display());
+            }
+        }
     }
 
     #[test]
