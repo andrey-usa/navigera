@@ -38,7 +38,12 @@ All notable changes to this project are documented here. The format follows
   an earlier action had already set the document up. That action now
   asks for it in the evaluation it makes anyway. Locally (Chrome 153,
   raw CDP, 100 fresh documents each) that evaluation takes 1.78 ms
-  instead of 1.43, and the click's own 1.60 ms round trip is gone. Reads,
+  instead of 1.43, and the click's own 1.60 ms round trip is gone. In
+  [bench 46640250314](https://github.com/andrey-usa/navigera/actions/runs/46640250314)
+  (Chrome 158, 40 freshly loaded listings each, a fill and then the timed
+  click, against the build before it on the same runner) a document's
+  first click took 7.36 ms instead of 8.86 by median, 1.05 ms less by mean
+  (95% interval 0.37-1.72); the fill before it is not timed there. Reads,
   actions by ref and older documents don't ask for it, since a click by
   ref counts none. The read after each click and the state read at the
   end of each action also leave out comment lines and indentation now,
