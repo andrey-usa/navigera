@@ -37,12 +37,13 @@
         const view = doc.defaultView || window;
         const sx = view.scrollX || 0, sy = view.scrollY || 0;
         const frames = [];
-        // A stack, so a deep page can't overflow the call stack, in four
-        // columns (node, parent index, rendered, the parent's text-transform):
-        // no array per node, no destructuring.
-        const sn = [doc], sp = [-1], ss = [true], st = ['none'];
+        // A stack, so a deep page can't overflow the call stack, in five
+        // columns (node, parent index, rendered, the parent's text-transform,
+        // the type of the shadow tree it is in): no array per node, no
+        // destructuring.
+        const sn = [doc], sp = [-1], ss = [true], st = ['none'], sr = [-1];
         while (sn.length) {
-            const n = sn.pop(), parent = sp.pop(), shown = ss.pop(), ptt = st.pop();
+            const n = sn.pop(), parent = sp.pop(), shown = ss.pop(), ptt = st.pop(), tree = sr.pop();
             if (count >= max) { truncated = true; break; }
             count++;
             const i = N.parentIndex.length;
@@ -100,21 +101,38 @@
                     L.bounds.push([0, 0, 0, 0]);
                     L.text.push(str(t));
                 }
-            } else if (n.nodeType === 9 || n.nodeType === 11) {
+            } else if (n.nodeType === 9) {
                 rendered = shown;
             }
             N.attributes.push(attrs);
-            if (n.nodeType === 11 && n.host) {
-                N.shadowRootType.index.push(i); N.shadowRootType.value.push(str(n.mode || 'open'));
+            if (tree >= 0) { N.shadowRootType.index.push(i); N.shadowRootType.value.push(tree); }
+            // Children in order, pushed last to first (siblings, not the
+            // childNodes list a node would make for it), in the flat tree
+            // as Chrome's snapshot lists it: a shadow host's children are
+            // its shadow root's (no node for the root itself), each marked
+            // with the root's type; a slot's are the nodes assigned to it,
+            // else its own.
+            const root = n.nodeType === 1 ? n.shadowRoot : null;
+            const slotted = !root && tree >= 0 && n.tagName === 'SLOT' ? n.assignedNodes() : null;
+            if (root) {
+                const type = str(root.mode || 'open');
+                for (let c = root.lastChild; c; c = c.previousSibling) {
+                    const ct = c.nodeType;
+                    if (ct === 1 || ct === 3) sn.push(c), sp.push(i), ss.push(rendered), st.push(tt), sr.push(type);
+                }
+            } else if (slotted && slotted.length) {
+                for (let k = slotted.length - 1; k >= 0; k--) {
+                    const c = slotted[k], ct = c.nodeType;
+                    if (ct !== 1 && ct !== 3) continue;
+                    const r = c.getRootNode();
+                    sn.push(c), sp.push(i), ss.push(rendered), st.push(tt), sr.push(r.nodeType === 11 && r.host ? str(r.mode || 'open') : -1);
+                }
+            } else {
+                for (let c = n.lastChild; c; c = c.previousSibling) {
+                    const ct = c.nodeType;
+                    if (ct === 1 || ct === 3 || ct === 10) sn.push(c), sp.push(i), ss.push(rendered), st.push(tt), sr.push(tree);
+                }
             }
-            // Children in order: pushed last to first (siblings, not the childNodes
-            // list a node would make for it). A shadow root comes
-            // before the light children it slots.
-            for (let c = n.lastChild; c; c = c.previousSibling) {
-                const ct = c.nodeType;
-                if (ct === 1 || ct === 3 || ct === 10) sn.push(c), sp.push(i), ss.push(rendered), st.push(tt);
-            }
-            if (n.nodeType === 1 && n.shadowRoot) sn.push(n.shadowRoot), sp.push(i), ss.push(rendered), st.push(tt);
         }
         return frames;
     };

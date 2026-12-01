@@ -174,6 +174,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `ax` on Firefox, Safari and WebDriver servers shows what a page's open
+  shadow roots hold. The page's snapshot listed each shadow root as a
+  node of its own, which the tree builder never shows, so a shadow host's
+  whole shadow tree was left out (a web component's buttons, links and
+  text), and with it the light children its slots show. It now lists the
+  flat tree, as Chrome's snapshot does: a host's children are its shadow
+  root's, each marked with the root's type, and a slot's are the nodes
+  assigned to it. On a page with a shadow root and a slot the snapshot is
+  node for node Chrome's own capture (Chrome 153), and the bench's
+  largest page now shows the parts of it in shadow roots.
 - A screencast's `ms` is never shorter than its last frame's time. Chrome
   stamps each frame by its own clock, which ran up to 10 ms ahead of
   navigera's when the frame arrived, so a frame that came just before
