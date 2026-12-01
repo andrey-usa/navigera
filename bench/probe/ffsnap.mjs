@@ -99,9 +99,17 @@ const SOA = soaShadow(soa(SNAPSHOT));
 const NOIDS = swap(SNAPSHOT, 'N.backendNodeId.push(idOf(n));', 'N.backendNodeId.push(i + 1);');
 const FAST = soaShadow(soa(swap(swap(SNAPSHOT, KIDS_FROM, KIDS_TO), ATTR_FROM, NAMES_TO)));
 const FAST_ATTR = soaShadow(soa(swap(swap(SNAPSHOT, KIDS_FROM, KIDS_TO), ATTR_FROM, ATTR_TO)));
+// The id table's parts, one at a time (on the original walk).
+const ID_FROM = 'if (id === undefined) { id = T.next++; T.byNode.set(n, id); T.byId.set(id, new WeakRef(n)); }';
+const IDSTRONG = swap(SNAPSHOT, ID_FROM, 'if (id === undefined) { id = T.next++; T.byNode.set(n, id); T.byId.set(id, n); }');
+const IDNOREV = swap(SNAPSHOT, ID_FROM, 'if (id === undefined) { id = T.next++; T.byNode.set(n, id); }');
+const IDARR = swap(SNAPSHOT, ID_FROM, 'if (id === undefined) { id = T.next++; T.byNode.set(n, id); (T.arr || (T.arr = [])).push(n); }');
 const SAME = { sib: SIB, attr: ATTR, names: NAMES, soa: SOA, fast: FAST, 'fast-attr': FAST_ATTR };
 
 const VARIANTS = {
+  'idstrong-split': { kind: 'eval', expr: split(IDSTRONG, 'probe.idstrong', MAX), split: true },
+  'idnorev-split': { kind: 'eval', expr: split(IDNOREV, 'probe.idnorev', MAX), split: true },
+  'idarr-split': { kind: 'eval', expr: split(IDARR, 'probe.idarr', MAX), split: true },
   'sib-split': { kind: 'eval', expr: split(SIB, 'probe.sib', MAX), split: true },
   'attr-split': { kind: 'eval', expr: split(ATTR, 'probe.attr', MAX), split: true },
   'names-split': { kind: 'eval', expr: split(NAMES, 'probe.names', MAX), split: true },

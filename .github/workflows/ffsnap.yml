@@ -27,16 +27,7 @@ jobs:
           /opt/bench-firefox/firefox --version
       - name: Fixtures
         run: python3 bench/ladder/gen_fixtures.py
-      - uses: ./.github/actions/apt-install
-        with:
-          packages: musl-tools
-      - name: Build navigera (static musl, as released)
-        run: |
-          rustup target add x86_64-unknown-linux-musl
-          cargo build --release --locked --bin navigera --target x86_64-unknown-linux-musl
-      - name: navigera ax by phase (round 1)
-        run: python3 bench/probe/nvax.py "$PWD/target/x86_64-unknown-linux-musl/release/navigera" "$PWD/bench/ladder/fixtures" 30 -- --engine firefox --executable /opt/bench-firefox/firefox
-      - name: Raw BiDi probe, same runner
-        run: node bench/probe/ffsnap.mjs --firefox /opt/bench-firefox/firefox --docs 30 --only noop,nav,nav-split,noids-split,fast-split,vibium,vibium-split
-      - name: navigera ax by phase (round 2)
-        run: python3 bench/probe/nvax.py "$PWD/target/x86_64-unknown-linux-musl/release/navigera" "$PWD/bench/ladder/fixtures" 30 -- --engine firefox --executable /opt/bench-firefox/firefox
+      - name: Probe ids (round 1)
+        run: node bench/probe/ffsnap.mjs --firefox /opt/bench-firefox/firefox --docs 30 --only noop,nav-split,noids-split,idstrong-split,idnorev-split,idarr-split,fast-split
+      - name: Probe ids (round 2, a new browser)
+        run: node bench/probe/ffsnap.mjs --firefox /opt/bench-firefox/firefox --docs 30 --only noop,nav-split,noids-split,idstrong-split,idnorev-split,idarr-split,fast-split

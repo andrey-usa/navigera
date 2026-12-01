@@ -2217,3 +2217,38 @@ mod tests {
         assert_eq!(engine_name(&c), "webdriver");
     }
 }
+
+#[cfg(test)]
+mod exp_print_cost {
+    /// Experiment: where an `ax` print's time goes, on a page snapshot JSON
+    /// file named by NV_EXP_SNAP (run with --release --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn print_cost() {
+        let Some(path) = std::env::var_os("NV_EXP_SNAP") else { return };
+        let text = std::fs::read_to_string(path).unwrap();
+        let reps = 200;
+        let (mut p, mut b, mut c, mut r) = (0.0, 0.0, 0.0, 0.0);
+        let mut out = 0;
+        for _ in 0..reps {
+            let t = std::time::Instant::now();
+            let snap = crate::cdp::snap::Snap::from_page_json(&text).unwrap();
+            let t1 = t.elapsed().as_secs_f64();
+            let built = crate::cdp::domax::build(&snap).unwrap();
+            let t2 = t.elapsed().as_secs_f64();
+            let clicks = crate::cdp::page::clickables_of(&snap);
+            let t3 = t.elapsed().as_secs_f64();
+            let (origin, page) = crate::cdp::ax::origin_and_page(&built.url);
+            let opts = crate::cdp::ax::Options {
+                full_text: false, all_refs: false, limit: crate::protocol::DEFAULT_AX_LIMIT, root_backend_id: None,
+                origin, page, clicks, lazy_budget: None,
+            };
+            let rendered = crate::cdp::ax::render_nodes("page", &built.nodes, &built.frames, &opts);
+            let t4 = t.elapsed().as_secs_f64();
+            out = rendered.text.len();
+            p += t1; b += t2 - t1; c += t3 - t2; r += t4 - t3;
+        }
+        let ms = |x: f64| x * 1000.0 / reps as f64;
+        eprintln!("parse {:.3} build {:.3} clickables {:.3} render {:.3} ms (output {out} B)", ms(p), ms(b), ms(c), ms(r));
+    }
+}
