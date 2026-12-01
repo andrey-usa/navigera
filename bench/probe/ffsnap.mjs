@@ -72,7 +72,43 @@ const LAYOUT_ONLY = `(max) => { let c = 0; const view = window;
 // read from the file beside this one.
 const VIBIUM = readFileSync(join(here, 'vibium_a11y.js'), 'utf8').replace(/^\/\/.*\n/gm, '').trim();
 
+// One change each to snapshot.js, then all of them: each must give the same
+// JSON text as the original (checked on one document at the end).
+const swap = (src, from, to) => { if (!src.includes(from)) throw new Error(`snapshot.js changed: ${from.slice(0, 60)}`); return src.split(from).join(to); };
+const KIDS_FROM = `const kids = n.childNodes;
+            for (let k = kids.length - 1; k >= 0; k--) {
+                const c = kids[k];
+                if (c.nodeType === 1 || c.nodeType === 3 || c.nodeType === 10) stack.push([c, i, rendered, tt]);
+            }`;
+const KIDS_TO = `for (let c = n.lastChild; c; c = c.previousSibling) {
+                const ct = c.nodeType;
+                if (ct === 1 || ct === 3 || ct === 10) stack.push([c, i, rendered, tt]);
+            }`;
+const ATTR_FROM = 'for (const a of n.attributes) attrs.push(str(a.name), str(a.value));';
+const ATTR_TO = 'const at = n.attributes; for (let k = 0; k < at.length; k++) { const a = at[k]; attrs.push(str(a.name), str(a.value)); }';
+const NAMES_TO = 'for (const an of n.getAttributeNames()) attrs.push(str(an), str(n.getAttribute(an)));';
+const soa = (src) => swap(swap(src,
+  "const stack = [[doc, -1, true, 'none']];\n        while (stack.length) {\n            const [n, parent, shown, ptt] = stack.pop();",
+  "const sn = [doc], sp = [-1], ss = [true], st = ['none'];\n        while (sn.length) {\n            const n = sn.pop(), parent = sp.pop(), shown = ss.pop(), ptt = st.pop();"),
+  'stack.push([c, i, rendered, tt])', 'sn.push(c), sp.push(i), ss.push(rendered), st.push(tt)');
+const soaShadow = (src) => swap(src, 'stack.push([n.shadowRoot, i, rendered, tt])', '(sn.push(n.shadowRoot), sp.push(i), ss.push(rendered), st.push(tt))');
+const SIB = swap(SNAPSHOT, KIDS_FROM, KIDS_TO);
+const ATTR = swap(SNAPSHOT, ATTR_FROM, ATTR_TO);
+const NAMES = swap(SNAPSHOT, ATTR_FROM, NAMES_TO);
+const SOA = soaShadow(soa(SNAPSHOT));
+const NOIDS = swap(SNAPSHOT, 'N.backendNodeId.push(idOf(n));', 'N.backendNodeId.push(i + 1);');
+const FAST = soaShadow(soa(swap(swap(SNAPSHOT, KIDS_FROM, KIDS_TO), ATTR_FROM, NAMES_TO)));
+const FAST_ATTR = soaShadow(soa(swap(swap(SNAPSHOT, KIDS_FROM, KIDS_TO), ATTR_FROM, ATTR_TO)));
+const SAME = { sib: SIB, attr: ATTR, names: NAMES, soa: SOA, fast: FAST, 'fast-attr': FAST_ATTR };
+
 const VARIANTS = {
+  'sib-split': { kind: 'eval', expr: split(SIB, 'probe.sib', MAX), split: true },
+  'attr-split': { kind: 'eval', expr: split(ATTR, 'probe.attr', MAX), split: true },
+  'names-split': { kind: 'eval', expr: split(NAMES, 'probe.names', MAX), split: true },
+  'soa-split': { kind: 'eval', expr: split(SOA, 'probe.soa', MAX), split: true },
+  'noids-split': { kind: 'eval', expr: split(NOIDS, 'probe.noids', MAX), split: true },
+  'fast-split': { kind: 'eval', expr: split(FAST, 'probe.fast', MAX), split: true },
+  'fast-attr-split': { kind: 'eval', expr: split(FAST_ATTR, 'probe.fastattr', MAX), split: true },
   noop: { kind: 'eval', expr: '1' },
   nav: { kind: 'eval', expr: navExpr },
   'nav-split': { kind: 'eval', expr: split(SNAPSHOT, 'probe.nav', MAX), split: true },
@@ -174,6 +210,15 @@ for (let d = 0; d < total; d++) {
     console.log(JSON.stringify(row));
   }
 }
+
+// Same output: the original's JSON text and each variant's on one new document.
+await send('browsingContext.navigate', { context, url: `${base}/page_a.html`, wait: 'complete' });
+const text = async (fn) => (await evaluate(`JSON.stringify((${fn})(${MAX}))`)).result.value;
+const want = await text(SNAPSHOT);
+const same = [];
+for (const [k, src] of Object.entries(SAME)) same.push(`${k} ${(await text(src)) === want ? 'same' : 'DIFFERENT'}`);
+console.log(`output vs snapshot.js (${want.length} bytes): ${same.join(', ')}`);
+if (process.env.GITHUB_ACTIONS) console.log(`::notice title=ffsnap same output::${same.join(', ')}`);
 
 const med = (xs) => { const s = [...xs].sort((a, b) => a - b); const n = s.length; return n ? (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2) : NaN; };
 console.log(`\nbrowser: ${ua} | docs per variant: ${DOCS} | medians, ms (round trip; in page: make / walk / json)`);
