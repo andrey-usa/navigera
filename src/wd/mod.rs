@@ -1098,9 +1098,10 @@ impl Driver {
         // page's: whatever the check above let through that it cannot
         // print is an error here, not the end of the session.
         let printed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| print_snapshot(&snap, root, opts)))
-        .map_err(|_| {
-            anyhow!("ax: the page's snapshot could not be printed; the page may have changed the built-ins its reader uses: try `text`, or --engine chrome")
-        })??;
+            .map_err(|_| anyhow!(UNPRINTABLE))??;
+        // Freeing a large snapshot takes milliseconds: not on the way to
+        // the answer.
+        std::thread::spawn(move || drop(snap));
         let mut text = match printed {
             Ok(list) => return Ok(list),
             Err(text) => text,
@@ -2004,6 +2005,9 @@ impl Driver {
     }
 }
 
+/// A page snapshot the printer could not print.
+const UNPRINTABLE: &str = "ax: the page's snapshot could not be printed; the page may have changed the built-ins its reader uses: try `text`, or --engine chrome";
+
 /// What `ax` prints, for the WebDriver engines.
 struct AxView {
     full_text: bool,
@@ -2019,19 +2023,38 @@ const LIST_SKIP: &[&str] = &["generic", "none", "presentation", "InlineTextBox",
 /// The flat list of a built tree's nodes (the serve protocol's original
 /// `ax` answer).
 /// What `ax` prints of a page's snapshot: the list (`Ok`), or the tree's
-/// text (`Err`), from `root` down when given.
+/// text (`Err`), from `root` down when given. As Chrome's read: the whole
+/// tree is made only for the list or a scope, else the printer makes the
+/// nodes it reaches; the clickable elements are read beside it, and the
+/// tree is freed off the way to the answer.
 fn print_snapshot(snap: &crate::cdp::snap::Snap, root: Option<u64>, opts: &AxView) -> Result<Result<Value, String>> {
-    let built = match root {
-        Some(r) => crate::cdp::domax::build_scoped(snap, r),
-        None => crate::cdp::domax::build(snap),
+    use crate::cdp::domax;
+    let whole = opts.json_list || root.is_some() || !crate::cdp::page::lazy_build();
+    let strings = domax::strings(snap);
+    let (clicks, built, source) = std::thread::scope(|s| {
+        let clicks = (!opts.json_list).then(|| s.spawn(|| crate::cdp::page::clickables_of(snap)));
+        let (built, source) = match root {
+            Some(r) => (domax::build_scoped(snap, r), None),
+            None if whole => (domax::build(snap), None),
+            None => (None, domax::Lazy::new(snap, &strings)),
+        };
+        (clicks.map(|c| c.join()), built, source)
+    });
+    if let Some(built) = built.as_ref().filter(|_| opts.json_list) {
+        return Ok(Ok(flat_list(built, opts.limit)));
     }
-    .ok_or_else(|| anyhow!("ax: the snapshot has no document"))?;
-    if opts.json_list {
-        return Ok(Ok(flat_list(&built, opts.limit)));
-    }
-    let url = built.url.clone();
-    let (origin, page) = crate::cdp::ax::origin_and_page(&url);
-    let header = format!("page {} {url}", serde_json::to_string(&built.title).unwrap_or_default());
+    let clicks = match clicks {
+        Some(Ok(clicks)) => clicks,
+        // As a panic on this thread: the page's snapshot, not the session.
+        _ => return Err(anyhow!(UNPRINTABLE)),
+    };
+    let (title, url) = match (&built, &source) {
+        (Some(b), _) => (&b.title, &b.url),
+        (None, Some(l)) => (&l.title, &l.url),
+        (None, None) => return Err(anyhow!("ax: the snapshot has no document")),
+    };
+    let (origin, page) = crate::cdp::ax::origin_and_page(url);
+    let header = format!("page {} {url}", serde_json::to_string(title).unwrap_or_default());
     let render_opts = crate::cdp::ax::Options {
         full_text: opts.full_text,
         all_refs: opts.all_refs,
@@ -2039,10 +2062,16 @@ fn print_snapshot(snap: &crate::cdp::snap::Snap, root: Option<u64>, opts: &AxVie
         root_backend_id: root,
         origin,
         page,
-        clicks: crate::cdp::page::clickables_of(snap),
+        clicks,
         lazy_budget: None,
     };
-    let rendered = crate::cdp::ax::render_nodes(&header, &built.nodes, &built.frames, &render_opts);
+    let rendered = match (&built, &source) {
+        (Some(b), _) => crate::cdp::ax::render_nodes(&header, &b.nodes, &b.frames, &render_opts),
+        (_, Some(l)) => crate::cdp::ax::render_source(&header, l, &render_opts),
+        (None, None) => unreachable!(),
+    };
+    drop(source);
+    std::thread::spawn(move || drop((built, render_opts)));
     Ok(Err(rendered.text))
 }
 

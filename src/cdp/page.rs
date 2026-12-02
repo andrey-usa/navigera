@@ -8406,7 +8406,7 @@ fn const_calls() -> bool {
 /// Whether a read from the DOM snapshot makes only the tree nodes its
 /// printer reaches (see [`domax::Lazy`]); `NAVIGERA_LAZY_BUILD=0` makes
 /// the whole tree first, to compare against.
-fn lazy_build() -> bool {
+pub(crate) fn lazy_build() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NAVIGERA_LAZY_BUILD").map_or(true, |v| v.trim() != "0"))
 }

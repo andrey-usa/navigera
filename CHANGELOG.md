@@ -97,6 +97,20 @@ All notable changes to this project are documented here. The format follows
   on one document 19.03 instead of 20.50. Finding an element by ref costs
   the page 0.40 ms for the listing's last node, 0.20 for one halfway, and
   0.01 for the same ref again.
+- `ax` on Firefox, Safari and WebDriver servers prints the page as Chrome's
+  read does: the printer makes only the tree nodes it reaches, the
+  clickable elements are read on a second thread beside it, and the tree
+  and the snapshot are freed after the answer, not before it. On every
+  engine the printer makes fewer strings: a name compared with the text
+  below it word by word instead of joined into a new one, a test for
+  "any text below" that copies none, whitespace squashed in one pass. The
+  tree printed is the same, byte for byte (the bench's three pages, both
+  snapshot kinds, at the default limit, in full text and with every ref).
+  Locally (glibc build, medians of 20) the printer runs 12.6% fewer
+  instructions on a whole tree of the bench's listing (3,040 nodes) and
+  7.7% fewer on Chrome's lazy one, and a WebDriver read of the listing
+  spends 3.18 ms between the page's answer and the text instead of 3.89;
+  of the 117,308-node page, 72 ms instead of 146.
 - The Moli engine now starts `moli serve --layout --realtime` (Moli
   1.1.28+, which rejects the flag before that): with realtime layout the
   probe finds Moli's layout live, so navigera takes no 1x1 screenshot
