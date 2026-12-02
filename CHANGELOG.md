@@ -110,7 +110,16 @@ All notable changes to this project are documented here. The format follows
   instructions on a whole tree of the bench's listing (3,040 nodes) and
   7.7% fewer on Chrome's lazy one, and a WebDriver read of the listing
   spends 3.18 ms between the page's answer and the text instead of 3.89;
-  of the 117,308-node page, 72 ms instead of 146.
+  of the 117,308-node page, 72 ms instead of 146. On CI the gain on the
+  listing is smaller: in
+  [run 46812745406](https://github.com/andrey-usa/navigera/actions/runs/46812745406)
+  (Firefox 161, static musl builds, 60 freshly loaded listings per build,
+  against the build before it on the same runner) printing took 3.92 ms
+  instead of 4.10 by median (mean 0.24 ms less, 95% interval 0.50 less to
+  0.04 more), reading the page's answer 0.06 ms longer (that code is
+  unchanged; the cause is not found), and a document's first `ax` as a
+  whole is within the run's noise (26.45 ms against 26.90 by median, the
+  shift's 95% interval -2.14 to +1.03).
 - The Moli engine now starts `moli serve --layout --realtime` (Moli
   1.1.28+, which rejects the flag before that): with realtime layout the
   probe finds Moli's layout live, so navigera takes no 1x1 screenshot
