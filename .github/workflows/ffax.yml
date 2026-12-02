@@ -1,0 +1,52 @@
+name: ffax probe
+
+# The WebDriver engines' ax on Firefox, this build against the one before
+# it (d6c7ae8): navigera's own ax by phase, two static musl builds with the
+# experiment's timing lines, round robin. Runs on pushes to its experiment
+# branch only.
+on:
+  push:
+    branches: [experiment-62]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Firefox stable, as the bench installs it
+        run: |
+          curl -fsSL --retry 4 --retry-all-errors 'https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64&lang=en-US' -o /tmp/firefox.tar.xz
+          sudo mkdir -p /opt/bench-firefox
+          sudo tar -xJf /tmp/firefox.tar.xz -C /opt/bench-firefox --strip-components=1
+          /opt/bench-firefox/firefox --version
+      - name: Fixtures
+        run: python3 bench/ladder/gen_fixtures.py
+      - uses: ./.github/actions/apt-install
+        with:
+          packages: musl-tools
+      - name: Build navigera, this build (static musl, as released, timing lines)
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          git apply bench/probe/axt-new.patch
+          cargo build --release --locked --bin navigera --target x86_64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/navigera /tmp/nv-new
+      - name: Build navigera, the build before (same timing lines)
+        run: |
+          base=d6c7ae86f34abcf9abfef6057f3e0e8a5662b9a7
+          git fetch --no-tags --depth=1 origin "$base"
+          git worktree add /tmp/base "$base"
+          git -C /tmp/base apply "$PWD/bench/probe/axt-base.patch"
+          CARGO_TARGET_DIR="$PWD/target-base" cargo build --release --locked --bin navigera --target x86_64-unknown-linux-musl --manifest-path /tmp/base/Cargo.toml
+          cp target-base/x86_64-unknown-linux-musl/release/navigera /tmp/nv-base
+      - name: navigera ax by phase, the build before (round 1)
+        run: python3 bench/probe/nvax.py /tmp/nv-base "$PWD/bench/ladder/fixtures" 30 -- --engine firefox --executable /opt/bench-firefox/firefox
+      - name: navigera ax by phase, this build (round 1)
+        run: python3 bench/probe/nvax.py /tmp/nv-new "$PWD/bench/ladder/fixtures" 30 -- --engine firefox --executable /opt/bench-firefox/firefox
+      - name: navigera ax by phase, this build (round 2)
+        run: python3 bench/probe/nvax.py /tmp/nv-new "$PWD/bench/ladder/fixtures" 30 -- --engine firefox --executable /opt/bench-firefox/firefox
+      - name: navigera ax by phase, the build before (round 2)
+        run: python3 bench/probe/nvax.py /tmp/nv-base "$PWD/bench/ladder/fixtures" 30 -- --engine firefox --executable /opt/bench-firefox/firefox
