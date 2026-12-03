@@ -195,7 +195,21 @@ All notable changes to this project are documented here. The format follows
   instead of 48.5 on a 1,000-row table (5 of 8) and 17.3 instead of 24.2
   on a 500-card listing (8 of 8), with the same output; on a browser of
   its own (`--own-browser`) 645 instead of 888 (8 of 8), 40.5 instead of
-  57.0 (7 of 8) and 23.2 instead of 27.9 (8 of 8). `NAVIGERA_CDP_CBOR=0`
+  57.0 (7 of 8) and 23.2 instead of 27.9 (8 of 8). On CI (run
+  47196876508: the static Linux build and macOS 15, Chrome 158, 24 fresh
+  sessions per page on each build's own shared browser, the builds' order
+  turned each round) the first `ax` took 527 ms instead of 790 on that
+  page on Linux (24 of 24 faster) and 472 instead of 739 on macOS (23 of
+  24), 34.9 instead of 49.4 and 42.2 instead of 56.7 on the table, and
+  21.1 instead of 25.1 and 27.1 instead of 32.0 on the listing; a repeated
+  `ax` was 3 to 5 ms faster on the listing and the large page, and on
+  Linux 1.1 ms slower on the table (10.6 instead of 9.5: rendering the
+  patched tree, not yet explained). A `click` just after those reads took
+  longer by itself (38.5 ms instead of 25.9 on the listing on Linux): it
+  starts sooner after the page loaded, and waits for the element's box to
+  settle; from `goto` to the end of the click the session took as long
+  (+0.4 ms, 95% -1.9..+2.7) on the listing, and 259 ms less on the large
+  page. Output and screenshots were the same. `NAVIGERA_CDP_CBOR=0`
   keeps JSON. A WebSocket (`--transport ws`, Windows, `--attach`) still
   carries JSON.
 - The Moli engine now starts `moli serve --layout --realtime` (Moli
