@@ -17,7 +17,7 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 
 use super::ax;
-use super::client::CdpClient;
+use super::client::{CdpClient, RawResult};
 use super::domax;
 use super::events::Shared;
 use super::fxhash::{FxMap, FxSet};
@@ -5291,6 +5291,20 @@ impl Page {
         res
     }
 
+    /// [`Page::send`] for a large result read straight into the caller's
+    /// types (see [`CdpClient::send_raw`]).
+    fn send_raw(&self, method: &str, params: Value, timeout: Duration) -> Result<RawResult> {
+        use std::sync::atomic::Ordering;
+        let timeout = if self.stalled.load(Ordering::SeqCst) { timeout.min(STALLED_WAIT) } else { timeout };
+        let res = self.block_on(self.client.send_raw(method, params, Some(&self.session_id), timeout));
+        match &res {
+            Ok(_) => self.stalled.store(false, Ordering::SeqCst),
+            Err(e) if format!("{e:#}").contains(super::client::NO_ANSWER) => self.stalled.store(true, Ordering::SeqCst),
+            Err(_) => {}
+        }
+        res
+    }
+
     /// Keeps [`Page::metrics`] after a call this tab answered.
     fn note_metrics(&self, method: &str) {
         let on = match method {
@@ -8375,7 +8389,7 @@ impl Page {
     /// `.class` for each element, to tell apart actionable elements that
     /// have no name or text.
     fn clickables(&self, timeout: Duration) -> ax::Clickables {
-        match self.dom_snapshot(timeout).as_deref().and_then(snap_from_text) {
+        match self.dom_snapshot(timeout).as_ref().and_then(snap_from_raw) {
             Some(snap) => clickables_from(&snap),
             None => ax::Clickables::default(),
         }
@@ -8387,24 +8401,30 @@ impl Page {
     /// to drop what a display lock skips. No `includeDOMRects`: `layout.bounds`
     /// is always there, and the extra offset/client/scroll rects were about
     /// two thirds of the call's time on a 2,000-row table.
-    /// The answer comes as its JSON text ([`super::client::TEXT_RESULT`]):
-    /// read it with [`snap_from_text`].
-    fn dom_snapshot(&self, timeout: Duration) -> Option<String> {
+    /// The answer comes as Chrome wrote it ([`CdpClient::send_raw`]): read
+    /// it with [`snap_from_raw`].
+    fn dom_snapshot(&self, timeout: Duration) -> Option<RawResult> {
         let params = json!({ "computedStyles": CAPTURE_STYLES });
-        match self.send("DOMSnapshot.captureSnapshot", params, timeout).ok()? {
-            Value::String(text) => Some(text),
-            value => Some(value.to_string()),
-        }
+        self.send_raw("DOMSnapshot.captureSnapshot", params, timeout).ok()
     }
 }
 
-/// A capture's columns from its JSON text: read straight into them, or,
-/// if Chrome's answer has a shape the typed read doesn't take, through
-/// JSON values as before; a page text with a lone surrogate is read with
-/// U+FFFD in its place.
-fn snap_from_text(text: &str) -> Option<Snap> {
-    let read = |text: &str| Snap::from_json(text).or_else(|| Snap::from_value(&serde_json::from_str(text).ok()?));
-    read(text).or_else(|| read(&super::client::lone_surrogates_replaced(text)?))
+/// A capture's columns from its answer as Chrome wrote it: read straight
+/// into them, or, if Chrome's answer has a shape the typed read doesn't
+/// take, through JSON values as before. A page text with a lone surrogate
+/// is read with U+FFFD in its place (CBOR's reader does that itself).
+fn snap_from_raw(raw: &RawResult) -> Option<Snap> {
+    match raw {
+        RawResult::Json(text) => {
+            let read =
+                |text: &str| Snap::from_json(text).or_else(|| Snap::from_value(&serde_json::from_str(text).ok()?));
+            read(text).or_else(|| read(&super::client::lone_surrogates_replaced(text)?))
+        }
+        RawResult::Cbor(bytes, span) => {
+            let result = &bytes[span.clone()];
+            Snap::from_cbor(result).or_else(|| Snap::from_value(&super::cbor::to_value(result).ok()?))
+        }
+    }
 }
 
 /// Whether a DOM snapshot holds a closed shadow root: the page's scripts
@@ -9189,9 +9209,9 @@ impl Page {
         // pauses.
         let _ = self.kept_object(&self.document, "document", timeout);
         let started = std::time::Instant::now();
-        let Some(text) = self.dom_snapshot(timeout) else { return "no snapshot" };
-        let Some(snap) = snap_from_text(&text) else { return "no document" };
-        drop(std::thread::spawn(move || drop(text)));
+        let Some(raw) = self.dom_snapshot(timeout) else { return "no snapshot" };
+        let Some(snap) = snap_from_raw(&raw) else { return "no document" };
+        drop(std::thread::spawn(move || drop(raw)));
         crate::timing::record("pre_read", started);
         if watched < snap.docs.len() as u64 || has_closed_shadow_root(&snap) {
             return "not watched whole";
@@ -9382,10 +9402,10 @@ impl Page {
                     }
                 }
                 let started = std::time::Instant::now();
-                let text = self.dom_snapshot(timeout).ok_or_else(|| anyhow::anyhow!("no DOM snapshot"))?;
+                let raw = self.dom_snapshot(timeout).ok_or_else(|| anyhow::anyhow!("no DOM snapshot"))?;
                 crate::timing::record("ax_dom_snapshot", started);
                 let started = std::time::Instant::now();
-                let snap = snap_from_text(&text).ok_or_else(|| anyhow::anyhow!("the snapshot has no document"))?;
+                let snap = snap_from_raw(&raw).ok_or_else(|| anyhow::anyhow!("the snapshot has no document"))?;
                 crate::timing::record("ax_dom_columns", started);
                 snap
             }

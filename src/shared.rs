@@ -52,7 +52,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::cdp::client::WS_MESSAGE_MAX;
+use crate::cdp::client::{Frame, WS_MESSAGE_MAX};
 use crate::cdp::CdpClient;
 use crate::protocol::SessionConfig;
 use crate::session::endpoint::{self, Listener, Stream};
@@ -452,7 +452,8 @@ pub fn close_if_unused(socket: &Path) {
 pub const NOT_CLOSED: &str = "this browser is shared with other sessions: it closes on its own once no session uses it";
 
 struct Router {
-    to_chrome: tokio::sync::mpsc::UnboundedSender<String>,
+    /// JSON texts to the browser (see [`crate::browser::launch_host`]).
+    to_chrome: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     /// Says as soon as the connection to the browser has ended: a request
     /// refused then never left the host, so it positively did not run.
     chrome_dead: Arc<AtomicBool>,
@@ -474,7 +475,8 @@ impl Router {
     fn send_chrome(&mut self, pending: Pending, method: &str, params: &str, session: Option<&str>) {
         let id = self.next_id;
         self.next_id += 1;
-        if self.chrome_dead.load(Ordering::SeqCst) || self.to_chrome.send(command(id, method, params, session)).is_err()
+        if self.chrome_dead.load(Ordering::SeqCst)
+            || self.to_chrome.send(command(id, method, params, session).into_bytes()).is_err()
         {
             // The writer to the browser is gone: a client's request never
             // left the host, so it positively did not run. Say so - the
@@ -547,7 +549,7 @@ impl Router {
                     out.push_str(&quoted(&root));
                     out.push('}');
                 }
-                if self.chrome_dead.load(Ordering::SeqCst) || self.to_chrome.send(out).is_err() {
+                if self.chrome_dead.load(Ordering::SeqCst) || self.to_chrome.send(out.into_bytes()).is_err() {
                     // The writer to the browser is gone: the request never
                     // left the host, so it positively did not run. Say so -
                     // the session relaunches the browser and runs it.
@@ -816,9 +818,17 @@ pub fn serve_host(config: &SessionConfig) -> ExitCode {
     // hop to another thread on the way to the client's socket.
     {
         let router = Arc::clone(&router);
-        browser.take_raw(Box::new(move |text| {
-            if let Ok(mut router) = router.lock() {
-                router.on_chrome(text);
+        browser.take_raw(Box::new(move |frame| {
+            let Ok(mut router) = router.lock() else { return };
+            match frame {
+                Frame::Json(text) => router.on_chrome(text),
+                // The host's browser speaks JSON (`launch_host`); a CBOR
+                // message would still be routed, as its JSON form.
+                Frame::Cbor(bytes) => {
+                    if let Ok(value) = crate::cdp::cbor::to_value(bytes) {
+                        router.on_chrome(&value.to_string());
+                    }
+                }
             }
         }));
     }
@@ -830,8 +840,8 @@ pub fn serve_host(config: &SessionConfig) -> ExitCode {
         let router = Arc::clone(&router);
         move |failed, unsent| {
             if let Ok(mut router) = router.lock() {
-                for text in std::iter::once(failed).chain(unsent) {
-                    if let Some(global) = routed_id(&text) {
+                for bytes in std::iter::once(failed).chain(unsent) {
+                    if let Some(global) = std::str::from_utf8(&bytes).ok().and_then(routed_id) {
                         router.never_reached(global);
                     }
                 }
@@ -1012,17 +1022,17 @@ mod tests {
         let (mut r, mut chrome) = router();
         let (a_out, a) = mpsc::channel();
         r.new_client(1, Out::Channel(a_out));
-        let attach = json(&chrome.try_recv().unwrap());
+        let attach = json(chrome.try_recv().unwrap());
         r.on_chrome(&format!(r#"{{"id":{},"result":{{"sessionId":"RA"}}}}"#, attach["id"]));
         r.on_client(1, r#"{"id":11,"method":"Target.getTargets","params":{}}"#.into());
-        let sent = json(&chrome.try_recv().unwrap());
+        let sent = json(chrome.try_recv().unwrap());
         assert_eq!((sent["method"].as_str(), sent["sessionId"].as_str()), (Some("Target.getTargets"), Some("RA")));
         r.on_chrome(&format!(r#"{{"id":{},"result":{{"targetInfos":[]}},"sessionId":"RA"}}"#, sent["id"]));
         assert_eq!(received(&a), vec![json(r#"{"id":11,"result":{"targetInfos":[]}}"#)]);
         // A tab session's command keeps its session both ways.
         r.owners.insert("PA".into(), 1);
         r.on_client(1, r#"{"id":12,"method":"Runtime.evaluate","params":{"expression":"1"},"sessionId":"PA"}"#.into());
-        let sent = json(&chrome.try_recv().unwrap());
+        let sent = json(chrome.try_recv().unwrap());
         assert_eq!(sent["sessionId"], "PA");
         r.on_chrome(&format!(r#"{{"id":{},"result":{{"result":{{"value":1}}}},"sessionId":"PA"}}"#, sent["id"]));
         assert_eq!(received(&a), vec![json(r#"{"id":12,"result":{"result":{"value":1}},"sessionId":"PA"}"#)]);
@@ -1061,7 +1071,7 @@ mod tests {
         assert_eq!(r.position(), 9, "read one byte past the bound, no further");
     }
 
-    fn router() -> (Router, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    fn router() -> (Router, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
         let (to_chrome, from_router) = tokio::sync::mpsc::unbounded_channel();
         let router = Router {
             to_chrome,
@@ -1076,8 +1086,8 @@ mod tests {
         (router, from_router)
     }
 
-    fn json(text: &str) -> serde_json::Value {
-        serde_json::from_str(text).unwrap()
+    fn json(text: impl AsRef<[u8]>) -> serde_json::Value {
+        serde_json::from_slice(text.as_ref()).unwrap()
     }
 
     fn received(rx: &mpsc::Receiver<Vec<u8>>) -> Vec<serde_json::Value> {
@@ -1099,15 +1109,15 @@ mod tests {
         let (b_out, b) = mpsc::channel();
         r.new_client(1, Out::Channel(a_out));
         r.new_client(2, Out::Channel(b_out));
-        let attach_a = json(&chrome.try_recv().unwrap());
-        let attach_b = json(&chrome.try_recv().unwrap());
+        let attach_a = json(chrome.try_recv().unwrap());
+        let attach_b = json(chrome.try_recv().unwrap());
         assert_eq!(attach_a["method"], "Target.attachToBrowserTarget");
         // A message sent before the root exists waits for it.
         r.on_client(1, r#"{"id":1,"method":"Target.createBrowserContext","params":{}}"#.into());
         assert!(chrome.try_recv().is_err());
         r.on_chrome(&format!(r#"{{"id":{},"result":{{"sessionId":"RA"}}}}"#, attach_a["id"]));
         r.on_chrome(&format!(r#"{{"id":{},"result":{{"sessionId":"RB"}}}}"#, attach_b["id"]));
-        let create = json(&chrome.try_recv().unwrap());
+        let create = json(chrome.try_recv().unwrap());
         assert_eq!(create["sessionId"], "RA");
         assert_eq!(create["method"], "Target.createBrowserContext");
         r.on_chrome(&format!(r#"{{"id":{},"result":{{"browserContextId":"CA"}},"sessionId":"RA"}}"#, create["id"]));
@@ -1116,7 +1126,7 @@ mod tests {
 
         // A's tab session is A's: its events go to A only, with the id.
         r.on_client(1, r#"{"id":2,"method":"Target.attachToTarget","params":{"targetId":"T"}}"#.into());
-        let attach = json(&chrome.try_recv().unwrap());
+        let attach = json(chrome.try_recv().unwrap());
         r.on_chrome(&format!(r#"{{"id":{},"result":{{"sessionId":"PA"}},"sessionId":"RA"}}"#, attach["id"]));
         r.on_chrome(r#"{"method":"Page.loadEventFired","params":{"timestamp":1},"sessionId":"PA"}"#);
         r.on_chrome(r#"{"method":"Target.targetCreated","params":{"targetInfo":{}},"sessionId":"RB"}"#);
@@ -1139,11 +1149,11 @@ mod tests {
 
         // A leaves: its context is disposed, then its root detached.
         r.gone(1);
-        let dispose = json(&chrome.try_recv().unwrap());
+        let dispose = json(chrome.try_recv().unwrap());
         assert_eq!(dispose["method"], "Target.disposeBrowserContext");
         assert_eq!(dispose["params"]["browserContextId"], "CA");
         assert!(dispose.get("sessionId").is_none());
-        let detach = json(&chrome.try_recv().unwrap());
+        let detach = json(chrome.try_recv().unwrap());
         assert_eq!(detach["params"]["sessionId"], "RA");
         assert!(!r.owners.values().any(|c| *c == 1));
         assert!(r.idle_since.is_none(), "B is still there");

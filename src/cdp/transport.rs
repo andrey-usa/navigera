@@ -271,7 +271,8 @@ pub fn launch_electron(exe: &str, args: &[String], no_sandbox: bool) -> Result<L
 
 /// A browser launched with `--remote-debugging-pipe`: CDP runs over two
 /// anonymous pipes (Chrome reads commands on fd 3, writes replies on fd 4;
-/// messages are NUL-terminated JSON).
+/// messages are NUL-terminated JSON, or with `=cbor` Chrome's CBOR, see
+/// `cdp::cbor`).
 ///
 /// Compared with `--remote-debugging-port`: no DevTools HTTP/WebSocket server
 /// to start and no handshake, and — more important for agents on shared
@@ -331,7 +332,12 @@ impl StderrTail {
 }
 
 #[cfg(unix)]
-pub fn launch_chrome_pipe(exe: &str, headless: bool, chrome_flags: &[String]) -> Result<LaunchedPipe> {
+pub fn launch_chrome_pipe(
+    exe: &str,
+    headless: bool,
+    chrome_flags: &[String],
+    codec: super::client::Codec,
+) -> Result<LaunchedPipe> {
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
 
@@ -354,7 +360,11 @@ pub fn launch_chrome_pipe(exe: &str, headless: bool, chrome_flags: &[String]) ->
     if headless {
         cmd.arg("--headless=new").arg(HEADLESS_MOUSE);
     }
-    cmd.arg("--remote-debugging-pipe")
+    let pipe = match codec {
+        super::client::Codec::Json => "--remote-debugging-pipe",
+        super::client::Codec::Cbor => "--remote-debugging-pipe=cbor",
+    };
+    cmd.arg(pipe)
         .arg(format!("--user-data-dir={}", profile_dir.path().display()))
         .args(chrome_flags)
         .stdin(Stdio::null())

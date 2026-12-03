@@ -17,6 +17,7 @@
 pub mod attach;
 pub mod ax;
 mod browser;
+pub(crate) mod cbor;
 pub(crate) mod client;
 pub(crate) mod domax;
 pub mod downloads;

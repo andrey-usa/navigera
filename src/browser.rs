@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
 
+use crate::cdp::client::Codec;
 use crate::cdp::{
     self, AxOptions, Browser, DialogPolicy, LaunchOptions, Page, Target, DEFAULT_ELEMENT_WAIT, SIDE_EFFECTS_CHECKED,
     SIDE_EFFECTS_RUN,
@@ -906,6 +907,7 @@ fn launch_chrome(
     headless: bool,
     executable: Option<&str>,
     transport: &str,
+    pipe_codec: Codec,
 ) -> Result<(Browser, String)> {
     // Natural mode wants the full Chrome even headless:
     // chrome-headless-shell is a different program with tells of its
@@ -925,6 +927,7 @@ fn launch_chrome(
                 chrome_flags: flags,
                 debugging_port: None,
                 pipe: transport == "pipe",
+                pipe_codec,
             },
         )?;
         // A browser that cannot start its sandbox dies before the
@@ -981,8 +984,21 @@ fn launch_chrome(
 /// transport (the private pipe on Linux/macOS).
 pub fn launch_host(headless: bool, executable: Option<&str>) -> Result<(tokio::runtime::Runtime, Browser)> {
     let runtime = engine_runtime()?;
-    let (browser, _) = launch_chrome(runtime.handle(), headless, executable, DEFAULT_TRANSPORT)?;
+    // JSON: the host routes its clients' messages as JSON text.
+    let (browser, _) = launch_chrome(runtime.handle(), headless, executable, DEFAULT_TRANSPORT, Codec::Json)?;
     Ok((runtime, browser))
+}
+
+/// The form of CDP messages on a browser's pipe: Chrome's CBOR, which a
+/// browser writes several times faster than JSON text (a 60,000-element
+/// page's DOM snapshot: ~30 ms of the browser's time against ~270), unless
+/// `NAVIGERA_CDP_CBOR=0` asks for JSON, to compare against.
+fn pipe_codec() -> Codec {
+    if std::env::var("NAVIGERA_CDP_CBOR").is_ok_and(|v| v.trim() == "0") {
+        Codec::Json
+    } else {
+        Codec::Cbor
+    }
 }
 
 /// CDP transport when none is asked for. The pipe (fds 3/4) is Unix-only
@@ -1186,7 +1202,7 @@ impl BrowserSession {
             crate::timing::log(&format!("[browser] engine={} launched {} via {bin}", server.name(), browser.ws_url()));
             (browser, bin)
         } else {
-            launch_chrome(&handle, headless, executable, &transport)?
+            launch_chrome(&handle, headless, executable, &transport, pipe_codec())?
         };
         crate::timing::record("browser_up", launch_started);
         let page_started = std::time::Instant::now();
@@ -3504,7 +3520,7 @@ impl BrowserSession {
         // Launched as navigera launches any Chrome (its flags, and the
         // `--no-sandbox` fallback where the sandbox cannot start: a bare
         // launch dies there, as on Ubuntu runners), over a port.
-        let (probe, _) = launch_chrome(self.browser.handle(), true, Some(&exe), "port")
+        let (probe, _) = launch_chrome(self.browser.handle(), true, Some(&exe), "port", Codec::Json)
             .context("starting the session's browser once more, with a port, to read its protocol")?;
         let answer = devtools_http(probe.ws_url())
             .ok_or_else(|| anyhow::anyhow!("the second browser gave no DevTools port ({})", probe.ws_url()))

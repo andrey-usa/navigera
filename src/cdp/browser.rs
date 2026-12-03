@@ -27,6 +27,8 @@ pub struct LaunchOptions {
     pub debugging_port: Option<u16>,
     /// CDP over `--remote-debugging-pipe` instead of a WebSocket port.
     pub pipe: bool,
+    /// The form of the pipe's messages.
+    pub pipe_codec: super::client::Codec,
 }
 
 /// The name messages give a Chrome-family browser, by its executable's
@@ -270,12 +272,12 @@ impl Browser {
         let started = std::time::Instant::now();
         #[cfg(unix)]
         if opts.pipe && opts.debugging_port.is_none() {
-            let launched =
-                transport::launch_chrome_pipe(&opts.exe, opts.headless, &opts.chrome_flags).context("launch chrome")?;
+            let launched = transport::launch_chrome_pipe(&opts.exe, opts.headless, &opts.chrome_flags, opts.pipe_codec)
+                .context("launch chrome")?;
             crate::timing::record("spawn", started);
             let client = {
                 let _guard = handle.enter();
-                handle.block_on(CdpClient::connect_pipe(launched.from_browser, launched.to_browser))
+                handle.block_on(CdpClient::connect_pipe(launched.from_browser, launched.to_browser, opts.pipe_codec))
             }
             .context("connect to the browser over its pipe")?;
             let mut browser =
@@ -408,9 +410,9 @@ impl Browser {
         Self::finish(handle, client, None, None, label)
     }
 
-    /// A sender of raw JSON texts to the browser (see
+    /// A sender of raw messages to the browser (see
     /// [`CdpClient::raw_writer`]).
-    pub fn raw_writer(&self) -> Result<tokio::sync::mpsc::UnboundedSender<String>> {
+    pub fn raw_writer(&self) -> Result<tokio::sync::mpsc::UnboundedSender<Vec<u8>>> {
         self.client.raw_writer()
     }
 

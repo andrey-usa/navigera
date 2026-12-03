@@ -108,10 +108,19 @@ impl Snap {
     /// 10,000-row table's 7 MB: ~50 ms as values, see `wire`). None when
     /// the text isn't a capture.
     pub fn from_json(text: &str) -> Option<Snap> {
-        let capture: wire::Capture = serde_json::from_str(text).ok()?;
+        Some(Self::from_capture(serde_json::from_str(text).ok()?))
+    }
+
+    /// [`Snap::from_json`] from the answer in Chrome's binary form (see
+    /// `cdp::cbor`): no number written out as text and read back.
+    pub fn from_cbor(bytes: &[u8]) -> Option<Snap> {
+        Some(Self::from_capture(super::cbor::from_slice(bytes).ok()?))
+    }
+
+    fn from_capture(capture: wire::Capture) -> Snap {
         let words = Self::words(&capture.strings);
         let docs = capture.documents.into_iter().map(|d| SnapDoc::from_wire(d, words[0])).collect();
-        Some(Self::unlocked(capture.strings, docs, words))
+        Self::unlocked(capture.strings, docs, words)
     }
 
     /// [`Snap::from_json`] for a capture a page's own script made (the
@@ -1051,6 +1060,54 @@ mod wire {
 
 #[cfg(test)]
 mod tests {
+    /// Chrome's answer to one capture in both pipe forms (`NV_CBOR_DIR`:
+    /// json-<page>.json, a JSON-mode message; cbor-<page>.bin, a CBOR-mode
+    /// one, from two browsers): the same columns from each (the browsers'
+    /// random ids aside), and the time of each read.
+    #[test]
+    #[ignore]
+    fn probe_a_capture_reads_the_same_from_cbor() {
+        let dir = std::env::var("NV_CBOR_DIR").expect("NV_CBOR_DIR");
+        let reps: usize = std::env::var("REPS").ok().and_then(|r| r.parse().ok()).unwrap_or(9);
+        let med = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let ids = |snap: &Snap| {
+            let mut snap = snap.clone();
+            for s in &mut snap.strings {
+                if s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    *s = "ID".into();
+                }
+            }
+            format!("{snap:?}")
+        };
+        for p in ["page_a", "page_b", "page_c"] {
+            let text = std::fs::read_to_string(format!("{dir}/json-{p}.json")).unwrap();
+            let bytes = std::fs::read(format!("{dir}/cbor-{p}.bin")).unwrap();
+            let result = &text[super::super::client::result_span_for_tests(&text).unwrap()];
+            let span = super::super::cbor::span_of(&bytes, "result").unwrap();
+            let (a, b) = (Snap::from_json(result).unwrap(), Snap::from_cbor(&bytes[span.clone()]).unwrap());
+            assert!(ids(&a) == ids(&b), "{p}: the columns differ");
+            let (mut tj, mut tc) = (vec![], vec![]);
+            for _ in 0..reps {
+                let t = std::time::Instant::now();
+                drop(Snap::from_json(result));
+                tj.push(t.elapsed().as_secs_f64() * 1e3);
+                let t = std::time::Instant::now();
+                drop(Snap::from_cbor(&bytes[span.clone()]));
+                tc.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            eprintln!(
+                "{p}: same columns; read from JSON {:.2} ms ({} B), from CBOR {:.2} ms ({} B)",
+                med(tj),
+                result.len(),
+                med(tc),
+                span.len()
+            );
+        }
+    }
+
     /// The WebDriver page script's layout (a style index into a table of
     /// tuples, boxes only for elements' rows) reads as the same rows as
     /// Chrome's columns; a bad index or a short box list fills, as a short
@@ -1225,11 +1282,14 @@ mod tests {
     use serde_json::json;
 
     /// html > body > [div#a > "x", p > "y"]
-    /// The snapshot read from values and from its text, which must agree.
+    /// The snapshot read from values, from its text and from its CBOR as
+    /// Chrome writes it, which must agree.
     fn read_both(v: &Value) -> Snap {
         let from_value = Snap::from_value(v).unwrap();
         let from_json = Snap::from_json(&v.to_string()).expect("typed read");
         assert_eq!(format!("{from_json:?}"), format!("{from_value:?}"), "typed read differs");
+        let from_cbor = Snap::from_cbor(&super::super::cbor::chrome_form(v)).expect("CBOR read");
+        assert_eq!(format!("{from_cbor:?}"), format!("{from_value:?}"), "CBOR read differs");
         from_json
     }
 
@@ -1238,7 +1298,7 @@ mod tests {
     #[test]
     fn the_typed_read_takes_what_the_value_read_takes() {
         let v = json!({
-            "strings": ["#document", "HTML", "hidden", "x"],
+            "strings": ["#document", "HTML", "hidden", "x", "\u{e9}\u{2014}\u{1d11e}"],
             "documents": [{
                 "nodes": {
                     "parentIndex": [-1, 0, 1],

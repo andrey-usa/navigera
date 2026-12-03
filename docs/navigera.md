@@ -599,7 +599,13 @@ MCP Registry, as `io.github.andrey-usa/navigera`.
   no TCP port, and the browser exits when navigera dies. `--transport ws`
   (or `$NAVIGERA_CDP_TRANSPORT=ws`) opens a DevTools WebSocket port instead, for
   attaching other tools. Windows always uses `ws`; Chrome runs in a
-  kill-on-close job object there, so it still exits with navigera.
+  kill-on-close job object there, so it still exits with navigera. On a
+  session's own browser's pipe (`--own-browser`) messages are in Chrome's
+  binary form (CBOR, `--remote-debugging-pipe=cbor`), which Chrome writes
+  far faster than JSON text: a 60,000-element page's DOM snapshot costs
+  the browser ~30 ms of CPU, against ~270 ms as JSON, and its first `ax`
+  takes ~650 ms instead of ~890.
+  `NAVIGERA_CDP_CBOR=0` keeps JSON.
 - **Shared browser.** Named sessions (and `navigera mcp`) share one
   browser, each in a browser context of its own: tabs, popups, cookies,
   local storage, cache, downloads (each session's own directory),
