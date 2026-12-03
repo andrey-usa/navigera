@@ -454,19 +454,19 @@ impl CdpClient {
         let reader =
             tokio::net::unix::pipe::Receiver::from_owned_fd(from_browser).context("CDP pipe (browser -> us)")?;
         let writer = tokio::net::unix::pipe::Sender::from_owned_fd(to_browser).context("CDP pipe (us -> browser)")?;
-        Ok(Self::connect_framed_max(reader, writer, codec, WS_MESSAGE_MAX))
+        Ok(Self::connect_framed(reader, writer, codec))
     }
 
-    /// Connect over a byte stream carrying NUL-terminated JSON messages, as
-    /// Chrome's pipe does: the pipe itself, or a shared-browser host's
+    /// Connect over a byte stream carrying messages as Chrome's pipe does,
+    /// in `codec`'s form: the pipe itself, or a shared-browser host's
     /// socket (see `crate::shared`). A message is bounded as on a
     /// WebSocket ([`WS_MESSAGE_MAX`]).
-    pub fn connect_framed<R, W>(reader: R, writer: W) -> Self
+    pub fn connect_framed<R, W>(reader: R, writer: W, codec: Codec) -> Self
     where
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        Self::connect_framed_max(reader, writer, Codec::Json, WS_MESSAGE_MAX)
+        Self::connect_framed_max(reader, writer, codec, WS_MESSAGE_MAX)
     }
 
     /// [`CdpClient::connect_framed`] in either form, with a message bound
@@ -1317,7 +1317,7 @@ mod tests {
     fn framed_pair() -> (CdpClient, UnixStream) {
         let (a, b) = UnixStream::pair().unwrap();
         let (r, w) = a.into_split();
-        (CdpClient::connect_framed(r, w), b)
+        (CdpClient::connect_framed(r, w, Codec::Json), b)
     }
 
     /// A NUL-framed message is bounded as on a WebSocket: one of exactly

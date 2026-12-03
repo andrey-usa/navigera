@@ -178,22 +178,26 @@ All notable changes to this project are documented here. The format follows
   journal's script is 1.5 KB larger, which a renderer compiles once (a
   new tab's first arming 6.11 ms instead of 5.56, its time in the page
   3.10 vs 3.00); later documents in that tab arm in the same time.
-- A session with a browser of its own (`--own-browser`, Linux and macOS)
-  talks to it over its pipe in Chrome's binary form of the protocol (CBOR,
-  `--remote-debugging-pipe=cbor`) instead of JSON text. Writing a large
-  answer as JSON cost Chrome more than making it: a 60,051-element page's
-  DOM snapshot (14 MB) took 101 ms in the renderer and 171 ms on the
+- navigera talks to Chrome over its pipe (Linux and macOS: a session's own
+  browser and the shared one) in Chrome's binary form of the protocol
+  (CBOR, `--remote-debugging-pipe=cbor`) instead of JSON text. Writing a
+  large answer as JSON cost Chrome more than making it: a 60,051-element
+  page's DOM snapshot (14 MB) took 101 ms in the renderer and 171 ms on the
   browser's main thread to write as JSON, and 9.5 + 19.6 ms as CBOR, by
   Chrome's own trace. navigera reads the snapshot straight from the binary
   answer into its columns, a long message into one buffer of its exact
   size, and every other message into the same JSON values as before (a
-  lone surrogate in page text reads as U+FFFD, as it did). Locally (Chrome
-  158, 4 vCPU, 8 fresh sessions per page in each form, interleaved) the
-  first `ax` took 645 ms instead of 888 by median on that page (8 of 8
-  faster), 40.5 instead of 57.0 on a 1,000-row table (7 of 8) and 23.2
-  instead of 27.9 on a 500-card listing (8 of 8), with the same output.
-  `NAVIGERA_CDP_CBOR=0` keeps JSON. A WebSocket (`--transport ws`,
-  Windows, `--attach`) and the shared browser still carry JSON.
+  lone surrogate in page text reads as U+FFFD, as it did); the shared
+  browser's host passes answers and events on as Chrome wrote them,
+  renumbered in place. Locally (Chrome 158, 4 vCPU, 8 fresh sessions per
+  page in each form, interleaved) the first `ax` on the shared browser
+  took 517 ms instead of 814 by median on that page (8 of 8 faster), 35.3
+  instead of 48.5 on a 1,000-row table (5 of 8) and 17.3 instead of 24.2
+  on a 500-card listing (8 of 8), with the same output; on a browser of
+  its own (`--own-browser`) 645 instead of 888 (8 of 8), 40.5 instead of
+  57.0 (7 of 8) and 23.2 instead of 27.9 (8 of 8). `NAVIGERA_CDP_CBOR=0`
+  keeps JSON. A WebSocket (`--transport ws`, Windows, `--attach`) still
+  carries JSON.
 - The Moli engine now starts `moli serve --layout --realtime` (Moli
   1.1.28+, which rejects the flag before that): with realtime layout the
   probe finds Moli's layout live, so navigera takes no 1x1 screenshot

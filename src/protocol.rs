@@ -3986,7 +3986,7 @@ mod crash_retry_transport_tests {
     fn framed_pair() -> (CdpClient, UnixStream) {
         let (a, b) = UnixStream::pair().unwrap();
         let (r, w) = a.into_split();
-        (CdpClient::connect_framed(r, w), b)
+        (CdpClient::connect_framed(r, w, crate::cdp::client::Codec::Json), b)
     }
 
     /// One NUL-terminated frame off the peer; None at EOF.

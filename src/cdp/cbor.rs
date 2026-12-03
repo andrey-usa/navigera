@@ -88,6 +88,72 @@ pub fn span_of(bytes: &[u8], key: &str) -> Option<std::ops::Range<usize>> {
     None
 }
 
+/// One top-level entry of a message: its key, and where the entry (key
+/// and value) and its value lie.
+#[derive(Debug, PartialEq)]
+pub struct Entry<'a> {
+    pub key: &'a str,
+    pub entry: std::ops::Range<usize>,
+    pub value: std::ops::Range<usize>,
+}
+
+/// The top-level entries of a message, its values skipped by their
+/// length: what the shared browser's host routes by. None unless it is
+/// one map in an envelope with text keys, as Chrome writes a message.
+pub fn entries(bytes: &[u8]) -> Option<Vec<Entry<'_>>> {
+    let mut d = Deserializer { bytes, at: 0, depth: 0 };
+    let len = usize::try_from(d.envelope_header().ok()?).ok()?;
+    if len.checked_add(7)? != bytes.len() || d.byte().ok()? != 0xbf {
+        return None;
+    }
+    let mut out = Vec::new();
+    while d.peek().ok()? != 0xff {
+        let start = d.at;
+        let key = match d.head().ok()? {
+            (3, Some(n)) => std::str::from_utf8(d.take(n).ok()?).ok()?,
+            _ => return None,
+        };
+        let value = d.at;
+        d.skip().ok()?;
+        out.push(Entry { key, entry: start..d.at, value: value..d.at });
+    }
+    (d.at + 1 == bytes.len()).then_some(out)
+}
+
+/// A string value: UTF-8, or UTF-16 as Chrome writes text that isn't
+/// ASCII. None for anything else.
+pub fn str_of(bytes: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+    let mut d = Deserializer { bytes, at: 0, depth: 0 };
+    let s = match d.head().ok()? {
+        (3, Some(n)) => std::borrow::Cow::Borrowed(std::str::from_utf8(d.take(n).ok()?).ok()?),
+        (2, Some(n)) => std::borrow::Cow::Owned(utf16(d.take(n).ok()?).ok()?),
+        _ => return None,
+    };
+    (d.at == bytes.len()).then_some(s)
+}
+
+/// The entry `key: value` in Chrome's form.
+pub fn entry(key: &str, value: &Value) -> Vec<u8> {
+    let mut out = Vec::with_capacity(key.len() + 16);
+    head(3, key.len() as u64, &mut out);
+    out.extend(key.as_bytes());
+    write(value, &mut out);
+    out
+}
+
+/// The start of a message whose entries take `len` bytes: its envelope's
+/// header and the map's first byte. The map's last byte, `0xff`, follows
+/// the entries. None past an envelope's 4 GiB.
+pub fn map_start(len: usize) -> Option<[u8; 8]> {
+    let n = u32::try_from(len.checked_add(2)?).ok()?;
+    let mut start = [ENVELOPE[0], ENVELOPE[1], ENVELOPE[2], 0, 0, 0, 0, 0xbf];
+    start[3..7].copy_from_slice(&n.to_be_bytes());
+    Some(start)
+}
+
+/// The end of a map.
+pub const MAP_END: u8 = 0xff;
+
 /// A command (or any JSON value) in the form Chrome's JSON reader makes
 /// of one: every map and array in an envelope, a number equal to its int32
 /// cast an int32 and any other a float64.
@@ -545,6 +611,31 @@ mod tests {
         let span = span_of(&bytes, "result").unwrap();
         assert_eq!(to_value(&bytes[span]).unwrap(), v["result"]);
         assert!(span_of(&bytes, "error").is_none());
+    }
+
+    #[test]
+    fn a_message_is_taken_apart_and_put_together_by_its_entries() {
+        let v = json!({ "id": 3, "result": { "a": [1, { "b": "é" }] }, "sessionId": "S" });
+        let bytes = encode(&v);
+        let es = entries(&bytes).unwrap();
+        assert_eq!(es.iter().map(|e| e.key).collect::<Vec<_>>(), ["id", "result", "sessionId"]);
+        assert_eq!(str_of(&bytes[es[2].value.clone()]).as_deref(), Some("S"));
+        assert_eq!(to_value(&bytes[es[1].value.clone()]).unwrap(), v["result"]);
+        // A new id first, the result as it was, the session left out.
+        let id = entry("id", &json!(9));
+        let body = [&id[..], &bytes[es[1].entry.clone()]].concat();
+        let message = [&map_start(body.len()).unwrap()[..], &body, &[MAP_END]].concat();
+        assert_eq!(to_value(&message).unwrap(), json!({ "id": 9, "result": v["result"] }));
+        assert_eq!(frame_len(&message).unwrap(), Some(message.len()));
+        // UTF-16 text, as Chrome writes what isn't ASCII.
+        let units: Vec<u8> = "é".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(str_of(&[&[0x40 | units.len() as u8][..], &units].concat()).as_deref(), Some("é"));
+        // Not a message: bytes after it, an array, a number key.
+        assert!(entries(&[&bytes[..], &[0]].concat()).is_none());
+        assert!(entries(&encode(&json!([1]))).is_none());
+        let mut number_key = encode(&json!({ "a": 1 }));
+        number_key[8] = 0x01;
+        assert!(entries(&number_key).is_none());
     }
 
     #[test]

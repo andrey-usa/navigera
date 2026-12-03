@@ -984,8 +984,7 @@ fn launch_chrome(
 /// transport (the private pipe on Linux/macOS).
 pub fn launch_host(headless: bool, executable: Option<&str>) -> Result<(tokio::runtime::Runtime, Browser)> {
     let runtime = engine_runtime()?;
-    // JSON: the host routes its clients' messages as JSON text.
-    let (browser, _) = launch_chrome(runtime.handle(), headless, executable, DEFAULT_TRANSPORT, Codec::Json)?;
+    let (browser, _) = launch_chrome(runtime.handle(), headless, executable, DEFAULT_TRANSPORT, pipe_codec())?;
     Ok((runtime, browser))
 }
 
@@ -993,7 +992,7 @@ pub fn launch_host(headless: bool, executable: Option<&str>) -> Result<(tokio::r
 /// browser writes several times faster than JSON text (a 60,000-element
 /// page's DOM snapshot: ~30 ms of the browser's time against ~270), unless
 /// `NAVIGERA_CDP_CBOR=0` asks for JSON, to compare against.
-fn pipe_codec() -> Codec {
+pub(crate) fn pipe_codec() -> Codec {
     if std::env::var("NAVIGERA_CDP_CBOR").is_ok_and(|v| v.trim() == "0") {
         Codec::Json
     } else {

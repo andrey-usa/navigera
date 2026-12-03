@@ -52,7 +52,8 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::cdp::client::{Frame, WS_MESSAGE_MAX};
+use crate::cdp::cbor;
+use crate::cdp::client::{Codec, Frame, WS_MESSAGE_MAX};
 use crate::cdp::CdpClient;
 use crate::protocol::SessionConfig;
 use crate::session::endpoint::{self, Listener, Stream};
@@ -124,6 +125,11 @@ impl Spec {
     /// The launch key: a hash of everything that makes two browsers differ.
     fn key(&self) -> String {
         let mut text = format!("{}\n{}\n{}\n{}\n", env!("CARGO_PKG_VERSION"), self.exe, self.headless, self.natural);
+        // A host's browser speaks the form its first session asked for
+        // (`NAVIGERA_CDP_CBOR`): sessions asking for the other get another.
+        if cfg!(unix) && crate::browser::pipe_codec() == Codec::Json {
+            text.push_str("json\n");
+        }
         for flag in crate::browser::launch_flags(self.headless) {
             text.push_str(&flag);
             text.push('\n');
@@ -228,7 +234,10 @@ pub fn client(stream: Stream, handle: &tokio::runtime::Handle) -> Result<CdpClie
     let (reader, writer) = tokio::net::UnixStream::from_std(stream).context("shared browser connection")?.into_split();
     #[cfg(windows)]
     let (reader, writer) = tokio::net::TcpStream::from_std(stream).context("shared browser connection")?.into_split();
-    Ok(CdpClient::connect_framed(reader, writer))
+    // The host's form: CBOR where its browser speaks CBOR (the pipe), so
+    // a large answer crosses the host as the browser wrote it.
+    let codec = if cfg!(unix) { crate::browser::pipe_codec() } else { Codec::Json };
+    Ok(CdpClient::connect_framed(reader, writer, codec))
 }
 
 /// Where a client's messages go: its socket, written by whichever thread
@@ -264,6 +273,9 @@ enum Kind {
 
 struct Client {
     out: Out,
+    /// The form it writes, and is written, messages in: its first byte
+    /// says (an envelope's `0xd8` is CBOR).
+    codec: Codec,
     /// Its browser-level CDP session, once the browser made it.
     root: Option<String>,
     /// What it sent before that.
@@ -273,21 +285,60 @@ struct Client {
 }
 
 impl Client {
+    /// A message the router wrote as JSON text, in the client's form.
     fn send(&self, text: String) {
-        let mut bytes = text.into_bytes();
-        bytes.push(0);
+        match self.codec {
+            Codec::Json => {
+                let mut bytes = text.into_bytes();
+                bytes.push(0);
+                self.write(&[&bytes]);
+            }
+            // Small (the router's own answers, refusals and the messages it
+            // reads): parsed once more to write them in CBOR.
+            Codec::Cbor => {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    self.write(&[&cbor::encode(&value)]);
+                }
+            }
+        }
+    }
+
+    /// A CBOR message from the browser, given as parts one after another:
+    /// to a CBOR client as it is, without a copy; to a JSON one as text.
+    fn send_cbor(&self, parts: &[&[u8]]) {
+        match self.codec {
+            Codec::Cbor => self.write(parts),
+            Codec::Json => {
+                if let Ok(value) = cbor::to_value(&parts.concat()) {
+                    self.send(value.to_string());
+                }
+            }
+        }
+    }
+
+    /// Write `parts` as one message. The router writes under its lock, so
+    /// no other message comes between them; small ones go in one write.
+    fn write(&self, parts: &[&[u8]]) {
+        let (joined, one);
+        let parts = if parts.len() > 1 && parts.iter().map(|p| p.len()).sum::<usize>() < 64 * 1024 {
+            joined = parts.concat();
+            one = [joined.as_slice()];
+            &one[..]
+        } else {
+            parts
+        };
         match &self.out {
             // A failed write ends the connection; its reader sees that and
             // the client goes.
             Out::Socket(stream) => {
                 let mut writer = stream;
-                if writer.write_all(&bytes).is_err() {
+                if parts.iter().any(|part| writer.write_all(part).is_err()) {
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                 }
             }
             #[cfg(test)]
             Out::Channel(tx) => {
-                let _ = tx.send(bytes);
+                let _ = tx.send(parts.concat());
             }
         }
     }
@@ -433,6 +484,49 @@ fn event(method: &str, params: Option<&RawValue>, session: Option<&str>) -> Stri
     text
 }
 
+/// The commands the router reads (answers itself, refuses, or learns a
+/// session or a context from): every other is only passed on.
+const SPECIAL: [&str; 8] = [
+    CLOSE_IF_UNUSED,
+    "Browser.close",
+    "Browser.crash",
+    "Browser.crashGpuProcess",
+    "Target.attachToTarget",
+    "Target.attachToBrowserTarget",
+    "Target.createBrowserContext",
+    "Target.disposeBrowserContext",
+];
+
+/// The message `bytes` (CBOR) to `client`, with a new id first when one is
+/// given and without the entries at `skip`; the other entries as written,
+/// adjacent ones in one slice.
+fn send_entries(client: &Client, bytes: &[u8], entries: &[cbor::Entry<'_>], skip: &[Option<usize>], id: Option<u64>) {
+    let id = id.map(|id| cbor::entry("id", &id.into()));
+    let mut kept: Vec<std::ops::Range<usize>> = Vec::with_capacity(entries.len());
+    for (at, e) in entries.iter().enumerate() {
+        if skip.contains(&Some(at)) {
+            continue;
+        }
+        match kept.last_mut() {
+            Some(last) if last.end == e.entry.start => last.end = e.entry.end,
+            _ => kept.push(e.entry.clone()),
+        }
+    }
+    let len = id.as_ref().map_or(0, Vec::len) + kept.iter().map(|r| r.len()).sum::<usize>();
+    let Some(start) = cbor::map_start(len) else { return };
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(kept.len() + 3);
+    parts.push(&start);
+    if let Some(id) = &id {
+        parts.push(id);
+    }
+    parts.extend(kept.iter().map(|r| &bytes[r.clone()]));
+    parts.push(&[cbor::MAP_END]);
+    client.send_cbor(&parts);
+}
+
+/// Why a client's command that a CBOR browser can't be sent is refused.
+const UNREADABLE: &str = "the command is not JSON the browser can read";
+
 /// The host's own method: close the browser as soon as no session uses it
 /// (`sessions --clean`), not after the grace period.
 pub(crate) const CLOSE_IF_UNUSED: &str = "Navigera.closeIfUnused";
@@ -452,8 +546,11 @@ pub fn close_if_unused(socket: &Path) {
 pub const NOT_CLOSED: &str = "this browser is shared with other sessions: it closes on its own once no session uses it";
 
 struct Router {
-    /// JSON texts to the browser (see [`crate::browser::launch_host`]).
+    /// Messages to the browser, in its form (see
+    /// [`crate::browser::launch_host`]).
     to_chrome: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    /// The browser's form: CBOR on the pipe, JSON over a WebSocket.
+    chrome: Codec,
     /// Says as soon as the connection to the browser has ended: a request
     /// refused then never left the host, so it positively did not run.
     chrome_dead: Arc<AtomicBool>,
@@ -475,15 +572,13 @@ impl Router {
     fn send_chrome(&mut self, pending: Pending, method: &str, params: &str, session: Option<&str>) {
         let id = self.next_id;
         self.next_id += 1;
-        if self.chrome_dead.load(Ordering::SeqCst)
-            || self.to_chrome.send(command(id, method, params, session).into_bytes()).is_err()
-        {
+        if let Err(why) = self.write_chrome(command(id, method, params, session)) {
             // The writer to the browser is gone: a client's request never
             // left the host, so it positively did not run. Say so - the
             // session relaunches the browser and runs it.
             if let Pending::Client { client, id, .. } = pending {
                 if let Some(c) = self.clients.get(&client) {
-                    c.send(refusal(id, crate::cdp::NEVER_REACHED));
+                    c.send(refusal(id, why));
                 }
             }
             return;
@@ -491,8 +586,23 @@ impl Router {
         self.pending.insert(id, pending);
     }
 
+    /// A message in JSON text, to the browser in its form. Refused with
+    /// why: the writer to the browser is gone (then it positively never
+    /// ran), or a client's command isn't JSON a CBOR browser can be sent.
+    fn write_chrome(&self, text: String) -> Result<(), &'static str> {
+        if self.chrome_dead.load(Ordering::SeqCst) {
+            return Err(crate::cdp::NEVER_REACHED);
+        }
+        let bytes = match self.chrome {
+            Codec::Json => text.into_bytes(),
+            Codec::Cbor => cbor::encode(&serde_json::from_str(&text).map_err(|_| UNREADABLE)?),
+        };
+        self.to_chrome.send(bytes).map_err(|_| crate::cdp::NEVER_REACHED)
+    }
+
     fn new_client(&mut self, id: u64, out: Out) {
-        self.clients.insert(id, Client { out, root: None, queued: Vec::new(), contexts: HashSet::new() });
+        let codec = self.chrome;
+        self.clients.insert(id, Client { out, codec, root: None, queued: Vec::new(), contexts: HashSet::new() });
         self.idle_since = None;
         self.close_now = false;
         self.send_chrome(Pending::Root(id), "Target.attachToBrowserTarget", "{}", None);
@@ -520,18 +630,7 @@ impl Router {
         // client's own session when it names none.
         let sh = shape(&text);
         if let (Some((id, end)), Some(method)) = (sh.id, sh.method) {
-            let special = matches!(
-                method,
-                CLOSE_IF_UNUSED
-                    | "Browser.close"
-                    | "Browser.crash"
-                    | "Browser.crashGpuProcess"
-                    | "Target.attachToTarget"
-                    | "Target.attachToBrowserTarget"
-                    | "Target.createBrowserContext"
-                    | "Target.disposeBrowserContext"
-            );
-            if !special {
+            if !SPECIAL.contains(&method) {
                 let addressed = match sh.session {
                     None => true,
                     Some((s, _)) => self.owners.get(s) == Some(&cid),
@@ -549,12 +648,12 @@ impl Router {
                     out.push_str(&quoted(&root));
                     out.push('}');
                 }
-                if self.chrome_dead.load(Ordering::SeqCst) || self.to_chrome.send(out.into_bytes()).is_err() {
+                if let Err(why) = self.write_chrome(out) {
                     // The writer to the browser is gone: the request never
                     // left the host, so it positively did not run. Say so -
                     // the session relaunches the browser and runs it.
                     if let Some(client) = self.clients.get(&cid) {
-                        client.send(refusal(id, crate::cdp::NEVER_REACHED));
+                        client.send(refusal(id, why));
                     }
                 } else {
                     self.pending.insert(global, Pending::Client { client: cid, id, kind: Kind::Plain });
@@ -603,6 +702,113 @@ impl Router {
         let params = message.params.map_or("{}", RawValue::get);
         let session = session.to_string();
         self.send_chrome(Pending::Client { client: cid, id, kind }, method, params, Some(&session));
+    }
+
+    /// The form client `cid` writes in, as its first byte said.
+    fn client_codec(&mut self, cid: u64, codec: Codec) {
+        if let Some(client) = self.clients.get_mut(&cid) {
+            client.codec = codec;
+        }
+    }
+
+    /// A client's CBOR message: a plain command to a CBOR browser goes as
+    /// written, renumbered; anything else is routed in its JSON form.
+    fn on_client_cbor(&mut self, cid: u64, bytes: &[u8]) {
+        if self.chrome == Codec::Cbor && self.passed_on_cbor(cid, bytes) {
+            return;
+        }
+        if let Ok(value) = cbor::to_value(bytes) {
+            self.on_client(cid, value.to_string());
+        }
+    }
+
+    /// [`Router::on_client`]'s pass-on path for a CBOR command to a CBOR
+    /// browser: its top-level entries read in place, the others copied as
+    /// written, the client's root session added when it names none. False
+    /// for a message that path doesn't take.
+    fn passed_on_cbor(&mut self, cid: u64, bytes: &[u8]) -> bool {
+        let Some(client) = self.clients.get(&cid) else { return true };
+        let Some(root) = client.root.as_deref() else { return false };
+        let Some(entries) = cbor::entries(bytes) else { return false };
+        let value = |key| entries.iter().find(|e| e.key == key).map(|e| &bytes[e.value.clone()]);
+        let id = value("id").and_then(|v| cbor::from_slice::<u64>(v).ok());
+        let method = value("method").and_then(cbor::str_of);
+        let (Some(id), Some(method)) = (id, method) else { return false };
+        if SPECIAL.contains(&method.as_ref()) {
+            return false;
+        }
+        let session = match value("sessionId") {
+            None => None,
+            Some(v) => match cbor::str_of(v) {
+                Some(s) => Some(s),
+                None => return false,
+            },
+        };
+        if session.as_deref().is_some_and(|s| self.owners.get(s) != Some(&cid)) {
+            client.send(refusal(id, crate::cdp::SESSION_GONE));
+            return true;
+        }
+        let global = self.next_id;
+        self.next_id += 1;
+        let mut body = cbor::entry("id", &global.into());
+        for e in entries.iter().filter(|e| e.key != "id") {
+            body.extend_from_slice(&bytes[e.entry.clone()]);
+        }
+        if session.is_none() {
+            body.extend(cbor::entry("sessionId", &root.into()));
+        }
+        let Some(start) = cbor::map_start(body.len()) else { return false };
+        let message = [&start[..], &body, &[cbor::MAP_END]].concat();
+        if self.chrome_dead.load(Ordering::SeqCst) || self.to_chrome.send(message).is_err() {
+            // The writer to the browser is gone: the request never left
+            // the host, so it positively did not run.
+            client.send(refusal(id, crate::cdp::NEVER_REACHED));
+        } else {
+            self.pending.insert(global, Pending::Client { client: cid, id, kind: Kind::Plain });
+        }
+        true
+    }
+
+    /// A message from a CBOR browser. A plain command's answer and an event
+    /// on a client's session go on as the browser wrote them (to a CBOR
+    /// client without a copy), renumbered and without the client's root
+    /// session; anything else is routed in its JSON form.
+    fn on_chrome_cbor(&mut self, bytes: &[u8]) {
+        if let Some(entries) = cbor::entries(bytes) {
+            let find = |key| entries.iter().position(|e| e.key == key);
+            let value = |at: usize| &bytes[entries[at].value.clone()];
+            let session = find("sessionId").and_then(|at| Some((at, cbor::str_of(value(at))?)));
+            if let Some(at) = find("id") {
+                let global = cbor::from_slice::<u64>(value(at)).ok();
+                if let Some(global) =
+                    global.filter(|g| matches!(self.pending.get(g), Some(Pending::Client { kind: Kind::Plain, .. })))
+                {
+                    let Some(Pending::Client { client: cid, id, .. }) = self.pending.remove(&global) else { return };
+                    let Some(client) = self.clients.get(&cid) else { return };
+                    let root = session.as_ref().filter(|(_, s)| client.root.as_deref() == Some(s.as_ref()));
+                    send_entries(client, bytes, &entries, &[Some(at), root.map(|(at, _)| *at)], Some(id));
+                    return;
+                }
+            } else if let (Some(method), Some((at, session))) = (find("method"), &session) {
+                let method = cbor::str_of(value(method));
+                if method
+                    .is_some_and(|m| !matches!(m.as_ref(), "Target.attachedToTarget" | "Target.detachedFromTarget"))
+                {
+                    let Some(&cid) = self.owners.get(session.as_ref()) else { return };
+                    if let Some(client) = self.clients.get(&cid) {
+                        if client.root.as_deref() == Some(session.as_ref()) {
+                            send_entries(client, bytes, &entries, &[Some(*at)], None);
+                        } else {
+                            client.send_cbor(&[bytes]);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        if let Ok(value) = cbor::to_value(bytes) {
+            self.on_chrome(&value.to_string());
+        }
     }
 
     fn on_chrome(&mut self, text: &str) {
@@ -803,8 +1009,10 @@ pub fn serve_host(config: &SessionConfig) -> ExitCode {
             std::thread::sleep(Duration::from_millis(5));
         });
     }
+    let chrome = browser.closed_watch().codec();
     let router = Arc::new(Mutex::new(Router {
         to_chrome,
+        chrome,
         chrome_dead: Arc::clone(&chrome_dead),
         // Chrome takes ids that fit an int32; the launch used a few low ones.
         next_id: 1 << 30,
@@ -822,13 +1030,7 @@ pub fn serve_host(config: &SessionConfig) -> ExitCode {
             let Ok(mut router) = router.lock() else { return };
             match frame {
                 Frame::Json(text) => router.on_chrome(text),
-                // The host's browser speaks JSON (`launch_host`); a CBOR
-                // message would still be routed, as its JSON form.
-                Frame::Cbor(bytes) => {
-                    if let Ok(value) = crate::cdp::cbor::to_value(bytes) {
-                        router.on_chrome(&value.to_string());
-                    }
-                }
+                Frame::Cbor(bytes) => router.on_chrome_cbor(bytes),
             }
         }));
     }
@@ -841,7 +1043,11 @@ pub fn serve_host(config: &SessionConfig) -> ExitCode {
         move |failed, unsent| {
             if let Ok(mut router) = router.lock() {
                 for bytes in std::iter::once(failed).chain(unsent) {
-                    if let Some(global) = std::str::from_utf8(&bytes).ok().and_then(routed_id) {
+                    let global = match chrome {
+                        Codec::Cbor => cbor::id_of(&bytes),
+                        Codec::Json => std::str::from_utf8(&bytes).ok().and_then(routed_id),
+                    };
+                    if let Some(global) = global {
                         router.never_reached(global);
                     }
                 }
@@ -923,14 +1129,31 @@ fn serve_client(id: u64, stream: Stream, router: &Arc<Mutex<Router>>) {
     std::thread::spawn(move || {
         let mut reader = BufReader::with_capacity(256 * 1024, read_half);
         let mut buf = Vec::with_capacity(4096);
+        // A session writes CBOR where the host's browser does; a client
+        // that only asks the host something (`close_if_unused`) writes JSON.
+        let codec = match reader.fill_buf() {
+            Ok([first, ..]) if *first == ENVELOPE_FIRST => Codec::Cbor,
+            _ => Codec::Json,
+        };
+        if let Ok(mut r) = router.lock() {
+            r.client_codec(id, codec);
+        }
         loop {
-            match read_message(&mut reader, &mut buf, WS_MESSAGE_MAX) {
+            let read = match codec {
+                Codec::Json => read_message(&mut reader, &mut buf, WS_MESSAGE_MAX),
+                Codec::Cbor => read_enveloped(&mut reader, &mut buf, WS_MESSAGE_MAX),
+            };
+            match read {
                 Ok(false) => break,
                 Err(e) => {
                     if e.kind() == std::io::ErrorKind::InvalidData {
                         eprintln!("navigera: client {id}: {e}");
                     }
                     break;
+                }
+                Ok(true) if codec == Codec::Cbor => {
+                    let Ok(mut r) = router.lock() else { return };
+                    r.on_client_cbor(id, &buf);
                 }
                 Ok(true) => {
                     let Ok(text) = String::from_utf8(std::mem::take(&mut buf)) else { continue };
@@ -961,6 +1184,37 @@ fn read_message(reader: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> std
             std::io::ErrorKind::InvalidData,
             format!("a message over the {} MiB the shared browser's host reads; the connection is closed", max >> 20),
         ));
+    }
+    Ok(true)
+}
+
+/// The first byte of a CBOR message (its envelope's).
+const ENVELOPE_FIRST: u8 = 0xd8;
+
+/// Read one CBOR message (an envelope, header included) into `buf`.
+/// `Ok(false)` at the end of the stream between messages; one longer than
+/// `max` bytes is an `InvalidData` error, read no further than its header.
+fn read_enveloped(reader: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> std::io::Result<bool> {
+    use std::io::Read;
+    buf.clear();
+    if reader.fill_buf()?.is_empty() {
+        return Ok(false);
+    }
+    let mut header = [0u8; 7];
+    reader.read_exact(&mut header)?;
+    let invalid = |why: String| std::io::Error::new(std::io::ErrorKind::InvalidData, why);
+    let len = cbor::frame_len(&header).map_err(|e| invalid(e.to_string()))?.unwrap_or(0);
+    if len > max {
+        return Err(invalid(format!(
+            "a message over the {} MiB the shared browser's host reads; the connection is closed",
+            max >> 20
+        )));
+    }
+    buf.reserve_exact(len);
+    buf.extend_from_slice(&header);
+    reader.take((len - header.len()) as u64).read_to_end(buf)?;
+    if buf.len() < len {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
     }
     Ok(true)
 }
@@ -1071,10 +1325,40 @@ mod tests {
         assert_eq!(r.position(), 9, "read one byte past the bound, no further");
     }
 
+    /// A CBOR message is bounded as a JSON one: one over the bound is
+    /// refused from its header, before anything is read for it.
+    #[test]
+    fn a_client_cbor_message_over_the_bound_is_refused() {
+        let small = cbor::encode(&serde_json::json!({ "id": 1 }));
+        let big = cbor::encode(&serde_json::json!({ "id": 2, "s": "x".repeat(64) }));
+        let mut buf = Vec::new();
+        let mut r = std::io::BufReader::new(std::io::Cursor::new([&small[..], &small].concat()));
+        assert!(read_enveloped(&mut r, &mut buf, 64).unwrap());
+        assert_eq!(buf, small);
+        assert!(read_enveloped(&mut r, &mut buf, 64).unwrap());
+        assert!(!read_enveloped(&mut r, &mut buf, 64).unwrap());
+
+        let mut r = std::io::Cursor::new([&big[..], &small].concat());
+        let e = read_enveloped(&mut r, &mut buf, 64).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("the shared browser's host reads"), "{e}");
+        assert_eq!(r.position(), 7, "read the header, no further");
+        // Cut short, or not an envelope.
+        let mut r = std::io::Cursor::new(small[..small.len() - 1].to_vec());
+        assert_eq!(read_enveloped(&mut r, &mut buf, 64).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        let mut r = std::io::Cursor::new(b"{\"id\":1}\0".to_vec());
+        assert_eq!(read_enveloped(&mut r, &mut buf, 64).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+
     fn router() -> (Router, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+        router_in(Codec::Json)
+    }
+
+    fn router_in(chrome: Codec) -> (Router, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
         let (to_chrome, from_router) = tokio::sync::mpsc::unbounded_channel();
         let router = Router {
             to_chrome,
+            chrome,
             chrome_dead: Arc::new(AtomicBool::new(false)),
             next_id: 100,
             clients: HashMap::new(),
@@ -1088,6 +1372,56 @@ mod tests {
 
     fn json(text: impl AsRef<[u8]>) -> serde_json::Value {
         serde_json::from_slice(text.as_ref()).unwrap()
+    }
+
+    /// The router's two sides, each in a form: messages written here as
+    /// JSON text, in Chrome's form on the browser's side.
+    #[derive(Debug, Clone, Copy)]
+    struct Wire {
+        chrome: Codec,
+        client: Codec,
+    }
+
+    impl Wire {
+        fn client_says(&self, r: &mut Router, cid: u64, text: &str) {
+            match self.client {
+                Codec::Json => r.on_client(cid, text.into()),
+                Codec::Cbor => r.on_client_cbor(cid, &cbor::encode(&json(text))),
+            }
+        }
+
+        fn chrome_says(&self, r: &mut Router, text: &str) {
+            match self.chrome {
+                Codec::Json => r.on_chrome(text),
+                Codec::Cbor => r.on_chrome_cbor(&cbor::chrome_form(&json(text))),
+            }
+        }
+
+        fn chrome_got(&self, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) -> serde_json::Value {
+            let bytes = rx.try_recv().unwrap();
+            match self.chrome {
+                Codec::Json => json(bytes),
+                Codec::Cbor => cbor::to_value(&bytes).unwrap(),
+            }
+        }
+
+        /// One message to a client, its framing checked.
+        fn decode(&self, mut bytes: Vec<u8>) -> serde_json::Value {
+            match self.client {
+                Codec::Json => {
+                    assert_eq!(bytes.pop(), Some(0));
+                    json(bytes)
+                }
+                Codec::Cbor => {
+                    assert_eq!(cbor::frame_len(&bytes).unwrap(), Some(bytes.len()));
+                    cbor::to_value(&bytes).unwrap()
+                }
+            }
+        }
+
+        fn received(&self, rx: &mpsc::Receiver<Vec<u8>>) -> Vec<serde_json::Value> {
+            rx.try_iter().map(|b| self.decode(b)).collect()
+        }
     }
 
     fn received(rx: &mpsc::Receiver<Vec<u8>>) -> Vec<serde_json::Value> {
@@ -1104,56 +1438,95 @@ mod tests {
     /// browser, and leaves with its contexts disposed.
     #[test]
     fn the_router_keeps_clients_apart() {
-        let (mut r, mut chrome) = router();
+        for chrome in [Codec::Json, Codec::Cbor] {
+            for client in [Codec::Json, Codec::Cbor] {
+                keeps_clients_apart(Wire { chrome, client });
+            }
+        }
+    }
+
+    fn keeps_clients_apart(w: Wire) {
+        let (mut r, mut chrome) = router_in(w.chrome);
         let (a_out, a) = mpsc::channel();
         let (b_out, b) = mpsc::channel();
         r.new_client(1, Out::Channel(a_out));
         r.new_client(2, Out::Channel(b_out));
-        let attach_a = json(chrome.try_recv().unwrap());
-        let attach_b = json(chrome.try_recv().unwrap());
+        r.client_codec(1, w.client);
+        r.client_codec(2, w.client);
+        let attach_a = w.chrome_got(&mut chrome);
+        let attach_b = w.chrome_got(&mut chrome);
         assert_eq!(attach_a["method"], "Target.attachToBrowserTarget");
         // A message sent before the root exists waits for it.
-        r.on_client(1, r#"{"id":1,"method":"Target.createBrowserContext","params":{}}"#.into());
+        w.client_says(&mut r, 1, r#"{"id":1,"method":"Target.createBrowserContext","params":{}}"#);
         assert!(chrome.try_recv().is_err());
-        r.on_chrome(&format!(r#"{{"id":{},"result":{{"sessionId":"RA"}}}}"#, attach_a["id"]));
-        r.on_chrome(&format!(r#"{{"id":{},"result":{{"sessionId":"RB"}}}}"#, attach_b["id"]));
-        let create = json(chrome.try_recv().unwrap());
+        w.chrome_says(&mut r, &format!(r#"{{"id":{},"result":{{"sessionId":"RA"}}}}"#, attach_a["id"]));
+        w.chrome_says(&mut r, &format!(r#"{{"id":{},"result":{{"sessionId":"RB"}}}}"#, attach_b["id"]));
+        let create = w.chrome_got(&mut chrome);
         assert_eq!(create["sessionId"], "RA");
         assert_eq!(create["method"], "Target.createBrowserContext");
-        r.on_chrome(&format!(r#"{{"id":{},"result":{{"browserContextId":"CA"}},"sessionId":"RA"}}"#, create["id"]));
-        assert_eq!(received(&a), vec![json(r#"{"id":1,"result":{"browserContextId":"CA"}}"#)]);
-        assert!(received(&b).is_empty());
+        w.chrome_says(
+            &mut r,
+            &format!(r#"{{"id":{},"result":{{"browserContextId":"CA"}},"sessionId":"RA"}}"#, create["id"]),
+        );
+        assert_eq!(w.received(&a), vec![json(r#"{"id":1,"result":{"browserContextId":"CA"}}"#)]);
+        assert!(w.received(&b).is_empty());
+
+        // A plain command on A's root session: renumbered both ways, the
+        // root session left out of the answer; a CBOR answer reaches a
+        // CBOR client as the browser wrote it (UTF-16 text and all).
+        w.client_says(&mut r, 1, r#"{"id":3,"method":"Target.getTargets","params":{}}"#);
+        let sent = w.chrome_got(&mut chrome);
+        assert_eq!((sent["method"].as_str(), sent["sessionId"].as_str()), (Some("Target.getTargets"), Some("RA")));
+        assert_ne!(sent["id"], 3);
+        let result = serde_json::json!({ "targetInfos": [{ "title": "caf\u{e9}", "n": 1.5 }] });
+        let answer = format!(r#"{{"id":{},"result":{result},"sessionId":"RA"}}"#, sent["id"]);
+        w.chrome_says(&mut r, &answer);
+        let got = a.try_recv().unwrap();
+        let written = cbor::chrome_form(&result);
+        assert_eq!(
+            got.windows(written.len()).any(|at| at == written),
+            (w.chrome, w.client) == (Codec::Cbor, Codec::Cbor),
+            "{w:?}"
+        );
+        assert_eq!(w.decode(got), serde_json::json!({ "id": 3, "result": result }), "{w:?}");
 
         // A's tab session is A's: its events go to A only, with the id.
-        r.on_client(1, r#"{"id":2,"method":"Target.attachToTarget","params":{"targetId":"T"}}"#.into());
-        let attach = json(chrome.try_recv().unwrap());
-        r.on_chrome(&format!(r#"{{"id":{},"result":{{"sessionId":"PA"}},"sessionId":"RA"}}"#, attach["id"]));
-        r.on_chrome(r#"{"method":"Page.loadEventFired","params":{"timestamp":1},"sessionId":"PA"}"#);
-        r.on_chrome(r#"{"method":"Target.targetCreated","params":{"targetInfo":{}},"sessionId":"RB"}"#);
-        let got = received(&a);
+        w.client_says(&mut r, 1, r#"{"id":2,"method":"Target.attachToTarget","params":{"targetId":"T"}}"#);
+        let attach = w.chrome_got(&mut chrome);
+        w.chrome_says(&mut r, &format!(r#"{{"id":{},"result":{{"sessionId":"PA"}},"sessionId":"RA"}}"#, attach["id"]));
+        w.chrome_says(&mut r, r#"{"method":"Page.loadEventFired","params":{"timestamp":1},"sessionId":"PA"}"#);
+        w.chrome_says(&mut r, r#"{"method":"Target.targetCreated","params":{"targetInfo":{}},"sessionId":"RB"}"#);
+        let got = w.received(&a);
         assert_eq!(got[1], json(r#"{"method":"Page.loadEventFired","params":{"timestamp":1},"sessionId":"PA"}"#));
-        assert_eq!(received(&b), vec![json(r#"{"method":"Target.targetCreated","params":{"targetInfo":{}}}"#)]);
+        assert_eq!(w.received(&b), vec![json(r#"{"method":"Target.targetCreated","params":{"targetInfo":{}}}"#)]);
 
         // B may not use A's session, nor close the browser.
-        r.on_client(2, r#"{"id":5,"method":"Runtime.evaluate","params":{},"sessionId":"PA"}"#.into());
-        r.on_client(2, r#"{"id":6,"method":"Browser.close","params":{}}"#.into());
+        w.client_says(&mut r, 2, r#"{"id":5,"method":"Runtime.evaluate","params":{},"sessionId":"PA"}"#);
+        w.client_says(&mut r, 2, r#"{"id":6,"method":"Browser.close","params":{}}"#);
         assert!(chrome.try_recv().is_err());
-        let refused = received(&b);
+        let refused = w.received(&b);
         assert_eq!(refused[0]["id"], 5);
         assert!(refused[0]["error"]["message"].as_str().unwrap().contains(crate::cdp::SESSION_GONE));
         assert_eq!(refused[1]["error"]["message"], NOT_CLOSED);
+        // A command a CBOR browser can't be sent is refused, not sent: it
+        // did not run, but no new browser would run it either.
+        if (w.chrome, w.client) == (Codec::Cbor, Codec::Json) {
+            r.on_client(2, r#"{"id":7,"method":"Runtime.evaluate","params":{x}}"#.into());
+            assert!(chrome.try_recv().is_err());
+            assert_eq!(w.received(&b)[0]["error"]["message"], UNREADABLE);
+        }
 
         // Frames auto-attached under A's tab are A's too.
-        r.on_chrome(r#"{"method":"Target.attachedToTarget","params":{"sessionId":"FA"},"sessionId":"PA"}"#);
+        w.chrome_says(&mut r, r#"{"method":"Target.attachedToTarget","params":{"sessionId":"FA"},"sessionId":"PA"}"#);
         assert_eq!(r.owners.get("FA"), Some(&1));
 
         // A leaves: its context is disposed, then its root detached.
         r.gone(1);
-        let dispose = json(chrome.try_recv().unwrap());
+        let dispose = w.chrome_got(&mut chrome);
         assert_eq!(dispose["method"], "Target.disposeBrowserContext");
         assert_eq!(dispose["params"]["browserContextId"], "CA");
         assert!(dispose.get("sessionId").is_none());
-        let detach = json(chrome.try_recv().unwrap());
+        let detach = w.chrome_got(&mut chrome);
         assert_eq!(detach["params"]["sessionId"], "RA");
         assert!(!r.owners.values().any(|c| *c == 1));
         assert!(r.idle_since.is_none(), "B is still there");
