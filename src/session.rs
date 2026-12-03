@@ -60,6 +60,16 @@ pub(crate) mod endpoint_unix {
         UnixStream::connect(path)
     }
 
+    /// Which socket file `path` names: its device, inode and change time
+    /// (an inode number alone can come back for a socket made later).
+    pub type Identity = (u64, u64, i64, i64);
+
+    pub fn identity(path: &Path) -> io::Result<Identity> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+    }
+
     impl Listener {
         pub fn bind(path: &Path) -> io::Result<Listener> {
             UnixListener::bind(path).map(Listener)
@@ -83,6 +93,14 @@ pub(crate) mod endpoint_windows {
     pub struct Listener {
         inner: TcpListener,
         token: String,
+    }
+
+    /// Which listener `path` names: the session file's address and token,
+    /// new for every bind.
+    pub type Identity = Vec<u8>;
+
+    pub fn identity(path: &Path) -> io::Result<Identity> {
+        std::fs::read(path)
     }
 
     /// The session file holds `127.0.0.1:<port> <token>`.

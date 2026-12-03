@@ -969,7 +969,21 @@ pub fn serve_host(config: &SessionConfig) -> ExitCode {
     );
     // For `sessions`: whose memory the shared browser is.
     let pid_file = socket.with_extension("pid");
-    let _ = std::fs::write(&pid_file, format!("{}\n", std::process::id()));
+    let pid_text = format!("{}\n", std::process::id());
+    let _ = std::fs::write(&pid_file, &pid_text);
+    // Whether a session can still reach this host: its socket is still the
+    // one it bound. When the directory is removed (a test's temp dir, a
+    // temp cleaner) nobody can, and after a session makes the directory
+    // again the paths can be a new host's. An error other than "not found"
+    // says nothing either way: reachable, as before.
+    let reachable: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let bound = endpoint::identity(&socket).ok();
+        let socket = socket.clone();
+        Arc::new(move || match endpoint::identity(&socket) {
+            Ok(now) => bound.as_ref().is_none_or(|b| *b == now),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        })
+    };
 
     // Death shows on the process long before the pipe reads end (the
     // browser's children hold its write end open), so watch both: a
@@ -982,14 +996,20 @@ pub fn serve_host(config: &SessionConfig) -> ExitCode {
     // or at the end. The flag is set before anything is removed, so nothing
     // here runs again later, when the paths can be a new host's. The pid
     // file goes first: once the socket is gone a new host can bind and
-    // write its own, and this host touches neither path again.
+    // write its own, and this host touches neither path again. Each goes
+    // only while it is still this host's: once the directory was removed
+    // and made again, a new host's files can be at both paths.
     let on_death: Arc<dyn Fn() + Send + Sync> = {
         let chrome_dead = Arc::clone(&chrome_dead);
-        let files = [pid_file.clone(), socket.clone()];
+        let reachable = Arc::clone(&reachable);
+        let (pid_file, socket) = (pid_file.clone(), socket.clone());
         Arc::new(move || {
             if !chrome_dead.swap(true, Ordering::SeqCst) {
-                for file in &files {
-                    let _ = std::fs::remove_file(file);
+                if std::fs::read_to_string(&pid_file).is_ok_and(|text| text == pid_text) {
+                    let _ = std::fs::remove_file(&pid_file);
+                }
+                if reachable() {
+                    let _ = std::fs::remove_file(&socket);
                 }
             }
         })
@@ -1083,6 +1103,12 @@ pub fn serve_host(config: &SessionConfig) -> ExitCode {
             break format!("the browser exited ({})", browser.death_report());
         }
         let Ok(r) = router.lock() else { break "the router failed".to_string() };
+        // No session can reach this host again: nothing to keep the browser
+        // for, through the grace period or after it (the lock below is gone
+        // with the directory, or is a new host's).
+        if r.clients.is_empty() && !reachable() {
+            break format!("{} was removed: no session can reach this host", socket.display());
+        }
         let wait = if r.close_now { Duration::ZERO } else { grace };
         if !r.idle_since.is_some_and(|since| since.elapsed() >= wait) {
             continue;

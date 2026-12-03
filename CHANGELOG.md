@@ -292,6 +292,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A shared browser whose directory was removed closes. When the
+  directory holding its socket went (a test's temp dir, a temp cleaner),
+  no session could reach the browser again, yet its host and browser
+  stayed up until killed: after the grace period the host looked for a
+  lock file that no longer existed and tried again, every 250 ms. A host
+  with no session now checks that its socket is still the one it made,
+  and if not, closes at once. Once the directory is made again a new host
+  can be at the same paths: the old host no longer removes that host's
+  socket and pid file on its way out (it did, so the next session found
+  no browser to join and started a second one).
 - `ax` on Firefox, Safari and WebDriver servers shows what a page's open
   shadow roots hold. The page's snapshot listed each shadow root as a
   node of its own, which the tree builder never shows, so a shadow host's
