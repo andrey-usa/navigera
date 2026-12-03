@@ -129,10 +129,23 @@ All notable changes to this project are documented here. The format follows
   printer reaches them. The tree printed is the same, byte for byte, on
   the bench's three pages (both snapshot kinds, at the default limit, in
   full text and with every ref) and on those 18 pages. Locally (static
-  musl build, medians of 20, against the build before it) the default
-  `ax` of the bench's 117,308-node page spends 14-16 ms in the printer
-  instead of 81-89; the listing (3,040 nodes) and the 8,018-node page are
-  within noise of the build before.
+  musl build with its mimalloc allocator, medians of 20, against the
+  build before it) the default `ax` of the bench's 117,308-node page
+  spends 9-12 ms in the printer instead of 60-85; the listing (3,040
+  nodes) and the 8,018-node page are within noise of the build before.
+  In [run 47026860922](https://github.com/andrey-usa/navigera/actions/runs/47026860922)
+  (Chrome 158 and Firefox 161, static musl builds, 30 freshly loaded
+  documents of the large page and 60 of the listing per build, against
+  the build before it on the same runner) the large page's first `ax`
+  took 709 ms instead of 757 on Chrome by median (the shift's 95%
+  interval 35-59 ms less) and a repeated one 49 instead of 87; on
+  Firefox printing took 25 ms instead of 65 and the first `ax` 457
+  instead of 485 (22-39 ms less). On the listing the first `ax` is within
+  the run's noise on both (Chrome 20.33 against 20.21 ms, the shift's
+  95% interval -0.10 to +0.31) and Firefox's printing is the same (4.04
+  against 4.00); a third `ax` there took 0.50 ms longer on Firefox
+  (+0.11 to +0.92), all of it in Firefox's own answer to the page call,
+  whose code is unchanged.
 - The Moli engine now starts `moli serve --layout --realtime` (Moli
   1.1.28+, which rejects the flag before that): with realtime layout the
   probe finds Moli's layout live, so navigera takes no 1x1 screenshot
