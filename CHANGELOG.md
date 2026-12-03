@@ -120,6 +120,19 @@ All notable changes to this project are documented here. The format follows
   unchanged; the cause is not found), and a document's first `ax` as a
   whole is within the run's noise (26.45 ms against 26.90 by median, the
   shift's 95% interval -2.14 to +1.03).
+- `ax` stops reading a page at its line limit when the page flattens into
+  its rows (rows of plain wrappers under the body): to drop label text
+  that repeats a control's name, the printer read every row before its
+  first line, because the control could be anywhere among them. Such text
+  is now dropped only within 64 siblings of its control (on 18 public
+  pages the farthest was 5), and a node's children are made as the
+  printer reaches them. The tree printed is the same, byte for byte, on
+  the bench's three pages (both snapshot kinds, at the default limit, in
+  full text and with every ref) and on those 18 pages. Locally (static
+  musl build, medians of 20, against the build before it) the default
+  `ax` of the bench's 117,308-node page spends 14-16 ms in the printer
+  instead of 81-89; the listing (3,040 nodes) and the 8,018-node page are
+  within noise of the build before.
 - The Moli engine now starts `moli serve --layout --realtime` (Moli
   1.1.28+, which rejects the flag before that): with realtime layout the
   probe finds Moli's layout live, so navigera takes no 1x1 screenshot
