@@ -386,8 +386,10 @@ pub(crate) use invalid_listener_js;
 
 /// `nvRoots(d, whole)`: the open shadow roots in document `d` (nested ones
 /// too, at most 2000), kept per document between calls (`__nvRoots` on its
-/// window). The first call walks every element, about 0.09 ms per
-/// thousand (7 ms at 76,000, Chrome 153). After that an observer of
+/// window). The first call walks every element, by a tree walker: 6.1 ms
+/// at 60,000 on a document no script walked before, 2.6 ms on one walked
+/// already (Chrome 158; a `getElementsByTagName('*')` loop over the same
+/// elements in the same order took 8.5 and 3.2). After that an observer of
 /// insertions in the document and in each root keeps what was added, and
 /// a call walks only that. When a page inserts too much between two calls,
 /// the observer stops and the next call walks the whole document again.
@@ -418,9 +420,9 @@ macro_rules! shadow_roots_js {
             };
             k.walk = (scope) => {
                 if (scope.shadowRoot) k.add(scope.shadowRoot);
-                const all = scope.getElementsByTagName ? scope.getElementsByTagName('*') : scope.querySelectorAll('*');
-                for (let i = 0; i < all.length && k.list.length < MAX; i++) {
-                    const r = all[i].shadowRoot;
+                const w = (scope.ownerDocument || scope).createTreeWalker(scope, 1);
+                for (let e = w.nextNode(); e && k.list.length < MAX; e = w.nextNode()) {
+                    const r = e.shadowRoot;
                     if (r) k.add(r);
                 }
             };
@@ -1426,7 +1428,8 @@ fn from_ascii_safe(value: Value) -> Result<Value> {
 /// kept with what it matched. What can't be watched (a style sheet of
 /// another origin, `:host` rules, nested selectors, more than the caps)
 /// leaves the journal broken: the page is read again. Arming costs a walk
-/// for shadow roots; the rest is paid only before an entry.
+/// for shadow roots (a tree walker, as `nvRoots`); the rest is paid only
+/// before an entry.
 const JOURNAL_ARM: &str = crate::page_js!(
     r#"(id) => {
     const W = window, ROOTS_MAX = 2000, CONTROLS_MAX = 5000, RECORDS_MAX = 5000;
@@ -1454,9 +1457,9 @@ const JOURNAL_ARM: &str = crate::page_js!(
     j.rootsOf = (docs) => {
         const roots = [];
         const walk = (scope) => {
-            const all = scope.getElementsByTagName ? scope.getElementsByTagName('*') : scope.querySelectorAll('*');
-            for (let i = 0; i < all.length; i++) {
-                const r = all[i].shadowRoot;
+            const w = (scope.ownerDocument || scope).createTreeWalker(scope, 1);
+            for (let e = w.nextNode(); e; e = w.nextNode()) {
+                const r = e.shadowRoot;
                 if (r) { roots.push(r); if (roots.length > ROOTS_MAX) return; walk(r); }
             }
         };

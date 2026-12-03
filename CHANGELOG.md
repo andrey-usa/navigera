@@ -146,6 +146,18 @@ All notable changes to this project are documented here. The format follows
   against 4.00); a third `ax` there took 0.50 ms longer on Firefox
   (+0.11 to +0.92), all of it in Firefox's own answer to the page call,
   whose code is unchanged.
+- The search for a page's open shadow roots walks it with a tree walker,
+  not a loop over `getElementsByTagName('*')`: the same elements in the
+  same order, fewer calls into the page per element. A click makes that
+  search on a document's first click and again before it says nothing
+  changed, and the change journal makes it before every `ax` an agent
+  reads and on the read after an action. On a page of 60,000 elements
+  with 40 roots (Chrome 158, timed inside the page) it takes 6.1 ms
+  instead of 8.5 on a document no script walked before and 2.6 instead
+  of 3.2 on one walked already; the journal's arming before the first
+  read of that page took 20.1 ms instead of 29.1 by median, faster in 11
+  of 12 paired runs (fresh sessions, glibc build, 4 vCPU). On a page of
+  1,500 elements the walk is 0.37 ms instead of 0.48.
 - The Moli engine now starts `moli serve --layout --realtime` (Moli
   1.1.28+, which rejects the flag before that): with realtime layout the
   probe finds Moli's layout live, so navigera takes no 1x1 screenshot
