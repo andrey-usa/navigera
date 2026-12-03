@@ -288,7 +288,7 @@ def main() -> int:
                        "mode": "skilled", "agent": "openrouter", "os": evalrun.OS_NAME}
                 site = None
                 try:
-                    site = evalrun.Site()
+                    site = evalrun.LiveSite(task["url"]) if task.get("live") else evalrun.Site()
                     setup_args.model = model
                     work, env = evalrun.prepare(args.tool, "skilled", root, setup_args)
                     spec = evalrun.TOOLS[args.tool]
