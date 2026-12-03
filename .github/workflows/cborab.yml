@@ -4,7 +4,9 @@ name: cborab probe
 # CBOR (87caaa6), and 7e40a31 with NAVIGERA_CDP_CBOR=0 (its JSON path), on
 # the default path: fresh sessions on each arm's own shared browser host,
 # page_a/b/c, first and repeat ax, click, screenshot; Linux (static musl,
-# as released) and macOS. Runs on pushes to its experiment branch only.
+# as released) and macOS. The new build logs every CDP message's time
+# (NV_EXP_T) for the click's phases. Runs on pushes to its experiment
+# branch only.
 on:
   push:
     branches: [experiment-64]
@@ -58,12 +60,18 @@ jobs:
           /tmp/nv-new --version
       - name: Sessions on the shared browser, every arm order in turn
         run: |
-          python3 bench/probe/cborab.py run /tmp/cborab.jsonl 24 page_a,page_b,page_c \
+          mkdir -p /tmp/t-new /tmp/t-json
+          python3 bench/probe/cborab.py run /tmp/cborab.jsonl 24 page_a,page_c \
             "$PWD/bench/ladder/fixtures" "$CHROME" \
-            base=/tmp/nv-base new=/tmp/nv-new json=/tmp/nv-new:NAVIGERA_CDP_CBOR=0
+            base=/tmp/nv-base new=/tmp/nv-new:NV_EXP_T=/tmp/t-new json=/tmp/nv-new:NAVIGERA_CDP_CBOR=0,NV_EXP_T=/tmp/t-json
       - name: Compare
         if: always()
         run: python3 bench/probe/cborab.py compare /tmp/cborab.jsonl base
+      - name: Click phases, CBOR against JSON (one build)
+        if: always()
+        run: |
+          python3 bench/probe/phase.py /tmp/cborab.jsonl page_a click new=/tmp/t-new json=/tmp/t-json
+          python3 bench/probe/phase.py /tmp/cborab.jsonl page_c click new=/tmp/t-new json=/tmp/t-json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
@@ -71,3 +79,5 @@ jobs:
           path: |
             /tmp/cborab.jsonl
             /tmp/cborab.jsonl.answers
+            /tmp/t-new
+            /tmp/t-json

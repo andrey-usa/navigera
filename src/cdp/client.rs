@@ -678,6 +678,7 @@ impl CdpClient {
 
     /// A command in this connection's form.
     fn command(&self, id: u64, method: &str, params: Value, session_id: Option<&str>) -> Vec<u8> {
+        exp_t(format_args!("S {id} {method}"));
         let mut msg = serde_json::json!({ "id": id, "method": method, "params": params });
         if let Some(session) = session_id {
             msg["sessionId"] = Value::String(session.to_string());
@@ -836,6 +837,29 @@ impl CdpClient {
     }
 }
 
+/// Experiment: `NV_EXP_T=<dir>`: one line per CDP message this process
+/// writes or reads, with the wall clock in ms, in `<dir>/<pid>.log`.
+pub(crate) fn exp_t(line: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    static FILE: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let dir = std::env::var_os("NV_EXP_T")?;
+        let path = std::path::Path::new(&dir).join(format!("{}.log", std::process::id()));
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(Mutex::new)
+    });
+    let Some(file) = file else { return };
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    let mut text = format!("{t:.3} ");
+    let _ = std::fmt::Write::write_fmt(&mut text, line);
+    text.push('\n');
+    if let Ok(mut f) = file.lock() {
+        let _ = f.write_all(text.as_bytes());
+    }
+}
+
 /// `NAVIGERA_CDP_TRACE=<file>`: append every CDP command this process sends as one
 /// JSON line `{"method", "params"}` with values reduced to their shape
 /// (short strings kept so enum values can be checked). CI validates the
@@ -990,6 +1014,7 @@ async fn read_enveloped(
 impl Route<'_> {
     /// A message read from a byte stream, in `codec`'s form.
     fn frame(&self, message: &[u8], codec: Codec) {
+        exp_t(format_args!("F {} {:?}", message.len(), codec));
         match codec {
             Codec::Json => {
                 if let Ok(text) = std::str::from_utf8(message) {
@@ -1006,6 +1031,7 @@ impl Route<'_> {
 
     /// A CBOR message in a buffer of its own, which a raw result keeps.
     fn owned_cbor(&self, message: Vec<u8>) {
+        exp_t(format_args!("F {} Cbor-owned", message.len()));
         if !self.to_raw(Frame::Cbor(&message)) {
             self.cbor(Cow::Owned(message));
         }
@@ -1090,6 +1116,11 @@ impl Route<'_> {
 
     /// A message read as a value: an answer to its command, or an event.
     fn value(&self, mut value: Value) {
+        exp_t(format_args!(
+            "R {} {}",
+            value.get("id").map_or(String::new(), Value::to_string),
+            value.get("method").and_then(Value::as_str).unwrap_or("")
+        ));
         let pending = self.pending;
         if let Some(id) = value.get("id").and_then(Value::as_u64) {
             let responder = pending.lock().unwrap().remove(&id);

@@ -319,6 +319,11 @@ impl Client {
     /// Write `parts` as one message. The router writes under its lock, so
     /// no other message comes between them; small ones go in one write.
     fn write(&self, parts: &[&[u8]]) {
+        crate::cdp::client::exp_t(format_args!(
+            "HW {} {}",
+            parts.len(),
+            parts.iter().map(|p| p.len()).sum::<usize>()
+        ));
         let (joined, one);
         let parts = if parts.len() > 1 && parts.iter().map(|p| p.len()).sum::<usize>() < 64 * 1024 {
             joined = parts.concat();
@@ -621,6 +626,7 @@ impl Router {
     }
 
     fn on_client(&mut self, cid: u64, text: String) {
+        crate::cdp::client::exp_t(format_args!("HJ {cid} {}", text.len()));
         let Some(client) = self.clients.get_mut(&cid) else { return };
         let Some(root) = client.root.clone() else {
             client.queued.push(text);
@@ -714,6 +720,7 @@ impl Router {
     /// A client's CBOR message: a plain command to a CBOR browser goes as
     /// written, renumbered; anything else is routed in its JSON form.
     fn on_client_cbor(&mut self, cid: u64, bytes: &[u8]) {
+        crate::cdp::client::exp_t(format_args!("HC {cid} {}", bytes.len()));
         if self.chrome == Codec::Cbor && self.passed_on_cbor(cid, bytes) {
             return;
         }

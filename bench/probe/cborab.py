@@ -128,8 +128,11 @@ def main():
     base_url = f"http://127.0.0.1:{srv.server_address[1]}"
     shot_dir = tempfile.mkdtemp(prefix="cb-shot-")
 
+    starts = []
+
     def run(arm, session, *args):
         binary, env = arms[arm]
+        starts.append(time.time() * 1000)
         t0 = time.perf_counter()
         p = subprocess.run([binary, *args], env=dict(env, NAVIGERA_SESSION=session),
                            capture_output=True, text=True, timeout=180)
@@ -147,10 +150,11 @@ def main():
                  ("click", ["click", "--selector", CLICK[page]]),
                  ("shot", ["screenshot", "--path", shot]),
                  ("quit", ["quit"])]
-        walls, texts = {}, {}
+        walls, texts, at = {}, {}, {}
         for step, args in steps:
             walls[step], texts[step] = run(arm, name, *args)
-        return walls, texts, shot
+            at[step] = starts[-1]
+        return walls, texts, shot, at
 
     for arm in arms:  # launches the arm's host; not timed
         session(arm, pages[0], 0)
@@ -162,10 +166,10 @@ def main():
             for page in pages:
                 for arm in orders[(k + pages.index(page)) % len(orders)]:
                     n += 1
-                    walls, texts, shot = session(arm, page, n)
+                    walls, texts, shot, at = session(arm, page, n)
                     for step in STEPS:
                         f.write(json.dumps(dict(kind="step", arm=arm, page=page, round=k, step=step,
-                                                wall=round(walls[step], 3))) + "\n")
+                                                wall=round(walls[step], 3), at=round(at[step], 3))) + "\n")
                     if (arm, page) not in seen:
                         seen.add((arm, page))
                         keep = out + ".answers"
