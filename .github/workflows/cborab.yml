@@ -1,0 +1,73 @@
+name: cborab probe
+
+# The shared browser's pipe in CBOR (7e40a31) against the build before
+# CBOR (87caaa6), and 7e40a31 with NAVIGERA_CDP_CBOR=0 (its JSON path), on
+# the default path: fresh sessions on each arm's own shared browser host,
+# page_a/b/c, first and repeat ax, click, screenshot; Linux (static musl,
+# as released) and macOS. Runs on pushes to its experiment branch only.
+on:
+  push:
+    branches: [experiment-64]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Fixtures
+        run: python3 bench/ladder/gen_fixtures.py
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: musl-tools
+      - name: Build target
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            rustup target add x86_64-unknown-linux-musl
+            echo "NV_TARGET=x86_64-unknown-linux-musl" >> "$GITHUB_ENV"
+            echo "CHROME=$(which google-chrome)" >> "$GITHUB_ENV"
+          else
+            echo "NV_TARGET=$(rustc -vV | sed -n 's/^host: //p')" >> "$GITHUB_ENV"
+            echo "CHROME=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" >> "$GITHUB_ENV"
+          fi
+      - name: Build navigera, this build
+        run: |
+          cargo build --release --locked --bin navigera --target "$NV_TARGET"
+          cp "target/$NV_TARGET/release/navigera" /tmp/nv-new
+      - name: Build navigera, the build before CBOR
+        run: |
+          base=87caaa696a904bf6333354bac7d9fea57e0d9151
+          git fetch --no-tags --depth=1 origin "$base"
+          git worktree add /tmp/base "$base"
+          CARGO_TARGET_DIR="$PWD/target-base" cargo build --release --locked --bin navigera --target "$NV_TARGET" --manifest-path /tmp/base/Cargo.toml
+          cp "target-base/$NV_TARGET/release/navigera" /tmp/nv-base
+      - name: Versions
+        run: |
+          "$CHROME" --version
+          /tmp/nv-base --version
+          /tmp/nv-new --version
+      - name: Sessions on the shared browser, every arm order in turn
+        run: |
+          python3 bench/probe/cborab.py run /tmp/cborab.jsonl 24 page_a,page_b,page_c \
+            "$PWD/bench/ladder/fixtures" "$CHROME" \
+            base=/tmp/nv-base new=/tmp/nv-new json=/tmp/nv-new:NAVIGERA_CDP_CBOR=0
+      - name: Compare
+        if: always()
+        run: python3 bench/probe/cborab.py compare /tmp/cborab.jsonl base
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: cborab-${{ matrix.os }}
+          path: |
+            /tmp/cborab.jsonl
+            /tmp/cborab.jsonl.answers
