@@ -18,8 +18,17 @@ on:
   workflow_dispatch:
     inputs:
       tools:
-        description: "comma-separated: navigera,navigera-lightpanda,navigera-obscura,navigera-moli,navigera-shell,agent-browser,agent-browser-lightpanda"
+        description: "comma-separated: navigera,navigera-lightpanda,navigera-obscura,navigera-moli,navigera-shell,agent-browser,agent-browser-lightpanda,browser-cli"
         default: "navigera,navigera-lightpanda,navigera-shell,agent-browser,agent-browser-lightpanda"
+      max_spend:
+        description: "stop starting runs once OpenRouter's reported cost passes this many USD (per tool job)"
+        default: "1"
+      chrome_for_testing:
+        description: "Chrome for Testing version for every arm (empty: the runner's google-chrome)"
+        default: ""
+      navigera_release:
+        description: "navigera release tag to run instead of building this commit (empty: build; e.g. 0.18.0)"
+        default: ""
       tasks:
         description: "comma-separated task ids (lookup,purchase,account,docs,support,preferences) or all"
         default: "lookup,purchase,account,docs,support,preferences"
@@ -61,7 +70,7 @@ jobs:
           python3 - <<'EOF' >> "$GITHUB_OUTPUT"
           import json, os
           known = ["navigera", "navigera-lightpanda", "navigera-obscura", "navigera-moli", "navigera-shell",
-                   "agent-browser", "agent-browser-lightpanda"]
+                   "agent-browser", "agent-browser-lightpanda", "browser-cli"]
           tools = [t.strip() for t in os.environ["TOOLS"].split(",") if t.strip() in known]
           print("matrix=" + json.dumps([{"tool": t} for t in tools]))
           EOF
@@ -79,10 +88,15 @@ jobs:
     environment: main
     env:
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      # The live-truth graders read api.github.com; unauthenticated is 60/h per IP.
+      GH_TOKEN: ${{ github.token }}
       TOOL: ${{ matrix.run.tool }}
       TASKS: ${{ inputs.tasks || 'lookup,purchase,account,docs,support,preferences' }}
       REPS: ${{ inputs.reps || '2' }}
       MODELS: ${{ inputs.models || 'deepseek/deepseek-v4.1-flash,inception/mercury-3' }}
+      MAX_SPEND: ${{ inputs.max_spend || '1' }}
+      CHROME_FOR_TESTING: ${{ inputs.chrome_for_testing || '' }}
+      NAVIGERA_RELEASE: ${{ inputs.navigera_release || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -98,28 +112,52 @@ jobs:
       # Node for the agent-browser jobs (agent-setup's version): run.py
       # copies that tool's skill out of the global npm install.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        if: startsWith(matrix.run.tool, 'agent-browser')
+        if: startsWith(matrix.run.tool, 'agent-browser') || matrix.run.tool == 'browser-cli'
         with:
           node-version: 24
       - name: Build navigera (release)
+        if: matrix.run.tool != 'browser-cli' && env.NAVIGERA_RELEASE == ''
         run: |
           cargo build --release --locked --bin navigera
           # setup-rust-toolchain pins the toolchain for this checkout only
           # (rustup override); agent workspaces get the default a developer
           # machine has.
           rustup default stable
+      - name: navigera release binary
+        if: matrix.run.tool != 'browser-cli' && env.NAVIGERA_RELEASE != ''
+        run: |
+          mkdir -p target/release
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/navigera.tar.gz" \
+            "https://github.com/andrey-usa/navigera/releases/download/v$NAVIGERA_RELEASE/navigera-x86_64-unknown-linux-musl.tar.gz"
+          tar -xzf "$RUNNER_TEMP/navigera.tar.gz" -C target/release
+          chmod +x target/release/navigera
+          target/release/navigera --version
       - name: Chrome
         run: |
-          echo "CHROME_BIN=$(which google-chrome)" >> "$GITHUB_ENV"
-          google-chrome --version
+          if [ -n "$CHROME_FOR_TESTING" ]; then
+            curl -sSfL --retry 3 -o "$RUNNER_TEMP/chrome.zip" \
+              "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_FOR_TESTING/linux64/chrome-linux64.zip"
+            unzip -q "$RUNNER_TEMP/chrome.zip" -d "$RUNNER_TEMP/cft"
+            echo "CHROME_BIN=$RUNNER_TEMP/cft/chrome-linux64/chrome" >> "$GITHUB_ENV"
+            "$RUNNER_TEMP/cft/chrome-linux64/chrome" --version
+          else
+            echo "CHROME_BIN=$(which google-chrome)" >> "$GITHUB_ENV"
+            google-chrome --version
+          fi
       # agent-eval.yml's install step and pin, before the skilled runs:
       # prepare() copies the skill from the global install, and the run
       # env points the tool at $CHROME_BIN (or $LIGHTPANDA_BIN).
       - name: Install agent-browser (for skilled runs)
         if: startsWith(matrix.run.tool, 'agent-browser')
         run: |
-          npm install -g agent-browser@0.43.0
+          npm install -g agent-browser@0.45.0
           npm ls -g --depth=0
+      - name: Install browser-cli (for skilled runs)
+        if: matrix.run.tool == 'browser-cli'
+        run: |
+          npm install -g @phnx-labs/browser-cli@0.2.19
+          npm ls -g --depth=0
+          browser --version
       # The variant setup steps are agent-eval.yml's: Lightpanda, Obscura
       # and Moli jobs get the release binary on $LIGHTPANDA_BIN /
       # $OBSCURA_BIN / $MOLI_BIN, shell jobs point
@@ -153,7 +191,7 @@ jobs:
         run: |
           bash bench/agent-eval/logged.sh "agent run log (openrouter, $TOOL)" \
             python3 bench/agent-eval/openrouter_run.py --tool "$TOOL" --tasks "$TASKS" --reps "$REPS" \
-            --models "$MODELS" --out out/openrouter
+            --models "$MODELS" --max-spend "$MAX_SPEND" --out out/openrouter
       - name: Upload the results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

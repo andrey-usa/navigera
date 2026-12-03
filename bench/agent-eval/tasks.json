@@ -125,6 +125,45 @@
           "showModal"
         ]
       }
+    },
+    {
+      "id": "wikipedia",
+      "title": "Live web: 2022 World Cup winner and its capital's population (browser-cli bench)",
+      "live": true,
+      "url": "https://en.wikipedia.org",
+      "prompt": "Using Wikipedia, find which country won the 2022 FIFA World Cup, then the population of that country's capital city as its Wikipedia article gives it. Give the country, the capital and the population.",
+      "check": {
+        "wikipedia_population": {
+          "page": "Buenos_Aires",
+          "contains": [
+            "argentina",
+            "buenos aires"
+          ]
+        }
+      }
+    },
+    {
+      "id": "laptops",
+      "title": "Live web: most expensive laptop across every page (browser-cli bench)",
+      "live": true,
+      "url": "https://webscraper.io/test-sites/e-commerce/static/computers/laptops",
+      "prompt": "On https://webscraper.io/test-sites/e-commerce/static/computers/laptops, look through every page of laptops and find the most expensive one. Give its name and price.",
+      "check": {
+        "webscraper_laptops_max": {}
+      }
+    },
+    {
+      "id": "bun",
+      "title": "Live web: latest oven-sh/bun release tag, asset count, zip size (browser-cli bench)",
+      "live": true,
+      "url": "https://github.com/oven-sh/bun/releases/latest",
+      "prompt": "On GitHub, open the latest release of oven-sh/bun. Give its tag, how many assets the release has, and the file size of bun-linux-x64.zip as GitHub shows it.",
+      "check": {
+        "github_latest_release": {
+          "repo": "oven-sh/bun",
+          "asset": "bun-linux-x64.zip"
+        }
+      }
     }
   ]
 }

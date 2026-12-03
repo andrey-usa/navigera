@@ -36,6 +36,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
@@ -115,6 +116,13 @@ TOOLS = {
     "playwright-cli": {
         "cmd": "playwright-cli", "skill": "playwright-cli",
         "repo": "https://github.com/microsoft/playwright-cli",
+    },
+    # browser-cli (@phnx-labs/browser-cli): its `browser` command, driven
+    # through an attach-only profile on a Chrome this harness starts
+    # (see `start_browser_cli`), the setup its own bench uses.
+    "browser-cli": {
+        "cmd": "browser", "skill": "browser",
+        "repo": "https://github.com/phnx-labs/browser-cli",
     },
 }
 
@@ -239,6 +247,64 @@ def npm_root() -> str:
         return ""
 
 
+def chrome_version(chrome: str) -> str:
+    try:
+        out = subprocess.run([chrome, "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
+        return out or "unknown"
+    except Exception:
+        return "unknown"
+
+
+# The flags browser-cli's own bench starts its headless Chrome with
+# (bench/run.ts), plus --no-sandbox for the runner, as AGENT_BROWSER_ARGS
+# already sets for agent-browser.
+BROWSER_CLI_CHROME_FLAGS = (
+    "--no-first-run", "--no-default-browser-check", "--password-store=basic",
+    "--window-size=1512,982", "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+    "--ozone-platform=headless", "--use-angle=swiftshader-webgl", "--no-sandbox",
+)
+
+
+def start_browser_cli(root: Path, env: dict, chrome: str, skills: Path):
+    """browser-cli's bench setup: a fresh headless Chrome on a free port,
+    an attach-only `bench` profile pointing at it, made the default.
+    Chrome inherits the run's env, so cleanup() finds it by its
+    environment like every other tool's browser."""
+    pkg = Path(npm_root()) / "@phnx-labs" / "browser-cli"
+    shutil.copytree(pkg / "skills" / "browser", skills / "browser")
+    env["BROWSER_SKILLS_DIR"] = str(pkg / "skills")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    # Chrome's stderr goes to a log in the run root, not DEVNULL: a launch
+    # failure must say why in the error, not only that the port stayed shut.
+    log = open(root / "chrome.log", "wb")
+    subprocess.Popen(
+        [chrome, "--headless=new", f"--remote-debugging-port={port}",
+         f"--user-data-dir={root / 'chrome'}", *BROWSER_CLI_CHROME_FLAGS, "about:blank"],
+        env=env, stdout=log, stderr=log)
+    deadline = time.time() + 30
+    while True:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=5) as r:
+                r.read()
+            break
+        except Exception:
+            if time.time() > deadline:
+                log.flush()
+                tail = (root / "chrome.log").read_text(errors="replace")[-2000:]
+                raise RuntimeError(f"Chrome for browser-cli did not answer on port {port}; chrome.log tail:\n{tail}")
+            time.sleep(0.2)
+    browser = exe("browser", env)
+    for cmd in ([browser, "profiles", "add", "bench", "--browser", "custom",
+                 "--binary", chrome, "--endpoint", f"http://127.0.0.1:{port}", "--attach-only"],
+                [browser, "use", "bench"]):
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+        if r.returncode:
+            raise RuntimeError(f"{' '.join(cmd[1:3])} failed ({r.returncode}): {(r.stdout + r.stderr)[-2000:]}")
+
+
 def prepare(tool: str, mode: str, root: Path, args) -> tuple[Path, dict]:
     work, home = root / "work", root / "home"
     work.mkdir(parents=True)
@@ -261,6 +327,9 @@ def prepare(tool: str, mode: str, root: Path, args) -> tuple[Path, dict]:
         "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1",
         "DO_NOT_TRACK": "1", "DISABLE_TELEMETRY": "1", "LIGHTPANDA_DISABLE_TELEMETRY": "1", "CI": "true",
     }
+    # Recorded per run: a head-to-head is only same-Chrome if the record
+    # says which build each arm actually drove.
+    env["EVAL_CHROME_VERSION"] = chrome_version(chrome)
     for var in ENGINE_BIN.values():
         if os.environ.get(var):
             env[var] = os.environ[var]
@@ -313,6 +382,8 @@ def prepare(tool: str, mode: str, root: Path, args) -> tuple[Path, dict]:
             if os.environ.get("AGENT_BROWSER_SKILL_DIR"):
                 src = Path(os.environ["AGENT_BROWSER_SKILL_DIR"])
             shutil.copytree(src, work / ".claude" / "skills" / "agent-browser")
+        elif TOOLS[tool]["cmd"] == "browser":
+            start_browser_cli(root, env, chrome, work / ".claude" / "skills")
         else:
             raise RuntimeError(f"--agent claude: no Claude Code skill set up for {tool}")
         return work, env
@@ -333,6 +404,8 @@ def prepare(tool: str, mode: str, root: Path, args) -> tuple[Path, dict]:
     elif TOOLS[tool]["cmd"] == "agent-browser":
         src = Path(npm_root()) / "agent-browser" / "skills" / "agent-browser"
         shutil.copytree(src, skills / "agent-browser")
+    elif TOOLS[tool]["cmd"] == "browser":
+        start_browser_cli(root, env, chrome, skills)
     elif tool == "playwright-cli":
         subprocess.run([exe("playwright-cli", env), "install", "--skills=agents"], cwd=work, env=env,
                        capture_output=True, timeout=300)
@@ -955,6 +1028,113 @@ def expected_browser(tool: str) -> str | None:
     return None
 
 
+# --- live-truth graders -----------------------------------------------------
+# Ported from browser-cli's bench/grade.ts (the head-to-head's phase-1
+# tasks): the truth is read from the live source at grading time, and the
+# answer passes on the same tolerances theirs uses.
+
+_truth_cache: dict[str, str] = {}
+
+
+def _fetch_text(url: str, headers: dict | None = None) -> str:
+    if url not in _truth_cache:
+        hdrs = {"User-Agent": "navigera agent-eval grader", **(headers or {})}
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        if token and url.startswith("https://api.github.com/"):
+            hdrs["Authorization"] = f"Bearer {token}"  # the unauthenticated rate limit is per-IP
+        req = urllib.request.Request(url, headers=hdrs)
+        with urllib.request.urlopen(req, timeout=30) as r:
+            _truth_cache[url] = r.read().decode("utf-8", "replace")
+    return _truth_cache[url]
+
+
+def _numbers_in(text: str) -> list[float]:
+    out = []
+    for m in re.finditer(r"(\d[\d,]*(?:\.\d+)?)\s*(million|billion|[kmb])?\b", text, re.I):
+        n = float(m.group(1).replace(",", ""))
+        unit = (m.group(2) or "").lower()
+        if unit == "k":
+            n *= 1e3
+        elif unit in ("m", "million"):
+            n *= 1e6
+        elif unit in ("b", "billion"):
+            n *= 1e9
+        out.append(n)
+    return out
+
+
+def _near(values: list[float], target: float, tolerance: float) -> bool:
+    return any(abs(v - target) <= abs(target) * tolerance for v in values)
+
+
+def _grade_github_latest_release(spec: dict, answer: str) -> list[str]:
+    release = json.loads(_fetch_text(
+        f"https://api.github.com/repos/{spec['repo']}/releases/latest",
+        {"Accept": "application/vnd.github+json"}))
+    tag = release["tag_name"]
+    zip_asset = next((a for a in release["assets"] if a["name"] == spec["asset"]), None)
+    nums = _numbers_in(answer)
+    tag_ok = tag in answer or tag.split("-v", 1)[-1] in answer
+    count_ok = any(float(c) in nums for c in (len(release["assets"]), len(release["assets"]) + 2))
+    size_ok = bool(zip_asset) and (
+        _near(nums, zip_asset["size"] / 1e6, 0.02)
+        or _near(nums, zip_asset["size"] / 2**20, 0.02)
+        or float(zip_asset["size"]) in nums)
+    why = []
+    if not tag_ok:
+        why.append(f"release tag {tag!r} not in answer")
+    if not count_ok:
+        why.append(f"asset count {len(release['assets'])} (or +2) not in answer")
+    if not size_ok:
+        why.append(f"{spec['asset']} size {zip_asset['size'] / 1e6:.1f} MB not in answer" if zip_asset
+                   else f"{spec['asset']} not in the latest release")
+    return why
+
+
+def _grade_wikipedia_population(spec: dict, answer: str) -> list[str]:
+    api = (f"https://en.wikipedia.org/w/api.php?action=parse&page={spec['page']}"
+           "&prop=wikitext&section=0&format=json")
+    wikitext = str((json.loads(_fetch_text(api)).get("parse") or {}).get("wikitext", {}).get("*", ""))
+    figures = [float(m.replace(",", "")) for m in re.findall(
+        r"population_(?:total|urban|metro|density_km2)?\w*\s*=\s*\{?\{?(?:[^|}\n]*\|)?\s*([\d,]{6,})", wikitext)]
+    said = re.sub(r"\s+", " ", answer.lower())
+    why = []
+    for needle in spec.get("contains", []):
+        if needle.lower() not in said:
+            why.append(f"{needle!r} not in answer")
+    if not any(_near(_numbers_in(answer), f, 0.01) for f in figures):
+        why.append(f"population not in answer (infobox figures {', '.join(f'{f:.0f}' for f in figures)})")
+    return why
+
+
+def _grade_webscraper_laptops_max(answer: str) -> list[str]:
+    base = "https://webscraper.io/test-sites/e-commerce/static/computers/laptops"
+    best = None
+    for page in range(1, 60):
+        try:
+            body = _fetch_text(f"{base}?page={page}")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                break
+            raise
+        cards = body.split('class="card thumbnail"')[1:]
+        if not cards:
+            break
+        for card in cards:
+            price_m = re.search(r"\$([\d,.]+)", card)
+            title_m = re.search(r'title="([^"]+)"', card)
+            if not price_m:
+                raise RuntimeError(f"no price on {title_m.group(1) if title_m else '?'!r}")
+            price = float(price_m.group(1).replace(",", ""))
+            if best is None or price > best[1]:
+                best = (title_m.group(1) if title_m else "", price)
+    if best is None:
+        raise RuntimeError("grader could not read the laptop pages")
+    if not _near(_numbers_in(answer), best[1], 0.001):
+        return [f"most expensive laptop ${best[1]:.2f} ({best[0]}) not in answer"]
+    return []
+
+
 def check(task: dict, answer: str, site, tool: str = "") -> tuple[bool, list[str]]:
     c, why = task["check"], []
     state = {} if task.get("live") else site.get("/__state")
@@ -972,6 +1152,14 @@ def check(task: dict, answer: str, site, tool: str = "") -> tuple[bool, list[str
     for needle in c.get("answer_contains", []):
         if needle.lower() not in answer.lower():
             why.append(f"{needle!r} not in answer")
+    for key, grade in (("github_latest_release", lambda: _grade_github_latest_release(c[key], answer)),
+                       ("wikipedia_population", lambda: _grade_wikipedia_population(c[key], answer)),
+                       ("webscraper_laptops_max", lambda: _grade_webscraper_laptops_max(answer))):
+        if key in c:
+            try:
+                why += grade()
+            except Exception as e:  # the grader could not read the truth: say so, never pass
+                why.append(f"grader error ({key}): {e}")
     if "login" in c and c["login"] not in state["logins"]:
         why.append("never logged in")
     if "order" in c:

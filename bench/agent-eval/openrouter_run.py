@@ -8,8 +8,8 @@ chat-completions loop against OpenRouter. The model gets one tool,
 run_shell_command (the shell tool the Gemini harness gives the agent),
 and drives the browser tool named by --tool through it: plain navigera
 (Chrome), navigera-lightpanda, navigera-obscura, navigera-moli,
-navigera-shell, or agent-browser (on Chrome, or on its Lightpanda
-engine).
+navigera-shell, agent-browser (on Chrome, or on its Lightpanda
+engine), or browser-cli (attached to a Chrome prepare starts).
 
   openrouter_run.py --tool navigera-lightpanda \
                     --models deepseek/deepseek-v4.1-flash,inception/mercury-3 \
@@ -189,6 +189,16 @@ def run_agent(key: str, model: str, prompt: str, work: Path, env: dict, args) ->
     }
 
 
+def tool_version(spec: dict, env: dict) -> str:
+    """The tool build this run actually drove, from the tool itself."""
+    try:
+        out = subprocess.run([evalrun.exe(spec["cmd"], env), "--version"],
+                             env=env, capture_output=True, text=True, timeout=30)
+        return (out.stdout or out.stderr).strip().splitlines()[0] if (out.stdout or out.stderr).strip() else "unknown"
+    except Exception:
+        return "unknown"
+
+
 def render(tool: str, models: list, runs: list) -> str:
     lines = [f"### OpenRouter head-to-head — skilled ({tool})", "",
              "| model | task | rep | result | turns | shell cmds | in tok | cached | out tok | cost | wall |",
@@ -223,7 +233,7 @@ def main() -> int:
     ap.add_argument("--tool", default="navigera",
                     help="run.py tool variant: navigera, navigera-lightpanda, navigera-obscura, "
                          "navigera-moli, navigera-shell, "
-                         "agent-browser or agent-browser-lightpanda")
+                         "agent-browser, agent-browser-lightpanda or browser-cli")
     ap.add_argument("--models", default=DEFAULT_MODELS)
     ap.add_argument("--tasks", default="lookup,support")
     ap.add_argument("--reps", type=int, default=1)
@@ -247,11 +257,20 @@ def main() -> int:
     if args.tasks == "all":
         tasks = [t for t in all_tasks if not t.get("live")]
     else:
-        wanted = {t.strip() for t in args.tasks.split(",") if t.strip()}
-        tasks = [t for t in all_tasks if t["id"] in wanted]
+        wanted = [t.strip() for t in args.tasks.split(",") if t.strip()]
+        by_id = {t["id"]: t for t in all_tasks}
+        unknown = [w for w in wanted if w not in by_id]
+        if unknown:
+            print(f"unknown task(s) {', '.join(unknown)} "
+                  f"(tasks.json knows: {', '.join(by_id)})", file=sys.stderr)
+            return 2
+        tasks = [by_id[w] for w in wanted]
+    if not tasks:
+        print("no tasks selected", file=sys.stderr)
+        return 2
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    setup_args = types.SimpleNamespace(model="", nv_bin_dir=args.nv_bin_dir)
+    setup_args = types.SimpleNamespace(model="", agent="openrouter", nv_bin_dir=args.nv_bin_dir)
     runs, spent, stop = [], 0.0, False
     for rep in range(args.reps):
         for ti, task in enumerate(tasks):
@@ -289,13 +308,21 @@ def main() -> int:
                     rec.update(res)
                     rec.update({
                         "ok": ok, "why": why, "infra": infra, "answer": answer[-300:],
+                        "chrome_version": env.get("EVAL_CHROME_VERSION"),
+                        "tool_version": tool_version(spec, env),
                         "shell_count": len(res["shell_commands"]),
                         "tool_commands": sum(1 for c in res["shell_commands"] if spec["cmd"] in c),
                         "off_tool_commands": [c[:200] for c in res["shell_commands"]
                                               if evalrun.OFF_TOOL.search(c)],
                     })
-                    if res.get("cost_usd"):
+                    if res.get("cost_usd") is not None:
                         spent += res["cost_usd"]
+                    elif res.get("requests"):
+                        # The run spent but reported no cost: the cap
+                        # cannot be checked, so start no further runs.
+                        print("run reported no cost; spend cap unverifiable, "
+                              "no further runs started", flush=True)
+                        stop = True
                 except Exception as e:  # harness/setup problem: record, keep going
                     rec.update({"ok": False, "why": [f"harness: {e}"]})
                 finally:
