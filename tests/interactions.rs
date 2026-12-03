@@ -2592,6 +2592,94 @@ fn a_read_leaves_walking_a_large_style_sheet_to_the_first_action() {
     let _ = std::fs::remove_file(&trace);
 }
 
+/// A read walks the page's style rules for the next read while they number
+/// at most twice its elements (here exactly that: the plain `ax` after it
+/// is patched), not one more (`?over`: it captures again). Elements are
+/// counted only as far as that.
+#[test]
+fn a_read_walks_style_rules_up_to_twice_the_pages_elements() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let trace = std::env::temp_dir().join(format!("nv-interactions-rules-edge-{}.jsonl", std::process::id()));
+    let name = std::env::temp_dir()
+        .join(format!("nv-interactions-rules-edge-{}.sock", std::process::id()))
+        .display()
+        .to_string();
+    let _ = std::fs::remove_file(&trace);
+    let out = Command::new(tool_exe())
+        .env("NAVIGERA_CDP_TRACE", &trace)
+        .env_remove("NAVIGERA_REST_PRIME")
+        .args(["--session", &name, "start"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run navigera");
+    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stdout));
+    let run = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .args(["--session", &name])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let captures = || {
+        std::fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("\"DOMSnapshot.captureSnapshot\""))
+            .count()
+    };
+    for (query, again) in [("", 0), ("?over", 1)] {
+        run(&["goto", &format!("{}/rules-edge{query}", site.url)]);
+        assert!(run(&["ax"]).contains("Row 0"));
+        let first = captures();
+        assert!(run(&["ax"]).contains("Row 0"));
+        assert_eq!(captures(), first + again, "the plain read after a read of /rules-edge{query}");
+    }
+    run(&["quit"]);
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The page is walked for shadow roots once per read and none for the
+/// click after it: the plain `ax` after a read arms its journal with the
+/// roots its delta found, and the click's change watch takes the list the
+/// read's arming left. The page counts the walks of its document.
+#[test]
+fn reads_and_the_click_after_them_walk_the_page_for_shadow_roots_once() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let name = std::env::temp_dir()
+        .join(format!("nv-interactions-root-walks-{}.sock", std::process::id()))
+        .display()
+        .to_string();
+    let run = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .env_remove("NAVIGERA_REST_PRIME")
+            .args(["--session", &name])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        assert!(out.status.success(), "{args:?} failed: {}", String::from_utf8_lossy(&out.stdout));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&["start"]);
+    run(&["goto", &format!("{}/root-walks", site.url)]);
+    let walks = || run(&["eval", "window.walks"]).lines().last().unwrap_or_default().trim().to_string();
+    let mut seen = Vec::new();
+    assert!(run(&["ax"]).contains("card two"));
+    seen.push(walks());
+    assert!(run(&["ax"]).contains("Row 0"));
+    seen.push(walks());
+    run(&["click", "--selector", "#add"]);
+    seen.push(walks());
+    assert!(run(&["ax"]).contains("Added row"));
+    seen.push(walks());
+    run(&["quit"]);
+    assert_eq!(seen, ["1", "2", "3", "4"], "walks after: ax, ax, click (its read included), ax");
+}
+
 /// A client that pauses between commands (an agent reading what `goto`
 /// said) has the large page read ahead while it pauses: its first `ax`
 /// captures nothing and still shows what changed after `goto`, even when

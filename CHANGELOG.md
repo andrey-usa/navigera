@@ -158,6 +158,26 @@ All notable changes to this project are documented here. The format follows
   read of that page took 20.1 ms instead of 29.1 by median, faster in 11
   of 12 paired runs (fresh sessions, glibc build, 4 vCPU). On a page of
   1,500 elements the walk is 0.37 ms instead of 0.48.
+- A plain `ax` after a read, and the read after an action, walk the page
+  for open shadow roots once instead of twice: the check of what changed
+  since the last read hands the frames and roots it found to the change
+  journal it arms next, in the same evaluation. The journal's walks also
+  keep the list a click watches up to date, so the first click after a
+  read walks only what the page inserted since. The read that primes the
+  next one counts the page's elements only as far as it needs (half the
+  style rules it would walk), not all of them. The output is the same
+  byte for byte; on a page with two shadow roots the page counted 4 walks
+  of its document for `ax`, `ax`, `click`, `ax`, where it counted 8. On a
+  page of 60,051 elements with 40 roots (Chrome 158, 4 vCPU, 16 paired
+  fresh sessions on one browser) the repeat `ax`'s check and arming took
+  17.3 ms instead of 25.2 by median (paired -8.8 ms, 95% interval -11.1
+  to -6.0, 15 of 16 faster) and the whole repeat read 69.5 instead of
+  78.2; a click after two reads 160.6 instead of 171.0; the first read's
+  arming 17.9 instead of 19.5. On a page of 1,516 elements the first
+  read's arming is 0.70 ms slower (5.20 vs 4.68, 3 of 16 faster): the
+  journal's script is 1.5 KB larger, which a renderer compiles once (a
+  new tab's first arming 6.11 ms instead of 5.56, its time in the page
+  3.10 vs 3.00); later documents in that tab arm in the same time.
 - The Moli engine now starts `moli serve --layout --realtime` (Moli
   1.1.28+, which rejects the flag before that): with realtime layout the
   probe finds Moli's layout live, so navigera takes no 1x1 screenshot

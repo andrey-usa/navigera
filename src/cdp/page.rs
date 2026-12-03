@@ -396,7 +396,9 @@ pub(crate) use invalid_listener_js;
 /// A root attached to an element that was already in the page (a late
 /// `attachShadow`, or a custom element defined after its elements were
 /// parsed) is found only by a whole walk: a caller that needs every root
-/// asks for one with `whole`.
+/// asks for one with `whole`. The change journal's walks are such (see
+/// [`JOURNAL_ARM`]), so the click after a read walks only what the page
+/// inserted since that read.
 macro_rules! shadow_roots_js {
     () => {
         r#"
@@ -1428,10 +1430,13 @@ fn from_ascii_safe(value: Value) -> Result<Value> {
 /// kept with what it matched. What can't be watched (a style sheet of
 /// another origin, `:host` rules, nested selectors, more than the caps)
 /// leaves the journal broken: the page is read again. Arming costs a walk
-/// for shadow roots (a tree walker, as `nvRoots`); the rest is paid only
-/// before an entry.
-const JOURNAL_ARM: &str = crate::page_js!(
-    r#"(id) => {
+/// for shadow roots, by `nvRoots`, whose list it leaves fresh: the next
+/// click's change watch then walks only what was inserted since. After a
+/// delta read (`known`: see [`delta_fn`]) it takes that read's documents
+/// and roots, found in the same task just before, and walks nothing. The
+/// rest is paid only before an entry.
+const JOURNAL_ARM: &str = crate::page_js!(concat!(
+    r#"(id, known) => {
     const W = window, ROOTS_MAX = 2000, CONTROLS_MAX = 5000, RECORDS_MAX = 5000;
     const old = W.__nvJournal;
     if (old) { try { old.stop(); } catch (_) {} }
@@ -1454,16 +1459,20 @@ const JOURNAL_ARM: &str = crate::page_js!(
         visit(document);
         return out;
     };
+"#,
+    shadow_roots_js!(),
+    r#"
+    // Every open shadow root of the documents, nested ones after their
+    // host, by a whole walk of each. `capped` when they are too many to
+    // watch: `nvRoots` keeps at most ROOTS_MAX a document, so a document
+    // with that many may have more.
     j.rootsOf = (docs) => {
         const roots = [];
-        const walk = (scope) => {
-            const w = (scope.ownerDocument || scope).createTreeWalker(scope, 1);
-            for (let e = w.nextNode(); e; e = w.nextNode()) {
-                const r = e.shadowRoot;
-                if (r) { roots.push(r); if (roots.length > ROOTS_MAX) return; walk(r); }
-            }
-        };
-        for (const d of docs) walk(d);
+        for (const d of docs) {
+            const list = nvRoots(d, true);
+            for (const r of list) roots.push(r);
+            if (list.length >= ROOTS_MAX || roots.length > ROOTS_MAX) { roots.capped = true; break; }
+        }
         return roots;
     };
     // A scope's sheets, and the sheets they @import (which `styleSheets`
@@ -1484,9 +1493,9 @@ const JOURNAL_ARM: &str = crate::page_js!(
         for (const sh of [...(scope.styleSheets || []), ...(scope.adoptedStyleSheets || [])]) add(sh);
         return out;
     };
-    j.docs = j.docsOf();
-    j.roots = j.rootsOf(j.docs);
-    if (j.roots.length > ROOTS_MAX) j.broken = 'shadow roots';
+    j.docs = (known && known.docs) || j.docsOf();
+    j.roots = (known && known.roots) || j.rootsOf(j.docs);
+    if (j.roots.capped) j.broken = 'shadow roots';
     j.scopes = [...j.docs, ...j.roots];
     // Form values and states: a script that sets one changes no DOM, so
     // what the read shows of them is kept here, and an entry is judged
@@ -1574,7 +1583,7 @@ const JOURNAL_ARM: &str = crate::page_js!(
     Object.defineProperty(W, '__nvJournal', { value: j, configurable: true, enumerable: false, writable: true });
     return { id, docs: j.docs.length, broken: j.broken };
 }"#
-);
+));
 
 /// Just before a text entry, what the journal (see [`JOURNAL_ARM`]) needs
 /// to judge it by: the state-dependent style rules and what each matches,
@@ -1684,13 +1693,20 @@ const JOURNAL_PRIME: &str = crate::page_js!(
         for (const sheet of j.sheetsOf(scope)) sheets.push([scope, sheet]);
     }
     if (rest) {
-        let rules = 0, elements = 0;
+        let rules = 0;
         for (const [, sheet] of sheets) {
             const hit = cache.get(sheet);
             try { if (!hit || hit.n !== sheet.cssRules.length) rules += sheet.cssRules.length; } catch (_) {}
         }
-        for (const d of j.docs) elements += d.getElementsByTagName('*').length;
-        if (rules > 2 * elements) return 'style rules';
+        // More than twice the page's elements? Counted only as far as
+        // that (a count of every element is a walk of the page).
+        let need = Math.ceil(rules / 2);
+        for (const d of j.docs) {
+            if (need <= 0) break;
+            const all = d.getElementsByTagName('*');
+            need = all.item(need - 1) ? 0 : need - all.length;
+        }
+        if (need > 0) return 'style rules';
     }
     for (const [scope, sheet] of sheets) {
         const sel = sheetSelectors(sheet, SELECTORS_MAX - j.tracked.length);
@@ -1814,7 +1830,7 @@ const JOURNAL_PRIME: &str = crate::page_js!(
 /// transform but upper or lower case, text security, a frame, a slot, a
 /// shadow root) is why not.
 const JOURNAL_DELTA: &str = crate::page_js!(
-    r#"(id, max) => {
+    r#"(id, max, known) => {
     const j = window.__nvJournal;
     if (!j || j.id !== id) return 'gone';
     if (j.broken) return j.broken;
@@ -1828,9 +1844,14 @@ const JOURNAL_DELTA: &str = crate::page_js!(
     j.flush();
     if (j.over) return 'records';
     if (j.e2) return 'event';
+    // The arming after this read, in the same task, takes the documents
+    // and roots found here (see delta_fn).
     const docs = j.docsOf();
+    if (known) known.docs = docs;
     if (docs.length !== j.docs.length || docs.some((d, i) => d !== j.docs[i])) return 'frames';
-    if (j.rootsOf(docs).length !== j.roots.length) return 'shadow roots';
+    const roots = j.rootsOf(docs);
+    if (known) known.roots = roots;
+    if (roots.capped || roots.length !== j.roots.length) return 'shadow roots';
     for (const [scope, sheets, counts] of j.inv0) {
         const now = j.sheetsOf(scope);
         if (now.length !== sheets.length || now.some((sh, i) => sh !== sheets[i])) return 'style sheet';
@@ -2339,7 +2360,8 @@ const JOURNAL_CHECK: &str = crate::page_js!(
     if (j.typedAttr.some((x) => !own.has(x)) || j.inputs.some((x) => !own.has(x))) return 'event';
     const docs = j.docsOf();
     if (docs.length !== j.docs.length || docs.some((d, i) => d !== j.docs[i])) return 'frames';
-    if (j.rootsOf(docs).length !== j.roots.length) return 'shadow roots';
+    const roots = j.rootsOf(docs);
+    if (roots.capped || roots.length !== j.roots.length) return 'shadow roots';
     for (const [scope, sheets, counts] of j.inventory) {
         const now = j.sheetsOf(scope);
         if (now.length !== sheets.length || now.some((sh, i) => sh !== sheets[i])) return 'style sheet';
@@ -4448,7 +4470,10 @@ fn arm_fn() -> &'static str {
     static FN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     FN.get_or_init(|| {
         if rest_prime() {
-            format!("(id) => {{ const a = ({JOURNAL_ARM})(id); if (a && !a.broken) a.rest = ({JOURNAL_PRIME})(id, false, true); return a; }}")
+            format!(
+                "(id, known) => {{ const a = ({JOURNAL_ARM})(id, known); \
+                 if (a && !a.broken) a.rest = ({JOURNAL_PRIME})(id, false, true); return a; }}"
+            )
         } else {
             JOURNAL_ARM.to_string()
         }
@@ -4456,12 +4481,15 @@ fn arm_fn() -> &'static str {
 }
 
 /// [`JOURNAL_DELTA`] for the journal `prior`, then the arming of `id`
-/// (see [`arm_fn`]), in one task: `(prior, max, id) => { d, a }`.
+/// (see [`arm_fn`]), in one task: `(prior, max, id) => { d, a }`. The
+/// arming takes the documents and shadow roots the delta found (`known`),
+/// as nothing runs in between: one walk of the page for both.
 fn delta_fn() -> &'static str {
     static FN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     FN.get_or_init(|| {
         format!(
-            "(prior, max, id) => {{ const d = ({JOURNAL_DELTA})(prior, max); const a = ({})(id); return {{ d, a }}; }}",
+            "(prior, max, id) => {{ const known = {{}}; const d = ({JOURNAL_DELTA})(prior, max, known); \
+             const a = ({})(id, known); return {{ d, a }}; }}",
             arm_fn()
         )
     })

@@ -1060,6 +1060,35 @@ PAGES["/many-rules"] = ("many rules",
 rows.innerHTML = Array.from({length: 2000}, (_, i) => `<li class=row>Row ${i}</li>`).join('');
 </script>""")
 
+PAGES["/rules-edge"] = ("rules edge", "", """
+<button id=add onclick="const li = document.createElement('li'); li.textContent = 'Added row'; rows.prepend(li)">Add</button>
+<ul id=rows></ul>
+<style id=many></style>
+<script>
+// As many style rules as twice the page's elements (one more with ?over):
+// the most a read walks for the next read.
+rows.innerHTML = Array.from({length: 1400}, (_, i) => `<li>Row ${i}</li>`).join('');
+const others = [...document.styleSheets].filter((s) => s.ownerNode !== many).reduce((n, s) => n + s.cssRules.length, 0);
+const want = 2 * document.getElementsByTagName('*').length + (location.search.includes('over') ? 1 : 0) - others;
+many.textContent = Array.from({length: want}, (_, i) => `.p${i}{color:red}`).join('');
+</script>""")
+
+PAGES["/root-walks"] = ("root walks", "", """
+<script>
+// Counts the walks of the whole document (navigera looks for shadow
+// roots with the document's tree walker).
+const walker = Document.prototype.createTreeWalker;
+window.walks = 0;
+Document.prototype.createTreeWalker = function (root, ...rest) { if (root === document) window.walks++; return walker.call(this, root, ...rest); };
+</script>
+<div id=one></div><div id=two></div>
+<button id=add onclick="const li = document.createElement('li'); li.textContent = 'Added row'; rows.append(li)">Add</button>
+<ul id=rows></ul>
+<script>
+for (const id of ['one', 'two']) document.getElementById(id).attachShadow({mode: 'open'}).innerHTML = `<p>card ${id}</p>`;
+rows.innerHTML = Array.from({length: 1500}, (_, i) => `<li>Row ${i}</li>`).join('');
+</script>""")
+
 PAGES["/clicks"] = ("clicks", ".menu{display:none} [aria-expanded=true] + .menu{display:block} .hidden{display:none} "
     ".fade{opacity:0;transition:opacity 100ms} .fade.in{opacity:1} .arrow::before{content:\"\\2192  \"}", """
 <button id=edit onclick="document.querySelector('#r5 td:nth-child(2)').textContent = 'edited ' + (++window.k)">Edit</button>
