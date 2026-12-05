@@ -9420,17 +9420,17 @@ impl Page {
         let journal = armed.filter(|&(_, watched, _)| watched >= docs && !closed).map(|(id, _, rested)| (id, rested));
         *self.journal.lock().unwrap() = journal.map(|(id, _)| id);
         let started = std::time::Instant::now();
-        // The whole page's tree is made only for a scope (which must be
-        // found in it) or to compare against; else the printer makes the
-        // nodes it reaches, and stops at its limit.
-        let whole = root_backend_id.is_some() || !lazy_build();
+        // The whole page's tree is made only to compare against; a scope and
+        // the normal read both make the nodes the walk reaches, and stop at
+        // the limit.
+        let whole = !lazy_build();
         let strings = domax::strings(&snap);
         // The clickable elements and the tree read the same snapshot, side
         // by side.
         let (clicks, built, source) = std::thread::scope(|s| {
             let clicks = s.spawn(|| clickables_from(&snap));
             let (built, source) = match root_backend_id {
-                Some(backend) => (domax::build_scoped(&snap, backend), None),
+                Some(backend) => (None, domax::Lazy::scoped(&snap, &strings, backend)),
                 None if whole => (domax::build(&snap), None),
                 None => (None, domax::Lazy::new(&snap, &strings)),
             };
@@ -9441,9 +9441,11 @@ impl Page {
             bail!("the snapshot has no document");
         }
         crate::timing::record("ax_dom_build", started);
-        if let (Some(backend), Some(built)) = (root_backend_id, &built) {
-            let has = |nodes: &[ax::Node]| nodes.iter().any(|n| n.backend == Some(backend));
-            if !has(&built.nodes) && !built.frames.iter().any(|f| has(&f.nodes)) {
+        // `Lazy::scoped` is `None` only when the scope's backend is not in
+        // the snapshot at all; an empty root is a hidden scope, which
+        // `build_scoped` also rendered as an empty tree.
+        if let (Some(_backend), None) = (root_backend_id, &built) {
+            if source.is_none() {
                 bail!("the scope is not in the snapshot's tree");
             }
         }

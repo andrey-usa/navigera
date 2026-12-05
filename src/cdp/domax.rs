@@ -1442,6 +1442,9 @@ pub struct Lazy<'a> {
     docs: Vec<Doc<'a>>,
     pub title: String,
     pub url: String,
+    /// The scope element (document, index) a scoped source starts at;
+    /// `None` for a whole-page source.
+    scope: Option<(usize, usize)>,
 }
 
 impl<'a> Lazy<'a> {
@@ -1450,7 +1453,24 @@ impl<'a> Lazy<'a> {
         let docs: Vec<Doc> = snap.docs.iter().map(|d| Doc::new(d, strings)).collect();
         let main = docs.first()?;
         let (title, url) = (main.title.to_string(), main.url.to_string());
-        Some(Lazy { docs, title, url })
+        Some(Lazy { docs, title, url, scope: None })
+    }
+
+    /// A lazy source rooted at the scope element (found as [`build_from`]
+    /// finds it: the backend in whichever document holds it). `None` when
+    /// the element is not in the snapshot; the source is empty when it is
+    /// hidden (it, or an ancestor, is not exposed), matching
+    /// [`build_scoped`]'s empty tree.
+    pub fn scoped(snap: &'a Snap, strings: &'a [&'a str], scope_backend: u64) -> Option<Lazy<'a>> {
+        let docs: Vec<Doc> = snap.docs.iter().map(|d| Doc::new(d, strings)).collect();
+        let main = docs.first()?;
+        let (title, url) = (main.title.to_string(), main.url.to_string());
+        let found = docs
+            .iter()
+            .enumerate()
+            .find_map(|(d, doc)| doc.backend.iter().position(|&b| b == scope_backend as i64).map(|i| (d, i)));
+        let (d, i) = found?;
+        Some(Lazy { docs, title, url, scope: Some((d, i)) })
     }
 
     /// Shown node `i` of document `d` and the text child it holds.
@@ -1471,9 +1491,24 @@ pub fn strings(snap: &Snap) -> Vec<&str> {
 impl super::ax::Source for Lazy<'_> {
     fn root(&self) -> Vec<Node> {
         let mut out = Vec::new();
-        let main = &self.docs[0];
-        if let Some(root) = main.root(None).filter(|&r| main.shown(r)) {
-            self.push(0, root, None, &mut out);
+        match self.scope {
+            Some((d, i)) => {
+                // A scoped source starts at the scope element; the frame's
+                // own document hangs under it as usual (its `children`). A
+                // hidden scope (it, or an ancestor, not exposed) prints
+                // nothing, as the eager scoped build did.
+                if let Some(doc) = self.docs.get(d) {
+                    if doc.exposed_with_ancestors(i) && doc.shown(i) {
+                        self.push(d, i, None, &mut out);
+                    }
+                }
+            }
+            None => {
+                let main = &self.docs[0];
+                if let Some(root) = main.root(None).filter(|&r| main.shown(r)) {
+                    self.push(0, root, None, &mut out);
+                }
+            }
         }
         out
     }
@@ -1670,6 +1705,17 @@ mod tests {
         assert!(build_scoped(&snapshot, 9).unwrap().nodes.is_empty(), "a hidden element");
         assert!(build_scoped(&snapshot, 11).unwrap().nodes.is_empty(), "inside an aria-hidden ancestor");
         assert!(build_scoped(&snapshot, 999).is_none(), "not in the snapshot");
+        // The lazy scoped source prints the same bytes as the eager scoped
+        // build, and is empty for a hidden scope / absent for a missing one.
+        let strings: Vec<&str> = snapshot.strings.iter().map(String::as_str).collect();
+        let lazy = Lazy::scoped(&snapshot, &strings, form).unwrap();
+        let lazy_out = super::super::ax::render_source("", &lazy, &opts).text;
+        assert_eq!(lazy_out, out, "lazy scoped == eager scoped");
+        let hidden = Lazy::scoped(&snapshot, &strings, 9).unwrap();
+        assert!(super::super::ax::Source::root(&hidden).is_empty(), "a hidden scope is empty");
+        let hidden = Lazy::scoped(&snapshot, &strings, 11).unwrap();
+        assert!(super::super::ax::Source::root(&hidden).is_empty(), "inside an aria-hidden ancestor");
+        assert!(Lazy::scoped(&snapshot, &strings, 999).is_none(), "not in the snapshot");
     }
 
     #[test]
