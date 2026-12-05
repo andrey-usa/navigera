@@ -302,15 +302,16 @@ def run_isolation(key: str, model: str, tool: str, tasks: list[dict], args, out:
                               f"Use navigera session `-s iso{slot}` for every navigera command, "
                               f"starting with `navigera -s iso{slot} start`.")
                 else:
-                    # browser-cli's own isolation bench binds no task env:
-                    # agents create their tasks implicitly and page verbs
-                    # resolve the caller's live task. Setting
-                    # AGENTS_BROWSER_TASK to a task that does not exist
-                    # yet makes every verb fail with an error listing all
-                    # open tasks and their URLs (2026-12-05 first
-                    # isolation dispatch: 6/6 output leaks from that
-                    # listing alone). Mirror their bench: their
-                    # isolationSuffix, no env binding.
+                    # browser-cli partitions tasks by caller session id
+                    # (AGENT_SESSION_ID and friends; its bench gets a
+                    # distinct one per agent from Claude Code). Without
+                    # one, all agents share the anonymous caller and
+                    # every verb refuses with an error listing all open
+                    # tasks and their URLs (2026-12-05 first isolation
+                    # dispatches: 6/6 output leaks from that listing).
+                    # Give each agent its own session id, the way
+                    # navigera agents get their own named session.
+                    aenv["AGENT_SESSION_ID"] = f"iso{slot}"
                     suffix = ("\n\nOther agents are using this same browser at the "
                               "same time. Work only in tabs you opened yourself.")
                 prompt = evalrun.SKILLED_PROMPT.format(
