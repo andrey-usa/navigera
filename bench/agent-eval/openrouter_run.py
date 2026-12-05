@@ -232,6 +232,17 @@ def render(tool: str, models: list, runs: list) -> str:
     return "\n".join(lines) + "\n"
 
 
+# State-graded tasks are judged from the tabs the run leaves behind
+# (browser-cli's bench grades the same way), so the run must not quit
+# the browser or close its tabs when it finishes: navigera's skill
+# says to quit when done, which destroyed the graded state on the
+# first phase-2 dispatch (47532901931: completed orders graded as
+# "no tab left open"). The same instruction goes to both arms.
+LEAVE_OPEN = ("\n\nWhen you finish, leave the browser open with its "
+              "tabs as they are: do not quit the browser or close "
+              "any tab.")
+
+
 # --- isolation leg ------------------------------------------------------------
 # browser-cli's bench/isolation: three agents share one browser, each works
 # its own tabs; a run "saw another agent's tab" when another task's marks
@@ -297,6 +308,7 @@ def run_isolation(key: str, model: str, tool: str, tasks: list[dict], args, out:
                 prompt = evalrun.SKILLED_PROMPT.format(
                     workdir=aw, cmd=spec["cmd"], skill=spec["skill"], name=tool,
                     repo=spec["repo"], base=task["url"], task=task["prompt"] + suffix)
+                prompt += LEAVE_OPEN
                 results[task["id"]] = run_agent(key, model, prompt, aw, aenv, args)
 
             threads = [threading.Thread(target=agent, args=(i + 1, t))
@@ -434,6 +446,8 @@ def main() -> int:
                     prompt = evalrun.SKILLED_PROMPT.format(
                         workdir=work, cmd=spec["cmd"], skill=spec["skill"], name=args.tool,
                         repo=spec["repo"], base=site.base, task=task["prompt"])
+                    if evalrun.needs_state_probe(task):
+                        prompt += LEAVE_OPEN
                     res = run_agent(key, model, prompt, work, env, args)
                     answer = evalrun.final_answer(res["text"])
                     probe = evalrun.probe_state(args.tool, env) \
