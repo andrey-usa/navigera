@@ -30,8 +30,11 @@ on:
         description: "navigera release tag to run instead of building this commit (empty: build; e.g. 0.18.0)"
         default: ""
       tasks:
-        description: "comma-separated task ids (lookup,purchase,account,docs,support,preferences) or all"
+        description: "comma-separated task ids (lookup,purchase,account,docs,support,preferences; live: wikipedia,laptops,bun,books,pizza,saucedemo,demoblaze,instagram) or all"
         default: "lookup,purchase,account,docs,support,preferences"
+      isolation:
+        description: "true: run the tab-isolation leg (books+pizza+saucedemo concurrently, reps = trials) instead of the task matrix"
+        default: "false"
       reps:
         description: "repetitions per model x task"
         default: "2"
@@ -92,6 +95,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TOOL: ${{ matrix.run.tool }}
       TASKS: ${{ inputs.tasks || 'lookup,purchase,account,docs,support,preferences' }}
+      ISOLATION: ${{ inputs.isolation || 'false' }}
       REPS: ${{ inputs.reps || '2' }}
       MODELS: ${{ inputs.models || 'deepseek/deepseek-v4.1-flash,inception/mercury-3' }}
       MAX_SPEND: ${{ inputs.max_spend || '1' }}
@@ -189,9 +193,11 @@ jobs:
           echo "::notice title=openrouter eval chrome::$("$bin" --version)"
       - name: Head-to-head runs
         run: |
+          extra=""
+          if [ "$ISOLATION" = "true" ]; then extra="--isolation"; fi
           bash bench/agent-eval/logged.sh "agent run log (openrouter, $TOOL)" \
             python3 bench/agent-eval/openrouter_run.py --tool "$TOOL" --tasks "$TASKS" --reps "$REPS" \
-            --models "$MODELS" --max-spend "$MAX_SPEND" --out out/openrouter
+            --models "$MODELS" --max-spend "$MAX_SPEND" --out out/openrouter $extra
       - name: Upload the results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
