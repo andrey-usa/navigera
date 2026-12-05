@@ -44,6 +44,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -1378,8 +1379,14 @@ def _matching_tab(tabs: list[dict], url_contains: str):
     matches (where the run finished its work), else the first match. A
     stale earlier document in another tab must not shadow the final one
     (2026-12-04 scripted drive: a first pizza submission's /post tab hid
-    the wrong-topping control's /post tab under first-match)."""
-    matches = [t for t in tabs if url_contains in (t.get("url") or "")]
+    the wrong-topping control's /post tab under first-match). The URL is
+    percent-decoded before matching: a login redirect carries the target
+    encoded (?next=https%3A%2F%2Fwww.instagram.com%2Fnasa%2F), and that
+    tab is the profile tab the run left behind (2026-12-05 phase-2 run:
+    the encoded redirect graded as "no tab left open" instead of the
+    canary error its 429 page is)."""
+    matches = [t for t in tabs
+               if url_contains in urllib.parse.unquote(t.get("url") or "")]
     for t in matches:
         if t.get("current"):
             return t
