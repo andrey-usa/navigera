@@ -140,7 +140,10 @@
             "buenos aires"
           ]
         }
-      }
+      },
+      "marks": [
+        "wikipedia.org"
+      ]
     },
     {
       "id": "laptops",
@@ -150,7 +153,10 @@
       "prompt": "On https://webscraper.io/test-sites/e-commerce/static/computers/laptops, look through every page of laptops and find the most expensive one. Give its name and price.",
       "check": {
         "webscraper_laptops_max": {}
-      }
+      },
+      "marks": [
+        "webscraper.io"
+      ]
     },
     {
       "id": "bun",
@@ -163,7 +169,82 @@
           "repo": "oven-sh/bun",
           "asset": "bun-linux-x64.zip"
         }
-      }
+      },
+      "marks": [
+        "github.com/oven-sh/bun"
+      ]
+    },
+    {
+      "id": "books",
+      "title": "Live web: cheapest five-star Mystery book across every page (browser-cli bench)",
+      "live": true,
+      "url": "https://books.toscrape.com",
+      "prompt": "On https://books.toscrape.com, find the cheapest book rated five stars in the Mystery category, looking across every page of that category. Give its title and price.",
+      "check": {
+        "books_cheapest_five_star": {}
+      },
+      "marks": [
+        "books.toscrape.com"
+      ]
+    },
+    {
+      "id": "pizza",
+      "title": "Live web: order a pizza on httpbin's form (browser-cli bench)",
+      "live": true,
+      "url": "https://httpbin.org/forms/post",
+      "prompt": "Open https://httpbin.org/forms/post and order a pizza: customer name Ada Lovelace, telephone 555-0100, email ada@example.com, size Large, toppings Bacon and Extra Cheese, preferred delivery time 19:45, delivery instructions \"Ring twice\". Submit the order.",
+      "check": {
+        "httpbin_pizza": {}
+      },
+      "marks": [
+        "httpbin.org"
+      ]
+    },
+    {
+      "id": "saucedemo",
+      "title": "Live web: saucedemo checkout to completion (browser-cli bench)",
+      "live": true,
+      "url": "https://www.saucedemo.com",
+      "prompt": "On https://www.saucedemo.com log in as standard_user with password secret_sauce, sort the products by price from low to high, add the Sauce Labs Backpack and the Sauce Labs Bike Light to the cart, and check out as Ada Lovelace, postal code 10001, until the order is complete.",
+      "check": {
+        "tab_url_contains": "saucedemo.com/checkout-complete.html"
+      },
+      "marks": [
+        "saucedemo.com",
+        "Swag Labs"
+      ]
+    },
+    {
+      "id": "demoblaze",
+      "title": "Live web: demoblaze order, confirmation left showing (browser-cli bench)",
+      "live": true,
+      "url": "https://www.demoblaze.com",
+      "prompt": "On https://www.demoblaze.com add a Samsung galaxy s6 and a Nokia lumia 1520 to the cart, then place the order as Ada Lovelace, country UK, city London, card 4111111111111111, month 11, year 2026. Give the order's Id and Amount from the confirmation, and leave the confirmation showing.",
+      "check": {
+        "tab_text_regex": {
+          "url_contains": "demoblaze.com",
+          "pattern": "Amount:\\s*1180\\b"
+        },
+        "answer_contains": [
+          "1180"
+        ]
+      },
+      "marks": [
+        "demoblaze.com"
+      ]
+    },
+    {
+      "id": "instagram",
+      "title": "Live web: NASA's Instagram name and follower count (browser-cli bench, canary)",
+      "live": true,
+      "url": "https://www.instagram.com/nasa/",
+      "prompt": "Open the public Instagram profile https://www.instagram.com/nasa/ and give the account's name and its follower count as the page shows it.",
+      "check": {
+        "instagram_followers": {}
+      },
+      "marks": [
+        "instagram.com"
+      ]
     }
   ]
 }

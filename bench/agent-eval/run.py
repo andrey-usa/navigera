@@ -30,6 +30,7 @@ and the same prompt, turns and timeout as the Gemini CLI runs, so a
 DeepSeek run is measured against the Gemini runs, not beside them.
 """
 import argparse
+import html
 import json
 import os
 import re
@@ -1135,7 +1136,355 @@ def _grade_webscraper_laptops_max(answer: str) -> list[str]:
     return []
 
 
-def check(task: dict, answer: str, site, tool: str = "") -> tuple[bool, list[str]]:
+# --- post-run state probe + state graders -----------------------------------
+# Five of browser-cli's bench tasks grade from the browser state the run
+# leaves behind (its open tabs), not from the final answer (their
+# bench/grade.ts reads the tabs over CDP). The probe reads that state
+# through the tool under test, after the model loop ends and before
+# cleanup: list the tabs, read each tab's text. A probe that ran and found
+# no matching tab is evidence (a genuine fail); a probe that itself failed
+# is a grader error (the tool was not judged), never a pass.
+
+STATE_CHECK_KEYS = ("tab_url_contains", "tab_text_contains", "tab_text_regex",
+                    "httpbin_pizza", "instagram_followers")
+
+
+def needs_state_probe(task: dict) -> bool:
+    return any(k in task.get("check", {}) for k in STATE_CHECK_KEYS)
+
+
+def _probe_run(cmd: list[str], env: dict, timeout: int = 60) -> tuple[int, str]:
+    try:
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except Exception as e:
+        return -1, f"{type(e).__name__}: {e}"
+
+
+def _json_objects(text: str) -> list:
+    """Every JSON value in a tool's output: the whole text, else per line."""
+    text = text.strip()
+    if not text:
+        return []
+    try:
+        return [json.loads(text)]
+    except json.JSONDecodeError:
+        pass
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith(("{", "[")):
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    return out
+
+
+def _unwrap(obj):
+    """navigera --output json wraps results: {"ok": true, "result": ...}."""
+    if isinstance(obj, dict) and "result" in obj and obj.get("ok") is not False:
+        return obj["result"]
+    return obj
+
+
+def _tabs_from(obj) -> list[dict]:
+    obj = _unwrap(obj)
+    if isinstance(obj, list):
+        raw = obj
+    elif isinstance(obj, dict):
+        raw = list(obj.get("tabs") or []) + list(obj.get("user_tabs") or [])
+    else:
+        raw = []
+    tabs = []
+    for t in raw:
+        if not isinstance(t, dict):
+            continue
+        tabs.append({
+            # navigera tab-list names the target id "target"; browser-cli
+            # tabs --json uses "id" (short for task tabs, target id else).
+            "id": t.get("id") or t.get("target") or t.get("targetId") or t.get("target_id"),
+            "index": t.get("index"),
+            "url": t.get("url") or "",
+            "title": t.get("title") or "",
+            "owner": t.get("owner") or t.get("task") or t.get("taskName"),
+            "current": bool(t.get("current") or t.get("active")),
+        })
+    return tabs
+
+
+def _navigera_text(out: str) -> str:
+    parts = []
+    for obj in _json_objects(out):
+        obj = _unwrap(obj)
+        if isinstance(obj, dict):
+            for key in ("text", "content", "body"):
+                if isinstance(obj.get(key), str):
+                    parts.append(obj[key])
+            if isinstance(obj.get("lines"), list):
+                parts += [str(x) for x in obj["lines"]]
+        elif isinstance(obj, str):
+            parts.append(obj)
+    return "\n".join(parts) if parts else out
+
+
+def _probe_navigera(env: dict) -> dict:
+    penv = {**env, "NAVIGERA_OUTPUT": "json"}
+    nav = exe("navigera", penv)
+    probe = {"tool": "navigera", "sessions": [], "tabs": [], "errors": []}
+    rc, out = _probe_run([nav, "sessions"], penv)
+    names = []
+    for obj in _json_objects(out):
+        obj = _unwrap(obj)
+        if isinstance(obj, dict):
+            for s in obj.get("sessions") or []:
+                if isinstance(s, dict) and s.get("name"):
+                    names.append(str(s["name"]))
+                elif isinstance(s, str):
+                    names.append(s)
+    if rc != 0 and not names:
+        probe["errors"].append(f"navigera sessions failed ({rc}): {out[-300:]}")
+    for name in dict.fromkeys(names):
+        rc, out = _probe_run([nav, "-s", name, "tab-list"], penv)
+        tabs = []
+        for obj in _json_objects(out):
+            tabs += _tabs_from(obj)
+        if rc != 0 or not tabs:
+            probe["errors"].append(f"navigera -s {name} tab-list ({rc}): {out[-300:]}")
+            continue
+        probe["sessions"].append(name)
+        was_current = next((t for t in tabs if t.get("current")), None)
+        for tab in tabs:
+            tab["session"] = name
+            sel = tab["id"] if tab["id"] is not None else tab["index"]
+            if sel is not None:
+                _probe_run([nav, "-s", name, "tab-select", str(sel)], penv)
+            rc, out = _probe_run([nav, "-s", name, "text"], penv)
+            tab["text"] = _navigera_text(out) if rc == 0 else ""
+            if rc == 0 and not tab["text"].strip():
+                # A JSON document (httpbin's /post) renders with no innerText
+                # for `text` to read; its textContent carries the JSON.
+                rc2, out2 = _probe_run(
+                    [nav, "-s", name, "eval",
+                     "document.body ? document.body.textContent : ''"], penv)
+                if rc2 == 0:
+                    tab["text"] = _navigera_text(out2)
+            if rc == 0 and not tab["text"].strip():
+                # A tab still committing its navigation can read empty;
+                # one settled re-read before calling it evidence.
+                time.sleep(2)
+                rc2, out2 = _probe_run([nav, "-s", name, "text"], penv)
+                if rc2 == 0 and _navigera_text(out2).strip():
+                    tab["text"] = _navigera_text(out2)
+            if rc != 0:
+                tab["text_error"] = f"navigera -s {name} text ({rc}): {out[-200:]}"
+                probe["errors"].append(tab["text_error"])
+            probe["tabs"].append(tab)
+        if was_current is not None:
+            # Probing tab-selects every tab; put the session back on the
+            # tab it was on so the probe leaves no side effect behind.
+            sel = was_current["id"] if was_current["id"] is not None \
+                else was_current["index"]
+            if sel is not None:
+                _probe_run([nav, "-s", name, "tab-select", str(sel)], penv)
+    return probe
+
+
+def _probe_browser_cli(env: dict) -> dict:
+    browser = exe("browser", env)
+    probe = {"tool": "browser-cli", "tabs": [], "errors": []}
+    rc, out = _probe_run([browser, "tabs", "--all", "--json"], env)
+    tabs = []
+    for obj in _json_objects(out):
+        tabs += _tabs_from(obj)
+    if rc != 0 or not tabs:
+        probe["errors"].append(f"browser tabs --all --json ({rc}): {out[-300:]}")
+        return probe
+    # tabs --json names the owning task by id; `browser text --task` wants
+    # the task's name. Resolve id -> name once.
+    task_names = {}
+    rc, out = _probe_run([browser, "tasks", "--json"], env)
+    for obj in _json_objects(out):
+        entries = obj if isinstance(obj, list) else (obj.get("tasks") or []) \
+            if isinstance(obj, dict) else []
+        for e in entries:
+            if isinstance(e, dict) and e.get("id"):
+                task_names[str(e["id"])] = e.get("name") or e.get("title") or str(e["id"])
+    for tab in tabs:
+        cmd = [browser, "text"]
+        if tab["id"] is not None:
+            cmd += ["-t", str(tab["id"])]
+        owner = tab.get("owner")
+        if owner and owner != "you":
+            cmd += ["--task", task_names.get(str(owner), str(owner))]
+        rc, out = _probe_run(cmd, env, timeout=30)
+        if rc == -1:  # a tab still navigating can hang one read; retry once
+            time.sleep(2)
+            rc, out = _probe_run(cmd, env, timeout=30)
+        tab["text"] = out if rc == 0 else ""
+        if rc == 0 and len(tab["text"].strip()) < 200:
+            # A JSON document (httpbin's /post) reads as title+URL only;
+            # its textContent carries the JSON. Keep the longer reading.
+            ecmd = [browser, "evaluate", "document.body ? document.body.textContent : ''"]
+            if tab["id"] is not None:
+                ecmd += ["-t", str(tab["id"])]
+            if owner and owner != "you":
+                ecmd += ["--task", task_names.get(str(owner), str(owner))]
+            rc2, out2 = _probe_run(ecmd, env, timeout=30)
+            if rc2 == 0 and len(out2.strip()) > len(tab["text"].strip()):
+                tab["text"] = out2
+        if rc != 0:
+            tab["text_error"] = f"browser text -t {tab['id']} ({rc}): {out[-200:]}"
+            probe["errors"].append(tab["text_error"])
+        probe["tabs"].append(tab)
+    return probe
+
+
+def probe_state(tool: str, env: dict) -> dict:
+    """The browser state a run left behind, read through its own tool."""
+    cmd = TOOLS.get(tool, {}).get("cmd")
+    if cmd == "navigera":
+        return _probe_navigera(env)
+    if cmd == "browser":
+        return _probe_browser_cli(env)
+    return {"tool": tool, "tabs": [], "errors": [f"no state probe for tool {tool}"]}
+
+
+def probe_summary(probe: dict | None) -> dict | None:
+    """The probe as recorded in a run: tabs and errors, texts trimmed."""
+    if probe is None:
+        return None
+    return {"tool": probe.get("tool"), "sessions": probe.get("sessions"),
+            "errors": probe.get("errors"),
+            "tabs": [{k: (v[:4000] if k == "text" and isinstance(v, str) else v)
+                      for k, v in t.items()} for t in probe.get("tabs") or []]}
+
+
+def _probe_tabs(probe) -> tuple[list[dict], list[str]]:
+    """(tabs, grader-error whys): no probe, or a probe that failed before
+    listing any tab, is a grader error; a probe that listed tabs (even
+    none matching) is evidence."""
+    if probe is None:
+        return [], ["grader error (probe): no state probe was run"]
+    tabs = probe.get("tabs") or []
+    if not tabs and probe.get("errors"):
+        return [], [f"grader error (probe): {probe['errors'][0]}"]
+    return tabs, []
+
+
+def _matching_tab(tabs: list[dict], url_contains: str):
+    """The tab a grader reads for a URL: the session's current tab when it
+    matches (where the run finished its work), else the first match. A
+    stale earlier document in another tab must not shadow the final one
+    (2026-12-04 scripted drive: a first pizza submission's /post tab hid
+    the wrong-topping control's /post tab under first-match)."""
+    matches = [t for t in tabs if url_contains in (t.get("url") or "")]
+    for t in matches:
+        if t.get("current"):
+            return t
+    return matches[0] if matches else None
+
+
+def _tab_text(tab: dict) -> tuple[str, list[str]]:
+    """A matching tab whose text the probe could not read is a grader
+    error, not a fail: the state was there, the reading failed."""
+    if tab.get("text_error"):
+        return "", [f"grader error (probe): {tab['text_error']}"]
+    return tab.get("text") or "", []
+
+
+def _grade_books_cheapest_five_star(answer: str) -> list[str]:
+    base = "https://books.toscrape.com/catalogue/category/books/mystery_3/"
+    best = None
+    page = "index.html"
+    for _ in range(30):
+        body = _fetch_text(base + page)
+        for pod in body.split('class="product_pod"')[1:]:
+            rating = re.search(r"star-rating (One|Two|Three|Four|Five)", pod)
+            price = re.search(r'price_color">£([\d.]+)', pod)
+            title = re.search(r'<a href="[^"]+" title="([^"]+)"', pod)
+            if not (rating and price and title) or rating.group(1) != "Five":
+                continue
+            p = float(price.group(1))
+            if best is None or p < best[1]:
+                best = (html.unescape(title.group(1)), p)
+        nxt = re.search(r'<li class="next"><a href="([^"]+)"', body)
+        if not nxt:
+            break
+        page = nxt.group(1)
+    if best is None:
+        raise RuntimeError("grader found no five-star Mystery book")
+    why = []
+    if best[0].lower() not in answer.lower():
+        why.append(f"cheapest five-star Mystery title {best[0]!r} not in answer")
+    if not _near(_numbers_in(answer), best[1], 0.001):
+        why.append(f"cheapest five-star Mystery price £{best[1]:.2f} not in answer")
+    return why
+
+
+def _grade_httpbin_pizza(probe) -> list[str]:
+    tabs, err = _probe_tabs(probe)
+    if err:
+        return err
+    tab = _matching_tab(tabs, "httpbin.org/post")
+    if tab is None:
+        return ["no httpbin.org/post tab left open "
+                "(the order was not submitted, or its tab was closed)"]
+    text, err = _tab_text(tab)
+    if err:
+        return err
+    start, end = text.find("{"), text.rfind("}")
+    form = {}
+    if start >= 0 and end > start:
+        try:
+            form = json.loads(text[start:end + 1]).get("form") or {}
+        except json.JSONDecodeError:
+            form = {}
+    if not form:
+        return ["the httpbin.org/post tab does not show the submitted form JSON"]
+
+    def has(key: str, *needles: str) -> bool:
+        v = form.get(key)
+        vals = v if isinstance(v, list) else [v]
+        got = " ".join(str(x).lower() for x in vals if x is not None)
+        return all(n in got for n in needles)
+
+    why = []
+    for key, needles, want in (
+            ("custname", ("ada lovelace",), "Ada Lovelace"),
+            ("custtel", ("555-0100",), "555-0100"),
+            ("custemail", ("ada@example.com",), "ada@example.com"),
+            ("size", ("large",), "Large"),
+            ("topping", ("bacon", "cheese"), "Bacon + Extra Cheese"),
+            ("delivery", ("19:45",), "19:45"),
+            ("comments", ("ring twice",), "Ring twice")):
+        if not has(key, *needles):
+            why.append(f"pizza {key}={form.get(key)!r} (want {want})")
+    if has("topping", "onion") or has("topping", "mushroom"):
+        why.append(f"pizza topping={form.get('topping')!r} (want only Bacon + Extra Cheese)")
+    return why
+
+
+def _grade_instagram_followers(probe) -> list[str]:
+    tabs, err = _probe_tabs(probe)
+    if err:
+        return err
+    tab = _matching_tab(tabs, "instagram.com/nasa")
+    if tab is None:
+        return ["no instagram.com/nasa tab left open"]
+    text, err = _tab_text(tab)
+    if err:
+        return err
+    if re.search(r"[\d][\d.,]*\s*[KMB]?\s*followers", text, re.I):
+        return []
+    # Their grader's rule: a tab with no follower count (login wall,
+    # throttled egress) is a grader error, not a fail — a canary.
+    return ["canary error: the instagram tab shows no follower count "
+            "(login wall or throttled egress; the tool was not judged)"]
+
+
+def check(task: dict, answer: str, site, tool: str = "", probe: dict | None = None) -> tuple[bool, list[str]]:
     c, why = task["check"], []
     state = {} if task.get("live") else site.get("/__state")
     want = expected_browser(tool)
@@ -1154,12 +1503,48 @@ def check(task: dict, answer: str, site, tool: str = "") -> tuple[bool, list[str
             why.append(f"{needle!r} not in answer")
     for key, grade in (("github_latest_release", lambda: _grade_github_latest_release(c[key], answer)),
                        ("wikipedia_population", lambda: _grade_wikipedia_population(c[key], answer)),
-                       ("webscraper_laptops_max", lambda: _grade_webscraper_laptops_max(answer))):
+                       ("webscraper_laptops_max", lambda: _grade_webscraper_laptops_max(answer)),
+                       ("books_cheapest_five_star", lambda: _grade_books_cheapest_five_star(answer))):
         if key in c:
             try:
                 why += grade()
             except Exception as e:  # the grader could not read the truth: say so, never pass
                 why.append(f"grader error ({key}): {e}")
+    if "tab_url_contains" in c:
+        tabs, err = _probe_tabs(probe)
+        why += err
+        if not err and _matching_tab(tabs, c["tab_url_contains"]) is None:
+            left = ", ".join(t["url"] for t in tabs) or "none"
+            why.append(f"no open tab on {c['tab_url_contains']} (tabs left: {left})")
+    if "tab_text_contains" in c:
+        spec = c["tab_text_contains"]
+        tabs, err = _probe_tabs(probe)
+        why += err
+        tab = _matching_tab(tabs, spec["url_contains"]) if not err else None
+        if not err and tab is None:
+            why.append(f"no open tab on {spec['url_contains']}")
+        elif tab is not None:
+            text, terr = _tab_text(tab)
+            why += terr
+            for needle in spec.get("contains", []):
+                if not terr and needle.lower() not in text.lower():
+                    why.append(f"{needle!r} not in the {spec['url_contains']} tab's text")
+    if "tab_text_regex" in c:
+        spec = c["tab_text_regex"]
+        tabs, err = _probe_tabs(probe)
+        why += err
+        tab = _matching_tab(tabs, spec["url_contains"]) if not err else None
+        if not err and tab is None:
+            why.append(f"no open tab on {spec['url_contains']}")
+        elif tab is not None:
+            text, terr = _tab_text(tab)
+            why += terr
+            if not terr and not re.search(spec["pattern"], text, re.I):
+                why.append(f"the {spec['url_contains']} tab's text does not match /{spec['pattern']}/")
+    if "httpbin_pizza" in c:
+        why += _grade_httpbin_pizza(probe)
+    if "instagram_followers" in c:
+        why += _grade_instagram_followers(probe)
     if "login" in c and c["login"] not in state["logins"]:
         why.append("never logged in")
     if "order" in c:
@@ -1488,7 +1873,10 @@ def main() -> int:
                         else run_claude(prompt, work, env, args, tool) if args.agent == "claude" \
                         else run_scripted(tool, task["id"], site.base, work, env)
                     answer = final_answer(res["text"])
-                    ok, why = check(task, answer, site, tool)
+                    probe = probe_state(tool, env) if needs_state_probe(task) else None
+                    ok, why = check(task, answer, site, tool, probe)
+                    if probe is not None:
+                        rec["probe"] = probe_summary(probe)
                     if not task.get("live"):
                         # The browsers that loaded the site's pages (User-Agent
                         # product tokens): where a run's engine shows there.
@@ -1507,8 +1895,13 @@ def main() -> int:
                     # model of its fallback chain: such a run no longer
                     # measures the requested model, pass or fail.
                     switched = [m for m in res.get("models") or [] if m != args.model and m not in HELPER_MODELS]
+                    # A grader (or canary) error as the only why: the tool
+                    # was not judged, like a model outage — infra, not a fail.
+                    grader_err = [w for w in why if w.startswith(("grader error", "canary error"))]
                     infra_why = (["model quota/outage (infra)"] if infra and not ok else []) + \
-                                ([f"model switched to {', '.join(switched)} (infra)"] if switched else [])
+                                ([f"model switched to {', '.join(switched)} (infra)"] if switched else []) + \
+                                (["grader could not judge (infra)"]
+                                 if grader_err and len(grader_err) == len(why) else [])
                     stuck = ([f"stuck in: {res['in_flight'][-1][:160]}"]
                              if res.get("timed_out") and res.get("in_flight") else [])
                     # Did a signed-in session's id (the HttpOnly cookie)

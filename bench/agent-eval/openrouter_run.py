@@ -28,9 +28,11 @@ Key: OPENROUTER_API_KEY in the environment.
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import urllib.error
@@ -119,7 +121,7 @@ def run_agent(key: str, model: str, prompt: str, work: Path, env: dict, args) ->
     turns = attempts = 0
     tokens_in = tokens_out = tokens_cached = 0
     cost, cost_seen = 0.0, False
-    text_parts, commands, errors = [], [], []
+    text_parts, commands, errors, outputs = [], [], [], []
     timed_out, stuck = False, None
     last_cmd, repeat = None, 0
     while turns < MAX_TURNS:
@@ -166,6 +168,7 @@ def run_agent(key: str, model: str, prompt: str, work: Path, env: dict, args) ->
             commands.append(cmd)
             rc, out = run_shell(cmd, work, env)
             result_text = tool_text(rc, out)
+            outputs.append(result_text)
             messages.append({"role": "tool", "tool_call_id": call.get("id"),
                              "content": result_text})
             if rc:
@@ -181,6 +184,7 @@ def run_agent(key: str, model: str, prompt: str, work: Path, env: dict, args) ->
         "exit": 0 if not errors else 1, "timed_out": timed_out,
         "wall_s": round(time.time() - started, 1),
         "text": "".join(text_parts), "shell_commands": commands,
+        "outputs": outputs,
         "requests": turns, "api_attempts": attempts,
         "tokens_in": tokens_in, "tokens_out": tokens_out,
         "tokens_cached": tokens_cached, "tokens_total": tokens_in + tokens_out,
@@ -228,6 +232,129 @@ def render(tool: str, models: list, runs: list) -> str:
     return "\n".join(lines) + "\n"
 
 
+# --- isolation leg ------------------------------------------------------------
+# browser-cli's bench/isolation: three agents share one browser, each works
+# its own tabs; a run "saw another agent's tab" when another task's marks
+# (host/title strings in tasks.json) appear in its tool output. navigera's
+# equivalent is three named sessions (-s) in one shared browser; browser-cli
+# gets three task names ($AGENTS_BROWSER_TASK) on one profile browser.
+
+ISO_TASKS = ("books", "pizza", "saucedemo")
+
+
+def leaked_marks(outputs: list[str], other_tasks: list[dict]) -> list[str]:
+    """Other tasks' marks found in this run's tool outputs."""
+    blob = "\n".join(outputs).lower()
+    return sorted({m for t in other_tasks for m in t.get("marks", [])
+                   if m.lower() in blob})
+
+
+def _iso_subprobe(probe: dict, tool: str, slot: int) -> dict:
+    """One agent's slice of the shared probe: its session's / task's tabs.
+    Unattributed tabs (owner "you") stay in every slice: a tab the tool
+    cannot attribute is not evidence against the agent."""
+    name = f"iso{slot}"
+    tabs = []
+    for t in probe.get("tabs") or []:
+        owner = t.get("session") if evalrun.TOOLS[tool]["cmd"] == "navigera" else t.get("owner")
+        if owner in (None, "you") or owner == name:
+            tabs.append(t)
+    return {**probe, "tabs": tabs}
+
+
+def run_isolation(key: str, model: str, tool: str, tasks: list[dict], args, out: Path) -> int:
+    spec = evalrun.TOOLS[tool]
+    trials, spent = [], 0.0
+    for trial in range(args.reps):
+        if spent >= args.max_spend:
+            print(f"spend cap ${args.max_spend:.2f} reached (${spent:.4f} reported); "
+                  "no further trials started", flush=True)
+            break
+        root = Path(tempfile.mkdtemp(prefix="eval-iso-"))
+        started = time.time()
+        rec = {"trial": trial, "tool": tool, "model": model, "agents": []}
+        try:
+            setup_args = types.SimpleNamespace(model=model, agent="openrouter",
+                                               nv_bin_dir=args.nv_bin_dir)
+            work, env = evalrun.prepare(tool, "skilled", root, setup_args)
+            results: dict[str, dict] = {}
+
+            def agent(slot: int, task: dict):
+                aw = work / f"iso{slot}"
+                aw.mkdir(parents=True, exist_ok=True)
+                if (work / ".agents").exists():
+                    shutil.copytree(work / ".agents", aw / ".agents", dirs_exist_ok=True)
+                aenv = dict(env)
+                if spec["cmd"] == "navigera":
+                    suffix = (f"\n\nOther agents are using the same browser at the same time. "
+                              f"Use navigera session `-s iso{slot}` for every navigera command, "
+                              f"starting with `navigera -s iso{slot} start`.")
+                else:
+                    aenv["AGENTS_BROWSER_TASK"] = f"iso{slot}"
+                    suffix = (f"\n\nOther agents are using the same browser at the same time. "
+                              f"Your browser task name is iso{slot} (already set in your "
+                              f"environment); work only in your own task's tabs.")
+                prompt = evalrun.SKILLED_PROMPT.format(
+                    workdir=aw, cmd=spec["cmd"], skill=spec["skill"], name=tool,
+                    repo=spec["repo"], base=task["url"], task=task["prompt"] + suffix)
+                results[task["id"]] = run_agent(key, model, prompt, aw, aenv, args)
+
+            threads = [threading.Thread(target=agent, args=(i + 1, t))
+                       for i, t in enumerate(tasks)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            probe = evalrun.probe_state(tool, env)
+            for i, task in enumerate(tasks):
+                res = results[task["id"]]
+                answer = evalrun.final_answer(res["text"])
+                sub = _iso_subprobe(probe, tool, i + 1) \
+                    if evalrun.needs_state_probe(task) else None
+                ok, why = evalrun.check(task, answer, evalrun.LiveSite(task["url"]), tool, sub)
+                others = [t for t in tasks if t["id"] != task["id"]]
+                leaks = leaked_marks(res.get("outputs") or [], others)
+                if res.get("cost_usd") is not None:
+                    spent += res["cost_usd"]
+                rec["agents"].append({
+                    "task": task["id"], "slot": i + 1, "ok": ok, "why": why,
+                    "leaked_marks": leaks, "answer": answer[-300:],
+                    "requests": res.get("requests"), "cost_usd": res.get("cost_usd"),
+                    "wall_s": res.get("wall_s"), "errors": res.get("errors"),
+                    "shell_commands": res.get("shell_commands"),
+                    "outputs": [o[-4000:] for o in res.get("outputs") or []],
+                })
+            rec["probe"] = evalrun.probe_summary(probe)
+            rec["solved"] = sum(1 for a in rec["agents"] if a["ok"])
+            rec["leaks"] = sum(1 for a in rec["agents"] if a["leaked_marks"])
+            rec["wall_s"] = round(time.time() - started, 1)
+        except Exception as e:  # harness/setup problem: record, keep going
+            rec.update({"solved": 0, "leaks": 0, "why": [f"harness: {e}"]})
+        finally:
+            evalrun.cleanup(root)
+        trials.append(rec)
+        print(f"[isolation] {tool} trial{trial}: solved {rec.get('solved')}/3, "
+              f"leaks {rec.get('leaks')}/3, wall {rec.get('wall_s')}s", flush=True)
+        (out / "isolation.jsonl").open("a").write(json.dumps(rec) + "\n")
+    lines = [f"### Isolation — {tool} ({model})", "",
+             "| trial | solved | leaks | wall |", "|---|---|---|---|"]
+    for r in trials:
+        lines.append(f"| {r['trial']} | {r.get('solved')}/3 | {r.get('leaks')}/3 | "
+                     f"{r.get('wall_s')}s |")
+    solved = sum(r.get("solved") or 0 for r in trials)
+    leaks = sum(r.get("leaks") or 0 for r in trials)
+    lines += ["", f"Total: {solved}/{3 * len(trials)} solved, {leaks}/{3 * len(trials)} "
+                  f"runs saw another agent's tab. Reported spend ${spent:.4f}."]
+    table = "\n".join(lines) + "\n"
+    (out / "isolation.md").write_text(table)
+    summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_file:
+        with open(summary_file, "a", encoding="utf-8") as f:
+            f.write(table)
+    print(table)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--tool", default="navigera",
@@ -243,6 +370,10 @@ def main() -> int:
     ap.add_argument("--nv-bin-dir", default=str(evalrun.REPO / "target" / "release"),
                     help="directory holding the navigera binary under test")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--isolation", action="store_true",
+                    help="run the tab-isolation leg instead of the task matrix: "
+                         "books+pizza+saucedemo concurrently in one shared browser, "
+                         "--reps trials, first --models entry")
     args = ap.parse_args()
 
     key = os.environ.get("OPENROUTER_API_KEY")
@@ -270,6 +401,14 @@ def main() -> int:
         return 2
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    if args.isolation:
+        by_id = {t["id"]: t for t in all_tasks}
+        missing = [t for t in ISO_TASKS if t not in by_id]
+        if missing:
+            print(f"isolation tasks missing from tasks.json: {missing}", file=sys.stderr)
+            return 2
+        return run_isolation(key, models[0], args.tool,
+                             [by_id[t] for t in ISO_TASKS], args, out)
     setup_args = types.SimpleNamespace(model="", agent="openrouter", nv_bin_dir=args.nv_bin_dir)
     runs, spent, stop = [], 0.0, False
     for rep in range(args.reps):
@@ -297,12 +436,21 @@ def main() -> int:
                         repo=spec["repo"], base=site.base, task=task["prompt"])
                     res = run_agent(key, model, prompt, work, env, args)
                     answer = evalrun.final_answer(res["text"])
-                    ok, why = evalrun.check(task, answer, site, args.tool)
+                    probe = evalrun.probe_state(args.tool, env) \
+                        if evalrun.needs_state_probe(task) else None
+                    ok, why = evalrun.check(task, answer, site, args.tool, probe)
+                    if probe is not None:
+                        rec["probe"] = evalrun.probe_summary(probe)
                     if res.get("stuck"):
                         why.append(res["stuck"])
                     # An API failure before the first answer is infra, like
                     # run.py's quota/outage bucket; later errors fail the run.
-                    infra = bool(res.get("errors")) and res.get("requests", 0) == 0
+                    # A grader/canary error as the only why is infra too:
+                    # the tool was not judged.
+                    grader_err = [w for w in why
+                                  if w.startswith(("grader error", "canary error"))]
+                    infra = (bool(res.get("errors")) and res.get("requests", 0) == 0) or \
+                        (bool(grader_err) and len(grader_err) == len(why))
                     if res.get("errors") and not infra:
                         why += res["errors"]
                     rec.update(res)
@@ -330,6 +478,7 @@ def main() -> int:
                         site.close()
                     evalrun.cleanup(root)
                 rec.pop("text", None)
+                rec.pop("outputs", None)
                 runs.append(rec)
                 status = "PASS" if rec["ok"] else "FAIL " + "; ".join(rec.get("why", []))[:200]
                 print(f"[skilled] {args.tool} {model:32} {task['id']:9} rep{rep}: {status} "
