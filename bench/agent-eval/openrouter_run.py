@@ -302,10 +302,17 @@ def run_isolation(key: str, model: str, tool: str, tasks: list[dict], args, out:
                               f"Use navigera session `-s iso{slot}` for every navigera command, "
                               f"starting with `navigera -s iso{slot} start`.")
                 else:
-                    aenv["AGENTS_BROWSER_TASK"] = f"iso{slot}"
-                    suffix = (f"\n\nOther agents are using the same browser at the same time. "
-                              f"Your browser task name is iso{slot} (already set in your "
-                              f"environment); work only in your own task's tabs.")
+                    # browser-cli's own isolation bench binds no task env:
+                    # agents create their tasks implicitly and page verbs
+                    # resolve the caller's live task. Setting
+                    # AGENTS_BROWSER_TASK to a task that does not exist
+                    # yet makes every verb fail with an error listing all
+                    # open tasks and their URLs (2026-12-05 first
+                    # isolation dispatch: 6/6 output leaks from that
+                    # listing alone). Mirror their bench: their
+                    # isolationSuffix, no env binding.
+                    suffix = ("\n\nOther agents are using this same browser at the "
+                              "same time. Work only in tabs you opened yourself.")
                 prompt = evalrun.SKILLED_PROMPT.format(
                     workdir=aw, cmd=spec["cmd"], skill=spec["skill"], name=tool,
                     repo=spec["repo"], base=task["url"], task=task["prompt"] + suffix)
@@ -322,8 +329,18 @@ def run_isolation(key: str, model: str, tool: str, tasks: list[dict], args, out:
             for i, task in enumerate(tasks):
                 res = results[task["id"]]
                 answer = evalrun.final_answer(res["text"])
-                sub = _iso_subprobe(probe, tool, i + 1) \
-                    if evalrun.needs_state_probe(task) else None
+                # Solved is graded the way browser-cli's bench grades it
+                # (grade.ts: the task's state among all open pages).
+                # Navigera's named sessions partition the tabs exactly,
+                # so its slice is that same read; browser-cli agents
+                # work in implicit tasks, so their read is the full
+                # probe (task URLs are distinct, so no agent can be
+                # credited with another's state).
+                if evalrun.needs_state_probe(task):
+                    sub = _iso_subprobe(probe, tool, i + 1) \
+                        if spec["cmd"] == "navigera" else probe
+                else:
+                    sub = None
                 ok, why = evalrun.check(task, answer, evalrun.LiveSite(task["url"]), tool, sub)
                 others = [t for t in tasks if t["id"] != task["id"]]
                 leaks = leaked_marks(res.get("outputs") or [], others)
