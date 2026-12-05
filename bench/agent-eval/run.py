@@ -279,6 +279,9 @@ def start_browser_cli(root: Path, env: dict, chrome: str, skills: Path):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
+    # The state probe reads pages over this port when browser-cli's task
+    # records are gone (see _cdp_pages).
+    env["EVAL_BROWSER_CLI_PORT"] = str(port)
     # Chrome's stderr goes to a log in the run root, not DEVNULL: a launch
     # failure must say why in the error, not only that the port stayed shut.
     log = open(root / "chrome.log", "wb")
@@ -1292,23 +1295,134 @@ def _probe_navigera(env: dict) -> dict:
     return probe
 
 
+def _cdp_evaluate(ws_url: str, expression: str, timeout: float = 10.0):
+    """One Runtime.evaluate over a target websocket (minimal client:
+    handshake, one masked text frame, read until the id=1 reply)."""
+    import base64 as _b64
+    import hashlib as _hl
+    import os as _os
+    import socket as _sock
+    from urllib.parse import urlparse as _up
+    u = _up(ws_url)
+    sock = _sock.create_connection((u.hostname, u.port or 80), timeout=timeout)
+    try:
+        key = _b64.b64encode(_os.urandom(16)).decode()
+        sock.sendall((f"GET {u.path} HTTP/1.1\r\nHost: {u.hostname}:{u.port}\r\n"
+                      "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("websocket handshake closed")
+            buf += chunk
+        if b" 101" not in buf.split(b"\r\n", 1)[0]:
+            raise ConnectionError(f"websocket handshake: {buf[:80]!r}")
+        _hl.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode())  # accept not verified
+        payload = json.dumps({"id": 1, "method": "Runtime.evaluate",
+                              "params": {"expression": expression,
+                                         "returnByValue": True}}).encode()
+        mask = _os.urandom(4)
+        header = bytearray([0x81])
+        n = len(payload)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header += n.to_bytes(2, "big")
+        else:
+            header.append(0x80 | 127)
+            header += n.to_bytes(8, "big")
+        sock.sendall(bytes(header) + mask +
+                     bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+        data = buf.split(b"\r\n\r\n", 1)[1]
+        message = b""
+        while True:
+            while len(data) < 2:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise ConnectionError("websocket closed")
+                data += chunk
+            fin, opcode = data[0] & 0x80, data[0] & 0x0F
+            length = data[1] & 0x7F
+            off = 2
+            if length == 126:
+                while len(data) < off + 2:
+                    data += sock.recv(65536)
+                length = int.from_bytes(data[off:off + 2], "big")
+                off += 2
+            elif length == 127:
+                while len(data) < off + 8:
+                    data += sock.recv(65536)
+                length = int.from_bytes(data[off:off + 8], "big")
+                off += 8
+            while len(data) < off + length:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise ConnectionError("websocket closed")
+                data += chunk
+            frame, data = data[off:off + length], data[off + length:]
+            if opcode == 9:  # ping -> pong
+                pong = bytearray([0x8A, 0x80 | len(frame)])
+                sock.sendall(bytes(pong) + mask +
+                             bytes(b ^ mask[i % 4] for i, b in enumerate(frame)))
+                continue
+            if opcode == 8:
+                raise ConnectionError("websocket close frame")
+            message += frame
+            if fin:
+                msg = json.loads(message.decode("utf-8", "replace"))
+                if msg.get("id") == 1:
+                    return (msg.get("result") or {}).get("result", {}).get("value")
+                message = b""
+    finally:
+        sock.close()
+
+
+_CDP_PAGE_EXPR = ("JSON.stringify({url: location.href, title: document.title, "
+                  "text: document.body ? document.body.textContent.slice(0, 50000) : ''})")
+
+
+def _cdp_pages(port: int) -> list[dict]:
+    """Open pages read over raw CDP, the way browser-cli's own bench
+    grader reads them (bench/grade.ts openPages): /json/list plus one
+    Runtime.evaluate per page target. Independent of browser-cli's
+    task records, which can vanish before the probe runs (2026-12-05
+    instagram runs: tabs listed, their tasks already reaped)."""
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=10) as r:
+        targets = json.loads(r.read())
+    pages = []
+    for t in targets:
+        if t.get("type") != "page" or not t.get("webSocketDebuggerUrl"):
+            continue
+        page = {"id": t.get("id"), "url": t.get("url") or "",
+                "title": t.get("title") or "", "text": ""}
+        try:
+            value = _cdp_evaluate(t["webSocketDebuggerUrl"], _CDP_PAGE_EXPR)
+            if value:
+                got = json.loads(value)
+                page["url"] = got.get("url") or page["url"]
+                page["title"] = got.get("title") or page["title"]
+                page["text"] = got.get("text") or ""
+        except Exception:
+            pass
+        pages.append(page)
+    return pages
+
+
 def _probe_browser_cli(env: dict) -> dict:
     browser = exe("browser", env)
     probe = {"tool": "browser-cli", "tabs": [], "errors": []}
-    # tabs --json names the owning task by id; `browser text --task` wants
-    # the task's name. Resolve id -> name once; the task list also drives
-    # the per-task fallback below.
-    task_names = {}
-    task_ids = []
+    # tasks --json names each task ("name"); a tab's owner in tabs --json
+    # is that same name. The name list drives the per-task fallback.
+    task_names = []
     rc, out = _probe_run([browser, "tasks", "--json"], env)
     for obj in _json_objects(out):
         entries = obj if isinstance(obj, list) else (obj.get("tasks") or []) \
             if isinstance(obj, dict) else []
         for e in entries:
-            if isinstance(e, dict) and e.get("id"):
-                task_names[str(e["id"])] = e.get("name") or e.get("title") or str(e["id"])
-                task_ids.append(str(e["id"]))
-    probe["task_names"] = task_names
+            if isinstance(e, dict) and e.get("name"):
+                task_names.append(str(e["name"]))
     rc, out = _probe_run([browser, "tabs", "--all", "--json"], env)
     tabs = []
     for obj in _json_objects(out):
@@ -1317,38 +1431,65 @@ def _probe_browser_cli(env: dict) -> dict:
         # `tabs --all` refuses when the session holds several tasks
         # ("Multiple browser tasks for this session — pass --task
         # <name>": 2026-12-05 phase-2 instagram runs, where retries
-        # left several instagram.com tasks). List per task instead,
-        # selecting by id first, then by name.
+        # left several tasks). List per task instead.
         tabs = []
-        for tid in task_ids:
+        for name in task_names:
+            rc2, out2 = _probe_run([browser, "tabs", "--task", name, "--json"], env)
             got = []
-            for sel in (tid, task_names[tid]):
-                rc2, out2 = _probe_run([browser, "tabs", "--task", sel, "--json"], env)
-                if rc2 == 0:
-                    for obj in _json_objects(out2):
-                        got += _tabs_from(obj)
-                    if got:
-                        break
+            if rc2 == 0:
+                for obj in _json_objects(out2):
+                    got += _tabs_from(obj)
             if got:
                 for t in got:
                     if not t.get("owner"):
-                        t["owner"] = tid
+                        t["owner"] = name
                 tabs += got
             else:
                 probe["errors"].append(
-                    f"browser tabs --task {task_names[tid]} ({rc2}): {out2[-200:]}")
-        if not tabs:
-            probe["errors"].append(f"browser tabs --all --json ({rc}): {out[-300:]}")
-            return probe
+                    f"browser tabs --task {name} ({rc2}): {out2[-200:]}")
     for tab in tabs:
         if tab.get("owner") and tab["owner"] != "you":
-            tab["owner_name"] = task_names.get(str(tab["owner"]), str(tab["owner"]))
+            tab["owner_name"] = str(tab["owner"])
+    # Page texts over raw CDP first (task-independent); the CLI read
+    # below only fills tabs CDP could not match.
+    cdp = []
+    port = env.get("EVAL_BROWSER_CLI_PORT")
+    if port:
+        try:
+            cdp = _cdp_pages(int(port))
+        except Exception as e:
+            probe["errors"].append(f"cdp pages ({type(e).__name__}): {e}")
+    if not tabs and cdp:
+        tabs = [{"id": p["id"], "index": None, "url": p["url"], "title": p["title"],
+                 "owner": None, "current": False, "text": p["text"]} for p in cdp]
+        probe["tabs"] = tabs
+        return probe
+    if not tabs:
+        probe["errors"].append(f"browser tabs --all --json ({rc}): {out[-300:]}")
+        return probe
+    by_url = {}
+    for p in cdp:
+        by_url.setdefault(p["url"], p)
+        by_url.setdefault(urllib.parse.unquote(p["url"]), p)
+    for tab in tabs:
+        page = by_url.get(tab["url"]) or by_url.get(urllib.parse.unquote(tab["url"]))
+        if page is None:
+            decoded = urllib.parse.unquote(tab["url"])
+            for p in cdp:
+                other = urllib.parse.unquote(p["url"])
+                if other.startswith(decoded) or decoded.startswith(other):
+                    page = p
+                    break
+        if page is not None and page["text"]:
+            tab["text"] = page["text"]
+            probe["tabs"].append(tab)
+            continue
         cmd = [browser, "text"]
         if tab["id"] is not None:
             cmd += ["-t", str(tab["id"])]
         owner = tab.get("owner")
         if owner and owner != "you":
-            cmd += ["--task", task_names.get(str(owner), str(owner))]
+            cmd += ["--task", str(owner)]
         rc, out = _probe_run(cmd, env, timeout=30)
         if rc == -1:  # a tab still navigating can hang one read; retry once
             time.sleep(2)
@@ -1361,7 +1502,7 @@ def _probe_browser_cli(env: dict) -> dict:
             if tab["id"] is not None:
                 ecmd += ["-t", str(tab["id"])]
             if owner and owner != "you":
-                ecmd += ["--task", task_names.get(str(owner), str(owner))]
+                ecmd += ["--task", str(owner)]
             rc2, out2 = _probe_run(ecmd, env, timeout=30)
             if rc2 == 0 and len(out2.strip()) > len(tab["text"].strip()):
                 tab["text"] = out2
