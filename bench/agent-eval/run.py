@@ -1295,16 +1295,11 @@ def _probe_navigera(env: dict) -> dict:
 def _probe_browser_cli(env: dict) -> dict:
     browser = exe("browser", env)
     probe = {"tool": "browser-cli", "tabs": [], "errors": []}
-    rc, out = _probe_run([browser, "tabs", "--all", "--json"], env)
-    tabs = []
-    for obj in _json_objects(out):
-        tabs += _tabs_from(obj)
-    if rc != 0 or not tabs:
-        probe["errors"].append(f"browser tabs --all --json ({rc}): {out[-300:]}")
-        return probe
     # tabs --json names the owning task by id; `browser text --task` wants
-    # the task's name. Resolve id -> name once.
+    # the task's name. Resolve id -> name once; the task list also drives
+    # the per-task fallback below.
     task_names = {}
+    task_ids = []
     rc, out = _probe_run([browser, "tasks", "--json"], env)
     for obj in _json_objects(out):
         entries = obj if isinstance(obj, list) else (obj.get("tasks") or []) \
@@ -1312,7 +1307,42 @@ def _probe_browser_cli(env: dict) -> dict:
         for e in entries:
             if isinstance(e, dict) and e.get("id"):
                 task_names[str(e["id"])] = e.get("name") or e.get("title") or str(e["id"])
+                task_ids.append(str(e["id"]))
+    probe["task_names"] = task_names
+    rc, out = _probe_run([browser, "tabs", "--all", "--json"], env)
+    tabs = []
+    for obj in _json_objects(out):
+        tabs += _tabs_from(obj)
+    if rc != 0 or not tabs:
+        # `tabs --all` refuses when the session holds several tasks
+        # ("Multiple browser tasks for this session — pass --task
+        # <name>": 2026-12-05 phase-2 instagram runs, where retries
+        # left several instagram.com tasks). List per task instead,
+        # selecting by id first, then by name.
+        tabs = []
+        for tid in task_ids:
+            got = []
+            for sel in (tid, task_names[tid]):
+                rc2, out2 = _probe_run([browser, "tabs", "--task", sel, "--json"], env)
+                if rc2 == 0:
+                    for obj in _json_objects(out2):
+                        got += _tabs_from(obj)
+                    if got:
+                        break
+            if got:
+                for t in got:
+                    if not t.get("owner"):
+                        t["owner"] = tid
+                tabs += got
+            else:
+                probe["errors"].append(
+                    f"browser tabs --task {task_names[tid]} ({rc2}): {out2[-200:]}")
+        if not tabs:
+            probe["errors"].append(f"browser tabs --all --json ({rc}): {out[-300:]}")
+            return probe
     for tab in tabs:
+        if tab.get("owner") and tab["owner"] != "you":
+            tab["owner_name"] = task_names.get(str(tab["owner"]), str(tab["owner"]))
         cmd = [browser, "text"]
         if tab["id"] is not None:
             cmd += ["-t", str(tab["id"])]

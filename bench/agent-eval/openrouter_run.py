@@ -267,7 +267,8 @@ def _iso_subprobe(probe: dict, tool: str, slot: int) -> dict:
     name = f"iso{slot}"
     tabs = []
     for t in probe.get("tabs") or []:
-        owner = t.get("session") if evalrun.TOOLS[tool]["cmd"] == "navigera" else t.get("owner")
+        owner = t.get("session") if evalrun.TOOLS[tool]["cmd"] == "navigera" \
+            else (t.get("owner_name") or t.get("owner"))
         if owner in (None, "you") or owner == name:
             tabs.append(t)
     return {**probe, "tabs": tabs}
