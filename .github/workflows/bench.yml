@@ -260,7 +260,7 @@ jobs:
         working-directory: bench/ladder
         run: |
           npm install --no-audit --no-fund
-          npm install --no-audit --no-fund playwright@latest puppeteer-core@latest webdriverio@latest vibium@latest
+          npm install --no-audit --no-fund --legacy-peer-deps playwright@latest puppeteer-core@latest webdriverio@latest vibium@latest
 
       - name: Install Playwright Firefox (patched build, Node and Bun API arms)
         working-directory: bench/ladder
