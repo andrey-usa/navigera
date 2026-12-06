@@ -11,9 +11,10 @@ Contenders (each drives the same headless Chrome on the same fixture pages):
   playwright      playwright-core + channel:chrome (Node)
   playwright-bun  the same script run by Bun
   puppeteer       puppeteer-core (Node)
-  chromiumoxide   chromiumoxide 0.7 (native Rust CDP)
-  chromedp        chromedp v0.19.1 (native Go CDP)
-  gorod           go-rod v0.116.2 (native Go CDP)
+  chromiumoxide   chromiumoxide (native Rust CDP)
+  chromey         chromey, the maintained chromiumoxide fork (native Rust CDP)
+  chromedp        chromedp (native Go CDP)
+  gorod           go-rod (native Go CDP)
   gorod-shell     go-rod on chrome-headless-shell ($SHELL_BIN): nv-shell's pair
 
 Engine variants (nv-edge/nv-brave/nv-lightpanda) are skipped gracefully when
@@ -38,10 +39,14 @@ Accounting (house style, cf. gruppera bench-200m.yml):
     20 ms from /proc (VmHWM is monotonic, so the last sample is the peak up
     to <=20 ms before exit). For nv-* the driver is the `navigera` child
     of contenders/nv_serve.py, measured the same way there.
-  * browser CPU / memory: the browser process tree below each driver run
-    (found by parent links, so helpers like go-rod's leakless are crossed),
-    sampled every 50 ms (PSS every 250 ms): summed CPU deltas and peak summed
-    PSS (shared pages split, not double counted). Approximate; labeled as such.
+  * browser CPU: the browser process tree below each driver run (found by
+    parent links, so helpers like go-rod's leakless are crossed), sampled
+    every 50 ms in the timed runs: summed CPU deltas. Approximate.
+  * browser memory: the same tree in separate runs of the same session
+    (--mem-reps, interleaved like the timed ones), whose timings are not
+    used: every process's PSS (shared pages split, not double counted) read
+    in one sweep every 50 ms, the run's peak sweep, the median over runs.
+    Each run's sweeps, process by process, go to pss-<name>-m<rep>.json.
 
 Correctness: every contender must produce identical normalized
 `extract_a.json` and identical `counts` (titles, card counts, filter
@@ -52,6 +57,10 @@ Env:
   CHROME_BIN     chrome executable (required)
   LADDER_BASE    fixture server base URL (set by this script itself)
   LADDER_REPS    session repetitions (default 3)
+  LADDER_BUILDS  directory of build_contender.py records: a compiled
+                 contender runs only when its record says this build passed
+                 and the binary is the one it built; its version comes from
+                 the record (unset: the binaries already in contenders/)
 
 Outputs (in --out-dir): results.json, table.md, publish.json (every run, the
 median, and the version of every contender and browser), per-contender
@@ -113,6 +122,72 @@ def parse_phases(text: str) -> dict:
 # missing row is never silent.
 SKIPPED: dict[str, str] = {}
 
+# Compiled contenders -> the build_contender.py record that built their
+# binary (gorod-shell runs the gorod binary), and the versions key each
+# library reports under.
+COMPILED = {"chromiumoxide": "chromiumoxide", "chromey": "chromey", "chromedp": "chromedp",
+            "gorod": "gorod", "gorod-shell": "gorod"}
+BUILD_VERSION_KEYS = {"chromiumoxide": "chromiumoxide", "chromey": "chromey",
+                      "chromedp": "chromedp", "gorod": "go-rod"}
+# Compiled contenders this run did not build, with why: they are not
+# measured, their cells read "build failed" and no version is reported.
+BUILD_FAILED: dict[str, str] = {}
+
+
+def load_build_records(builds_dir: Path) -> dict[str, dict]:
+    records = {}
+    for name in set(COMPILED.values()):
+        try:
+            records[name] = json.loads((builds_dir / f"{name}.json").read_text())
+        except (OSError, ValueError):
+            pass
+    return records
+
+
+def build_failure(record: dict | None, binary: str) -> str | None:
+    """Why a compiled contender's binary is not this run's build, or None."""
+    import hashlib
+    if record is None:
+        return "build failed (no build record from this run)"
+    if record.get("exit") != 0:
+        if record.get("exit") is None:
+            return f"build failed ({record.get('error') or 'no binary'})"
+        return f"build failed (exit {record['exit']})"
+    try:
+        digest = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
+    except OSError:
+        return "build failed (its binary is gone)"
+    if digest != record.get("sha256"):
+        return "build failed (the binary is not the one this run built)"
+    return None
+
+
+def drop_failed_builds(contenders: dict[str, list[str]], records: dict[str, dict]) -> None:
+    """Move every compiled contender whose binary this run did not build
+    from `contenders` to BUILD_FAILED."""
+    for name, record_name in COMPILED.items():
+        argv = contenders.get(name)
+        if argv is None:
+            continue
+        why = build_failure(records.get(record_name), argv[-1])
+        if why:
+            BUILD_FAILED[name] = why
+            contenders.pop(name)
+
+
+def build_versions(records: dict[str, dict]) -> dict[str, str]:
+    """Each compiled library's version from the build that ran; none for a
+    failed build or a binary that is not that build."""
+    return {key: records[name]["version"] for name, key in BUILD_VERSION_KEYS.items()
+            if name in records and records[name].get("exit") == 0 and records[name].get("version")
+            and name not in BUILD_FAILED}
+
+
+def build_failed_rows(names, cols: int) -> list[str]:
+    """Table rows for contenders that were not measured: the reason in the
+    first cell, a dash in the other cols - 1."""
+    return [f"| `{n}` | {BUILD_FAILED[n]} |" + " — |" * (cols - 1) for n in names if n in BUILD_FAILED]
+
 # Experimental contenders: a failure in any stage, or a correctness mismatch,
 # is recorded in the table instead of aborting the ladder. Lightpanda is a
 # single-tab engine and runs the session's second page in the same tab.
@@ -128,11 +203,57 @@ OPTIONAL_SCENARIOS = ("eval", "cold", "realworld", "browse", "agent", "parallel"
 
 # Matched-operation per-call stage: one call per op, warm session.
 OPS = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
-       "screenshot", "form-batch")
+       "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
+       "click-large", "click-large-first")
+# The default-viewport screenshot captures each tool's own viewport (different
+# pixel counts), so the losses compare screenshot-720 (one viewport) instead.
+OPS_NOT_RANKED = ("screenshot",)
 # Two rounds of 5 reps each, second round in reverse tool order: a slow
 # minute shifts every tool alike, and the cell is the median of 10.
+# --ops-rounds raises the rounds (alternating order, 5 reps each) for a
+# noisy cell; the bound keeps the stage's time in hand.
 OPS_ROUNDS = 2
 OPS_REPS_PER_ROUND = 5
+OPS_ROUNDS_MAX = 12
+# A capture answers on Chrome's 60 Hz frame grid: one frame (~17 ms) or two
+# (~31 ms), by the phase the request lands on. ops_agent.py jitters each
+# rest by a seeded offset in [0, 1/60 s), the same for every tool, so every
+# tool meets the same phases; ten such reps split between the two modes and
+# their median jumps from one to the other, so these ops rank by the mean
+# (the expected time over the phase). Their cells also give the one-frame
+# share: reps under ONE_FRAME_MS.
+OPS_MEAN_RANKED = ("screenshot-720",)
+SHOT_OPS = ("screenshot", "screenshot-720")
+ONE_FRAME_MS = 24.0
+# The seed of this run's rest offsets and the offsets (ms) per op and rep,
+# set by bench_ops for publish.json.
+OPS_REST: dict = {}
+
+
+def ops_rest_seed() -> int:
+    """LADDER_REST_SEED, else the run id, else a fresh one; recorded."""
+    import random
+    for key in ("LADDER_REST_SEED", "GITHUB_RUN_ID"):
+        if os.environ.get(key, "").isdigit():
+            return int(os.environ[key])
+    return random.SystemRandom().randrange(2 ** 31)
+
+
+def ops_rounds_arg(text: str) -> int:
+    """--ops-rounds: a whole number of rounds from 1 to OPS_ROUNDS_MAX."""
+    n = int(text) if text.strip().isdigit() else 0
+    if not 1 <= n <= OPS_ROUNDS_MAX:
+        raise argparse.ArgumentTypeError(
+            f"{text!r}: give a whole number of rounds from 1 to {OPS_ROUNDS_MAX} "
+            f"({OPS_REPS_PER_ROUND} reps per op each, so n = rounds x {OPS_REPS_PER_ROUND}; "
+            f"default {OPS_ROUNDS})")
+    return n
+
+
+def ops_rank_ms(op: str, cell: dict):
+    """The statistic op's losses rank by: the mean for OPS_MEAN_RANKED,
+    else the median."""
+    return cell.get("mean_ms") if op in OPS_MEAN_RANKED else cell.get("median_ms")
 
 # Parallel agents: how many sessions are held open at once.
 PARALLEL_NS = (1, 4, 8)
@@ -262,45 +383,104 @@ def browser_pids(root: int) -> list[int]:
     return sorted(pids)
 
 
-def pss_kb(pid: int) -> int | None:
-    """Proportional set size: shared pages split across the processes that
-    map them, so summing a process tree doesn't double count (RSS does)."""
+ROLLUP_KEYS = {b"Rss": "rss", b"Pss": "pss", b"Pss_Anon": "pss_anon", b"Pss_File": "pss_file",
+               b"Pss_Shmem": "pss_shmem", b"Private_Clean": "private", b"Private_Dirty": "private"}
+
+
+def rollup_kb(pid: int) -> dict[str, int] | None:
+    """pid's /proc/<pid>/smaps_rollup in kB: pss (shared pages split across
+    the processes that map them, so a tree's sum counts each page once; RSS
+    double counts) and its anon/file/shmem parts, private (pages no other
+    process maps: what the process's exit would free) and rss. None when it
+    can't be read (gone, or a kernel without smaps_rollup)."""
+    out = {"private": 0}
     try:
         with open(f"/proc/{pid}/smaps_rollup", "rb") as f:
             for line in f:
-                if line.startswith(b"Pss:"):
-                    return int(line.split()[1])
+                key, _, rest = line.partition(b":")
+                name = ROLLUP_KEYS.get(key)
+                if name:  # Private_Clean and Private_Dirty add up
+                    out[name] = out.get(name, 0) + int(rest.split()[0])
     except (OSError, ValueError, IndexError):
-        pass
+        return None
+    return out if "pss" in out else None
+
+
+def pss_kb(pid: int) -> int | None:
+    """PSS of pid in kB (rollup_kb), else its RSS, else None."""
+    rollup = rollup_kb(pid)
+    if rollup is not None:
+        return rollup["pss"]
     sample = read_proc_stat(pid)
     return sample[1] if sample else None
 
 
-class BrowserSampler(threading.Thread):
-    """Samples every browser process of one driver run (see browser_pids):
-    summed CPU deltas and peak summed PSS, every 50 ms. Same rule for every
-    contender (the old name-matching sampler saw only Chrome's main process,
-    but every msedge/brave process, with RSS double counting)."""
+def process_type(pid: int) -> str:
+    """Chromium's --type of pid (renderer, gpu-process, zygote...), the
+    utility's --utility-sub-type last part (network, storage...), or
+    browser for the main process (and single-process engines)."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            # Chromium may rewrite its argv into one space-joined string.
+            args = f.read().replace(b"\0", b" ").decode(errors="replace").split()
+    except OSError:
+        return "?"
+    kind = next((a.split("=", 1)[1] for a in args if a.startswith("--type=")), "browser")
+    if kind == "utility":
+        sub = next((a.split("=", 1)[1] for a in args if a.startswith("--utility-sub-type=")), "")
+        if sub:
+            kind += ":" + sub.split(".")[0]
+    return kind
 
-    def __init__(self, root_pid: int, interval: float = 0.05):
+
+# LADDER_PSS_MS: how often the memory runs sweep every browser process's PSS
+# (a multiple of the 50 ms tick). The timed runs read no PSS at all: a read
+# walks the target's mappings under its mmap lock.
+PSS_MS = max(50, int(os.environ.get("LADDER_PSS_MS") or 50))
+
+
+class BrowserSampler(threading.Thread):
+    """Samples every browser process of one driver run (see browser_pids)
+    every 50 ms: summed CPU deltas, and with `pss` the peak summed PSS. Same
+    rule for every contender (the old name-matching sampler saw only
+    Chrome's main process, but every msedge/brave process, with RSS double
+    counting).
+
+    PSS is summed only within one sweep, which reads every live process on
+    the same tick: a process's PSS falls when another starts mapping its
+    shared pages, so a newcomer's reading added to older readings of the
+    rest counts those pages twice. (The sampler before read PSS every 250 ms
+    and a newcomer at first sight, and summed the mix: up to tens of MB too
+    high for a browser that starts processes mid-session.) A sweep runs every
+    PSS_MS, and whenever a browser process appears, so a short run (e.g.
+    Lightpanda's ~0.2 s session) still gets one."""
+
+    def __init__(self, root_pid: int, interval: float = 0.05, pss: bool = False,
+                 trace: list | None = None):
         super().__init__(daemon=True)
         self.root_pid = root_pid
         self.interval = interval
+        self.pss = pss
+        # With a list: each sweep as {"t": s since start, "procs": [[pid,
+        # type, pss, pss_anon, pss_file, pss_shmem, private, rss] kB...]}.
+        self.trace = trace
         self.cpu_s = 0.0
         self.peak_pss_kb = 0
+        # Sweeps that read any process: how many chances the peak had to be
+        # seen (a short session gets few).
+        self.pss_reads = 0
         self._stop_event = threading.Event()
         self._prev: dict[int, float] = {}
-        self._pss: dict[int, int] = {}  # last PSS reading per pid
+        self._types: dict[int, str] = {}
 
     def run(self):
+        t0 = time.perf_counter()
+        stride = max(1, round(PSS_MS / 50))
         tick = 0
         while not self._stop_event.is_set():
-            # CPU (/proc/<pid>/stat) is cheap; PSS (smaps_rollup) walks the
-            # target's mappings under its mmap lock, so read it every 5th
-            # tick (250 ms) to keep the observer effect off the browser.
-            with_pss = tick % 5 == 0
-            tick += 1
             pids = browser_pids(self.root_pid)
+            sweep = self.pss and (tick % stride == 0 or any(p not in self._types for p in pids))
+            tick += 1
             for pid in pids:
                 sample = read_proc_stat(pid)
                 if sample is None:
@@ -312,16 +492,25 @@ class BrowserSampler(threading.Thread):
                 elif prev is None:
                     self.cpu_s += cpu  # first sight: count what it already used
                 self._prev[pid] = cpu
-                # Read PSS on the slow tick, and at first sight of a process
-                # so short runs (e.g. Lightpanda's ~0.2 s session) still get
-                # a reading; between readings each pid keeps its last value.
-                if with_pss or pid not in self._pss:
-                    v = pss_kb(pid)
-                    if v is not None:
-                        self._pss[pid] = v
-            live = set(pids)
-            total = sum(v for p, v in self._pss.items() if p in live)
-            self.peak_pss_kb = max(self.peak_pss_kb, total)
+            if sweep:
+                t = time.perf_counter() - t0
+                procs = []
+                for pid in pids:
+                    if pid not in self._types:
+                        self._types[pid] = process_type(pid) if self.trace is not None else ""
+                    r = rollup_kb(pid)
+                    if r is None:
+                        v = pss_kb(pid)  # no smaps_rollup: RSS stands in
+                        if v is None:
+                            continue
+                        r = {"pss": v, "rss": v, "private": 0}
+                    procs.append([pid, self._types[pid], r["pss"], r.get("pss_anon", 0),
+                                  r.get("pss_file", 0), r.get("pss_shmem", 0), r["private"], r.get("rss", 0)])
+                if procs:
+                    self.pss_reads += 1
+                    self.peak_pss_kb = max(self.peak_pss_kb, sum(p[2] for p in procs))
+                    if self.trace is not None:
+                        self.trace.append({"t": round(t, 4), "procs": procs})
             self._stop_event.wait(self.interval)
 
     def stop(self):
@@ -376,7 +565,7 @@ class HwmSampler(threading.Thread):
         self.join()
 
 
-def run_once(argv, env, timeout_s, chrome_tag=None, detail=None) -> tuple[float, float, int, bytes]:
+def run_once(argv, env, timeout_s, chrome_tag=None, detail=None, pss_trace=None) -> tuple[float, float, int, bytes]:
     """Run argv with a hard timeout; return (wall_s, cpu_s, maxrss_kb, stdout).
 
     cpu_s is the driver's OWN CPU (zombie /proc read, see module doc);
@@ -390,7 +579,8 @@ def run_once(argv, env, timeout_s, chrome_tag=None, detail=None) -> tuple[float,
                             stderr=subprocess.PIPE)
     hwm = HwmSampler(proc.pid)
     hwm.start()
-    browser = BrowserSampler(proc.pid)
+    # pss_trace (a list): a memory run, whose sweeps go into the list.
+    browser = BrowserSampler(proc.pid, pss=pss_trace is not None, trace=pss_trace)
     browser.start()
     # Drain pipes concurrently so a chatty driver can't block on a full pipe.
     bufs = {"out": b"", "err": b""}
@@ -457,6 +647,7 @@ def run_once(argv, env, timeout_s, chrome_tag=None, detail=None) -> tuple[float,
         detail["phases"] = parse_phases(bufs["err"].decode(errors="replace"))
         detail["browser_cpu_s"] = browser.cpu_s
         detail["browser_pss_kb"] = browser.peak_pss_kb
+        detail["browser_pss_reads"] = browser.pss_reads
         detail["cpu_reaped_s"] = reaped_cpu
         detail["wait4_cpu_s"] = ru.ru_utime + ru.ru_stime
         detail["wait4_maxrss_kb"] = ru.ru_maxrss
@@ -471,14 +662,17 @@ def percentile(xs: list[float], q: float) -> float:
 
 
 def bench_session(name: str, argv: list[str], env: dict, out_dir: Path,
-                  reps, chrome_tag: str, timeout_s: int) -> dict:
+                  reps, chrome_tag: str, timeout_s: int, memory: bool = False) -> dict:
     """`reps`: how many, or which rep numbers to run (the ladder interleaves
-    contenders one rep at a time); likewise `rep_ids` below."""
+    contenders one rep at a time); likewise `rep_ids` below. `memory`: runs
+    that sweep the browser's PSS (their files are -m<rep>, not -r<rep>);
+    the timed runs read none."""
     runs = []
     for rep in (range(reps) if isinstance(reps, int) else reps):
-        extract = out_dir / f"extract_a-{name}-r{rep}.json"
-        shot = out_dir / f"shot-{name}-r{rep}.png"
-        stats = out_dir / f"stats-{name}-r{rep}.json"
+        rid = f"m{rep}" if memory else f"r{rep}"
+        extract = out_dir / f"extract_a-{name}-{rid}.json"
+        shot = out_dir / f"shot-{name}-{rid}.png"
+        stats = out_dir / f"stats-{name}-{rid}.json"
         run_env = {
             **env,
             "LADDER_EXTRACT_OUT": str(extract),
@@ -493,7 +687,11 @@ def bench_session(name: str, argv: list[str], env: dict, out_dir: Path,
         else:
             cmd = argv
         detail: dict = {}
-        wall, cpu, rss, out = run_once(cmd, run_env, timeout_s, chrome_tag, detail)
+        trace: list | None = [] if memory else None
+        wall, cpu, rss, out = run_once(cmd, run_env, timeout_s, chrome_tag, detail, trace)
+        if memory:
+            with open(out_dir / f"pss-{name}-{rid}.json", "w", encoding="utf-8") as f:
+                json.dump({"contender": name, "rep": rep, "pss_ms": PSS_MS, "sweeps": trace}, f)
         if is_nv(name):
             # navigera's own CPU/RSS come from nv_serve.py, which measures
             # its navigera child exactly like run_once measures drivers.
@@ -516,10 +714,16 @@ def bench_session(name: str, argv: list[str], env: dict, out_dir: Path,
             "phases": detail.get("phases") or {},
             "browser_cpu_s": detail.get("browser_cpu_s", float("nan")),
             "browser_pss_kb": detail.get("browser_pss_kb", 0),
+            "browser_pss_reads": detail.get("browser_pss_reads", 0),
             "counts": counts, "extract": str(extract),
         })
-        print(f"  [session] {name} rep {rep + 1}: "
-              f"wall {wall:.2f}s driver-cpu {cpu:.2f}s", flush=True)
+        if memory:
+            print(f"  [memory] {name} rep {rep + 1}: "
+                  f"browser-pss {detail.get('browser_pss_kb', 0) / 1024:.0f} MB "
+                  f"({detail.get('browser_pss_reads', 0)} sweeps)", flush=True)
+        else:
+            print(f"  [session] {name} rep {rep + 1}: "
+                  f"wall {wall:.2f}s driver-cpu {cpu:.2f}s", flush=True)
     best = min(runs, key=lambda r: r["wall_s"])
     return {"runs": runs, "best": best}
 
@@ -851,23 +1055,102 @@ def bench_parallel(tools: dict[str, str], env: dict, chrome_tag: str) -> dict:
     return results
 
 
-def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
-              expected: dict) -> tuple[dict, dict]:
-    """Matched-operation per-call stage: one call per op, warm
-    session, median of 10 per cell.
+def merge_ops_cell(merged: dict, cell: dict) -> None:
+    """Add one round's transcript cell for an op to the tool's merged cell."""
+    if cell.get("not_run"):
+        merged["not_run"] = cell["not_run"]
+    merged["runs_ms"].extend(cell.get("runs_ms") or [])
+    merged["calls"] = cell.get("calls", 1)
+    merged["errors"].extend(cell.get("errors") or [])
+    # What the screenshot ops captured: PNG size and dpr; and
+    # browser-use's viewport reads before and after its settle.
+    for key in ("png", "dpr", "settled"):
+        for v in cell.get(key) or []:
+            if v not in merged.setdefault(key, []):
+                merged[key].append(v)
+    # The PNG file size of every passing rep, both rounds in order.
+    if cell.get("png_bytes"):
+        merged.setdefault("png_bytes", []).extend(cell["png_bytes"])
+    if not cell.get("ok"):
+        merged["ok"] = False
 
-    Rounds are the OUTER loop and tools the inner loop: round 1 runs the
-    tools in order, round 2 in REVERSED tool order, so no tool always runs
+
+def finish_ops_cell(merged: dict, expected_reps: int, round_errors: list[str],
+                    op: str = "") -> None:
+    """Median, mean, rep counts and completeness of a tool's merged op cell
+    (and a screenshot cell's one-frame share)."""
+    runs = merged["runs_ms"]
+    merged["median_ms"] = round(statistics.median(runs), 2) if runs else None
+    merged["mean_ms"] = round(statistics.fmean(runs), 2) if runs else None
+    if op in SHOT_OPS and runs:
+        merged["one_frame"] = sum(1 for x in runs if x < ONE_FRAME_MS)
+    if merged.get("png_bytes"):
+        merged["png_bytes_median"] = round(statistics.median(merged["png_bytes"]))
+    merged["reps"] = len(runs)
+    merged["expected_reps"] = expected_reps
+    # Complete only with every expected rep and no round error: a
+    # round that failed outright cannot leave a complete cell
+    # behind, even for ops that passed in the other round.
+    complete = (len(runs) == expected_reps and not merged["errors"]
+                and not round_errors)
+    merged["complete"] = complete
+    merged["incomplete"] = (not complete and bool(runs))
+    merged["ok"] = complete
+    if not runs and not merged.get("not_run"):
+        merged["errors"].append("no passing reps in either round")
+    if not merged["errors"]:
+        merged.pop("errors")
+
+
+# navigera on the Firefox Vibium manages (VIBIUM_FIREFOX): the same build
+# as Vibium's arm, so navigera against Vibium compares one browser build.
+NV_VIBIUM_FIREFOX = "navigera Firefox (Vibium build)"
+OPS_FIREFOX_LIBS = (("Playwright Firefox Node API", "pwff-node"),
+                    ("Playwright Firefox Bun API", "pwff-bun"),
+                    ("Puppeteer Firefox BiDi API", "ppff"),
+                    ("WebdriverIO Firefox BiDi API", "wdioff"),
+                    ("Vibium Firefox API", "vibiumff"))
+OPS_CLI_TOOLS = (
+    ("agent-browser", "ab", "AGENT_BROWSER", "agent-browser", "npm i -g agent-browser"),
+    ("playwright-cli", "pw", "PLAYWRIGHT_CLI", "playwright-cli", "npm i -g @playwright/cli"),
+    ("Playwright MCP", "pwmcp", "PLAYWRIGHT_MCP", "playwright-mcp", "npm i -g @playwright/mcp"),
+    ("Chrome DevTools MCP", "cdmcp", "CHROME_DEVTOOLS_MCP", "chrome-devtools-mcp",
+     "npm i -g chrome-devtools-mcp"),
+    ("browser-use", "bu", "BROWSER_USE", "browser-use", "pip install 'browser-use[cli]'"),
+)
+
+
+def ops_slug(label: str) -> str:
+    """An ops arm's tag: its transcript name and its name in --only."""
+    return label.lower().replace(" ", "-").replace("(", "").replace(")", "")
+
+
+OPS_ARM_SLUGS = {ops_slug(label) for label in (
+    "navigera", "navigera (baseline)", "navigera Firefox", NV_VIBIUM_FIREFOX,
+    *(t[0] for t in OPS_CLI_TOOLS), *(t[0] for t in OPS_FIREFOX_LIBS))}
+
+
+def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
+              expected: dict, ops_only: set[str] | None = None,
+              rounds: int = OPS_ROUNDS) -> tuple[dict, dict]:
+    """Matched-operation per-call stage: one call per op, warm
+    session, median of rounds x 5 (default 10) per cell.
+
+    Rounds are the OUTER loop and tools the inner loop: odd rounds run the
+    tools in order, even rounds in REVERSED tool order, so no tool always runs
     first or last and a slow first round cannot bias one tool. Each tool
     runs contenders/ops_agent.py once per round (5 reps a round); the cell
-    merges both rounds. A tool that is not installed, or whose session will
+    merges every round. A tool that is not installed, or whose session will
     not start, is recorded in the skipped map with the reason — never as a
     zero.
 
-    Completeness: a cell is complete only with all 10
+    Completeness: a cell is complete only with all rounds x 5
     expected reps and no round errors. Partial samples stay in the cell
     (runs_ms, incomplete=true) and are shown as 'incomplete (n/N)' in the
     table, but are left out of rankings, ratios and the losses page.
+
+    ops_only (arm slugs from --only, e.g. navigera-firefox): run only those
+    arms; empty runs every arm available.
     """
     import shutil
 
@@ -877,14 +1160,7 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
         if "nv-baseline" in contenders:
             tools["navigera (baseline)"] = ["--tool", "nv", "--navigera",
                                             NAVIGERA_BINARY["nv-baseline"]]
-    for label, tool, env_var, binary, hint in [
-        ("agent-browser", "ab", "AGENT_BROWSER", "agent-browser", "npm i -g agent-browser"),
-        ("playwright-cli", "pw", "PLAYWRIGHT_CLI", "playwright-cli", "npm i -g @playwright/cli"),
-        ("Playwright MCP", "pwmcp", "PLAYWRIGHT_MCP", "playwright-mcp", "npm i -g @playwright/mcp"),
-        ("Chrome DevTools MCP", "cdmcp", "CHROME_DEVTOOLS_MCP", "chrome-devtools-mcp",
-         "npm i -g chrome-devtools-mcp"),
-        ("browser-use", "bu", "BROWSER_USE", "browser-use", "pip install 'browser-use[cli]'"),
-    ]:
+    for label, tool, env_var, binary, hint in OPS_CLI_TOOLS:
         found = os.environ.get(env_var) or shutil.which(binary)
         if found:
             env[env_var] = found
@@ -894,14 +1170,25 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
     if os.environ.get("NAVIGERA_FIREFOX"):
         if "nv-serve" in contenders:
             tools["navigera Firefox"] = ["--tool", "nv", "--engine", "firefox"]
-        for label, code in (("Playwright Firefox Node API", "pwff-node"),
-                            ("Playwright Firefox Bun API", "pwff-bun"),
-                            ("Puppeteer Firefox BiDi API", "ppff"),
-                            ("WebdriverIO Firefox BiDi API", "wdioff"),
-                            ("Vibium Firefox API", "vibiumff")):
+            vibium_ff = os.environ.get("VIBIUM_FIREFOX", "")
+            if vibium_ff and Path(vibium_ff).exists():
+                tools[NV_VIBIUM_FIREFOX] = ["--tool", "nv", "--engine", "firefox",
+                                            "--firefox", vibium_ff]
+            else:
+                SKIPPED[NV_VIBIUM_FIREFOX] = (f"no binary (VIBIUM_FIREFOX={vibium_ff}; "
+                                              "`npx vibium --engine firefox paths --json` names it)")
+        for label, code in OPS_FIREFOX_LIBS:
             tools[label] = ["--tool", code]
     else:
         SKIPPED["Firefox operations"] = "NAVIGERA_FIREFOX is not set"
+    if ops_only:
+        for label in list(tools):
+            if ops_slug(label) not in ops_only:
+                tools.pop(label)
+        for slug in sorted(ops_only - {ops_slug(label) for label in tools}):
+            # A navigera arm needs nv-serve among the contenders too.
+            print(f"== matched operations: --only {slug} not available "
+                  "(not installed, no binary, or nv-serve not in --only)", flush=True)
     print("== matched operations: " + ", ".join(tools), flush=True)
     # Per-tool state, created up front so the round loop can fill it.
     # Per-label slug for the transcript tag: two tools can share one
@@ -909,14 +1196,21 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
     # is what keeps their transcripts apart in one round dir.
     state: dict[str, dict] = {}
     for label, extra in tools.items():
-        slug = label.lower().replace(" ", "-").replace("(", "").replace(")", "")
+        slug = ops_slug(label)
         state[label] = {
             "extra": extra, "slug": slug,
             "cells": {op: {"runs_ms": [], "calls": 1, "ok": True,
                            "errors": []} for op in OPS},
             "round_errors": [],
         }
-    for rnd in range(OPS_ROUNDS):
+    seed = ops_rest_seed()
+    OPS_REST.clear()
+    # The rounds go with the offsets: rep k's offset is the same whatever
+    # the rounds, so a longer run extends a shorter one's sequence.
+    OPS_REST.update({"seed": seed, "frame_ms": round(1000 / 60, 3),
+                     "rounds": rounds, "reps_per_round": OPS_REPS_PER_ROUND, "offsets_ms": {}})
+    print(f"== matched operations: rest offsets seeded {seed}", flush=True)
+    for rnd in range(rounds):
         order = list(tools) if rnd % 2 == 0 else list(reversed(list(tools)))
         for label in order:
             st = state[label]
@@ -930,13 +1224,14 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
             cmd = [sys.executable, str(CONTENDERS / "ops_agent.py"), *st["extra"],
                    "--reps", str(OPS_REPS_PER_ROUND), "--out", str(round_dir),
                    "--tag", slug,
+                   "--rest-seed", str(seed), "--rep-offset", str(rnd * OPS_REPS_PER_ROUND),
                    "--session", f"ops-{slug}-{rnd}-{os.getpid()}"]
             try:
                 _, _, _, out = run_once(cmd, env, 600, chrome_tag)
                 doc = json.loads(out.decode().strip().splitlines()[-1])
             except Exception as e:
                 round_errors.append(f"round {rnd}: {' '.join(str(e).split())[-400:]}")
-                print(f"  [ops] {label} round {rnd + 1}/{OPS_ROUNDS}: FAILED ({e})",
+                print(f"  [ops] {label} round {rnd + 1}/{rounds}: FAILED ({e})",
                       flush=True)
                 continue
             if doc.get("error"):
@@ -951,43 +1246,25 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
             except Exception as e:
                 round_errors.append(f"round {rnd}: transcript ops-{slug}.json "
                                     f"unreadable: {' '.join(str(e).split())[-200:]}")
-                print(f"  [ops] {label} round {rnd + 1}/{OPS_ROUNDS}: FAILED "
+                print(f"  [ops] {label} round {rnd + 1}/{rounds}: FAILED "
                       f"(no transcript)", flush=True)
                 continue
             st.setdefault("browser_info", []).append(tdoc.get("browser_info", {}))
             for op, cell in tdoc.get("ops", {}).items():
-                merged = cells[op]
-                if cell.get("not_run"):
-                    merged["not_run"] = cell["not_run"]
-                merged["runs_ms"].extend(cell.get("runs_ms") or [])
-                merged["calls"] = cell.get("calls", 1)
-                merged["errors"].extend(cell.get("errors") or [])
-                if not cell.get("ok"):
-                    merged["ok"] = False
-            print(f"  [ops] {label} round {rnd + 1}/{OPS_ROUNDS}: done", flush=True)
+                merge_ops_cell(cells[op], cell)
+                # The same offsets for every tool: the first transcript of
+                # the round records them.
+                offs = OPS_REST["offsets_ms"].setdefault(op, [])
+                if len(offs) == rnd * OPS_REPS_PER_ROUND and cell.get("rest_offsets_ms"):
+                    offs.extend(cell["rest_offsets_ms"])
+            print(f"  [ops] {label} round {rnd + 1}/{rounds}: done", flush=True)
     results: dict[str, dict] = {}
-    expected_reps = OPS_ROUNDS * OPS_REPS_PER_ROUND
+    expected_reps = rounds * OPS_REPS_PER_ROUND
     for label, st in state.items():
         cells = st["cells"]
         round_errors = st["round_errors"]
         for op in OPS:
-            merged = cells[op]
-            runs = merged["runs_ms"]
-            merged["median_ms"] = round(statistics.median(runs), 2) if runs else None
-            merged["reps"] = len(runs)
-            merged["expected_reps"] = expected_reps
-            # Complete only with every expected rep and no round error: a
-            # round that failed outright cannot leave a complete cell
-            # behind, even for ops that passed in the other round.
-            complete = (len(runs) == expected_reps and not merged["errors"]
-                        and not round_errors)
-            merged["complete"] = complete
-            merged["incomplete"] = (not complete and bool(runs))
-            merged["ok"] = complete
-            if not runs and not merged.get("not_run"):
-                merged["errors"].append("no passing reps in either round")
-            if not merged["errors"]:
-                merged.pop("errors")
+            finish_ops_cell(cells[op], expected_reps, round_errors, op)
         results[label] = {"cells": cells, "browser_info": st.get("browser_info", []),
                           "ok": not round_errors and all(c["ok"] or bool(c.get("not_run")) for c in cells.values()),
                           **({"round_errors": round_errors} if round_errors else {})}
@@ -996,7 +1273,7 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
     return results, {}
 
 
-def collect_versions() -> dict[str, str]:
+def collect_versions(records: dict[str, dict] | None = None) -> dict[str, str]:
     """The version of every contender, tool and browser this run measured.
 
     Contenders come from semver ranges or @latest (the weekly run measures
@@ -1013,6 +1290,14 @@ def collect_versions() -> dict[str, str]:
         text = (r.stdout or r.stderr or "").strip()
         return text.splitlines()[0].strip() if text else ""
 
+    def first_line_matching(argv: list[str], pattern: str) -> str:
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        except Exception:
+            return ""
+        m = re.search(pattern, r.stdout or "", re.M)
+        return m.group(1) if m else ""
+
     v: dict[str, str] = {"navigera": first_line([os.environ["NAVIGERA"], "--version"])}
     if "nv-baseline" in NAVIGERA_ENGINE_ARGS:
         v["nv-baseline"] = first_line([NAVIGERA_BINARY["nv-baseline"], "--version"])
@@ -1020,7 +1305,8 @@ def collect_versions() -> dict[str, str]:
         if os.environ.get("NAVIGERA_BASELINE_COMMIT"):
             v["nv-baseline"] += f" at {os.environ['NAVIGERA_BASELINE_COMMIT']}"
     for label, env_var in (("chrome", "CHROME_BIN"), ("edge", "EDGE_BIN"), ("brave", "BRAVE_BIN"),
-                           ("chrome-headless-shell", "SHELL_BIN"), ("firefox", "NAVIGERA_FIREFOX")):
+                           ("chrome-headless-shell", "SHELL_BIN"), ("firefox", "NAVIGERA_FIREFOX"),
+                           ("firefox-vibium", "VIBIUM_FIREFOX")):
         binary = os.environ.get(env_var)
         if binary and Path(binary).exists():
             v[label] = first_line([binary, "--version"])
@@ -1034,22 +1320,30 @@ def collect_versions() -> dict[str, str]:
             pass
     if shutil.which("bun"):
         v["bun"] = first_line(["bun", "--version"])
-    for crate in ("chromiumoxide", "chromey"):
-        try:
-            lock = (CONTENDERS / crate / "Cargo.lock").read_text()
-            m = re.search(r'\[\[package\]\]\nname = "' + crate + r'"\nversion = "([^"]+)"', lock)
-            if m:
-                v[crate] = m.group(1)
-        except OSError:
-            pass
-    for label, module, d in (("chromedp", "github.com/chromedp/chromedp", "chromedp"),
-                             ("go-rod", "github.com/go-rod/rod", "gorod")):
-        try:
-            m = re.search(re.escape(module) + r"\s+(v\S+)", (CONTENDERS / d / "go.mod").read_text())
-            if m:
-                v[label] = m.group(1)
-        except OSError:
-            pass
+    if records is not None:
+        # The versions the builds of this run resolved; none for a failed one.
+        v.update(build_versions(records))
+    else:
+        # Run by hand without build records: the lockfile the last build
+        # wrote, and the module versions Go linked into the binary.
+        for crate in ("chromiumoxide", "chromey"):
+            if not (CONTENDERS / crate / "target" / "release" / f"ladder-{crate}").exists():
+                continue
+            try:
+                lock = (CONTENDERS / crate / "Cargo.lock").read_text()
+                m = re.search(r'\[\[package\]\]\nname = "' + crate + r'"\nversion = "([^"]+)"', lock)
+                if m:
+                    v[crate] = m.group(1)
+            except OSError:
+                pass
+        for label, module, d in (("chromedp", "github.com/chromedp/chromedp", "chromedp"),
+                                 ("go-rod", "github.com/go-rod/rod", "gorod")):
+            binary = CONTENDERS / d / f"ladder-{d}"
+            if binary.exists() and shutil.which("go"):
+                out = first_line_matching(["go", "version", "-m", str(binary)],
+                                          r"^\s*dep\s+" + re.escape(module) + r"\s+(\S+)")
+                if out:
+                    v[label] = out
     npm = shutil.which("npm")
     if npm:
         try:
@@ -1127,7 +1421,7 @@ def _passed(stage: dict) -> str:
 def write_publish_json(out_dir: Path, results: dict, contenders: dict,
                        reps: int, env_text: str, agent_results: dict | None = None,
                        versions: dict | None = None, parallel_results: dict | None = None,
-                       ops_results: dict | None = None) -> None:
+                       ops_results: dict | None = None, mem_reps: int = 0) -> None:
     """Compact, chart-ready results (publish.json): what a results page or a
     remote agent needs, small enough to ship as check-run annotations."""
     def r3(x):
@@ -1149,7 +1443,13 @@ def write_publish_json(out_dir: Path, results: dict, contenders: dict,
                 "reaped_child_cpu_s": r3(sb.get("cpu_reaped_s")),
                 "driver_rss_mb": r3(sb["maxrss_kb"] / 1024),
                 "browser_cpu_s": r3(sb["browser_cpu_s"]),
-                "browser_pss_mb": r3(r["session"]["browser_pss_kb"] / 1024),
+                # From the memory runs (none: 0): the median peak, each run's
+                # peak and its number of sweeps (the spread says how far one
+                # reading of the median can be trusted).
+                "browser_pss_mb": r3(r.get("memory", {}).get("browser_pss_kb", 0) / 1024),
+                "browser_pss_runs_mb": [r3(x.get("browser_pss_kb", 0) / 1024)
+                                        for x in r.get("memory", {}).get("runs", [])],
+                "browser_pss_reads": [x.get("browser_pss_reads", 0) for x in r.get("memory", {}).get("runs", [])],
             },
         }
         if sb.get("phases"):
@@ -1193,6 +1493,11 @@ def write_publish_json(out_dir: Path, results: dict, contenders: dict,
         "contenders": rows,
         "notes": NOTES,
         "skipped": SKIPPED,
+        "build_failed": BUILD_FAILED,
+        **({"ops_rest": OPS_REST} if OPS_REST else {}),
+        # Browser memory: separate runs of the session, PSS swept this often.
+        "mem_reps": mem_reps,
+        "pss_ms": PSS_MS,
         "agent_cli": [
             {"name": name,
              "ok": bool(r["best"].get("ok")),
@@ -1213,12 +1518,24 @@ def write_publish_json(out_dir: Path, results: dict, contenders: dict,
                  "ok": bool(r.get("ok")),
                  "browser_info": r.get("browser_info", []),
                  "cells": {op: {"median_ms": cell.get("median_ms"),
+                                "mean_ms": cell.get("mean_ms"),
+                                **({"one_frame": cell["one_frame"]} if "one_frame" in cell else {}),
                                 "calls": cell.get("calls"),
                                 "reps": cell.get("reps"),
                                 "expected_reps": cell.get("expected_reps"),
                                 "complete": bool(cell.get("complete")),
                                 **({"not_run": cell["not_run"]} if cell.get("not_run") else {}),
                                 **({"incomplete": True} if cell.get("incomplete") else {}),
+                                # The PNG sizes (WxH) and devicePixelRatios captured.
+                                **({"png": cell["png"], "dpr": cell.get("dpr", [])}
+                                   if cell.get("png") else {}),
+                                # The PNG file size per passing rep, and its median.
+                                **({"png_bytes": cell["png_bytes"],
+                                    "png_bytes_median": cell.get("png_bytes_median")}
+                                   if cell.get("png_bytes") else {}),
+                                # browser-use screenshot-720: the viewport read
+                                # before its settle -> the one the rep starts from.
+                                **({"settled": cell["settled"]} if cell.get("settled") else {}),
                                 # Partial samples stay in the JSON.
                                 "runs_ms": cell.get("runs_ms", []),
                                 "ok": bool(cell.get("ok")),
@@ -1235,6 +1552,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--mem-reps", type=int, default=5,
+                    help="separate session runs that measure browser memory (PSS swept every "
+                         "LADDER_PSS_MS, default 50); the timed runs read none")
     # Cold start and the live sites are ranked by median: one lucky run
     # decided a best-of-5 row (cold 2026-11-06: go-rod best 0.225 s vs
     # navigera 0.230 s, medians 0.251 vs 0.240 s), and the live rows carry
@@ -1244,12 +1564,25 @@ def main() -> int:
                     help="reps of the live-site stages (realworld, browse)")
     ap.add_argument("--only", default="",
                     help="comma-separated contenders to run (default: all), "
-                         "e.g. nv-serve,gorod — for fast, narrow CI iterations")
+                         "e.g. nv-serve,gorod — for fast, narrow CI iterations; "
+                         "ops arm slugs (navigera-firefox, vibium-firefox-api, ...) "
+                         "narrow the ops stage to those arms")
+    ap.add_argument("--ops-rounds", type=ops_rounds_arg, default=OPS_ROUNDS,
+                    help=f"rounds of the ops stage, {OPS_REPS_PER_ROUND} reps per op each "
+                         f"(1-{OPS_ROUNDS_MAX}, default {OPS_ROUNDS}): more for a noisy cell")
     ap.add_argument("--scenarios", default=",".join(OPTIONAL_SCENARIOS),
                     help="optional stages besides the always-on session gate: "
                          + ",".join(OPTIONAL_SCENARIOS))
     args = ap.parse_args()
     only = {x.strip() for x in args.only.split(",") if x.strip()}
+    # --only may also name ops arms by slug (navigera-firefox,
+    # vibium-firefox-api, ...): those narrow the ops stage, the rest name
+    # contenders.
+    ops_only = only & OPS_ARM_SLUGS
+    only -= ops_only
+    if ops_only and not only:
+        ap.error("--only names ops arms but no contender; add one, e.g. nv-serve "
+                 "(the navigera ops arms need it)")
     scenarios = {x.strip() for x in args.scenarios.split(",") if x.strip()}
     unknown = scenarios - set(OPTIONAL_SCENARIOS)
     if unknown:
@@ -1360,7 +1693,12 @@ def main() -> int:
     # then execs it, so the process measured is go-rod's own.
     shell_bin = os.environ.get("SHELL_BIN")
     gorod_bin = CONTENDERS / "gorod" / "ladder-gorod"
-    if shell_bin and Path(shell_bin).exists() and gorod_bin.exists():
+    # bench.yml builds every compiled contender with build_contender.py,
+    # which records each build; with the records, a contender whose build
+    # failed is reported as such and never run from an older binary.
+    builds_dir = os.environ.get("LADDER_BUILDS")
+    build_records = load_build_records(Path(builds_dir)) if builds_dir else None
+    if shell_bin and Path(shell_bin).exists() and (gorod_bin.exists() or build_records is not None):
         contenders["gorod-shell"] = ["env", f"CHROME_BIN={shell_bin}", str(gorod_bin)]
     else:
         SKIPPED["gorod-shell"] = f"no binary (SHELL_BIN={shell_bin}, {gorod_bin.name})"
@@ -1372,8 +1710,11 @@ def main() -> int:
     with open(FIXTURES / "expected.json", encoding="utf-8") as f:
         expected = json.load(f)
 
-    # Path-based contenders whose build step failed (optional ones are
-    # continue-on-error) are reported, not fatal.
+    if build_records is not None:
+        drop_failed_builds(contenders, build_records)
+        for name, why in BUILD_FAILED.items():
+            print(f"== {name}: not measured: {why}", flush=True)
+    # Run by hand: a path-based contender that was not built is reported.
     for name, argv in list(contenders.items()):
         if argv and os.path.isabs(argv[0]) and not Path(argv[0]).exists():
             SKIPPED[name] = f"binary not built ({argv[0]})"
@@ -1382,11 +1723,13 @@ def main() -> int:
     if only:
         missing = only - set(contenders)
         if missing:
-            print(f"== --only names not available (skipped or unknown): {sorted(missing)}", flush=True)
+            print(f"== --only names not available (skipped, build failed or unknown): {sorted(missing)}", flush=True)
         for name in list(contenders):
             if name not in only:
                 contenders.pop(name)
                 NAVIGERA_ENGINE_ARGS.pop(name, None)
+    # The failed builds this run was asked to measure get cells that say so.
+    failed_builds = [n for n in BUILD_FAILED if not only or n in only]
 
     # Warm each browser binary once (page cache, font cache, first-run
     # profile work) so the first contender doesn't absorb a cold-start
@@ -1407,9 +1750,9 @@ def main() -> int:
     # drifts during the run (a noisy neighbour, throttling) then shifts every
     # contender alike, instead of whichever ran during the slow minutes.
     def run_stage(key: str, name: str, argv: list[str], tag: str, rep: int) -> list:
-        if key == "session":
+        if key in ("session", "memory"):
             return bench_session(name, argv + (["session"] if not is_nv(name) else []),
-                                 env, out_dir, [rep], tag, 180)["runs"]
+                                 env, out_dir, [rep], tag, 180, memory=key == "memory")["runs"]
         if key == "eval":
             return bench_eval(name, argv, env, out_dir, tag, 180, [rep])["sessions"]
         if key == "cold":
@@ -1425,24 +1768,21 @@ def main() -> int:
             ok_runs = [r for r in runs if r["ok"]]
             return {"runs": runs,
                     "best": min(ok_runs, key=lambda r: r["wall_s"]) if ok_runs else runs[0]}
-        out = {"runs": runs, "best": min(runs, key=lambda r: r["wall_s"])}
-        if key == "session":
-            # Browser memory is the median of each rep's sampled peak, not the
-            # fastest rep's: PSS is read every 250 ms, so a ~0.4 s session's
-            # peak is caught or missed by phase, and one rep flipped the
-            # navigera/puppeteer order between CI runs (nv-serve 341-400 MB,
-            # puppeteer 365-396 MB).
+        if key == "memory":
+            # The median of the memory runs' peak sweeps: a ~0.4 s session
+            # gets ~6-8 sweeps, so its peak still moves run to run.
             pss = [r["browser_pss_kb"] for r in runs if r.get("browser_pss_kb")]
-            out["browser_pss_kb"] = statistics.median(pss) if pss else 0
-        return out
+            return {"runs": runs, "browser_pss_kb": statistics.median(pss) if pss else 0}
+        return {"runs": runs, "best": min(runs, key=lambda r: r["wall_s"])}
 
-    stages = [("session", "session", args.reps), ("eval", "eval micro", 3),
+    stages = [("session", "session", args.reps), ("memory", "session memory", args.mem_reps),
+              ("eval", "eval micro", 3),
               ("cold", "cold start", args.cold_reps), ("realworld", "realworld example.com", args.live_reps),
               ("browse", "browse github", args.live_reps)]
     parts: dict[str, dict[str, list]] = {name: {} for name in contenders}
     failed: set[tuple[str, str]] = set()
     for key, label, n in stages:
-        if key != "session" and key not in scenarios:
+        if key not in ("session", "memory") and key not in scenarios:
             continue
         for rep in range(n):
             order = list(contenders) if rep % 2 == 0 else list(reversed(list(contenders)))
@@ -1544,7 +1884,8 @@ def main() -> int:
 
     ops_results: dict = {}
     if "ops" in scenarios:
-        ops_results, _ = bench_ops(contenders, env, out_dir, chrome_tag, expected)
+        ops_results, _ = bench_ops(contenders, env, out_dir, chrome_tag, expected, ops_only,
+                                   args.ops_rounds)
 
     summary = {
         "contenders": list(contenders),
@@ -1615,7 +1956,8 @@ def main() -> int:
             f"| {label} | {b['wall_s']:.2f}s | {b['cpu_s']:.3f}s | "
             f"{b.get('cpu_reaped_s', float('nan')):.2f}s | "
             f"{b['browser_cpu_s']:.2f}s | {b['maxrss_kb'] / 1024:.0f} MB | "
-            f"{results[name]['session']['browser_pss_kb'] / 1024:.0f} MB | {runs}s |")
+            f"{results[name].get('memory', {}).get('browser_pss_kb', 0) / 1024:.0f} MB | {runs}s |")
+    lines.extend(build_failed_rows(failed_builds, 7))
     lines.append("")
     lines.append("\\* browser numbers: whole browser process tree, /proc-sampled every 50 ms (approximate). "
                  "† CPU of descendants the driver itself waited for (its Chrome, "
@@ -1630,6 +1972,8 @@ def main() -> int:
             continue
         b = results[name]["eval"]["best"]
         lines.append(f"| `{name}` | {b['mean_ms']:.2f} ms | {b['p95_ms']:.2f} ms |")
+    if "eval" in scenarios:
+        lines.extend(build_failed_rows(failed_builds, 2))
     lines.append("")
     lines.append(f"### cold start: launch → new page → one eval → close (median of {args.cold_reps})")
     lines.append("")
@@ -1640,6 +1984,8 @@ def main() -> int:
             continue
         walls = [x["wall_s"] for x in results[name]["cold"]["runs"]]
         lines.append(f"| `{name}` | {statistics.median(walls):.3f}s | {min(walls):.3f}s | {max(walls):.3f}s |")
+    if "cold" in scenarios:
+        lines.extend(build_failed_rows(failed_builds, 3))
     lines.append("")
     phase_rows = [(n, results[n]["cold"]["best"].get("phases") or {}) for n in contenders
                   if results[n].get("cold") and (results[n]["cold"]["best"].get("phases"))]
@@ -1664,6 +2010,7 @@ def main() -> int:
             ok = "✓" if b.get("ok") else "✗"
             lines.append(f"| `{name}` | {_live_median(results[name]['realworld'])} | {b['wall_s']:.2f}s | "
                          f"{_passed(results[name]['realworld'])} | {ok} {b.get('title','')} | {(b.get('h1') or '')[:20]} |")
+        lines.extend(build_failed_rows(failed_builds, 5))
         lines.append("")
     browse_names = [n for n in contenders if results[n].get("browse")]
     if browse_names:
@@ -1680,6 +2027,7 @@ def main() -> int:
             clicked = (f.get("trending_clicked_url") or "").replace("https://github.com/", "")
             lines.append(f"| `{name}` | {_live_median(results[name]['browse'])} | {b['wall_s']:.2f}s | "
                          f"{_passed(results[name]['browse'])} | {top3[:60]} | {clicked[:40]} |")
+        lines.extend(build_failed_rows(failed_builds, 5))
         lines.append("")
     if agent_results:
         lines.append("### agent tools: one CLI process (or one MCP tools/call) per step, warm session (best of 3)")
@@ -1716,25 +2064,46 @@ def main() -> int:
                      "browser-use"]
         ops_cols = [n for n in ops_order if n in ops_results]
         ops_cols += [n for n in ops_results if n not in ops_order]
-        lines.append("### matched operations: one call per op, warm session (median of 10)")
+        rounds = OPS_REST.get("rounds", OPS_ROUNDS)
+        n_reps = rounds * OPS_REPS_PER_ROUND
+        rounds_text = {1: "One round", 2: "Two rounds"}.get(rounds, f"{rounds} rounds")
+        lines.append(f"### matched operations: one call per op, warm session (median of {n_reps}, mean beside it)")
         lines.append("")
         lines.append("One CLI process (or one MCP `tools/call`) per op, against a warm "
                      "session, on the same fixture page. `goto` re-navigates to the "
                      "listing; `fill` fills the search box; `click` clicks Search "
-                     "(client-side filter, no navigation); `click-submit` clicks the "
+                     "(client-side filter, no navigation); `click-first` is the same "
+                     "click as the first click on a freshly loaded listing, after the "
+                     "tool's own fill (untimed); `click-submit` clicks the "
                      "order form's submit, which a script handles (no navigation); "
+                     "`click-large` clicks a button on a large page (~60,000 elements, "
+                     "40 open shadow roots; no navigation) after the page was loaded and "
+                     "clicked once (untimed), and `click-large-first` is the same click "
+                     "as the first action on the freshly loaded page, so a cost that "
+                     "grows with the page shows; "
                      "`read-text` reads the heading; `snapshot` is each tool's default "
-                     "accessibility output; `screenshot` writes a PNG; `form-batch` "
+                     "accessibility output, and `snapshot-first` the same read as the "
+                     "first on a freshly loaded listing (goto untimed); `screenshot` writes a PNG at the tool's "
+                     "own default viewport (its size in the cell); `screenshot-720` "
+                     "is the same capture after the tool's own resize command set "
+                     "1280x720 (untimed, undone after); `form-batch` "
                      "fills two fields, clicks submit and reads the status — one call "
                      "for tools with a batch command, four calls otherwise. "
                      "Per-call time includes process start (CLI) or JSON-RPC (MCP) "
-                     "and the daemon hop. Two rounds of 5 reps: rounds are the outer "
-                     "loop and tools the inner loop, with the second round in "
+                     f"and the daemon hop. {rounds_text} of {OPS_REPS_PER_ROUND} reps: rounds are the outer "
+                     "loop and tools the inner loop, with every second round in "
                      "reversed tool order. Each tool runs in its default output "
                      "mode (MCP tools over JSON-RPC, their only interface); no tool "
                      "is switched into a machine mode. A cell is complete only with "
-                     "all 10 reps and no round error; a partial cell is shown as "
-                     "`incomplete (n/N)` and left out of the per-op losses below.")
+                     f"all {n_reps} reps and no round error; a partial cell is shown as "
+                     "`incomplete (n/N)` and left out of the per-op losses below. "
+                     "Each rest before a timed call (and each rep of an op without "
+                     "one) adds an offset in [0, 1/60 s), one seeded sequence per op "
+                     f"that every tool shares (seed {OPS_REST.get('seed')}, offsets in "
+                     "publish.json `ops_rest`), so every tool's calls meet the same "
+                     "phases of Chrome's 60 Hz frame grid. A screenshot cell adds its "
+                     f"one-frame share (reps under {ONE_FRAME_MS:.0f} ms); "
+                     "`screenshot-720` ranks by its mean, the other ops by the median.")
         lines.append("")
         lines.append("| op | " + " | ".join(f"`{n}`" for n in ops_cols) + " |")
         lines.append("|---|" + "---|" * len(ops_cols))
@@ -1742,6 +2111,9 @@ def main() -> int:
             row = [f"`{op}`"]
             for name in ops_cols:
                 cell = ops_results[name]["cells"][op]
+                size = (", " + "/".join(cell["png"])) if cell.get("png") else ""
+                if cell.get("png_bytes_median") is not None:
+                    size += f", {cell['png_bytes_median'] / 1024:.0f} KB"
                 if cell.get("not_run"):
                     row.append("not run: " + cell["not_run"])
                 elif cell.get("median_ms") is None:
@@ -1750,12 +2122,13 @@ def main() -> int:
                     n = cell.get("reps", 0)
                     n_expected = cell.get("expected_reps", 10)
                     row.append(f"incomplete ({n}/{n_expected}) {cell['median_ms']:.1f} ms "
-                               f"({cell['calls']} call{'s' if cell['calls'] != 1 else ''})")
+                               f"({cell['calls']} call{'s' if cell['calls'] != 1 else ''}{size})")
                 else:
                     n = cell.get("reps", 10)
-                    row.append(f"{cell['median_ms']:.1f} ms ({cell['calls']} call"
+                    frames = (f", one frame {cell['one_frame']}/{n}" if "one_frame" in cell else "")
+                    row.append(f"{cell['median_ms']:.1f} ms, mean {cell['mean_ms']:.1f} ({cell['calls']} call"
                                f"{'s' if cell['calls'] != 1 else ''}"
-                               + (f", n={n}" if n != 10 else "") + ")")
+                               + (f", n={n}" if n != 10 else "") + size + frames + ")")
             lines.append("| " + " | ".join(row) + " |")
         lines.append("")
         lines.append("Firefox API arms use persistent library sessions, not a CLI per op. "
@@ -1763,6 +2136,7 @@ def main() -> int:
                      "verification reads are not. Form-batch uses four sequential library "
                      "calls in one control request. Playwright Node and Bun use its bundled "
                      "patched Firefox; Puppeteer and WebdriverIO use NAVIGERA_FIREFOX, and Vibium uses its managed Firefox. "
+                     f"`{NV_VIBIUM_FIREFOX}` is navigera on that managed Firefox (VIBIUM_FIREFOX). "
                      "Puppeteer disables its extra two-frame bounding-box stability wait "
                      "on these static fixtures; visibility/enabled checks remain. "
                      "These are different interfaces and browser builds, not an engine-only A/B.")
@@ -1779,22 +2153,28 @@ def main() -> int:
                     lines.append(f"- `{label}` `{op}` failed: "
                                  + "; ".join(dict.fromkeys(cell["errors"])))
         lines.append("")
-        for baseline in ("navigera", "navigera Firefox"):
+        for baseline in ("navigera", "navigera Firefox", NV_VIBIUM_FIREFOX):
             if baseline not in ops_results:
                 continue
             losses = []
             for op in OPS:
+                if op in OPS_NOT_RANKED:
+                    continue
                 own = ops_results[baseline]["cells"][op]
                 if not own.get("complete"):
                     continue
                 for other in ops_cols:
-                    if other == baseline:
+                    # navigera on another Firefox build is not a rival.
+                    if other == baseline or (NV_VIBIUM_FIREFOX in (other, baseline)
+                                             and other.startswith("navigera")):
                         continue
                     cell = ops_results[other]["cells"][op]
-                    if cell.get("complete") and cell["median_ms"] < own["median_ms"]:
-                        losses.append(f"{op}: {other} {cell['median_ms']:.1f} ms "
-                                      f"vs {own['median_ms']:.1f} ms")
-            lines.append(f"Losses for `{baseline}` (complete cells only):")
+                    stat = "mean " if op in OPS_MEAN_RANKED else ""
+                    if cell.get("complete") and ops_rank_ms(op, cell) < ops_rank_ms(op, own):
+                        losses.append(f"{op}: {other} {stat}{ops_rank_ms(op, cell):.1f} ms "
+                                      f"vs {ops_rank_ms(op, own):.1f} ms")
+            lines.append(f"Losses for `{baseline}` (complete cells only; "
+                         "screenshot at one viewport, `screenshot-720`):")
             lines.extend(f"- {loss}" for loss in losses)
             if not losses:
                 lines.append("- None measured.")
@@ -1827,6 +2207,12 @@ def main() -> int:
             for note in notes:
                 lines.append(f"- `{name}`: {note.replace('|', '/')}")
         lines.append("")
+    if BUILD_FAILED:
+        lines.append("### Build failed (not measured, no version reported)")
+        lines.append("")
+        for name, reason in BUILD_FAILED.items():
+            lines.append(f"- `{name}`: {reason.replace('|', '/')}")
+        lines.append("")
     if SKIPPED:
         lines.append("### Skipped")
         lines.append("")
@@ -1834,9 +2220,9 @@ def main() -> int:
             lines.append(f"- `{name}`: {reason.replace('|', '/')}")
         lines.append("")
     (out_dir / "table.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    versions = collect_versions()
+    versions = collect_versions(build_records)
     write_publish_json(out_dir, results, contenders, args.reps, env_line(""), agent_results, versions,
-                       parallel_results, ops_results)
+                       parallel_results, ops_results, args.mem_reps)
     print("\n".join(lines), flush=True)
 
     server.shutdown()

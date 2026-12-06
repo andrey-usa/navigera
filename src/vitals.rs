@@ -24,7 +24,8 @@ const THRESHOLDS: &[(&str, f64, f64)] = &[
 pub const INP_BUFFERED_MS: f64 = 104.0;
 
 /// Reads the vitals in one evaluation; [`finish`] rates them.
-pub const JS: &str = r#"(() => {
+pub const JS: &str = crate::page_js!(
+    r#"(() => {
   const take = (type, extra) => {
     try {
       const o = new PerformanceObserver(() => {});
@@ -116,7 +117,8 @@ pub const JS: &str = r#"(() => {
     out.inp = null;
   }
   return out;
-})()"#;
+})()"#
+);
 
 /// Adds what the page can't say: how each number rates, and that an INP
 /// the browser didn't keep is under its buffering threshold.

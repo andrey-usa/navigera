@@ -17,7 +17,8 @@
 pub mod attach;
 pub mod ax;
 mod browser;
-mod client;
+pub(crate) mod cbor;
+pub(crate) mod client;
 pub(crate) mod domax;
 pub mod downloads;
 mod events;
@@ -30,7 +31,7 @@ mod profile;
 pub(crate) mod snap;
 pub(crate) mod transport;
 
-pub use browser::{Browser, LaunchOptions, TabView};
+pub use browser::{chromium_name, Browser, LaunchOptions, TabView};
 pub(crate) use client::lone_surrogates_replaced;
 pub use client::CdpClient;
 pub use client::CLOSED as CONNECTION_CLOSED;

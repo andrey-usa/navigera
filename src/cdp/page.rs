@@ -17,7 +17,7 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 
 use super::ax;
-use super::client::CdpClient;
+use super::client::{CdpClient, RawResult};
 use super::domax;
 use super::events::Shared;
 use super::fxhash::{FxMap, FxSet};
@@ -242,7 +242,8 @@ impl Target {
 /// frames are out of reach here (their elements are in `ax` with refs).
 /// `host >>> inner` is a path across shadow boundaries: `inner` inside the
 /// shadow root of an element `host` matches (or a shadow root under it).
-pub const DEEP: &str = r#"(() => {
+pub const DEEP: &str = crate::page_js!(
+    r#"(() => {
     // Where the search starts: the page, or the frame a `--frame` names
     // (`__nvStart`, defined around a scoped finder; null while that frame
     // isn't there yet).
@@ -354,7 +355,8 @@ pub const DEEP: &str = r#"(() => {
             return t;
         },
     };
-})()"#;
+})()"#
+);
 
 /// The `invalid` listener of a navigation watch (`n`, its `on` and window
 /// `w` in scope): which fields failed their checks, the first three named
@@ -382,6 +384,183 @@ macro_rules! invalid_listener_js {
 }
 pub(crate) use invalid_listener_js;
 
+/// `nvRoots(d, whole)`: the open shadow roots in document `d` (nested ones
+/// too, at most 2000), kept per document between calls (`__nvRoots` on its
+/// window). The first call walks every element, by a tree walker: 6.1 ms
+/// at 60,000 on a document no script walked before, 2.6 ms on one walked
+/// already (Chrome 158; a `getElementsByTagName('*')` loop over the same
+/// elements in the same order took 8.5 and 3.2). After that an observer of
+/// insertions in the document and in each root keeps what was added, and
+/// a call walks only that. When a page inserts too much between two calls,
+/// the observer stops and the next call walks the whole document again.
+/// A root attached to an element that was already in the page (a late
+/// `attachShadow`, or a custom element defined after its elements were
+/// parsed) is found only by a whole walk: a caller that needs every root
+/// asks for one with `whole`. The change journal's walks are such (see
+/// [`JOURNAL_ARM`]), so the click after a read walks only what the page
+/// inserted since that read.
+macro_rules! shadow_roots_js {
+    () => {
+        r#"
+    const nvRoots = (d, whole) => {
+        const MAX = 2000, v = d.defaultView;
+        let k = v && v.__nvRoots;
+        if (!k || k.d !== d) {
+            k = { d, list: [], has: new Set(), added: [], recs: 0, stale: true };
+            k.take = (recs) => {
+                if (k.stale) return;
+                k.recs += recs.length;
+                for (const r of recs) for (const n of r.addedNodes) if (n.nodeType === 1) k.added.push(n);
+                if (k.recs > 20000 || k.added.length > 5000) { k.stale = true; k.added = []; k.mo.disconnect(); }
+            };
+            k.mo = new MutationObserver(k.take);
+            k.add = (r) => {
+                if (k.has.has(r) || k.list.length >= MAX) return;
+                k.has.add(r); k.list.push(r);
+                k.mo.observe(r, { childList: true, subtree: true });
+                k.walk(r);
+            };
+            k.walk = (scope) => {
+                if (scope.shadowRoot) k.add(scope.shadowRoot);
+                const w = (scope.ownerDocument || scope).createTreeWalker(scope, 1);
+                for (let e = w.nextNode(); e && k.list.length < MAX; e = w.nextNode()) {
+                    const r = e.shadowRoot;
+                    if (r) k.add(r);
+                }
+            };
+            if (v) Object.defineProperty(v, '__nvRoots', { value: k, configurable: true, enumerable: false, writable: true });
+        }
+        if (!k.stale && !whole) {
+            k.take(k.mo.takeRecords());
+        }
+        if (k.stale || whole) {
+            k.mo.disconnect();
+            k.list = []; k.has = new Set(); k.added = []; k.recs = 0; k.stale = false;
+            k.mo.observe(d, { childList: true, subtree: true });
+            k.walk(d);
+            return k.list;
+        }
+        // Roots whose host left the page are dropped (an engine without
+        // `isConnected` keeps them: watched for nothing).
+        const added = k.added;
+        k.added = [];
+        if (k.list.some((r) => r.isConnected === false)) {
+            k.list = k.list.filter((r) => r.isConnected !== false);
+            k.has = new Set(k.list);
+        }
+        for (const n of added) if (n.isConnected !== false) k.walk(n);
+        return k.list;
+    };
+"#
+    };
+}
+
+/// `nvFind(d, g)`: the elements of document `d` (its own tree: not its
+/// shadow roots or frames) that group `g` matches, in document order, as
+/// `d.querySelectorAll` gives them; `says` is the history entry's heading
+/// and status messages, `controls` the form fields a click compares. Kept
+/// per document between calls (`__nvIdx` on its window), because each
+/// query is a pass over the whole document (about 0.6 ms per selector
+/// part at 76,000 elements, Chrome 153) and pages change little between
+/// two actions. A group's first call queries the document; after that one
+/// observer of the document's insertions and of `role`/`aria-live`
+/// changes keeps what changed, and a call re-matches only that: inserted
+/// subtrees and changed elements, entries out of the document dropped when
+/// an element was removed. A page that changes more than `MAX` elements
+/// between two calls is queried whole again (cheaper than re-matching
+/// that much). An engine whose observer misses a change made to an element
+/// out of the page (asked once per document) is queried every time.
+macro_rules! element_index_js {
+    () => {
+        r#"
+    const nvFind = (d, g) => {
+        const SEL = {
+            says: 'h1,[role=status],[role=alert],[aria-live=polite],[aria-live=assertive],output',
+            controls: 'input,textarea,select',
+        };
+        const v = d.defaultView;
+        let k = v && v.__nvIdx;
+        if (!v) return [...d.querySelectorAll(SEL[g])];
+        if (!k || k.d !== d || k.ver !== 1) {
+            const MAX = 300;
+            k = { ver: 1, d, groups: {}, added: [], attrd: [], rm: false, live: false, mo: null };
+            // The engine's observer, asked on an element out of the page
+            // (nothing the page sees): an insertion, an attribute, and
+            // `innerHTML` replacing what was inserted.
+            try {
+                const t = d.createElement('div'), x = d.createElement('div'), o = new v.MutationObserver(() => {});
+                o.observe(t, { childList: true, subtree: true, attributes: true, attributeFilter: ['role'] });
+                t.appendChild(x);
+                x.setAttribute('role', 'status');
+                t.innerHTML = '<p></p>';
+                const recs = o.takeRecords();
+                o.disconnect();
+                if (recs.length === 3 && recs[0].addedNodes[0] === x && recs[1].attributeName === 'role'
+                    && recs[2].removedNodes[0] === x && recs[2].addedNodes[0] === t.firstChild) {
+                    k.mo = new v.MutationObserver((recs) => k.take(recs));
+                }
+            } catch (_) {}
+            k.drop = () => {
+                k.live = false; k.groups = {}; k.added = []; k.attrd = []; k.rm = false;
+                if (k.mo) k.mo.disconnect();
+            };
+            k.take = (recs) => {
+                if (!k.live) return;
+                for (const r of recs) {
+                    if (r.type === 'attributes') { k.attrd.push(r.target); continue; }
+                    for (const n of r.addedNodes) if (n.nodeType === 1) k.added.push(n);
+                    if (!k.rm) for (const n of r.removedNodes) if (n.nodeType === 1) { k.rm = true; break; }
+                }
+                if (k.added.length + k.attrd.length > MAX) k.drop();
+            };
+            const order = (a, b) => (a.compareDocumentPosition(b) & 2 ? 1 : -1);
+            k.get = (g) => {
+                if (k.live) k.take(k.mo.takeRecords());
+                let G = k.groups[g];
+                if (k.live && (k.added.length || k.attrd.length || k.rm)) {
+                    const added = k.added, attrd = k.attrd, rm = k.rm;
+                    k.added = []; k.attrd = []; k.rm = false;
+                    for (const h in k.groups) {
+                        const H = k.groups[h], sel = SEL[h];
+                        // An inserted element may have moved: its place is
+                        // asked again. An element leaves the document only
+                        // with a removed element (it or an ancestor).
+                        const put = (e) => { H.set.add(e); H.sort = true; };
+                        for (const n of added) {
+                            if (n.matches(sel)) put(n);
+                            if (n.firstElementChild) for (const e of n.querySelectorAll(sel)) put(e);
+                        }
+                        for (const t of attrd) {
+                            if (!t.matches(sel)) { if (H.set.delete(t)) H.cut = true; } else if (!H.set.has(t)) put(t);
+                        }
+                        if (rm) for (const e of H.set) if (!d.contains(e)) { H.set.delete(e); H.cut = true; }
+                    }
+                }
+                if (!G) {
+                    const all = d.querySelectorAll(SEL[g]);
+                    G = { set: new Set(all), list: [...all], sort: false, cut: false };
+                    if (!k.mo) return G.list;
+                    k.groups[g] = G;
+                    if (!k.live) {
+                        k.live = true;
+                        k.mo.observe(d, { childList: true, subtree: true, attributes: true, attributeFilter: ['role', 'aria-live'] });
+                    }
+                    return G.list;
+                }
+                if (G.sort) G.list = [...G.set].sort(order);
+                else if (G.cut) G.list = G.list.filter((e) => G.set.has(e));
+                G.sort = false; G.cut = false;
+                return G.list;
+            };
+            Object.defineProperty(v, '__nvIdx', { value: k, configurable: true, enumerable: false, writable: true });
+        }
+        return k.get(g);
+    };
+"#
+    };
+}
+pub(crate) use element_index_js;
+
 /// Scroll the element into view and, if it is visible and actually receives
 /// a pointer event at its centre, return that point for a *trusted* CDP
 /// mouse event (`isTrusted: true`, default actions, focus, user activation
@@ -403,10 +582,12 @@ pub(crate) use invalid_listener_js;
 /// With `effects`, it also starts watching what the click will change (see
 /// [`Page::click_effect`]), and on a page younger than `youngMs` keeps the
 /// element and its ancestors (`__nvPath`), to tell whether anything
-/// listened for the click (see [`Page::wired_later`]); with `gel` (see
-/// [`GEL`]), counted as the press comes.
-const CLICK_PREP: &str = concat!(
+/// listened for the click (see [`Page::wired_later`]); with `gel`
+/// (DevTools' `getEventListeners`, or navigera's store holding it: see
+/// [`Page::kept_gel`]), counted as the press comes.
+const CLICK_PREP: &str = crate::page_js!(concat!(
     r#"async function (el, force, settleMs, strict, button, effects, youngMs, gel, enabledMs) {
+    if (gel && typeof gel === 'object') gel = gel.gel;
     const deadline = Date.now() + (force ? 0 : settleMs);
     // navigera's own listeners, told from the page's by PATH_LISTENERS.
     const ours = (f) => { f.__nv = true; return f; };
@@ -546,6 +727,10 @@ const CLICK_PREP: &str = concat!(
         };
         Object.defineProperty(w.top, '__nvNav', { value: n, configurable: true, enumerable: false, writable: true });
     };
+"#,
+    shadow_roots_js!(),
+    element_index_js!(),
+    r#"
     // A styled checkbox/radio is often a hidden or covered <input> inside a
     // visible <label>: clicking the label is what a user does and toggles it.
     const labels = (el.labels ? [...el.labels] : []);
@@ -576,35 +761,15 @@ const CLICK_PREP: &str = concat!(
         const docs = doc === top.document ? [top.document] : [top.document, doc];
         const fx = { m: 0, e: 0, obs: [], offs: [] };
         // Every open shadow root too (a button in one component often
-        // changes another): about 0.1 ms per thousand elements.
+        // changes another), as the document's list has them (`nvRoots`):
+        // walked whole once per document, then only what was inserted.
         const roots = [...docs], seen = new Set(roots);
-        const add = (r) => { if (r && !seen.has(r)) { seen.add(r); roots.push(r); return true; } return false; };
-        const walk = (scope) => {
-            const all = scope.getElementsByTagName ? scope.getElementsByTagName('*') : scope.querySelectorAll('*');
-            for (let i = 0; i < all.length && roots.length < 1000; i++) {
-                const r = all[i].shadowRoot;
-                if (add(r)) walk(r);
-            }
-        };
+        const add = (r) => { if (r && !seen.has(r) && roots.length < 1000) { seen.add(r); roots.push(r); } };
         if (!skip) {
             for (let r = el.getRootNode(); r && r.host; r = r.host.getRootNode()) add(r);
-            for (const d of docs) walk(d);
+            for (const d of docs) for (const r of nvRoots(d, false)) add(r);
         }
         const partial = roots.length >= 1000;
-        // `show()`, `showPopover()` and `details.open` queue their `toggle`
-        // as a later task, so an earlier action's can land in this click's
-        // window: one saying a dialog, <details> or popover went to the
-        // state it already had when this click was armed is that earlier
-        // change's, not this click's. (`toggle` doesn't leave a shadow
-        // tree, so the documents are enough.)
-        const openAtArm = new Set();
-        if (!skip) {
-            for (const d of docs) {
-                try { for (const n of d.querySelectorAll('dialog[open], details[open], :popover-open')) openAtArm.add(n); } catch (_) {
-                    try { for (const n of d.querySelectorAll('dialog[open], details[open]')) openAtArm.add(n); } catch (_) {}
-                }
-            }
-        }
         if (!skip) {
             for (const r of roots) {
                 const o = new MutationObserver((recs) => { fx.m += recs.length; });
@@ -616,13 +781,17 @@ const CLICK_PREP: &str = concat!(
                 // the document or an ancestor a frame later: not the click's.
                 const t = e.target;
                 if (e.type === 'scroll' && (t.nodeType === 9 || (t.contains && t.contains(el)))) return;
-                if (e.type === 'toggle' && e.oldState !== e.newState
-                    && e.newState === (openAtArm.has(t) ? 'open' : 'closed')) return;
                 fx.e++;
             };
             const wins = w === top ? [top] : [top, w];
             for (const v of wins) {
-                for (const t of ['input', 'change', 'submit', 'reset', 'toggle', 'scroll', 'select', 'invalid', 'hashchange',
+                // A popover opening or closing changes no attribute: its
+                // `beforetoggle` says so, fired inside `showPopover()` and
+                // the like, so always this click's. Not `toggle`, which is
+                // queued as a later task: an earlier action's can land in
+                // this click's window. A dialog or a <details> changes its
+                // `open` attribute, which the observers see.
+                for (const t of ['input', 'change', 'submit', 'reset', 'beforetoggle', 'scroll', 'select', 'invalid', 'hashchange',
                     'play', 'pause', 'copy', 'cut', 'fullscreenchange']) {
                     v.addEventListener(t, onEvent, true);
                     fx.offs.push(() => v.removeEventListener(t, onEvent, true));
@@ -685,20 +854,30 @@ const CLICK_PREP: &str = concat!(
                 a = n;
             }
         };
+        // The form controls are looked up once, when armed: `state` is read
+        // again only while no DOM change was seen, so the same ones are in
+        // the page. From the document's index (`nvFind`): a pass over the
+        // document is 1.9 ms at 76,000 elements, Chrome 153.
+        const controls = [];
+        if (!skip) {
+            for (const d of docs) {
+                const cs = nvFind(d, 'controls');
+                for (let i = 0; i < cs.length && i < 300; i++) controls.push(cs[i]);
+            }
+        }
         const state = () => {
             let s = top.location.href + ' ' + top.history.length + ' ' + top.scrollX + ',' + top.scrollY + ' ' + ctl.checked + ' ' + ctl.value;
-            for (const d of docs) {
-                const cs = d.querySelectorAll('input, textarea, select');
-                for (let i = 0; i < cs.length && i < 300; i++) s += '\u0001' + cs[i].value + (cs[i].checked ? '+' : '-') + cs[i].selectedIndex;
-            }
+            for (const c of controls) s += '\u0001' + c.value + (c.checked ? '+' : '-') + c.selectedIndex;
             return s;
         };
         const before = skip ? '' : state(), focus = focused();
-        // Same-origin frames nobody watched (or too many shadow roots): a
-        // change there would go unseen, so "nothing changed" can't be said.
+        // Same-origin frames nobody watched, too many shadow roots, or a
+        // root the list didn't have (attached to an element already in the
+        // page: a whole walk finds it): a change there would go unseen, so
+        // "nothing changed" can't be said.
         const unwatched = () => partial || docs.some((d) => [...d.querySelectorAll('iframe, frame')].some((f) => {
             try { const fd = f.contentDocument; return !!(fd && !seen.has(fd) && fd.body && fd.body.childElementCount); } catch (_) { return false; }
-        }));
+        })) || docs.some((d) => nvRoots(d, true).some((r) => !seen.has(r)));
         // The path is kept only after a click that changed nothing: then
         // `Page::wired_later` reads it, and removes it.
         const done = (keepPath) => {
@@ -1051,7 +1230,7 @@ const CLICK_PREP: &str = concat!(
     }
     return { synthetic: true, covered: !!hit && !force, covered_by: hit && hit !== el ? describe(hit) : null, nav: mayNavigate(el) };
 }"#
-);
+));
 
 /// Armed by [`Page::mark_action`] before an action runs: the DOM-change
 /// count's baseline for the settle proof (see [`Page::action_settle_wait`]),
@@ -1067,7 +1246,8 @@ const CLICK_PREP: &str = concat!(
 /// action there sends [`SETTLE_REARM`] instead: a page compiles a script
 /// sent by `Runtime.evaluate` each time it gets one, and this one costs it
 /// about 0.1 ms to compile against 4 us to run.
-const SETTLE_ARM: &str = r#"(() => {
+const SETTLE_ARM: &str = crate::page_js!(
+    r#"(() => {
     let c = window.__nvMut;
     if (!c) {
         c = { n: 0, w: null, w2: null, t: performance.now() };
@@ -1107,7 +1287,22 @@ const SETTLE_ARM: &str = r#"(() => {
     return 0;
     };
     return c.arm();
-})()"#;
+})()"#
+);
+
+/// `[location.href, document.title, also, doc]`: the state an action's
+/// answer reports, what the expression `also` gives (null if it throws),
+/// and what the document is ([`crate::docstatus::DOC_JS`]), in one read.
+pub fn tail_js(also: &str) -> String {
+    format!(
+        "(() => {{ let s = null; try {{ s = {also}; }} catch (_) {{}} return [location.href, document.title, s, {}]; }})()",
+        crate::docstatus::DOC_JS
+    )
+}
+
+/// A read made for [`Page::want_tail`]: the connection's command and event
+/// counts from before it was written, and what it read.
+type TailRead = ([u64; 2], Value);
 
 /// What decides whether [`Page::fresh_layout`] lays the page out again:
 /// the document (a random id kept in it), its DOM changes so far (a
@@ -1235,8 +1430,13 @@ fn from_ascii_safe(value: Value) -> Result<Value> {
 /// kept with what it matched. What can't be watched (a style sheet of
 /// another origin, `:host` rules, nested selectors, more than the caps)
 /// leaves the journal broken: the page is read again. Arming costs a walk
-/// for shadow roots; the rest is paid only before an entry.
-const JOURNAL_ARM: &str = r#"(id) => {
+/// for shadow roots, by `nvRoots`, whose list it leaves fresh: the next
+/// click's change watch then walks only what was inserted since. After a
+/// delta read (`known`: see [`delta_fn`]) it takes that read's documents
+/// and roots, found in the same task just before, and walks nothing. The
+/// rest is paid only before an entry.
+const JOURNAL_ARM: &str = crate::page_js!(concat!(
+    r#"(id, known) => {
     const W = window, ROOTS_MAX = 2000, CONTROLS_MAX = 5000, RECORDS_MAX = 5000;
     const old = W.__nvJournal;
     if (old) { try { old.stop(); } catch (_) {} }
@@ -1259,16 +1459,20 @@ const JOURNAL_ARM: &str = r#"(id) => {
         visit(document);
         return out;
     };
+"#,
+    shadow_roots_js!(),
+    r#"
+    // Every open shadow root of the documents, nested ones after their
+    // host, by a whole walk of each. `capped` when they are too many to
+    // watch: `nvRoots` keeps at most ROOTS_MAX a document, so a document
+    // with that many may have more.
     j.rootsOf = (docs) => {
         const roots = [];
-        const walk = (scope) => {
-            const all = scope.getElementsByTagName ? scope.getElementsByTagName('*') : scope.querySelectorAll('*');
-            for (let i = 0; i < all.length; i++) {
-                const r = all[i].shadowRoot;
-                if (r) { roots.push(r); if (roots.length > ROOTS_MAX) return; walk(r); }
-            }
-        };
-        for (const d of docs) walk(d);
+        for (const d of docs) {
+            const list = nvRoots(d, true);
+            for (const r of list) roots.push(r);
+            if (list.length >= ROOTS_MAX || roots.length > ROOTS_MAX) { roots.capped = true; break; }
+        }
         return roots;
     };
     // A scope's sheets, and the sheets they @import (which `styleSheets`
@@ -1289,9 +1493,9 @@ const JOURNAL_ARM: &str = r#"(id) => {
         for (const sh of [...(scope.styleSheets || []), ...(scope.adoptedStyleSheets || [])]) add(sh);
         return out;
     };
-    j.docs = j.docsOf();
-    j.roots = j.rootsOf(j.docs);
-    if (j.roots.length > ROOTS_MAX) j.broken = 'shadow roots';
+    j.docs = (known && known.docs) || j.docsOf();
+    j.roots = (known && known.roots) || j.rootsOf(j.docs);
+    if (j.roots.capped) j.broken = 'shadow roots';
     j.scopes = [...j.docs, ...j.roots];
     // Form values and states: a script that sets one changes no DOM, so
     // what the read shows of them is kept here, and an entry is judged
@@ -1378,7 +1582,8 @@ const JOURNAL_ARM: &str = r#"(id) => {
     }
     Object.defineProperty(W, '__nvJournal', { value: j, configurable: true, enumerable: false, writable: true });
     return { id, docs: j.docs.length, broken: j.broken };
-}"#;
+}"#
+));
 
 /// Just before a text entry, what the journal (see [`JOURNAL_ARM`]) needs
 /// to judge it by: the state-dependent style rules and what each matches,
@@ -1399,7 +1604,8 @@ const JOURNAL_ARM: &str = r#"(id) => {
 /// prime fails then, whatever comes after), and a sheet it stopped in
 /// remembers how many it had, so a later prime in the document fails
 /// without walking it again.
-const JOURNAL_PRIME: &str = r#"(id, entry, rest) => {
+const JOURNAL_PRIME: &str = crate::page_js!(
+    r#"(id, entry, rest) => {
     const W = window, SELECTORS_MAX = 400, MATCHED_MAX = 20000;
     const j = W.__nvJournal;
     if (!j || j.id !== id) return 'gone';
@@ -1487,13 +1693,20 @@ const JOURNAL_PRIME: &str = r#"(id, entry, rest) => {
         for (const sheet of j.sheetsOf(scope)) sheets.push([scope, sheet]);
     }
     if (rest) {
-        let rules = 0, elements = 0;
+        let rules = 0;
         for (const [, sheet] of sheets) {
             const hit = cache.get(sheet);
             try { if (!hit || hit.n !== sheet.cssRules.length) rules += sheet.cssRules.length; } catch (_) {}
         }
-        for (const d of j.docs) elements += d.getElementsByTagName('*').length;
-        if (rules > 2 * elements) return 'style rules';
+        // More than twice the page's elements? Counted only as far as
+        // that (a count of every element is a walk of the page).
+        let need = Math.ceil(rules / 2);
+        for (const d of j.docs) {
+            if (need <= 0) break;
+            const all = d.getElementsByTagName('*');
+            need = all.item(need - 1) ? 0 : need - all.length;
+        }
+        if (need > 0) return 'style rules';
     }
     for (const [scope, sheet] of sheets) {
         const sel = sheetSelectors(sheet, SELECTORS_MAX - j.tracked.length);
@@ -1564,7 +1777,8 @@ const JOURNAL_PRIME: &str = r#"(id, entry, rest) => {
     if (!rest) setTimeout(() => { if (hooks.length) { unhook(); j.cssom = true; } }, 10000);
     j.primed = true;
     return '';
-}"#;
+}"#
+);
 
 /// What changed since the journal (see [`JOURNAL_ARM`]) was armed with a
 /// tree read, for patching that read's snapshot instead of capturing the
@@ -1615,7 +1829,8 @@ const JOURNAL_PRIME: &str = r#"(id, entry, rest) => {
 /// disc, circle, square, decimal or a disclosure triangle, a text
 /// transform but upper or lower case, text security, a frame, a slot, a
 /// shadow root) is why not.
-const JOURNAL_DELTA: &str = r#"(id, max) => {
+const JOURNAL_DELTA: &str = crate::page_js!(
+    r#"(id, max, known) => {
     const j = window.__nvJournal;
     if (!j || j.id !== id) return 'gone';
     if (j.broken) return j.broken;
@@ -1629,9 +1844,14 @@ const JOURNAL_DELTA: &str = r#"(id, max) => {
     j.flush();
     if (j.over) return 'records';
     if (j.e2) return 'event';
+    // The arming after this read, in the same task, takes the documents
+    // and roots found here (see delta_fn).
     const docs = j.docsOf();
+    if (known) known.docs = docs;
     if (docs.length !== j.docs.length || docs.some((d, i) => d !== j.docs[i])) return 'frames';
-    if (j.rootsOf(docs).length !== j.roots.length) return 'shadow roots';
+    const roots = j.rootsOf(docs);
+    if (known) known.roots = roots;
+    if (roots.capped || roots.length !== j.roots.length) return 'shadow roots';
     for (const [scope, sheets, counts] of j.inv0) {
         const now = j.sheetsOf(scope);
         if (now.length !== sheets.length || now.some((sh, i) => sh !== sheets[i])) return 'style sheet';
@@ -2038,7 +2258,8 @@ const JOURNAL_DELTA: &str = r#"(id, max) => {
     }
     Object.defineProperty(W, '__nvDeltaRoots', { value: objs, configurable: true, enumerable: false, writable: true });
     return { ops, n: total };
-}"#;
+}"#
+);
 
 /// Asks the journal (see [`JOURNAL_ARM`]) whether anything the tree shows
 /// changed since it was armed, other than what the entry itself did: with
@@ -2048,7 +2269,8 @@ const JOURNAL_DELTA: &str = r#"(id, max) => {
 /// option of the controls it moved: `{ changes }`, one per control, the
 /// controls themselves left in `changed` for their node ids ("" when it
 /// moved none).
-const JOURNAL_CHECK: &str = r#"(id, typed) => {
+const JOURNAL_CHECK: &str = crate::page_js!(
+    r#"(id, typed) => {
     const j = window.__nvJournal;
     if (!j || j.id !== id) return 'gone';
     if (j.broken) return j.broken;
@@ -2138,7 +2360,8 @@ const JOURNAL_CHECK: &str = r#"(id, typed) => {
     if (j.typedAttr.some((x) => !own.has(x)) || j.inputs.some((x) => !own.has(x))) return 'event';
     const docs = j.docsOf();
     if (docs.length !== j.docs.length || docs.some((d, i) => d !== j.docs[i])) return 'frames';
-    if (j.rootsOf(docs).length !== j.roots.length) return 'shadow roots';
+    const roots = j.rootsOf(docs);
+    if (roots.capped || roots.length !== j.roots.length) return 'shadow roots';
     for (const [scope, sheets, counts] of j.inventory) {
         const now = j.sheetsOf(scope);
         if (now.length !== sheets.length || now.some((sh, i) => sh !== sheets[i])) return 'style sheet';
@@ -2159,7 +2382,8 @@ const JOURNAL_CHECK: &str = r#"(id, typed) => {
     if (!changes.length) return '';
     j.changed = [...own];
     return { changes };
-}"#;
+}"#
+);
 
 /// A script sent to a document that a navigation then replaced gets this
 /// long after the new document commits to answer (see `Page::send`).
@@ -2236,7 +2460,8 @@ fn wiring_check() -> bool {
 /// came, when the page counted all of it (CLICK_PREP's `gel`), else what
 /// listens now; and the path ends when anything did: a click something
 /// heard is never sent again. Without it: what listens now.
-const PATH_LISTENERS: &str = r#"((press) => {
+const PATH_LISTENERS: &str = crate::page_js!(
+    r#"((press) => {
     const p = window.__nvPath;
     if (!p) return null;
     // A page's own global of that name hides DevTools' one: no count then.
@@ -2245,19 +2470,27 @@ const PATH_LISTENERS: &str = r#"((press) => {
     const n = press && p.done ? p.heard : p.count(getEventListeners);
     if (press && n) p.end();
     return n;
-})(PRESS)"#;
+})(PRESS)"#
+);
 
 /// [`PATH_LISTENERS`] with its flag.
 fn path_listeners(press: bool) -> String {
     PATH_LISTENERS.replace("PRESS", &press.to_string())
 }
 
-/// DevTools' `getEventListeners` as an object of the document, asked for
-/// with its global object (see [`Page::kept_global`]): CLICK_PREP takes it
-/// as an argument, so that a young page's path counts what listens as each
-/// event of the press comes. Null where a page's own global of that name
-/// hides it.
-const GEL: &str = "(typeof getEventListeners === 'function' && String(getEventListeners).includes('[Command Line API]')) ? getEventListeners : null";
+/// DevTools' `getEventListeners` as an object of the document: CLICK_PREP
+/// takes it as an argument, so that a young page's path counts what
+/// listens as each event of the press comes. Null where a page's own
+/// global of that name hides it.
+macro_rules! gel_js {
+    () => {
+        "(typeof getEventListeners === 'function' && String(getEventListeners).includes('[Command Line API]')) ? getEventListeners : null"
+    };
+}
+
+/// [`gel_js`] asked for on its own, in a document whose store was made
+/// without it (see [`Page::kept_gel`]).
+const GEL: &str = gel_js!();
 
 /// [`GEL`]'s object, if the page gave one, with the navigation generation
 /// it was asked for in.
@@ -2802,7 +3035,8 @@ const IDENTITY: &str = "function (el) { return el; }";
 /// Auto-wait: resolve the first match for `sel`, polling every 50 ms for up
 /// to `ms` (SPAs render after load; an agent shouldn't have to poll). The
 /// top document first, then open shadow roots and same-origin frames.
-const WAIT_FOR: &str = r#"async function (sel, ms, what, deepFn) {
+const WAIT_FOR: &str = crate::page_js!(
+    r#"async function (sel, ms, what, deepFn) {
     const end = Date.now() + ms;
     let deep = null;
     // Not CSS at all (`35.75`, `Total:`): said at once, not after the wait.
@@ -2839,12 +3073,14 @@ const WAIT_FOR: &str = r#"async function (sel, ms, what, deepFn) {
         }
         await (deep = deep || deepFn()).wake(50);
     }
-}"#;
+}"#
+);
 
 /// Auto-wait by role / accessible name / label / placeholder / test id /
 /// CSS, then pick the nth match. Visible elements come first; text matches
 /// are case-insensitive, exact before contains. Walks open shadow roots.
-const WAIT_LOCATOR: &str = r#"async function (spec, ms, what, deep) {
+const WAIT_LOCATOR: &str = crate::page_js!(
+    r#"async function (spec, ms, what, deep) {
     const norm = (s) => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
     const all = () => { const out = []; for (const r of deep.roots()) out.push(...r.querySelectorAll('*')); return out; };
     const implicitRole = (el) => {
@@ -2974,14 +3210,16 @@ const WAIT_LOCATOR: &str = r#"async function (spec, ms, what, deep) {
         }
         await deep.wake(50);
     }
-}"#;
+}"#
+);
 
 /// `locate`: the locators that find this element again, most stable first
 /// (test id, role and name, label, placeholder, text, CSS), each kept only
 /// when the finder the op would use picks this very element on the page as
 /// it is now. Inside a same-origin frame each one names it with `--frame`;
 /// inside a cross-origin one there is none (`xframe`).
-const LOCATE_EL: &str = r#"async function (el, asFrame) {
+const LOCATE_EL: &str = crate::page_js!(
+    r#"async function (el, asFrame) {
     const deep = __DEEP__;
     const byLocator = __WAIT_LOCATOR__;
     const byText = __WAIT_TEXT__;
@@ -3089,7 +3327,8 @@ const LOCATE_EL: &str = r#"async function (el, asFrame) {
     const secret = el.tagName === 'INPUT'
         && (el.type === 'password' || /(current|new)-password|one-time-code/.test(el.getAttribute('autocomplete') || ''));
     return { locators: out, ...(up.cut ? { xframe: true } : {}), ...(secret ? { secret: true } : {}) };
-}"#;
+}"#
+);
 
 /// `locate`'s page function, `async function (el)` resolving to
 /// `{locators}` (a recorder in the page calls it as elements are used).
@@ -3108,7 +3347,8 @@ pub fn locate_fn() -> &'static str {
 /// text or value matches `text` — exact (case-insensitive) beats contains,
 /// actionable elements beat plain ones, visible beats hidden. Walks open
 /// shadow roots.
-const WAIT_TEXT: &str = r#"async function (text, ms, what, deep, mode) {
+const WAIT_TEXT: &str = crate::page_js!(
+    r#"async function (text, ms, what, deep, mode) {
     const norm = (s) => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
     const want = norm(text);
     // The longest word is the cheap pre-filter for text nodes.
@@ -3226,7 +3466,8 @@ const WAIT_TEXT: &str = r#"async function (text, ms, what, deep, mode) {
         if (Date.now() >= end) throw new Error(what + ': no element with text ' + JSON.stringify(text) + ' within ' + ms + ' ms (run `ax` to see the page and act on a ref from it)');
         await deep.wake(100);
     }
-}"#;
+}"#
+);
 
 /// Key name -> (key, code, windowsVirtualKeyCode, text) for `press`.
 fn key_info(name: &str) -> Option<(String, String, u32, Option<String>)> {
@@ -3295,6 +3536,290 @@ fn shifted_char(c: char) -> char {
     PLAIN.chars().position(|p| p == c).and_then(|i| SHIFTED.chars().nth(i)).unwrap_or(c)
 }
 
+/// An element's text as it reads, open shadow roots included: `innerText`
+/// walks the element's own children, so neither Chrome nor Lightpanda puts
+/// in it what a shadow root shows (a custom element's whole content) or
+/// what a slot shows from the light DOM. With no open shadow root under
+/// `el` (one element walk), that `innerText` as it is. Else the elements
+/// between `el` and the roots are walked in the flat tree (a host by its
+/// shadow root, a slot by what is assigned to it), every other element
+/// read by its own `innerText`, and the pieces joined with the line breaks
+/// `innerText` puts around blocks (two around a paragraph). At most 2000
+/// roots. `byTag`: which elements are blocks is told by their tag, as
+/// Lightpanda's own `innerText` does (its computed `display` says `block`
+/// for a button or a custom element, which Chrome and its `innerText` lay
+/// out inline); else by their computed `display`.
+///
+/// An element on that path with 64 or more other element children and
+/// only shadow hosts among them on the path (a long list with a few
+/// custom elements in it) is read by ONE `innerText`, not one per child:
+/// each run of hosts is found in that text between the text of the
+/// children beside it, and its own text put there. A place found two ways
+/// (identical rows around a host), text right beside a host, or a host's
+/// light text not where it should be: the per-child walk, as before. On
+/// the bench's 60,051-element page with 40 roots, 15 ms against 11 for the
+/// bare `innerText` and 20-25 for the per-child walk (Chrome, in a navigera
+/// session, median of 11); 4-5 ms of it is the search for roots, which no
+/// faster walk changes (a tree walker, `getElementsByTagName('*')`,
+/// `querySelectorAll('*')` and a child-by-child recursion: 4-8 ms each).
+const FLAT_TEXT: &str = crate::page_js!(
+    r#"(el, byTag) => {
+  if (!el) return '';
+  const MAX = 2000, hosts = [], scopes = [el];
+  if (el.shadowRoot) { hosts.push(el); scopes.push(el.shadowRoot); }
+  for (let i = 0; i < scopes.length && hosts.length < MAX; i++) {
+    const w = document.createTreeWalker(scopes[i], 1);
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+      const r = n.shadowRoot;
+      if (r) { hosts.push(n); scopes.push(r); if (hosts.length >= MAX) break; }
+    }
+  }
+  if (!hosts.length) return el.innerText ?? el.textContent ?? '';
+  const on = new Set();
+  const up = (n) => {
+    while (n && n !== el && !on.has(n)) {
+      on.add(n);
+      const p = n.parentNode;
+      n = p && p.nodeType === 11 ? p.host : p;
+    }
+  };
+  const assigned = (slot) => (slot.assignedNodes ? slot.assignedNodes({ flatten: true }) : []);
+  for (const h of hosts) {
+    up(h);
+    for (const slot of h.shadowRoot.querySelectorAll('slot')) if (assigned(slot).length) up(slot);
+  }
+  const parts = [];
+  const SKIP = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT', 'HEAD', 'TITLE', 'META', 'LINK']);
+  const BLOCK = new Set(('ARTICLE ASIDE FOOTER HEADER MAIN NAV SECTION ADDRESS CENTER DIV FIELDSET FIGCAPTION FIGURE SEARCH '
+    + 'H1 H2 H3 H4 H5 H6 DL OL UL BLOCKQUOTE PLAINTEXT PRE TABLE HR SUMMARY DETAILS DIALOG MENU DD DT FORM LI TR CAPTION OPTION').split(' '));
+  const INLINE = /^(inline|contents|ruby|table-cell)/, WS = /[ \t\n\r\f]+/g, BLANK = /^[ \t\n\r\f]*$/;
+  const display = (n) => { try { return getComputedStyle(n).display || 'inline'; } catch { return 'inline'; } };
+  const breaksOf = (n, d) => (n.tagName === 'P' ? 2 : (byTag ? BLOCK.has(n.tagName) : !INLINE.test(d)) ? 1 : 0);
+  // Splice: at least this many off-path element children.
+  const SPLICE_MIN = 64;
+  // Does t[s, e) read as `want` (whitespace dropped from both)?
+  const sameBut = (t, s, e, want) => {
+    let j = 0;
+    for (let i = s; i < e; i++) {
+      const c = t.charCodeAt(i);
+      if (c <= 32 || c === 160) continue;
+      if (j >= want.length || c !== want.charCodeAt(j)) return false;
+      j++;
+    }
+    return j === want.length;
+  };
+  const squeeze = (s) => s.replace(/[\s ]+/g, '');
+  // Parts of n's children through n.innerText, or false (nothing pushed).
+  const splice = (n) => {
+    const kids = [];
+    let off = 0, anyOn = false;
+    for (let k = n.firstChild; k; k = k.nextSibling) {
+      kids.push(k);
+      if (k.nodeType !== 1) continue;
+      if (on.has(k)) { if (!k.shadowRoot) return false; anyOn = true; } else off++;
+    }
+    if (off < SPLICE_MIN || !anyOn) return false;
+    // What each child is, read when needed: 'on' (a host on the path),
+    // 'none' (no parts but whitespace or breaks), 'text' (an element with
+    // text: an anchor), 'bad' (text or a <br> right beside a host).
+    const info = new Array(kids.length);
+    const look = (i) => {
+      let r = info[i];
+      if (r) return r;
+      const k = kids[i];
+      if (k.nodeType === 3) r = BLANK.test(k.data) ? { kind: 'none' } : { kind: 'bad' };
+      else if (k.nodeType !== 1 || SKIP.has(k.tagName)) r = { kind: 'none' };
+      else if (k.tagName === 'BR') r = { kind: 'bad' };
+      else if (on.has(k)) r = { kind: 'on' };
+      else {
+        const d = display(k);
+        if (d === 'none') r = { kind: 'none' };
+        else {
+          const t = k.innerText ?? k.textContent ?? '';
+          r = t ? { kind: 'text', t, br: breaksOf(k, d) } : { kind: 'none' };
+        }
+      }
+      return (info[i] = r);
+    };
+    // Clusters: hosts with no text between them, each between two anchors.
+    const clusters = [];
+    for (let i = 0; i < kids.length; i++) {
+      const ki = kids[i];
+      if (ki.nodeType !== 1 || !on.has(ki) || look(i).kind !== 'on') continue;
+      let a = i - 1;
+      while (a >= 0 && look(a).kind === 'none') a--;
+      if (a >= 0 && look(a).kind === 'bad') return false;
+      let last = i, b = i + 1;
+      for (;;) {
+        while (b < kids.length && look(b).kind === 'none') b++;
+        if (b < kids.length && look(b).kind === 'on') { last = b; b++; continue; }
+        break;
+      }
+      if (b < kids.length && look(b).kind === 'bad') return false;
+      let light = '';
+      for (let j = i; j <= last; j++) if (info[j].kind === 'on') light += kids[j].innerText ?? '';
+      clusters.push({ a: a >= 0 ? a : -1, b: b < kids.length ? b : -1, from: a + 1, to: b < kids.length ? b : kids.length, light: squeeze(light) });
+      i = last;
+    }
+    const T = n.innerText;
+    if (typeof T !== 'string') return false;
+    const A = (c) => (c.a >= 0 ? info[c.a].t : null), B = (c) => (c.b >= 0 ? info[c.b].t : null);
+    // Earliest places, then latest: one place for each cluster when they agree.
+    const fw = [];
+    let cur = 0;
+    for (const c of clusters) {
+      const at = A(c), bt = B(c);
+      let got = null;
+      let a = at === null ? (cur === 0 ? 0 : -1) : T.indexOf(at, cur);
+      while (a >= 0) {
+        const ae = at === null ? 0 : a + at.length;
+        const b = bt === null ? T.length : T.indexOf(bt, ae);
+        if (b < 0) break;
+        if (sameBut(T, ae, b, c.light)) { got = [ae, b]; break; }
+        if (at === null) break;
+        a = T.indexOf(at, a + 1);
+      }
+      if (!got) return false;
+      fw.push(got);
+      cur = got[1];
+    }
+    cur = T.length;
+    for (let ci = clusters.length - 1; ci >= 0; ci--) {
+      const c = clusters[ci], at = A(c), bt = B(c);
+      let got = null;
+      let b = bt === null ? (cur === T.length ? T.length : -1) : cur - bt.length >= 0 ? T.lastIndexOf(bt, cur - bt.length) : -1;
+      while (b >= 0) {
+        let ae = 0;
+        if (at !== null) {
+          const a = b - at.length >= 0 ? T.lastIndexOf(at, b - at.length) : -1;
+          if (a < 0) break;
+          ae = a + at.length;
+        }
+        if (sameBut(T, ae, b, c.light)) { got = [ae, b]; break; }
+        if (bt === null || b === 0) break;
+        b = T.lastIndexOf(bt, b - 1);
+      }
+      if (!got || got[0] !== fw[ci][0] || got[1] !== fw[ci][1]) return false;
+      cur = got[0];
+    }
+    // The ends: the first and last children with text (none of them 'bad').
+    let first = 0;
+    while (first < kids.length && look(first).kind === 'none') first++;
+    let lastT = kids.length - 1;
+    while (lastT >= 0 && look(lastT).kind === 'none') lastT--;
+    if (look(first).kind === 'bad' || look(lastT).kind === 'bad') return false;
+    // Children before the first text, as the walk reads them.
+    let k = 0;
+    const walkTo = (end) => { for (; k < end; k++) walk(kids[k], false); };
+    let pos = 0;
+    for (let ci = 0; ci < clusters.length; ci++) {
+      const c = clusters[ci];
+      if (c.a >= 0) {
+        // The run of text before the cluster, from T: [its first, ..., c.a].
+        const startIdx = ci === 0 ? first : clusters[ci - 1].b;
+        if (ci === 0) walkTo(first);
+        const s = info[startIdx];
+        if (s.br) parts.push(s.br);
+        parts.push(T.slice(pos, fw[ci][0]));
+        if (info[c.a].br) parts.push(info[c.a].br);
+        k = c.a + 1;
+      }
+      walkTo(c.to);
+      pos = fw[ci][1];
+    }
+    const lc = clusters[clusters.length - 1];
+    if (lc.b >= 0) {
+      const s = info[lc.b];
+      if (s.br) parts.push(s.br);
+      parts.push(T.slice(pos));
+      if (info[lastT].br) parts.push(info[lastT].br);
+      k = lastT + 1;
+    }
+    walkTo(kids.length);
+    return true;
+  };
+  const walk = (n, top) => {
+    const type = n.nodeType;
+    if (type === 3) { const d = n.data; parts.push(BLANK.test(d) ? (d ? ' ' : '') : d.replace(WS, ' ')); return; }
+    if (type !== 1) return;
+    const tag = n.tagName;
+    if (SKIP.has(tag)) return;
+    if (tag === 'BR') { parts.push('\n'); return; }
+    const d = display(n);
+    if (d === 'none' && !top) return;
+    const breaks = top ? 0 : breaksOf(n, d);
+    if (breaks) parts.push(breaks);
+    if (!top && !on.has(n)) {
+      parts.push(n.innerText ?? n.textContent ?? '');
+    } else if (n.shadowRoot) {
+      for (let k = n.shadowRoot.firstChild; k; k = k.nextSibling) walk(k, false);
+    } else {
+      const slotted = tag === 'SLOT' ? assigned(n) : null;
+      if (slotted && slotted.length) for (const k of slotted) walk(k, false);
+      else if (!splice(n)) for (let k = n.firstChild; k; k = k.nextSibling) walk(k, false);
+    }
+    if (breaks) parts.push(breaks);
+  };
+  walk(el, true);
+  const out = [];
+  let pending = 0, end = '';
+  const trim = () => {
+    const i = out.length - 1, t = out[i];
+    let k = t.length;
+    while (k && t.charCodeAt(k - 1) === 32) k--;
+    if (k < t.length) out[i] = t.slice(0, k);
+  };
+  for (const p of parts) {
+    if (typeof p === 'number') { if (out.length && p > pending) pending = p; continue; }
+    let s = p;
+    if (s.charCodeAt(0) === 32 && (pending || !out.length || end === ' ' || end === '\n')) s = s.slice(1);
+    if (!s) continue;
+    if (pending) { trim(); out.push(pending === 2 ? '\n\n' : '\n'); pending = 0; }
+    out.push(s);
+    end = s[s.length - 1];
+  }
+  if (out.length) trim();
+  return out.join('');
+}"#
+);
+
+/// FLAT_TEXT's tag on the window's copy: a hash of its source, so a newer
+/// navigera never runs an older copy.
+const FLAT_TEXT_V: u32 = {
+    const fn fnv1a(s: &str) -> u32 {
+        let b = s.as_bytes();
+        let (mut h, mut i) = (0x811c_9dc5_u32, 0);
+        while i < b.len() {
+            h = (h ^ b[i] as u32).wrapping_mul(0x0100_0193);
+            i += 1;
+        }
+        h
+    }
+    fnv1a(FLAT_TEXT)
+};
+
+/// FLAT_TEXT as a call: the function is kept on the document's window
+/// (`__nvText`, tagged with [`FLAT_TEXT_V`]) and reused, warm. A script
+/// sent by `Runtime.evaluate` is a new function each time and runs cold:
+/// on the bench's 60,051-element page with 40 roots, 19-29 ms a call sent
+/// afresh against 16-19 kept (9 calls each, Chrome, local).
+fn flat_text_fn() -> String {
+    format!(
+        "(() => {{ const k = window.__nvText; if (typeof k === 'function' && k.v === {FLAT_TEXT_V}) return k; \
+         const f = {FLAT_TEXT}; f.v = {FLAT_TEXT_V}; \
+         try {{ Object.defineProperty(window, '__nvText', {{ value: f, configurable: true, enumerable: false, writable: true }}); }} catch (_) {{}} \
+         return f; }})()"
+    )
+}
+
+/// The kept FLAT_TEXT by name, without its 9 KB source; null where the
+/// document holds no copy of this navigera's (see [`Page::flat_text`]).
+/// Sending and compiling the source cost 0.31-0.37 ms of every call on a
+/// 2,000-element page even with the copy kept (Chrome, local).
+fn flat_text_kept() -> String {
+    format!("((k) => typeof k === 'function' && k.v === {FLAT_TEXT_V} ? k : null)(window.__nvText)")
+}
+
 /// Does Enter on the focused element (through open shadow roots and
 /// same-origin frames) possibly navigate? Form controls, links, buttons.
 /// In a form (implicit submission, or its button) "form": the submit is
@@ -3308,7 +3833,8 @@ fn shifted_char(c: char) -> char {
 /// live region: `{host, tag, role, name, value?, checked?, level?}`, `host`
 /// numbering the shadow roots in document order. `scope` limits it to roots
 /// under the element a selector names.
-const SHADOW_AX: &str = r#"(scope, withFrames) => {
+const SHADOW_AX: &str = crate::page_js!(
+    r#"(scope, withFrames) => {
   const top = scope ? document.querySelector(scope) : document;
   if (!top) return [];
   const out = [];
@@ -3389,9 +3915,10 @@ const SHADOW_AX: &str = r#"(scope, withFrames) => {
   };
   visit(top, 0, '', null);
   return out;
-}"#;
+}"#
+);
 
-const ENTER_MAY_NAVIGATE: &str = concat!(
+const ENTER_MAY_NAVIGATE: &str = crate::page_js!(concat!(
     r#"(() => {
     let e = document.activeElement;
     for (;;) {
@@ -3472,7 +3999,7 @@ const ENTER_MAY_NAVIGATE: &str = concat!(
     setTimeout(hash.off, 10000);
     return 'hash';
 })()"#
-);
+));
 
 fn modifier_bit(name: &str) -> Option<u32> {
     match name.to_ascii_lowercase().as_str() {
@@ -3595,9 +4122,12 @@ fn http_origin(url: &str) -> Option<String> {
 }
 
 /// What a navigation's `net::ERR_…` code means to the person who asked for
-/// the page, with the code kept at the end for searching.
-fn net_error(code: &str) -> String {
+/// the page, with the code kept at the end for searching. `engine` names
+/// the browser that refused, where that is the meaning (Lightpanda answers
+/// with Chromium's codes too).
+fn net_error(code: &str, engine: &str) -> String {
     let name = code.strip_prefix("net::").unwrap_or(code);
+    let named: String;
     let meaning = match name {
         "ERR_NAME_NOT_RESOLVED" => "the host name did not resolve; a typo, or no network?",
         "ERR_CONNECTION_REFUSED" => "nothing answered on that port; is the server running?",
@@ -3607,15 +4137,24 @@ fn net_error(code: &str) -> String {
         "ERR_CONNECTION_TIMED_OUT" | "ERR_TIMED_OUT" => "the server did not answer in time",
         "ERR_INTERNET_DISCONNECTED" | "ERR_NETWORK_CHANGED" => "the network is down or changed",
         "ERR_ADDRESS_UNREACHABLE" => "that address can't be reached from here",
-        "ERR_UNSAFE_PORT" => "Chrome refuses to open that port, one on its list of unsafe ports",
+        "ERR_UNSAFE_PORT" => {
+            named = format!("{engine} refuses to open that port, one on its list of unsafe ports");
+            &named
+        }
         "ERR_HTTP_RESPONSE_CODE_FAILURE" => {
-            "the server answered with an error status and no page; the tab now shows Chrome's error page"
+            named = format!(
+                "the server answered with an error status and no page; the tab now shows {engine}'s error page"
+            );
+            &named
         }
         "ERR_TOO_MANY_REDIRECTS" => "the page redirects in a loop",
         "ERR_BLOCKED_BY_CLIENT" => "the request was blocked by a request rule or an extension",
         "ERR_BLOCKED_BY_RESPONSE" => "the site does not allow this page to be opened this way",
         "ERR_FILE_NOT_FOUND" => "no such file",
-        "ERR_INVALID_URL" => "that is not a URL Chrome can open",
+        "ERR_INVALID_URL" => {
+            named = format!("that is not a URL {engine} can open");
+            &named
+        }
         "ERR_ABORTED" => "the navigation was stopped before a page loaded",
         "ERR_SSL_PROTOCOL_ERROR" => "the TLS handshake with the server failed",
         n if n.starts_with("ERR_CERT_") => "the site's TLS certificate was not accepted",
@@ -3802,9 +4341,22 @@ pub struct Page {
     /// What [`LAYOUT_TOKEN`] read when [`Page::fresh_layout`] last had the
     /// page laid out again.
     layout_token: Arc<std::sync::Mutex<Option<String>>>,
+    /// The navigation generation, plus one, whose document FLAT_TEXT was
+    /// last sent to, and whether to call its kept copy there by name (false
+    /// once that missed: the page replaced it, so the source goes every
+    /// time). See [`Page::flat_text`].
+    text_fn: Arc<std::sync::Mutex<(u64, bool)>>,
     /// The navigation generation whose document holds the settle arm, plus
     /// one (0: none known); see [`SETTLE_REARM`].
     armed_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// The settle arm [`Page::mark_action_posted`] wrote, not yet answered,
+    /// and whether it was a rearm (see [`Page::arm_answered`]).
+    posted_arm: Arc<std::sync::Mutex<Option<(super::client::Posted, bool)>>>,
+    /// What an action's last look at the page also reads for the state the
+    /// answer reports (see [`Page::want_tail`]), and that read once made,
+    /// with the connection's counts from before it was written.
+    tail_also: Arc<std::sync::Mutex<Option<&'static str>>>,
+    tail_read: Arc<std::sync::Mutex<Option<TailRead>>>,
     /// Whether this tab has a device metrics override (`set viewport`, `set
     /// device`, or one sent with `cdp`): Chrome then emulates for every
     /// capture, so none is asked twice at once (see [`Page::screenshot_clip`]).
@@ -3827,24 +4379,68 @@ pub struct Page {
     listeners_started: Arc<std::sync::Mutex<Option<Started>>>,
     /// An event loop turn asked for ahead (see [`Page::turn_start`]).
     turn_started: Arc<std::sync::Mutex<Option<Started>>>,
-    /// navigera's own functions as objects in the top document, by their
-    /// text's hash (see [`Page::function_object`]), with the navigation
-    /// generation they belong to.
-    functions: Arc<std::sync::Mutex<(u64, std::collections::HashMap<u64, KeptFn>)>>,
+    /// Where navigera's own functions are kept in the top document (see
+    /// [`Page::call_fn`]).
+    functions: Arc<std::sync::Mutex<KeptFns>>,
 }
 
-/// One of navigera's functions in a document (see [`Page::function_object`]).
-enum KeptFn {
-    /// Called once there, as text.
-    Seen,
-    /// Called twice: asked for as an object.
-    Asked(Started),
-    /// The function's object id.
-    Have(String),
+/// navigera's own functions in the top document (see [`Page::call_fn`]):
+/// kept on an object only navigera holds (`store`, asked for with the
+/// document's global object), under their text's hash, for the
+/// navigation generation they belong to.
+#[derive(Default)]
+struct KeptFns {
+    generation: u64,
+    store: Option<String>,
+    kept: std::collections::HashSet<u64>,
+    /// The store was asked for with `getEventListeners` on it
+    /// ([`FN_STORE_GEL`]).
+    gel: bool,
 }
 
-/// Calls the function object it is called on (see [`Page::function_object`]).
-const CALL_THIS: &str = "function (...a) { return this(...a); }";
+/// The object navigera keeps its functions on: one of its own, with no
+/// prototype, so no property a page puts on `Object.prototype` is in it.
+const FN_STORE: &str = "({ __proto__: null })";
+
+/// [`FN_STORE`] with DevTools' `getEventListeners` on it as `gel` (see
+/// [`gel_js`]), asked for with `includeCommandLineAPI`: on a young
+/// document whose first call is an action on an element (see
+/// [`Page::gel_first`]), one evaluation instead of one more round trip
+/// for the click that may follow. Nothing of the page's reaches the store,
+/// and the store never reaches the page.
+const FN_STORE_GEL: &str = concat!("({ __proto__: null, gel: ", gel_js!(), " })");
+
+/// The request for the store, with [`FN_STORE_GEL`]'s `gel` or without.
+fn store_params(gel: bool) -> Value {
+    if gel {
+        json!({ "expression": FN_STORE_GEL, "includeCommandLineAPI": true, "objectGroup": "nv-global" })
+    } else {
+        json!({ "expression": FN_STORE, "objectGroup": "nv-global" })
+    }
+}
+
+/// What [`by_key`] throws where the store has no such function.
+const FN_MISSING: &str = "navigera: the function is not kept in this document";
+
+/// A call of `function` that keeps it on the store (the call's first
+/// argument) under `key`, for [`by_key`].
+fn keep_and_call(function: &str, key: u64) -> String {
+    format!("function (s, ...a) {{ const f = s.k{key:x} = ({function}); return f(...a); }}")
+}
+
+/// A call of the function [`keep_and_call`] kept under `key`, without its
+/// text.
+fn by_key(key: u64) -> String {
+    format!(
+        "function (s, ...a) {{ const f = s.k{key:x}; if (typeof f !== 'function') throw new Error({}); return f(...a); }}",
+        json!(FN_MISSING)
+    )
+}
+
+/// The answer of a [`by_key`] call whose function was not there.
+fn fn_missing(answer: &Value) -> bool {
+    answer.get("exceptionDetails").is_some_and(|d| exception_message(d).contains(FN_MISSING))
+}
 
 /// A command already written to the browser, its answer still to be read
 /// (see [`Page::start`]).
@@ -3857,6 +4453,9 @@ struct Kept {
     /// The journal was primed with its arming (see [`JOURNAL_PRIME`]'s
     /// `rest`): the next read is patched, an action before it or not.
     rested: bool,
+    /// The navigation generation it was read in (taken before the journal
+    /// was armed): a read after a navigation patches nothing from it.
+    generation: u64,
 }
 
 /// A journal armed in the page: its id, how many documents it watches,
@@ -3871,7 +4470,10 @@ fn arm_fn() -> &'static str {
     static FN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     FN.get_or_init(|| {
         if rest_prime() {
-            format!("(id) => {{ const a = ({JOURNAL_ARM})(id); if (a && !a.broken) a.rest = ({JOURNAL_PRIME})(id, false, true); return a; }}")
+            format!(
+                "(id, known) => {{ const a = ({JOURNAL_ARM})(id, known); \
+                 if (a && !a.broken) a.rest = ({JOURNAL_PRIME})(id, false, true); return a; }}"
+            )
         } else {
             JOURNAL_ARM.to_string()
         }
@@ -3879,12 +4481,15 @@ fn arm_fn() -> &'static str {
 }
 
 /// [`JOURNAL_DELTA`] for the journal `prior`, then the arming of `id`
-/// (see [`arm_fn`]), in one task: `(prior, max, id) => { d, a }`.
+/// (see [`arm_fn`]), in one task: `(prior, max, id) => { d, a }`. The
+/// arming takes the documents and shadow roots the delta found (`known`),
+/// as nothing runs in between: one walk of the page for both.
 fn delta_fn() -> &'static str {
     static FN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     FN.get_or_init(|| {
         format!(
-            "(prior, max, id) => {{ const d = ({JOURNAL_DELTA})(prior, max); const a = ({})(id); return {{ d, a }}; }}",
+            "(prior, max, id) => {{ const known = {{}}; const d = ({JOURNAL_DELTA})(prior, max, known); \
+             const a = ({})(id, known); return {{ d, a }}; }}",
             arm_fn()
         )
     })
@@ -3989,13 +4594,17 @@ impl Page {
             primed: Default::default(),
             pre_journal: Default::default(),
             armed_generation: Default::default(),
+            posted_arm: Default::default(),
+            tail_also: Default::default(),
+            tail_read: Default::default(),
             metrics: Default::default(),
             layout_token: Default::default(),
+            text_fn: Default::default(),
         }
     }
 
-    /// The engine keeps its first layout until a screenshot (Moli 1.1.27,
-    /// see [`super::events::LAYOUT_SHOT`]).
+    /// The engine keeps its first layout until a screenshot (Moli before
+    /// 1.1.28, see [`super::events::LAYOUT_SHOT`]).
     pub fn layout_kept(&self) -> bool {
         self.shared.layout_mode.load(std::sync::atomic::Ordering::Relaxed) == super::events::LAYOUT_SHOT
     }
@@ -4004,7 +4613,7 @@ impl Page {
     /// its first layout until a screenshot: lay the page out again with a
     /// 1x1 screenshot, only when the document, its DOM (a change count),
     /// its scroll or its viewport changed since the last time (it costs a
-    /// layout of the whole page: 157 ms on 4,505 nodes on Moli 1.1.27).
+    /// layout of the whole page: 157 ms on 4,505 nodes on Moli before 1.1.28).
     /// Nothing elsewhere. True when it did.
     pub fn fresh_layout(&self, timeout: Duration) -> bool {
         if !self.layout_kept() {
@@ -4531,6 +5140,7 @@ impl Page {
 
     /// An action is about to run here (see [`Shared::mark_action`]).
     pub fn mark_action(&self) {
+        self.arm_answered();
         let generation = self.nav_generation();
         self.shared.mark_action(&self.session_id, generation);
         // Baseline the DOM-change count and start counting short timers
@@ -4553,6 +5163,75 @@ impl Page {
         self.armed_generation.store(generation + 1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// [`Page::mark_action`] for an action whose first commands here are
+    /// `Runtime` ones (a click's look at its element), which the renderer
+    /// runs after the arm: the arm is written without waiting, and
+    /// [`Page::arm_answered`], called before the action's first `Input`
+    /// command, reads its answer, which is in by then. The arm stops
+    /// costing a round trip of its own, and a rearm that finds no arm
+    /// still gets the whole one before the press, as with `mark_action`.
+    pub fn mark_action_posted(&self) {
+        self.arm_answered();
+        let generation = self.nav_generation();
+        self.shared.mark_action(&self.session_id, generation);
+        let (expression, rearm) = self.arm_expression(generation);
+        let posted = self.client.post_kept(
+            "Runtime.evaluate",
+            json!({ "expression": expression, "returnByValue": true }),
+            Some(&self.session_id),
+        );
+        *self.posted_arm.lock().unwrap() = Some((posted, rearm));
+        self.armed_generation.store(generation + 1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The answer to the arm [`Page::mark_action_posted`] wrote, if one is
+    /// still unread: waited for up to 500 ms, as `mark_action` waits. Its
+    /// commands to another renderer (an element in a cross-origin frame)
+    /// may be answered first; this wait keeps the press after the arm
+    /// there too. A rearm that found no arm in the document (-1) sends the
+    /// whole of [`SETTLE_ARM`] now.
+    pub fn arm_answered(&self) {
+        let Some((posted, rearm)) = self.posted_arm.lock().unwrap().take() else {
+            return;
+        };
+        let answer = self.block_on(posted.answer(Duration::from_millis(500)));
+        if rearm && answer.ok().and_then(|r| r.pointer("/result/value").and_then(Value::as_i64)) == Some(-1) {
+            let _ = self.block_on(self.client.send_harmless(
+                "Runtime.evaluate",
+                json!({ "expression": SETTLE_ARM, "returnByValue": true }),
+                Some(&self.session_id),
+                Duration::from_millis(500),
+            ));
+        }
+    }
+
+    /// The action about to run here may read `[location.href,
+    /// document.title, also]` with its last look at the page (a click's
+    /// look at where its press arrived), so that the state its answer
+    /// reports needs no round trip of its own (see [`Page::take_tail`]).
+    /// `also` is an expression; one that throws gives null.
+    pub fn want_tail(&self, also: &'static str) {
+        *self.tail_also.lock().unwrap() = Some(also);
+        *self.tail_read.lock().unwrap() = None;
+    }
+
+    /// What the last look read for [`Page::want_tail`], if the connection
+    /// has carried nothing since that read was written: no other command,
+    /// and no event of any tab (a navigation, a request, a dialog, a log
+    /// line: anything the page did since). Otherwise None, and the caller
+    /// reads the page as it would have.
+    pub fn take_tail(&self) -> Option<Value> {
+        self.tail_also.lock().unwrap().take();
+        let (before, read) = self.tail_read.lock().unwrap().take()?;
+        (self.client.commands_sent() == before[0] + 1 && self.client.events_sent() == before[1]).then_some(read)
+    }
+
+    /// The expression [`Page::want_tail`] adds to a look, if one is wanted.
+    fn tail_expression(&self) -> Option<String> {
+        let also = (*self.tail_also.lock().unwrap())?;
+        Some(tail_js(also))
+    }
+
     /// The arm to send: the whole of [`SETTLE_ARM`] in a document that may
     /// not have it yet, else [`SETTLE_REARM`] (true). The navigation
     /// generation can trail a new document by an event; a rearm sent there
@@ -4573,6 +5252,7 @@ impl Page {
     /// that starts with an `Input` command, which the browser process
     /// handles and may deliver to the page before the arm has run.
     pub fn mark_action_pipelined(&self) {
+        self.arm_answered();
         let generation = self.nav_generation();
         self.shared.mark_action(&self.session_id, generation);
         let (expression, _) = self.arm_expression(generation);
@@ -4605,6 +5285,20 @@ impl Page {
                 self.stalled.store(false, Ordering::SeqCst);
                 self.note_metrics(method);
             }
+            Err(e) if format!("{e:#}").contains(super::client::NO_ANSWER) => self.stalled.store(true, Ordering::SeqCst),
+            Err(_) => {}
+        }
+        res
+    }
+
+    /// [`Page::send`] for a large result read straight into the caller's
+    /// types (see [`CdpClient::send_raw`]).
+    fn send_raw(&self, method: &str, params: Value, timeout: Duration) -> Result<RawResult> {
+        use std::sync::atomic::Ordering;
+        let timeout = if self.stalled.load(Ordering::SeqCst) { timeout.min(STALLED_WAIT) } else { timeout };
+        let res = self.block_on(self.client.send_raw(method, params, Some(&self.session_id), timeout));
+        match &res {
+            Ok(_) => self.stalled.store(false, Ordering::SeqCst),
             Err(e) if format!("{e:#}").contains(super::client::NO_ANSWER) => self.stalled.store(true, Ordering::SeqCst),
             Err(_) => {}
         }
@@ -4813,6 +5507,14 @@ impl Page {
     /// per document; one from a document since replaced is refused by
     /// Chrome before anything runs, and asked for again. Where it can't
     /// be had, the call is written out as text, as before.
+    ///
+    /// The first call in a document also keeps the function on an object
+    /// only navigera holds (see [`KeptFns`]), and the calls after it send
+    /// none of its text: they run that same function, warm. Sending a
+    /// 53 KB function again cost 2.9 ms even with V8's code cached, and
+    /// asking for it as an object 5-6 ms more, since Chrome describes a
+    /// function by its whole source (Chrome 153, local, the bench's click
+    /// shape: a document's second click 13.6 -> 9.1 ms server side).
     fn call_fn(&self, function: &str, args: &[Value], await_promise: bool, timeout: Duration) -> Result<Value> {
         let written = |page: &Self| {
             let list: Vec<String> = args.iter().map(|v| plain_arg(v).to_string()).collect();
@@ -4829,36 +5531,15 @@ impl Page {
         if !const_calls() || self.shared.is_single_target() {
             return written(self);
         }
-        let arguments: Vec<Value> = args.iter().map(call_arg).collect();
         let key = text_key(function);
-        if let Some(object) = self.function_object(key) {
-            let answer = self.send(
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": object,
-                    "functionDeclaration": CALL_THIS,
-                    "arguments": arguments,
-                    "returnByValue": true,
-                    "awaitPromise": await_promise,
-                }),
-                timeout,
-            );
-            match answer {
-                Err(e) if global_gone(&e) => {
-                    // The function, or an object passed to it, is gone.
-                    drop(self.functions.lock().unwrap().1.remove(&key));
-                    *self.gel.lock().unwrap() = None;
-                }
-                other => return other,
-            }
-        }
-        for _ in 0..2 {
+        for _ in 0..3 {
             let Some(global) = self.kept_global(false, timeout)? else { break };
+            let (declaration, arguments, kept) = self.fn_call(function, key, args);
             let answer = self.send(
                 "Runtime.callFunctionOn",
                 json!({
                     "objectId": global,
-                    "functionDeclaration": function,
+                    "functionDeclaration": declaration,
                     "arguments": arguments,
                     "returnByValue": true,
                     "awaitPromise": await_promise,
@@ -4867,9 +5548,10 @@ impl Page {
             );
             match answer {
                 Err(e) if global_gone(&e) => self.forget_global(),
+                Ok(v) if kept == Some(true) && fn_missing(&v) => self.keep_fn(key, false),
                 other => {
-                    if other.is_ok() {
-                        self.function_used(key, function, timeout);
+                    if kept == Some(false) && other.is_ok() {
+                        self.keep_fn(key, true);
                     }
                     return other;
                 }
@@ -4878,88 +5560,84 @@ impl Page {
         written(self)
     }
 
-    /// The object of the function whose text hashes to `key`, in the top
-    /// document: calling it there sends no text at all (a 40 KB function
-    /// sent as text costs about 0.8 ms a call even when V8 has it
-    /// compiled: the text is carried, hashed and looked up each time).
-    /// A function is asked for as an object the second time a document
-    /// calls it ([`Self::function_used`]), so a page acted on once pays
-    /// nothing for it. None while there is none.
-    fn function_object(&self, key: u64) -> Option<String> {
+    /// The declaration and arguments that call `function` (hashed to
+    /// `key`) on the document's global object: by key where it is kept
+    /// (`Some(true)`), with its text and kept by the call where there is a
+    /// store for it (`Some(false)`), else its text alone (`None`).
+    fn fn_call(&self, function: &str, key: u64, args: &[Value]) -> (String, Vec<Value>, Option<bool>) {
         let generation = self.nav_generation();
-        let asked = {
-            let mut kept = self.functions.lock().unwrap();
-            if kept.0 != generation {
-                *kept = (generation, Default::default());
+        let fns = self.functions.lock().unwrap();
+        match fns.store.as_ref().filter(|_| fns.generation == generation) {
+            Some(store) => {
+                let kept = fns.kept.contains(&key);
+                let arguments =
+                    std::iter::once(json!({ "objectId": store })).chain(args.iter().map(call_arg)).collect();
+                (if kept { by_key(key) } else { keep_and_call(function, key) }, arguments, Some(kept))
             }
-            match kept.1.remove(&key)? {
-                KeptFn::Have(object) => {
-                    kept.1.insert(key, KeptFn::Have(object.clone()));
-                    return Some(object);
-                }
-                KeptFn::Seen => {
-                    kept.1.insert(key, KeptFn::Seen);
-                    return None;
-                }
-                KeptFn::Asked(asked) => asked,
-            }
-        };
-        let object = self
-            .finish(asked)
-            .ok()
-            .and_then(|r| r.pointer("/result/objectId").and_then(Value::as_str).map(str::to_string))?;
-        let mut kept = self.functions.lock().unwrap();
-        if kept.0 == generation {
-            kept.1.insert(key, KeptFn::Have(object.clone()));
+            None => (function.to_string(), args.iter().map(call_arg).collect(), None),
         }
-        Some(object)
     }
 
-    /// `function` was called as text in this document: the second time,
-    /// it is asked for as an object (see [`Self::function_object`]).
-    fn function_used(&self, key: u64, function: &str, timeout: Duration) {
+    /// The function hashed to `key` is (`on`), or is not, kept in this
+    /// document's store.
+    fn keep_fn(&self, key: u64, on: bool) {
         let generation = self.nav_generation();
-        let again = {
-            let mut kept = self.functions.lock().unwrap();
-            if kept.0 != generation {
-                *kept = (generation, Default::default());
-            }
-            match kept.1.get(&key) {
-                None => {
-                    kept.1.insert(key, KeptFn::Seen);
-                    false
-                }
-                Some(KeptFn::Seen) => true,
-                Some(_) => false,
-            }
-        };
-        if again {
-            let asked = self.start(
-                "Runtime.evaluate",
-                json!({ "expression": format!("({function})"), "objectGroup": "nv-global" }),
-                timeout,
-            );
-            let mut kept = self.functions.lock().unwrap();
-            if kept.0 == generation {
-                kept.1.insert(key, KeptFn::Asked(asked));
+        let mut fns = self.functions.lock().unwrap();
+        if fns.generation == generation {
+            if on {
+                fns.kept.insert(key);
+            } else {
+                fns.kept.remove(&key);
             }
         }
     }
 
-    /// The document's global object ([`Self::kept_object`]); with `gel`,
-    /// DevTools' `getEventListeners` ([`GEL`]) is asked for in the same
-    /// round trip and kept beside it ([`Self::kept_gel`]).
+    /// The document's global object ([`Self::kept_object`]), and the store
+    /// for navigera's functions in the same round trip; with `gel`,
+    /// DevTools' `getEventListeners` on the store ([`FN_STORE_GEL`]).
     fn kept_global(&self, gel: bool, timeout: Duration) -> Result<Option<String>> {
         let generation = self.nav_generation();
         if let Some((_, id)) = self.global.lock().unwrap().clone().filter(|(g, _)| *g == generation) {
             return Ok(Some(id));
         }
-        let asked = gel.then(|| self.start("Runtime.evaluate", gel_params(), timeout));
+        let store = self.start("Runtime.evaluate", store_params(gel), timeout);
         let global = self.kept_object(&self.global, "globalThis", timeout);
-        if let Some(asked) = asked {
-            *self.gel.lock().unwrap() = Some((generation, object_id(self.finish(asked))));
+        let mut store = object_id(self.finish(store));
+        let mut gel = gel;
+        if gel && store.is_none() {
+            // An engine that gives no object for it: the plain store.
+            store = object_id(self.send("Runtime.evaluate", store_params(false), timeout));
+            gel = false;
         }
+        *self.functions.lock().unwrap() = KeptFns { generation, store, kept: Default::default(), gel };
         global
+    }
+
+    /// Whether a click on this document by selector, text or locator
+    /// counts what listens as its press comes (CLICK_PREP's `gel`; see
+    /// [`Page::click_once`]): its effects are watched, a click nothing
+    /// heard is sent again, and the document may be young.
+    fn counts_press(&self) -> bool {
+        const_calls()
+            && !self.shared.is_single_target()
+            && std::env::var_os("NAVIGERA_NO_CLICK_CHECK").is_none()
+            && wiring_check()
+            && self.shared.nav_state(&self.session_id).committed_at.is_none_or(|t| t.elapsed() < YOUNG_PAGE)
+    }
+
+    /// Before an action on an element of the top document found by
+    /// selector, text or locator (`what`; not `locate`, a read): where
+    /// it is the document's first call and a click there would count what
+    /// listens ([`Self::counts_press`]), the store is asked for with
+    /// `getEventListeners` on it ([`FN_STORE_GEL`]). A script that acts by
+    /// selector most often clicks by selector too, and that click then
+    /// needs no round trip of its own for it (1.4 ms here); asking costs
+    /// the page about 0.3 ms, so it is not done for reads, refs (a click by
+    /// ref counts none) or documents past [`YOUNG_PAGE`].
+    fn gel_first(&self, what: &str, timeout: Duration) {
+        if what != "locate" && self.counts_press() {
+            let _ = self.kept_global(true, timeout);
+        }
     }
 
     /// The document's objects navigera kept are gone ([`global_gone`]):
@@ -4967,26 +5645,34 @@ impl Page {
     fn forget_global(&self) {
         *self.global.lock().unwrap() = None;
         *self.gel.lock().unwrap() = None;
+        *self.functions.lock().unwrap() = KeptFns::default();
     }
 
-    /// DevTools' `getEventListeners` in the top document, as an object
-    /// (see [`GEL`]), asked for once per document a click needs it in:
-    /// with the document's global object when that is not at hand yet.
-    /// None where the engine or the page gives none.
+    /// DevTools' `getEventListeners` in the top document for CLICK_PREP's
+    /// `gel`: the store holding it ([`FN_STORE_GEL`]; asked for with the
+    /// document's global object when that is not at hand yet), else it as
+    /// an object of its own ([`GEL`]), asked for once per document a click
+    /// needs it in. None where the engine gives none.
     fn kept_gel(&self, timeout: Duration) -> Option<String> {
         if !const_calls() || self.shared.is_single_target() {
             return None;
         }
         let generation = self.nav_generation();
+        let in_store = || {
+            let fns = self.functions.lock().unwrap();
+            fns.store.clone().filter(|_| fns.gel && fns.generation == generation)
+        };
+        let has_global = self.global.lock().unwrap().as_ref().is_some_and(|(g, _)| *g == generation);
+        if !has_global {
+            self.kept_global(true, timeout).ok()?;
+        }
+        if let Some(store) = in_store() {
+            return Some(store);
+        }
         let kept = || self.gel.lock().unwrap().clone().filter(|(g, _)| *g == generation);
         if kept().is_none() {
-            let has_global = self.global.lock().unwrap().as_ref().is_some_and(|(g, _)| *g == generation);
-            if has_global {
-                let asked = self.send("Runtime.evaluate", gel_params(), timeout);
-                *self.gel.lock().unwrap() = Some((generation, object_id(asked)));
-            } else {
-                self.kept_global(true, timeout).ok()?;
-            }
+            let asked = self.send("Runtime.evaluate", gel_params(), timeout);
+            *self.gel.lock().unwrap() = Some((generation, object_id(asked)));
         }
         kept().and_then(|(_, id)| id)
     }
@@ -5041,20 +5727,18 @@ impl Page {
             return None;
         }
         let generation = self.nav_generation();
-        let arguments: Vec<Value> = args.iter().map(call_arg).collect();
+        let (_, global) = self.global.lock().unwrap().clone().filter(|(g, _)| *g == generation)?;
         let key = text_key(function);
-        let (object, declaration) = match self.function_object(key) {
-            Some(object) => (object, CALL_THIS),
-            None => {
-                let (_, global) = self.global.lock().unwrap().clone().filter(|(g, _)| *g == generation)?;
-                self.function_used(key, function, timeout);
-                (global, function)
-            }
-        };
+        let (declaration, arguments, kept) = self.fn_call(function, key, args);
+        if kept == Some(false) {
+            // Kept as the page runs the call, before anything written
+            // after it.
+            self.keep_fn(key, true);
+        }
         Some(self.start(
             "Runtime.callFunctionOn",
             json!({
-                "objectId": object,
+                "objectId": global,
                 "functionDeclaration": declaration,
                 "arguments": arguments,
                 "returnByValue": true,
@@ -5119,7 +5803,7 @@ impl Page {
             }
             let res = res?;
             if let Some(error) = res.get("errorText").and_then(Value::as_str) {
-                bail!("{}", net_error(error));
+                bail!("{}", net_error(error, self.shared.engine_name()));
             }
             if wait == "commit" {
                 if res.get("loaderId").is_some() {
@@ -5589,6 +6273,7 @@ impl Page {
             }
             return Ok(v);
         }
+        self.gel_first(what, timeout);
         // The same in the page's own document, the target and the values
         // as call arguments (see `call_fn`): the script text is then the
         // same whatever is acted on.
@@ -5908,6 +6593,7 @@ impl Page {
             )
         };
         if opts.force {
+            self.arm_answered();
             return dom(self);
         }
         // Watch what the click changes (not on Lightpanda: no layout, so its
@@ -5950,7 +6636,11 @@ impl Page {
                 timeout,
             )
         };
-        let mut point = prep(&settle)?;
+        let prepared = prep(&settle);
+        // Everything up to here ran in the page after the action's settle
+        // arm (see `mark_action_posted`); the press must not overtake it.
+        self.arm_answered();
+        let mut point = prepared?;
         // An engine that keeps its first layout (Moli) shows no box for an
         // element a script added while the click waited for it: once more
         // after laying the page out again, with no second wait.
@@ -6413,8 +7103,17 @@ impl Page {
             };
             let listened = if first { path_listeners(true) } else { "null".to_string() };
             let api = first;
-            let expression =
-                format!("[window.__nvSeen, window.__nvMissed, window.__nvOff && window.__nvOff(), {listened}{also}]");
+            // The state the answer reports, read with this look (the last
+            // one may be the action's last read; see `want_tail`).
+            let tail = self.tail_expression();
+            let (also, tail_part) = match &tail {
+                Some(t) => (if also.is_empty() { ", null".to_string() } else { also }, format!(", {t}")),
+                None => (also, String::new()),
+            };
+            let expression = format!(
+                "[window.__nvSeen, window.__nvMissed, window.__nvOff && window.__nvOff(), {listened}{also}{tail_part}]"
+            );
+            let before = [self.client.commands_sent(), self.client.events_sent()];
             let seen = self
                 .send(
                     "Runtime.evaluate",
@@ -6424,6 +7123,9 @@ impl Page {
                 .ok()
                 .map(|r| {
                     let v = r.pointer("/result/value");
+                    if let Some(read) = v.and_then(|v| v.get(5)).filter(|t| tail.is_some() && t.is_array()) {
+                        *self.tail_read.lock().unwrap() = Some((before, read.clone()));
+                    }
                     if first {
                         heard = v.and_then(|v| v.get(3)).and_then(Value::as_u64);
                     }
@@ -7436,34 +8138,68 @@ impl Page {
         Ok(self.evaluate_raw("navigator.userAgent", timeout)?.as_str().unwrap_or_default().to_string())
     }
 
-    /// The page's whole text as it reads (`innerText` of the body).
+    /// The page's whole text as it reads (the body's, open shadow roots
+    /// included: see FLAT_TEXT).
     pub fn page_text(&self, timeout: Duration) -> Result<String> {
         self.fresh_layout(timeout);
-        let value = self
-            .evaluate_raw(&ascii_safe("(document.body || document.documentElement || {}).innerText ?? ''"), timeout)?;
-        Ok(from_ascii_safe(value)?.as_str().unwrap_or_default().to_string())
+        let by_tag = self.shared.is_single_target();
+        let value = self.flat_text(
+            |f| {
+                format!(
+                    "(() => {{ const f = {f}; return f ? f(document.body || document.documentElement, {by_tag}) : false; }})()"
+                )
+            },
+            timeout,
+        )?;
+        Ok(value.as_str().unwrap_or_default().to_string())
     }
 
-    /// The first match's text as it reads (`innerText`: a list reads as
-    /// lines, as the page's whole `text` does), or its `textContent` when
+    /// The first match's text as it reads (`innerText`, open shadow roots
+    /// included: a list reads as lines, as the page's whole `text` does), or its `textContent` when
     /// it is not rendered (hidden, a script, or an engine without layout).
     pub fn text_content(&self, selector: &str, timeout: Duration) -> Result<Option<String>> {
         let sel = serde_json::to_string(selector)?;
+        let by_tag = self.shared.is_single_target();
         self.fresh_layout(timeout);
         // Code and styles inside the element aren't text a user reads (an
         // element that is itself a script, e.g. a JSON blob, keeps its own).
-        let value = self.evaluate_raw(
-            &ascii_safe(&format!(
-                "(() => {{ const el = {DEEP}.first({sel}); if (!el) return null; \
-                 if (typeof el.innerText === 'string' && el.getClientRects().length) return el.innerText; \
-                 if (!el.querySelector || !el.querySelector('script, style, template, noscript')) return el.textContent; \
-                 const c = el.cloneNode(true); \
-                 for (const n of c.querySelectorAll('script, style, template, noscript')) n.remove(); \
-                 return c.textContent; }})()"
-            )),
+        let value = self.flat_text(
+            |f| {
+                format!(
+                    "(() => {{ const el = {DEEP}.first({sel}); if (!el) return null; \
+                     if (typeof el.innerText === 'string' && el.getClientRects().length) {{ const f = {f}; return f ? f(el, {by_tag}) : false; }} \
+                     if (!el.querySelector || !el.querySelector('script, style, template, noscript')) return el.textContent; \
+                     const c = el.cloneNode(true); \
+                     for (const n of c.querySelectorAll('script, style, template, noscript')) n.remove(); \
+                     return c.textContent; }})()"
+                )
+            },
             timeout,
         )?;
-        Ok(from_ascii_safe(value)?.as_str().map(str::to_string))
+        Ok(value.as_str().map(str::to_string))
+    }
+
+    /// Evaluate `script(f)`, where `f` is an expression for FLAT_TEXT and
+    /// the script answers `false` when `f` is null (and never otherwise).
+    /// In a document this tab already sent the source to, `f` is the kept
+    /// copy by name ([`flat_text_kept`]); else, or when that missed (a
+    /// navigation the generation has not caught up with, a page that
+    /// replaced it), the source itself ([`flat_text_fn`]), which keeps a copy.
+    fn flat_text(&self, script: impl Fn(&str) -> String, timeout: Duration) -> Result<Value> {
+        let generation = self.nav_generation() + 1;
+        if *self.text_fn.lock().unwrap() == (generation, true) {
+            let value = from_ascii_safe(self.evaluate_raw(&ascii_safe(&script(&flat_text_kept())), timeout)?)?;
+            if value != Value::Bool(false) {
+                return Ok(value);
+            }
+            *self.text_fn.lock().unwrap() = (generation, false);
+        }
+        let value = from_ascii_safe(self.evaluate_raw(&ascii_safe(&script(&flat_text_fn())), timeout)?)?;
+        let mut sent = self.text_fn.lock().unwrap();
+        if sent.0 != generation {
+            *sent = (generation, true);
+        }
+        Ok(value)
     }
 
     /// One poll of a `wait` condition; true when satisfied.
@@ -7541,6 +8277,16 @@ impl Page {
         let emulated = full_page || clip.is_some() || self.metrics.load(std::sync::atomic::Ordering::Relaxed);
         if full_page || clip.is_some() {
             params["captureBeyondViewport"] = Value::Bool(true);
+        } else if quality.is_none() {
+            // A viewport PNG is encoded for speed: the same pixels, a larger
+            // file. At 1280x720 on Chrome 153, Chrome's CPU per capture
+            // 21.5 -> 14.0 ms, the call 32.6 -> 24.6 ms, the file 1.2-1.4x
+            // on content pages and up to 5x on a full-view gradient (781 KiB).
+            // An agent pays for an image by its pixels, and the viewport
+            // bounds the file. A full page or an element, which can be as
+            // large as the page, keeps the compact encoding (a full page:
+            // 3.9 MB, 4.6 MB encoded for speed).
+            params["optimizeForSpeed"] = Value::Bool(true);
         }
         if let Some(mut clip) = clip {
             clip["scale"] = json!(1);
@@ -7643,7 +8389,7 @@ impl Page {
     /// `.class` for each element, to tell apart actionable elements that
     /// have no name or text.
     fn clickables(&self, timeout: Duration) -> ax::Clickables {
-        match self.dom_snapshot(timeout).as_deref().and_then(snap_from_text) {
+        match self.dom_snapshot(timeout).as_ref().and_then(snap_from_raw) {
             Some(snap) => clickables_from(&snap),
             None => ax::Clickables::default(),
         }
@@ -7655,24 +8401,30 @@ impl Page {
     /// to drop what a display lock skips. No `includeDOMRects`: `layout.bounds`
     /// is always there, and the extra offset/client/scroll rects were about
     /// two thirds of the call's time on a 2,000-row table.
-    /// The answer comes as its JSON text ([`super::client::TEXT_RESULT`]):
-    /// read it with [`snap_from_text`].
-    fn dom_snapshot(&self, timeout: Duration) -> Option<String> {
+    /// The answer comes as Chrome wrote it ([`CdpClient::send_raw`]): read
+    /// it with [`snap_from_raw`].
+    fn dom_snapshot(&self, timeout: Duration) -> Option<RawResult> {
         let params = json!({ "computedStyles": CAPTURE_STYLES });
-        match self.send("DOMSnapshot.captureSnapshot", params, timeout).ok()? {
-            Value::String(text) => Some(text),
-            value => Some(value.to_string()),
-        }
+        self.send_raw("DOMSnapshot.captureSnapshot", params, timeout).ok()
     }
 }
 
-/// A capture's columns from its JSON text: read straight into them, or,
-/// if Chrome's answer has a shape the typed read doesn't take, through
-/// JSON values as before; a page text with a lone surrogate is read with
-/// U+FFFD in its place.
-fn snap_from_text(text: &str) -> Option<Snap> {
-    let read = |text: &str| Snap::from_json(text).or_else(|| Snap::from_value(&serde_json::from_str(text).ok()?));
-    read(text).or_else(|| read(&super::client::lone_surrogates_replaced(text)?))
+/// A capture's columns from its answer as Chrome wrote it: read straight
+/// into them, or, if Chrome's answer has a shape the typed read doesn't
+/// take, through JSON values as before. A page text with a lone surrogate
+/// is read with U+FFFD in its place (CBOR's reader does that itself).
+fn snap_from_raw(raw: &RawResult) -> Option<Snap> {
+    match raw {
+        RawResult::Json(text) => {
+            let read =
+                |text: &str| Snap::from_json(text).or_else(|| Snap::from_value(&serde_json::from_str(text).ok()?));
+            read(text).or_else(|| read(&super::client::lone_surrogates_replaced(text)?))
+        }
+        RawResult::Cbor(bytes, span) => {
+            let result = &bytes[span.clone()];
+            Snap::from_cbor(result).or_else(|| Snap::from_value(&super::cbor::to_value(result).ok()?))
+        }
+    }
 }
 
 /// Whether a DOM snapshot holds a closed shadow root: the page's scripts
@@ -7705,7 +8457,7 @@ fn const_calls() -> bool {
 /// Whether a read from the DOM snapshot makes only the tree nodes its
 /// printer reaches (see [`domax::Lazy`]); `NAVIGERA_LAZY_BUILD=0` makes
 /// the whole tree first, to compare against.
-fn lazy_build() -> bool {
+pub(crate) fn lazy_build() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NAVIGERA_LAZY_BUILD").map_or(true, |v| v.trim() != "0"))
 }
@@ -8440,6 +9192,7 @@ impl Page {
         if !delta_reads() || !rest_prime() || self.shared.is_single_target() {
             return "off";
         }
+        let generation = self.nav_generation();
         let Some(nodes) = self.dom_nodes(timeout) else { return "no node count" };
         if nodes <= JOURNAL_NODES {
             return "small page";
@@ -8451,15 +9204,19 @@ impl Page {
         if !rested {
             return "not primed";
         }
+        // The read that patches this asks for the document's listeners with
+        // its first command: its handle is asked for here, while the client
+        // pauses.
+        let _ = self.kept_object(&self.document, "document", timeout);
         let started = std::time::Instant::now();
-        let Some(text) = self.dom_snapshot(timeout) else { return "no snapshot" };
-        let Some(snap) = snap_from_text(&text) else { return "no document" };
-        drop(std::thread::spawn(move || drop(text)));
+        let Some(raw) = self.dom_snapshot(timeout) else { return "no snapshot" };
+        let Some(snap) = snap_from_raw(&raw) else { return "no document" };
+        drop(std::thread::spawn(move || drop(raw)));
         crate::timing::record("pre_read", started);
         if watched < snap.docs.len() as u64 || has_closed_shadow_root(&snap) {
             return "not watched whole";
         }
-        *self.kept.lock().unwrap() = Some(Kept { journal: id, snap, rested: true });
+        *self.kept.lock().unwrap() = Some(Kept { journal: id, snap, rested: true, generation });
         self.pre_journal.store(id, std::sync::atomic::Ordering::Relaxed);
         ""
     }
@@ -8501,7 +9258,12 @@ impl Page {
         // Only a read that arms a journal leaves one standing for itself,
         // and its snapshot.
         *self.journal.lock().unwrap() = None;
-        let prior = self.kept.lock().unwrap().take();
+        // A snapshot kept in another document is no base for this one: its
+        // journal is gone with that document, so a patch could only fail
+        // (after asking for the listeners and sending the delta function
+        // with the arming, 27 KB on a new document) and capture whole.
+        let generation = self.nav_generation();
+        let prior = self.kept.lock().unwrap().take().filter(|k| k.generation == generation);
         let tree_opts = !opts.json && opts.max_depth.is_none() && !self.shared.is_single_target();
         // A large page's tree is built from the DOM snapshot; anything that
         // path can't serve falls back to Chrome's tree below.
@@ -8582,6 +9344,9 @@ impl Page {
     /// The text tree built from the DOM snapshot (see `domax`): one
     /// snapshot serves the tree and the clickable elements.
     fn ax_tree_dom(&self, timeout: Duration, opts: &AxOptions, prior: Option<Kept>) -> Result<Value> {
+        // Taken before anything is armed: a navigation from here on leaves
+        // what this read keeps older than the next read's document.
+        let generation = self.nav_generation();
         // A scope is found first: only its subtree is built.
         let root_backend_id = match &opts.scope {
             Some(target) => Some(self.backend_id(target, DEFAULT_ELEMENT_WAIT, timeout)?),
@@ -8616,13 +9381,31 @@ impl Page {
                 // Armed before the capture: a change between the two leaves the
                 // journal dirty (a read again), never unseen.
                 if opts.journal && armed.is_none() {
+                    // The next read here is patched, and asks for the
+                    // document's listeners with its first command: the
+                    // document's handle comes in the arming's first round
+                    // trip, not one of its own then.
+                    let known = self.document.lock().unwrap().as_ref().is_some_and(|(g, _)| *g == generation);
+                    let document = (!known).then(|| {
+                        self.start(
+                            "Runtime.evaluate",
+                            json!({ "expression": "document", "objectGroup": "nv-global" }),
+                            timeout,
+                        )
+                    });
                     armed = self.arm_journal(timeout);
+                    let id = document
+                        .and_then(|d| self.finish(d).ok())
+                        .and_then(|v| v.pointer("/result/objectId").and_then(Value::as_str).map(str::to_string));
+                    if let Some(id) = id {
+                        *self.document.lock().unwrap() = Some((generation, id));
+                    }
                 }
                 let started = std::time::Instant::now();
-                let text = self.dom_snapshot(timeout).ok_or_else(|| anyhow::anyhow!("no DOM snapshot"))?;
+                let raw = self.dom_snapshot(timeout).ok_or_else(|| anyhow::anyhow!("no DOM snapshot"))?;
                 crate::timing::record("ax_dom_snapshot", started);
                 let started = std::time::Instant::now();
-                let snap = snap_from_text(&text).ok_or_else(|| anyhow::anyhow!("the snapshot has no document"))?;
+                let snap = snap_from_raw(&raw).ok_or_else(|| anyhow::anyhow!("the snapshot has no document"))?;
                 crate::timing::record("ax_dom_columns", started);
                 snap
             }
@@ -8637,17 +9420,17 @@ impl Page {
         let journal = armed.filter(|&(_, watched, _)| watched >= docs && !closed).map(|(id, _, rested)| (id, rested));
         *self.journal.lock().unwrap() = journal.map(|(id, _)| id);
         let started = std::time::Instant::now();
-        // The whole page's tree is made only for a scope (which must be
-        // found in it) or to compare against; else the printer makes the
-        // nodes it reaches, and stops at its limit.
-        let whole = root_backend_id.is_some() || !lazy_build();
+        // The whole page's tree is made only to compare against; a scope and
+        // the normal read both make the nodes the walk reaches, and stop at
+        // the limit.
+        let whole = !lazy_build();
         let strings = domax::strings(&snap);
         // The clickable elements and the tree read the same snapshot, side
         // by side.
         let (clicks, built, source) = std::thread::scope(|s| {
             let clicks = s.spawn(|| clickables_from(&snap));
             let (built, source) = match root_backend_id {
-                Some(backend) => (domax::build_scoped(&snap, backend), None),
+                Some(backend) => (None, domax::Lazy::scoped(&snap, &strings, backend)),
                 None if whole => (domax::build(&snap), None),
                 None => (None, domax::Lazy::new(&snap, &strings)),
             };
@@ -8658,9 +9441,11 @@ impl Page {
             bail!("the snapshot has no document");
         }
         crate::timing::record("ax_dom_build", started);
-        if let (Some(backend), Some(built)) = (root_backend_id, &built) {
-            let has = |nodes: &[ax::Node]| nodes.iter().any(|n| n.backend == Some(backend));
-            if !has(&built.nodes) && !built.frames.iter().any(|f| has(&f.nodes)) {
+        // `Lazy::scoped` is `None` only when the scope's backend is not in
+        // the snapshot at all; an empty root is a hidden scope, which
+        // `build_scoped` also rendered as an empty tree.
+        if let (Some(_backend), None) = (root_backend_id, &built) {
+            if source.is_none() {
                 bail!("the scope is not in the snapshot's tree");
             }
         }
@@ -8694,7 +9479,7 @@ impl Page {
         // way to the answer.
         std::thread::spawn(move || drop((built, render_opts)));
         match journal {
-            Some((journal, rested)) => *self.kept.lock().unwrap() = Some(Kept { journal, snap, rested }),
+            Some((journal, rested)) => *self.kept.lock().unwrap() = Some(Kept { journal, snap, rested, generation }),
             None => drop(std::thread::spawn(move || drop(snap))),
         }
         self.remember_refs(&rendered.refs, &url, root_backend_id);
@@ -9575,13 +10360,34 @@ mod tests {
 
     #[test]
     fn a_navigation_error_says_what_it_means_and_keeps_its_code() {
-        let e = net_error("net::ERR_NAME_NOT_RESOLVED");
+        let e = net_error("net::ERR_NAME_NOT_RESOLVED", "Chrome");
         assert!(e.starts_with("the host name did not resolve;"), "{e}");
         assert!(e.ends_with("(net::ERR_NAME_NOT_RESOLVED)"), "{e}");
-        assert!(net_error("net::ERR_CERT_DATE_INVALID").contains("certificate"));
+        assert!(net_error("net::ERR_CERT_DATE_INVALID", "Chrome").contains("certificate"));
         // Callers that look for the code still find it.
-        assert!(net_error("net::ERR_ABORTED").contains("ERR_ABORTED"));
-        assert_eq!(net_error("net::ERR_SOMETHING_NEW"), "the page could not be loaded (net::ERR_SOMETHING_NEW)");
+        assert!(net_error("net::ERR_ABORTED", "Chrome").contains("ERR_ABORTED"));
+        assert_eq!(
+            net_error("net::ERR_SOMETHING_NEW", "Chrome"),
+            "the page could not be loaded (net::ERR_SOMETHING_NEW)"
+        );
+    }
+
+    #[test]
+    fn a_refused_navigation_names_the_engine_that_refused() {
+        for engine in ["Lightpanda", "Chrome", "Edge", "the browser"] {
+            for code in ["net::ERR_UNSAFE_PORT", "net::ERR_HTTP_RESPONSE_CODE_FAILURE", "net::ERR_INVALID_URL"] {
+                let e = net_error(code, engine);
+                assert!(e.contains(engine), "{code} on {engine}: {e}");
+                assert!(e.ends_with(&format!("({code})")), "{e}");
+                if engine != "Chrome" {
+                    assert!(!e.contains("Chrome"), "{code} on {engine} names Chrome: {e}");
+                }
+            }
+        }
+        assert_eq!(
+            net_error("net::ERR_UNSAFE_PORT", "Lightpanda"),
+            "Lightpanda refuses to open that port, one on its list of unsafe ports (net::ERR_UNSAFE_PORT)"
+        );
     }
 
     #[test]

@@ -794,6 +794,8 @@ PAGES["/effects"] = ("effects", "#strip{width:200px;overflow-x:auto;white-space:
 <a id=self href="#">Top</a> <button id=copy>Copy</button> <button id=clip>Copy link</button>
 <button id=save>Save</button>
 <x-panel id=panel></x-panel> <x-badge id=badge></x-badge>
+<button id=add-pair>Add pair</button> <span id=pairs></span>
+<div id=bare>plain</div> <button id=poke>Poke</button>
 <p id=out>none</p>
 <script>
 const out = (t) => { document.getElementById('out').textContent = t; };
@@ -821,8 +823,21 @@ customElements.define('x-badge', class extends HTMLElement {
 });
 customElements.define('x-panel', class extends HTMLElement {
   constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<button id=bump>Bump</button>'; let n = 0;
-    this.shadowRoot.querySelector('button').onclick = () => { document.getElementById('badge').count = ++n; }; }
+    this.shadowRoot.querySelector('button').onclick = () => { document.getElementById(this.getAttribute('for') || 'badge').count = ++n; }; }
+  connectedCallback() { this.shadowRoot.querySelector('button').textContent = this.getAttribute('label') || 'Bump'; }
 });
+// A pair added after the page was first clicked.
+document.getElementById('add-pair').onclick = () => {
+  document.getElementById('pairs').innerHTML = '<x-badge id=badge2></x-badge><x-panel for=badge2 label=Raise></x-panel>';
+};
+// A shadow root attached to an element that was already in the page, and
+// a button that changes only what is inside it.
+function attachLate() { document.getElementById('bare').attachShadow({ mode: 'open' }).innerHTML = '<i>0</i>'; }
+let pokes = 0;
+document.getElementById('poke').onclick = () => {
+  const r = document.getElementById('bare').shadowRoot;
+  if (r) r.querySelector('i').textContent = String(++pokes);
+};
 </script>""")
 
 
@@ -830,7 +845,8 @@ PAGES["/toggles"] = ("toggles", "#tip{inset:auto;top:240px;left:20px;margin:0}#d
 <button id=open-tip>Open tip</button> <button id=close-tip>Close tip</button>
 <button id=late-tip>Late tip</button> <button id=late-dlg>Late dialog</button> <button id=noop>Does nothing</button>
 <div id=tip popover=manual>Tip</div>
-<dialog id=dlg>Dialog</dialog>
+<dialog id=dlg>Dialog</dialog> <button id=close-dlg>Close dialog</button>
+<details id=more><summary id=sum>More</summary>Details</details>
 <script>
 const tip = document.getElementById('tip'), dlg = document.getElementById('dlg');
 // A popover opening or closing changes no attribute: only its toggle says so.
@@ -841,6 +857,7 @@ document.getElementById('close-tip').onclick = () => tip.hidePopover();
 const late = (n) => n.dispatchEvent(new ToggleEvent('toggle', { oldState: 'closed', newState: 'open' }));
 document.getElementById('late-tip').onclick = () => late(tip);
 document.getElementById('late-dlg').onclick = () => late(dlg);
+document.getElementById('close-dlg').onclick = () => dlg.close();
 dlg.show();
 </script>""")
 
@@ -1024,12 +1041,52 @@ if (location.search.includes('closed')) {
 
 # Many more style rules than elements (a site's whole CSS bundle on a small
 # page): a read leaves walking them to the first action.
+PAGES["/index-churn"] = ("index churn", "", """
+<h1 id=top>Start</h1>
+<div id=status role=status>ready</div>
+<input id=a> <button id=go>Go</button>
+<div id=area></div>
+<script>
+let went = 0;
+document.getElementById('go').onclick = () => { document.getElementById('status').textContent = 'went ' + (++went); };
+</script>""")
+
+
 PAGES["/many-rules"] = ("many rules",
     "".join(f".p{i}{{color:#{i % 4096:03x}}}" for i in range(12000)) + " .row:hover{cursor:pointer}", """
 <button id=add onclick="const li = document.createElement('li'); li.className = 'row'; li.textContent = 'Added row'; rows.prepend(li)">Add</button>
 <ul id=rows></ul>
 <script>
 rows.innerHTML = Array.from({length: 2000}, (_, i) => `<li class=row>Row ${i}</li>`).join('');
+</script>""")
+
+PAGES["/rules-edge"] = ("rules edge", "", """
+<button id=add onclick="const li = document.createElement('li'); li.textContent = 'Added row'; rows.prepend(li)">Add</button>
+<ul id=rows></ul>
+<style id=many></style>
+<script>
+// As many style rules as twice the page's elements (one more with ?over):
+// the most a read walks for the next read.
+rows.innerHTML = Array.from({length: 1400}, (_, i) => `<li>Row ${i}</li>`).join('');
+const others = [...document.styleSheets].filter((s) => s.ownerNode !== many).reduce((n, s) => n + s.cssRules.length, 0);
+const want = 2 * document.getElementsByTagName('*').length + (location.search.includes('over') ? 1 : 0) - others;
+many.textContent = Array.from({length: want}, (_, i) => `.p${i}{color:red}`).join('');
+</script>""")
+
+PAGES["/root-walks"] = ("root walks", "", """
+<script>
+// Counts the walks of the whole document (navigera looks for shadow
+// roots with the document's tree walker).
+const walker = Document.prototype.createTreeWalker;
+window.walks = 0;
+Document.prototype.createTreeWalker = function (root, ...rest) { if (root === document) window.walks++; return walker.call(this, root, ...rest); };
+</script>
+<div id=one></div><div id=two></div>
+<button id=add onclick="const li = document.createElement('li'); li.textContent = 'Added row'; rows.append(li)">Add</button>
+<ul id=rows></ul>
+<script>
+for (const id of ['one', 'two']) document.getElementById(id).attachShadow({mode: 'open'}).innerHTML = `<p>card ${id}</p>`;
+rows.innerHTML = Array.from({length: 1500}, (_, i) => `<li>Row ${i}</li>`).join('');
 </script>""")
 
 PAGES["/clicks"] = ("clicks", ".menu{display:none} [aria-expanded=true] + .menu{display:block} .hidden{display:none} "

@@ -282,6 +282,33 @@ fn acme_supply_on_lightpanda() {
     assert!(support.contains("button \"Submit request\" [ref="), "{support}");
 }
 
+/// A page whose tree is larger than tungstenite's default 16 MiB frame:
+/// Lightpanda sends such an answer in one frame (30.6 MB for the bench's
+/// 60,051-element page), and the session read it instead of losing the
+/// connection ("the browser is gone").
+#[test]
+fn a_page_whose_tree_is_larger_than_a_websocket_frame_is_read() {
+    let Some(bin) = lightpanda() else {
+        eprintln!("skipping: no lightpanda binary");
+        return;
+    };
+    let Some(site) = start_site("tests/fixtures/edge_site.py", &["0"]) else {
+        eprintln!("skipping: python3 not available for the fixture site");
+        return;
+    };
+    let agent = Agent::new("large", bin);
+    agent.ok(&["goto", &format!("{}/slow?ms=0", site.base)]);
+    let rows = agent.ok(&[
+        "eval",
+        "(() => { const pad = 'x'.repeat(60); for (let i = 0; i < 150000; i++) { const d = document.createElement('div'); \
+         d.textContent = 'row ' + i + ' ' + pad; document.body.appendChild(d); } return document.body.children.length })()",
+    ]);
+    assert!(rows.as_u64().is_some_and(|n| n >= 150000), "{rows}");
+    let ax = agent.ax(&["--limit", "20"]);
+    assert!(ax.contains("row 0"), "{ax}");
+    assert_eq!(agent.ok(&["eval", "1 + 1"]), 2, "the session lived through the large answer");
+}
+
 #[test]
 fn start_refuses_a_session_running_another_engine() {
     let Some(bin) = lightpanda() else {
@@ -298,4 +325,36 @@ fn start_refuses_a_session_running_another_engine() {
     assert!(r["error"].as_str().unwrap().contains("already running the lightpanda engine"), "{r}");
     // Asking for the engine it runs is fine.
     assert_eq!(agent.ok(&["start"])["already_running"], true);
+}
+
+/// On Lightpanda too, an error page or a bot challenge is said in the
+/// answer that first shows it (the page's `responseStatus`, the request
+/// log's headers, `LP.getPageStatus` last).
+#[test]
+fn an_error_page_or_a_bot_challenge_is_said() {
+    let Some(bin) = lightpanda() else {
+        eprintln!("skipping: no lightpanda binary");
+        return;
+    };
+    let Some(site) = start_site("tests/fixtures/edge_site.py", &["0"]) else {
+        eprintln!("skipping: python3 not available for the fixture site");
+        return;
+    };
+    let agent = Agent::new("docstatus", bin);
+    let fine = agent.ok_response(&["goto", &format!("{}/keys", site.base)]);
+    assert!(fine["result"].get("status").is_none() && fine.get("notes").is_none(), "{fine}");
+    for (path, status, challenge) in [
+        ("/status?code=404", 404, None),
+        ("/status?code=500", 500, None),
+        ("/status?challenge=cloudflare&marker=1", 403, Some("cloudflare")),
+        ("/status?challenge=cloudflare", 403, Some("cloudflare")),
+        ("/status?challenge=vercel", 429, Some("vercel")),
+    ] {
+        let r = agent.ok_response(&["goto", &format!("{}{path}", site.base)]);
+        assert_eq!(r["result"]["status"], status, "{path}: {r}");
+        assert_eq!(r["result"].get("challenge").and_then(Value::as_str), challenge, "{path}: {r}");
+        assert!(r["notes"].as_array().is_some_and(|n| !n.is_empty()), "{path}: {r}");
+    }
+    let r = agent.ok_response(&["url"]);
+    assert!(r.get("notes").is_none(), "said once: {r}");
 }

@@ -545,3 +545,55 @@ fn second_crash_ends_the_session(name: &str, pause: Duration) {
     let a = browser.start("a", &[]);
     assert_eq!(a.text(&["eval", "1 + 1"]), "2");
 }
+
+/// A host whose directory was removed (a test's temp dir, a temp cleaner)
+/// can never be reached again: once its sessions are gone it closes its
+/// browser, without waiting out the grace period, and the files of a host
+/// started at the same paths after the directory was made again stay.
+#[cfg(unix)]
+#[test]
+fn a_host_nobody_can_reach_closes_and_leaves_the_next_hosts_files() {
+    if !chrome() {
+        return;
+    }
+    let runtime = tempfile::Builder::new().prefix("nv-gone").tempdir_in("/tmp").unwrap();
+    let dir = runtime.path().join("navigera");
+    let browser = Browser::new("gone", 60);
+    let start = |name: &str| {
+        let s = browser.session(name);
+        let mut cmd = browser.command();
+        cmd.env("XDG_RUNTIME_DIR", runtime.path());
+        let r = s.run_with(cmd, &["start", "--download-dir", &s.downloads_str()]);
+        assert!(r.0 && r.1["ok"] == true, "start {name}: {}", r.1);
+        s
+    };
+    let a = start("a");
+    let first = browser.wait_browsers(1, Duration::from_secs(5));
+    assert_eq!(first.len(), 1, "one browser");
+
+    // Kept while a session is on it.
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(a.text(&["eval", "1 + 1"]), "2", "a connected session carries on");
+    assert_eq!(browser.browsers(), first);
+
+    // The next session makes the directory again, and a host at the same paths.
+    let b = start("b");
+    assert_eq!(b.sessions_on_browser(), "shared (1 session)");
+    a.ok(&["quit"]);
+    eventually("the host nobody can reach closes its browser, well inside its grace", Duration::from_secs(10), || {
+        let now = browser.browsers();
+        now.len() == 1 && !now.contains(&first[0])
+    });
+
+    // The new host's socket and pid file are still there: the next session joins it.
+    let pids: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "pid"))
+        .collect();
+    assert_eq!(pids.len(), 1, "the new host's pid file: {pids:?}");
+    let c = start("c");
+    assert_eq!(c.sessions_on_browser(), "shared (2 sessions)");
+    assert_eq!(browser.browsers().len(), 1, "one browser for b and c");
+}

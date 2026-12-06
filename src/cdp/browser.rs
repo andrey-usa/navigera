@@ -27,6 +27,29 @@ pub struct LaunchOptions {
     pub debugging_port: Option<u16>,
     /// CDP over `--remote-debugging-pipe` instead of a WebSocket port.
     pub pipe: bool,
+    /// The form of the pipe's messages.
+    pub pipe_codec: super::client::Codec,
+}
+
+/// The name messages give a Chrome-family browser, by its executable's
+/// file name: Edge, Brave, Vivaldi, Opera or Chromium, else Chrome (its
+/// channels and chrome-headless-shell too).
+pub fn chromium_name(exe: &str) -> &'static str {
+    let file =
+        std::path::Path::new(exe).file_name().map(|f| f.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    [("edge", "Edge"), ("brave", "Brave"), ("vivaldi", "Vivaldi"), ("opera", "Opera"), ("chromium", "Chromium")]
+        .iter()
+        .find(|(part, _)| file.contains(part))
+        .map_or("Chrome", |(_, name)| name)
+}
+
+/// A CDP server engine's name as messages say it.
+fn server_title(server: CdpServer) -> &'static str {
+    match server {
+        CdpServer::Lightpanda => "Lightpanda",
+        CdpServer::Obscura => "Obscura",
+        CdpServer::Moli => "Moli",
+    }
 }
 
 /// Read in a tab: whether it is on screen, whether its window has the
@@ -99,6 +122,72 @@ pub struct Browser {
     node_client: Mutex<Option<CdpClient>>,
 }
 
+/// The last lines of a server's output file, for "why did it die" errors.
+fn log_tail(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path)
+        .map(|s| {
+            let lines: Vec<&str> = s.lines().collect();
+            let start = lines.len().saturating_sub(30);
+            lines[start..].join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// Spawn a CDP server engine and wait for its `/json/version` endpoint.
+/// If the server process exits before it listens, fail at once with its
+/// exit status and the last lines of its output — no 60 s wait for a
+/// process that is already dead. That is the whole point: a bad flag (an
+/// old Moli rejecting `--realtime`) or a missing library shows up in under
+/// a second instead of after the full timeout.
+fn try_launch_server(
+    program: &str,
+    args: &[String],
+    server: CdpServer,
+    port: u16,
+    log_path: &std::path::Path,
+) -> Result<(std::process::Child, String)> {
+    let log_file = crate::session::create_log(log_path).ok();
+    let log_file_err = log_file.as_ref().and_then(|f| f.try_clone().ok());
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .args(args)
+        .envs(serve_env(server).iter().copied())
+        .stdin(std::process::Stdio::null())
+        .stdout(log_file.map(std::process::Stdio::from).unwrap_or(std::process::Stdio::null()))
+        .stderr(log_file_err.map(std::process::Stdio::from).unwrap_or(std::process::Stdio::null()))
+        .spawn()
+        .with_context(|| format!("spawn `{program} {}`", args.join(" ")))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match transport::poll_ws_url_standalone(port, Duration::from_millis(250)) {
+            Ok(url) => return Ok((child, url)),
+            Err(e) => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    let tail = log_tail(log_path);
+                    anyhow::bail!(
+                        "`{program} {}` exited ({status}) before listening on 127.0.0.1:{port}\nlog tail ({log_path:?}):\n{tail}",
+                        args.join(" ")
+                    );
+                }
+                if std::time::Instant::now() >= deadline {
+                    let tail = log_tail(log_path);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!(
+                        "`{program} {}` did not come up on 127.0.0.1:{port}: {e:#}\nlog tail ({log_path:?}):\n{tail}",
+                        args.join(" ")
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl Browser {
     /// Launch a CDP server engine's `serve` directly (no Chromium flags, no
     /// shim) and connect the browser-level CDP session.
@@ -119,38 +208,27 @@ impl Browser {
         let log_path = crate::session::private_temp_dir()
             .unwrap_or_else(|_| std::env::temp_dir())
             .join(format!("{name}-serve-{port}.log"));
-        let log_file = crate::session::create_log(&log_path).ok();
-        let log_file_err = log_file.as_ref().and_then(|f| f.try_clone().ok());
-        let mut cmd = std::process::Command::new(&program);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        let mut child = cmd
-            .args(&args)
-            .envs(serve_env(server).iter().copied())
-            .stdin(std::process::Stdio::null())
-            .stdout(log_file.map(std::process::Stdio::from).unwrap_or(std::process::Stdio::null()))
-            .stderr(log_file_err.map(std::process::Stdio::from).unwrap_or(std::process::Stdio::null()))
-            .spawn()
-            .with_context(|| format!("spawn `{program} {}`", args.join(" ")))?;
-        let ws_url = match transport::poll_ws_url_standalone(port, Duration::from_secs(60)) {
-            Ok(url) => url,
+        // Old Moli (before 1.1.28) rejects --realtime at startup: run it
+        // once more with --layout only. It still works; the probe falls
+        // back to the 1x1 refresh for layout.
+        let (child, ws_url) = match try_launch_server(&program, &args, server, port, &log_path) {
+            Ok(v) => v,
             Err(e) => {
-                let log_tail = std::fs::read_to_string(&log_path)
-                    .map(|s| {
-                        let lines: Vec<&str> = s.lines().collect();
-                        let start = lines.len().saturating_sub(30);
-                        lines[start..].join("\n")
-                    })
-                    .unwrap_or_default();
-                let _ = child.kill();
-                let _ = child.wait();
-                anyhow::bail!(
-                    "`{program} {}` did not come up on 127.0.0.1:{port}: {e:#}\nlog tail ({log_path:?}):\n{log_tail}",
-                    args.join(" ")
-                );
+                if server == CdpServer::Moli && rejects_realtime(&log_tail(&log_path)) {
+                    let version = moli_version(&program);
+                    let who = if version.is_empty() { "Moli".to_string() } else { format!("Moli {version}") };
+                    // Unconditional, not timing::log: this is a one-time
+                    // degradation notice, not routine launch chatter, and
+                    // the user only learns their Moli is old from it. It
+                    // lands in the session log.
+                    eprintln!(
+                        "[browser] {who} has no --realtime: started with --layout; layouts are refreshed by a 1x1 screenshot; update Moli to 1.1.28+"
+                    );
+                    let fallback = moli_serve_args_layout_only(port);
+                    try_launch_server(&program, &fallback, server, port, &log_path)?
+                } else {
+                    return Err(e);
+                }
             }
         };
         crate::timing::log(&format!("[browser] {name} serve on 127.0.0.1:{port} -> {ws_url}"));
@@ -163,6 +241,7 @@ impl Browser {
             // whether its tree holds shadow roots and whether its press
             // reaches into them is asked with its first tab.
             let browser = Self::finish(handle, client, Some(child), None, ws_url);
+            let _ = browser.shared.engine.set(server_title(server));
             browser.shared.dialogs_mode.store(events::DIALOGS_ASK, std::sync::atomic::Ordering::Relaxed);
             browser.shared.layout_mode.store(events::LAYOUT_ASK, std::sync::atomic::Ordering::Relaxed);
             browser.shared.ax_shadow_mode.store(events::AX_SHADOW_ASK, std::sync::atomic::Ordering::Relaxed);
@@ -171,6 +250,7 @@ impl Browser {
         }
         let shared = Arc::new(Shared::default());
         shared.single_target.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = shared.engine.set(server_title(server));
         events::spawn(handle, &client, Arc::clone(&shared));
         Ok(Self {
             handle: handle.clone(),
@@ -192,17 +272,18 @@ impl Browser {
         let started = std::time::Instant::now();
         #[cfg(unix)]
         if opts.pipe && opts.debugging_port.is_none() {
-            let launched =
-                transport::launch_chrome_pipe(&opts.exe, opts.headless, &opts.chrome_flags).context("launch chrome")?;
+            let launched = transport::launch_chrome_pipe(&opts.exe, opts.headless, &opts.chrome_flags, opts.pipe_codec)
+                .context("launch chrome")?;
             crate::timing::record("spawn", started);
             let client = {
                 let _guard = handle.enter();
-                handle.block_on(CdpClient::connect_pipe(launched.from_browser, launched.to_browser))
+                handle.block_on(CdpClient::connect_pipe(launched.from_browser, launched.to_browser, opts.pipe_codec))
             }
             .context("connect to the browser over its pipe")?;
             let mut browser =
                 Self::finish(handle, client, Some(launched.child), Some(launched.profile_dir), "pipe".into());
             browser.stderr = Some(launched.stderr);
+            let _ = browser.shared.engine.set(chromium_name(&opts.exe));
             return Ok(browser);
         }
         let LaunchedChrome { child, profile_dir, ws_url, job } =
@@ -214,6 +295,7 @@ impl Browser {
         crate::timing::record("ws_connect", connect_started);
         let mut browser = Self::finish(handle, client, Some(child), Some(profile_dir), ws_url);
         browser.job = job;
+        let _ = browser.shared.engine.set(chromium_name(&opts.exe));
         Ok(browser)
     }
 
@@ -253,6 +335,7 @@ impl Browser {
         browser.job = launched.job;
         browser.node_ws = launched.node_ws;
         browser.shared.adopt_windows.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = browser.shared.engine.set("Electron");
         Ok(browser)
     }
 
@@ -327,9 +410,9 @@ impl Browser {
         Self::finish(handle, client, None, None, label)
     }
 
-    /// A sender of raw JSON texts to the browser (see
+    /// A sender of raw messages to the browser (see
     /// [`CdpClient::raw_writer`]).
-    pub fn raw_writer(&self) -> Result<tokio::sync::mpsc::UnboundedSender<String>> {
+    pub fn raw_writer(&self) -> Result<tokio::sync::mpsc::UnboundedSender<Vec<u8>>> {
         self.client.raw_writer()
     }
 
@@ -1033,10 +1116,44 @@ fn obscura_serve_args(port: u16) -> Vec<String> {
 
 /// `moli serve` arguments. Without `--layout` Moli answers geometry from a
 /// fixed compatibility layout and paints nothing: clicks would land on
-/// made-up boxes and screenshots would fail.
+/// made-up boxes and screenshots would fail. `--realtime` (Moli 1.1.28+)
+/// keeps geometry current without a screenshot, so a script-added element
+/// has a box and `innerText` at the next read and boxes follow a scroll;
+/// it takes precedence over `--layout`, which stays for the first layout.
+/// Moli before 1.1.28 rejects the unknown flag, so 1.1.28 is the floor for
+/// live layout — older Moli still works, via the fallback below and the
+/// 1x1 refresh. Whether the engine's layout is live is still probed, not
+/// assumed.
 fn moli_serve_args(port: u16) -> Vec<String> {
     let port = port.to_string();
-    ["serve", "--host", "127.0.0.1", "--port", &port, "--layout"].iter().map(|s| s.to_string()).collect()
+    ["serve", "--host", "127.0.0.1", "--port", &port, "--layout", "--realtime"].iter().map(|s| s.to_string()).collect()
+}
+
+/// The same launch without `--realtime`: what old Moli runs after it
+/// rejects the flag (see `launch_server`).
+fn moli_serve_args_layout_only(port: u16) -> Vec<String> {
+    moli_serve_args(port).into_iter().filter(|a| a != "--realtime").collect()
+}
+
+/// clap's rejection of an unknown `--realtime` flag, as Moli before 1.1.28
+/// prints it: `error: unexpected argument '--realtime' found`.
+fn rejects_realtime(log_tail: &str) -> bool {
+    log_tail.contains("unexpected argument '--realtime'")
+}
+
+/// Moli's version (`moli 1.1.27` -> `1.1.27`); best effort, empty when the
+/// binary cannot say.
+fn moli_version(bin: &str) -> String {
+    std::process::Command::new(bin)
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8(o.stdout)
+                .ok()
+                .and_then(|s| s.split_whitespace().last().map(|v| v.trim_start_matches('v').to_string()))
+        })
+        .unwrap_or_default()
 }
 
 /// `lightpanda serve` arguments. `serve` loads no sub-resources by default:
@@ -1086,6 +1203,22 @@ mod tests {
     use super::TabView;
 
     #[test]
+    fn a_chrome_family_browser_is_named_by_its_executable() {
+        for (exe, name) in [
+            ("/opt/google/chrome/chrome", "Chrome"),
+            ("/home/u/.cache/navigera/chrome-headless-shell-linux64/chrome-headless-shell", "Chrome"),
+            ("/usr/bin/microsoft-edge", "Edge"),
+            ("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "Edge"),
+            ("/usr/bin/brave-browser", "Brave"),
+            ("/usr/bin/chromium-browser", "Chromium"),
+            ("/usr/bin/vivaldi-stable", "Vivaldi"),
+            ("/usr/bin/opera", "Opera"),
+        ] {
+            assert_eq!(chromium_name(exe), name, "{exe}");
+        }
+    }
+
+    #[test]
     fn the_users_tab_is_the_focused_one_else_the_one_shown_last() {
         let view = |visible, focused, shown_at| TabView { visible, focused, shown_at };
         // The window with the keyboard wins, even over a tab shown later.
@@ -1128,6 +1261,88 @@ mod tests {
         let args = serve_args(CdpServer::Moli, 9335);
         assert_eq!(&args[..5], ["serve", "--host", "127.0.0.1", "--port", "9335"]);
         assert!(args.iter().any(|a| a == "--layout"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--realtime"), "{args:?}");
         assert!(serve_env(CdpServer::Obscura).is_empty() && serve_env(CdpServer::Moli).is_empty());
+        let layout_only = moli_serve_args_layout_only(9335);
+        assert!(layout_only.iter().any(|a| a == "--layout"), "{layout_only:?}");
+        assert!(!layout_only.iter().any(|a| a == "--realtime"), "{layout_only:?}");
+    }
+
+    #[test]
+    fn rejects_realtime_spots_clap() {
+        assert!(rejects_realtime(
+            "error: unexpected argument '--realtime' found\n\nUsage: moli serve --host <HOST> --port <PORT> --layout"
+        ));
+        assert!(!rejects_realtime("error: something else went wrong"));
+        assert!(!rejects_realtime(""));
+    }
+
+    fn fake_engine(name: &str, unix_script: &str, windows_script: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("navigera-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            let _ = windows_script;
+            let bin = dir.join("fake-moli");
+            crate::proc::write_script(&bin, unix_script);
+            bin
+        }
+        #[cfg(windows)]
+        {
+            let _ = unix_script;
+            // Windows cannot execute a shebang script (os error 193);
+            // a .bat file runs through cmd.exe.
+            let bin = dir.join("fake-moli.bat");
+            std::fs::write(&bin, windows_script).unwrap();
+            bin
+        }
+    }
+
+    #[test]
+    fn a_server_that_exits_before_listening_fails_at_once() {
+        let bin = fake_engine(
+            "fake-engine-exits",
+            "#!/bin/sh\necho 'fake engine: cannot start (test)' >&2\nexit 2\n",
+            "@echo off\r\necho fake engine: cannot start (test) 1>&2\r\nexit /b 2\r\n",
+        );
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let started = std::time::Instant::now();
+        let err = match Browser::launch_server(rt.handle(), CdpServer::Moli, bin.to_str().unwrap()) {
+            Ok(_) => panic!("launch_server should have failed"),
+            Err(e) => e,
+        };
+        // Fail-fast means seconds, not the 60 s wait: 5 s leaves margin
+        // for a slow Windows runner (cmd.exe spawn measured 2.02 s).
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
+        let msg = format!("{err:#}");
+        assert!(msg.contains("fake engine: cannot start (test)"), "{msg}");
+        // ExitStatus displays as "exit status: 2" on Unix, "exit code: 2"
+        // on Windows.
+        assert!(msg.contains("exit status: 2") || msg.contains("exit code: 2"), "{msg}");
+    }
+
+    #[test]
+    fn old_moli_falls_back_to_layout_only() {
+        // First spawn prints clap's rejection and exits 2; the relaunch
+        // (no --realtime) prints a different error and exits 2. The launch
+        // must fail fast on the layout-only command line, proving the
+        // relaunch ran.
+        let bin = fake_engine(
+            "fake-engine-fallback",
+            "#!/bin/sh\ncase \"$*\" in\n  *--realtime*) echo \"error: unexpected argument '--realtime' found\" >&2; exit 2;;\n  *) echo 'fake engine: layout-only run also failed (test)' >&2; exit 2;;\nesac\n",
+            "@echo off\r\necho %* | findstr /C:\"--realtime\" >nul\r\nif %errorlevel%==0 (\r\n  echo error: unexpected argument '--realtime' found 1>&2\r\n  exit /b 2\r\n)\r\necho fake engine: layout-only run also failed (test) 1>&2\r\nexit /b 2\r\n",
+        );
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let started = std::time::Instant::now();
+        let err = match Browser::launch_server(rt.handle(), CdpServer::Moli, bin.to_str().unwrap()) {
+            Ok(_) => panic!("launch_server should have failed"),
+            Err(e) => e,
+        };
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--layout"), "{msg}");
+        assert!(!msg.contains("--realtime"), "{msg}");
+        assert!(msg.contains("layout-only run also failed"), "{msg}");
     }
 }

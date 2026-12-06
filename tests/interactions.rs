@@ -945,6 +945,21 @@ fn a_click_that_changes_nothing_says_so() {
     assert_eq!(s.text(&["get", "text", "--selector", "#out"]), "later");
     let r = s.ok(&["click", "--role", "button", "--name", "Bump"]);
     assert!(r.get("no_effect").is_none(), "shadow root: {r}");
+    // Components the page adds later: the roots inserted are watched from
+    // the next click on (the document's list takes what was inserted).
+    s.ok(&["click", "--selector", "#add-pair"]);
+    let r = s.ok(&["click", "--role", "button", "--name", "Raise"]);
+    assert!(r.get("no_effect").is_none(), "inserted shadow root: {r}");
+    assert!(r["effect_trace"].as_str().unwrap_or_default().contains("dom"), "inserted shadow root: {r}");
+    // A root attached to an element already in the page isn't in the list:
+    // the click doesn't say nothing changed, and the root is watched after.
+    s.ok(&["eval", "attachLate()"]);
+    let r = s.ok(&["click", "--selector", "#poke"]);
+    assert!(r.get("no_effect").is_none(), "late shadow root: {r}");
+    let r = s.ok(&["click", "--selector", "#poke"]);
+    assert!(r["effect_trace"].as_str().unwrap_or_default().contains("dom"), "late shadow root, again: {r}");
+    let r = s.ok(&["click", "--selector", "#noop"]);
+    assert!(r.get("no_effect").is_some(), "every root watched: {r}");
     // Typing into a field or opening a <select> isn't judged.
     let r = s.ok(&["click", "--selector", "#q"]);
     assert!(r.get("no_effect").is_none(), "field: {r}");
@@ -964,6 +979,108 @@ fn a_click_that_changes_nothing_says_so() {
     assert!(r.get("no_effect").is_none(), "checkbox: {r}");
 }
 
+/// A seeded run of DOM changes in the page: after each one, the element
+/// index a click and a history entry read from (`nvFind`, kept per
+/// document as `__nvIdx`) must list what a query of the whole document
+/// lists, the same elements in the same order. Changes cover insertions,
+/// removals, moves (also into and out of a shadow root), `innerHTML`,
+/// `replaceWith`, `role`/`aria-live` set and removed, attributes the index
+/// ignores, and inserts too big to re-match (the index is queried again).
+/// Records reach the index both ways: taken at the call, and delivered to
+/// its observer between steps.
+const INDEX_CHURN: &str = r#"
+const k = window.__nvIdx;
+if (!k || !k.mo) return 'no index, or no observer: ' + !!k;
+const SEL = { says: 'h1,[role=status],[role=alert],[aria-live=polite],[aria-live=assertive],output', controls: 'input,textarea,select' };
+let seed = 0, checks = 0, bulk = 0, shadowed = 0, moved = 0;
+const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+const area = document.getElementById('area');
+const TAGS = ['div', 'span', 'p', 'section', 'h1', 'h2', 'output', 'input', 'textarea', 'select'];
+const LEAF = new Set(['input', 'textarea', 'select']);
+const make = (depth) => {
+  const e = document.createElement(TAGS[rnd(TAGS.length)]);
+  const r = rnd(6);
+  if (r === 0) e.setAttribute('role', ['status', 'alert', 'note'][rnd(3)]);
+  if (r === 1) e.setAttribute('aria-live', ['polite', 'assertive', 'off'][rnd(3)]);
+  if (!LEAF.has(e.localName) && depth > 0) for (let i = rnd(4); i > 0; i--) e.appendChild(make(depth - 1));
+  return e;
+};
+const pick = () => { const all = area.getElementsByTagName('*'); return all.length ? all[rnd(all.length)] : area; };
+const box = () => { const e = pick(); return LEAF.has(e.localName) ? area : e; };
+for (const seed0 of [7, 1234, 99991]) {
+  seed = seed0;
+  area.textContent = '';
+  const host = document.createElement('div');
+  area.appendChild(host);
+  const sr = host.attachShadow({ mode: 'open' });
+  for (let step = 0; step < 300; step++) {
+    try {
+      const op = rnd(13), e = pick();
+      if (op <= 2) { const p = box(); p.insertBefore(make(3), rnd(2) ? p.firstChild : null); }
+      else if (op === 3 && e !== area) e.remove();
+      else if (op === 4) { const t = box(); if (!e.contains(t)) { (t.moveBefore && rnd(2) ? t.moveBefore(e, null) : t.appendChild(e)); moved++; } }
+      else if (op === 5) { if (rnd(2)) e.setAttribute('role', ['status', 'alert', 'note'][rnd(3)]); else e.removeAttribute('role'); }
+      else if (op === 6) { if (rnd(2)) e.setAttribute('aria-live', ['polite', 'assertive', 'off'][rnd(3)]); else e.removeAttribute('aria-live'); }
+      else if (op === 7) box().innerHTML = rnd(2) ? '<p><output>o</output><span role=alert>x</span><input></p><h1>h</h1>' : '';
+      else if (op === 8) { if (e !== area && !e.contains(host) && rnd(3)) { sr.appendChild(e); shadowed++; } else if (sr.firstElementChild) box().appendChild(sr.firstElementChild); }
+      else if (op === 9 && e !== area) { e.className = 'c' + rnd(9); e.id = 'i' + rnd(99); }
+      else if (op === 10 && rnd(6) === 0) { const f = document.createDocumentFragment(); for (let i = 0; i < 350; i++) f.appendChild(make(0)); area.appendChild(f); bulk++; }
+      else if (op === 11 && e !== area) e.replaceWith(make(2));
+      else if (op === 12 && area.getElementsByTagName('*').length > 1500) area.textContent = '';
+    } catch (_) {}
+    if (rnd(3) === 0) await null;
+    for (const g of ['says', 'controls']) {
+      const a = k.get(g), b = [...document.querySelectorAll(SEL[g])];
+      checks++;
+      if (a.length !== b.length || a.some((x, i) => x !== b[i])) return `seed ${seed0} step ${step} ${g}: index lists ${a.length}, the document ${b.length}`;
+    }
+  }
+}
+return { ok: document.getElementById('area') === area, checks, bulk, shadowed, moved, live: k.live };
+"#;
+
+/// What a history entry's `page` was read as before the element index: a
+/// query of the whole document for each part.
+const PAGE_SAYS_BY_QUERY: &str = r#"(() => {
+  const line = (e) => ((e && (e.innerText || e.textContent)) || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const shown = (e) => e.getClientRects().length > 0;
+  const h1 = [...document.querySelectorAll('h1')].find(shown);
+  const said = [...document.querySelectorAll('[role=status],[role=alert],[aria-live=polite],[aria-live=assertive],output')]
+    .filter(shown).map(line).filter(Boolean);
+  return { title: document.title, h1: line(h1), status: [...new Set(said)].slice(0, 3) };
+})()"#;
+
+#[test]
+fn the_element_index_lists_what_a_query_of_the_document_does() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("index", &[]);
+    s.ok(&["goto", &format!("{}/index-churn", site.url)]);
+    // A click builds both groups: the form fields it compares, and the
+    // heading and status messages its history entry reads.
+    s.ok(&["click", "--selector", "#go"]);
+    let h = s.ok(&["history"]);
+    let page = &h["history"].as_array().unwrap().last().unwrap()["page"];
+    assert_eq!(page, &s.ok(&["eval", PAGE_SAYS_BY_QUERY]), "{h}");
+    assert_eq!(page["status"][0], "went 1", "{h}");
+    let r = s.ok(&["eval", INDEX_CHURN]);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["checks"].as_u64().unwrap() >= 1800 && r["bulk"].as_u64().unwrap() > 0, "{r}");
+    assert!(r["shadowed"].as_u64().unwrap() > 0 && r["moved"].as_u64().unwrap() > 0, "{r}");
+    // After the churn, a heading and a message the page adds later, and
+    // the first heading hidden by style (no element changed): the history
+    // entry says what a query of the document says.
+    s.ok(&[
+        "eval",
+        "document.getElementById('area').textContent = ''; document.getElementById('top').style.display = 'none'; \
+         document.getElementById('area').innerHTML = '<section><h1>Later heading</h1><p aria-live=polite>Saved 3</p></section>'",
+    ]);
+    s.ok(&["click", "--selector", "#go"]);
+    let h = s.ok(&["history"]);
+    let page = &h["history"].as_array().unwrap().last().unwrap()["page"];
+    assert_eq!(page, &s.ok(&["eval", PAGE_SAYS_BY_QUERY]), "{h}");
+    assert_eq!((page["h1"].as_str(), page["status"].as_array().map(Vec::len)), (Some("Later heading"), Some(2)), "{h}");
+}
+
 /// `show()` and `showPopover()` queue their `toggle` as a later task, so an
 /// earlier click's can land while the next click watches for its effect: a
 /// toggle saying a dialog or popover went to the state it already had is
@@ -981,6 +1098,12 @@ fn a_toggle_an_earlier_click_queued_is_not_the_next_clicks_effect() {
     for target in ["#late-tip", "#late-dlg", "#noop"] {
         let r = s.ok(&["click", "--selector", target]);
         assert!(r.get("no_effect").is_some(), "{target}: {r}");
+    }
+    // A dialog or a <details> says it opened or closed in its `open`
+    // attribute (its own `toggle` comes a task later).
+    for target in ["#sum", "#close-dlg"] {
+        let r = s.ok(&["click", "--selector", target]);
+        assert!(r.get("no_effect").is_none(), "{target}: {r}");
     }
 }
 
@@ -1057,6 +1180,18 @@ fn a_click_before_the_page_wired_the_element_is_sent_again() {
     let (waited, w) = late.run(&["wait", "--js", "window.hits > 0"]);
     assert!(waited && w["ok"] == true, "ms=150, read late: the click never counted: {w}\nclick: {r}");
     assert_eq!(late.ok(&["eval", "window.hits"]), 1, "ms=150, read late: {r}");
+    // The same after another action on the button: that action asked for
+    // the document's objects, the counter with them, and the click counts
+    // with what it asked for.
+    std::fs::write(
+        &steps,
+        format!("goto {}/wired-late?ms=150\nfocus --selector #go\nclick --selector #go\n", site.url),
+    )
+    .unwrap();
+    let r = late.ok(&["batch", &steps_arg]);
+    let (waited, w) = late.run(&["wait", "--js", "window.hits > 0"]);
+    assert!(waited && w["ok"] == true, "ms=150, focus first, read late: the click never counted: {w}\nclick: {r}");
+    assert_eq!(late.ok(&["eval", "window.hits"]), 1, "ms=150, focus first, read late: {r}");
     let _ = std::fs::remove_file(&steps);
 }
 
@@ -1164,7 +1299,13 @@ fn a_reset_never_has_two_pages_and_a_headless_browser_loads_no_address_bar() {
         s.ok(&["goto", &format!("{}/effects", site.url)]);
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(watch.join().unwrap(), 1, "a reset had the old and the new tab open at once");
+    let most = watch.join().unwrap();
+    assert!(
+        most > 0,
+        "the watcher never read a page from the browser's DevTools port {port}: {:?}",
+        browser_targets(port)
+    );
+    assert_eq!(most, 1, "a reset had the old and the new tab open at once");
     let targets = browser_targets(port);
     assert_eq!(pages(&targets), 1, "{targets:?}");
     let ui: Vec<_> = targets.iter().filter(|(kind, url)| kind != "page" && url.contains("omnibox")).collect();
@@ -1462,9 +1603,13 @@ fn what_a_page_made_clickable_has_a_ref_that_clicks() {
     for what in ["Pass-through", "#empty", "#guard"] {
         assert!(!ax.lines().any(|l| l.contains("clickable") && l.contains(what)), "{what}: {ax}");
     }
-    s.ok(&["click", &send]);
+    // The click's own answer has the title its handler set: the state it
+    // reports is read after the press (with the press's last look).
+    let r = s.ok(&["click", &send]);
+    assert_eq!(r["title"], "send-forward", "{r}");
     assert_eq!(s.ok(&["title"]), "send-forward");
-    s.ok(&["click", &row]);
+    let r = s.ok(&["click", &row]);
+    assert_eq!(r["title"], "open KelceyQuisque", "{r}");
     assert_eq!(s.ok(&["title"]), "open KelceyQuisque");
 }
 
@@ -2447,6 +2592,94 @@ fn a_read_leaves_walking_a_large_style_sheet_to_the_first_action() {
     let _ = std::fs::remove_file(&trace);
 }
 
+/// A read walks the page's style rules for the next read while they number
+/// at most twice its elements (here exactly that: the plain `ax` after it
+/// is patched), not one more (`?over`: it captures again). Elements are
+/// counted only as far as that.
+#[test]
+fn a_read_walks_style_rules_up_to_twice_the_pages_elements() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let trace = std::env::temp_dir().join(format!("nv-interactions-rules-edge-{}.jsonl", std::process::id()));
+    let name = std::env::temp_dir()
+        .join(format!("nv-interactions-rules-edge-{}.sock", std::process::id()))
+        .display()
+        .to_string();
+    let _ = std::fs::remove_file(&trace);
+    let out = Command::new(tool_exe())
+        .env("NAVIGERA_CDP_TRACE", &trace)
+        .env_remove("NAVIGERA_REST_PRIME")
+        .args(["--session", &name, "start"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run navigera");
+    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stdout));
+    let run = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .args(["--session", &name])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let captures = || {
+        std::fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("\"DOMSnapshot.captureSnapshot\""))
+            .count()
+    };
+    for (query, again) in [("", 0), ("?over", 1)] {
+        run(&["goto", &format!("{}/rules-edge{query}", site.url)]);
+        assert!(run(&["ax"]).contains("Row 0"));
+        let first = captures();
+        assert!(run(&["ax"]).contains("Row 0"));
+        assert_eq!(captures(), first + again, "the plain read after a read of /rules-edge{query}");
+    }
+    run(&["quit"]);
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The page is walked for shadow roots once per read and none for the
+/// click after it: the plain `ax` after a read arms its journal with the
+/// roots its delta found, and the click's change watch takes the list the
+/// read's arming left. The page counts the walks of its document.
+#[test]
+fn reads_and_the_click_after_them_walk_the_page_for_shadow_roots_once() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let name = std::env::temp_dir()
+        .join(format!("nv-interactions-root-walks-{}.sock", std::process::id()))
+        .display()
+        .to_string();
+    let run = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .env_remove("NAVIGERA_REST_PRIME")
+            .args(["--session", &name])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        assert!(out.status.success(), "{args:?} failed: {}", String::from_utf8_lossy(&out.stdout));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&["start"]);
+    run(&["goto", &format!("{}/root-walks", site.url)]);
+    let walks = || run(&["eval", "window.walks"]).lines().last().unwrap_or_default().trim().to_string();
+    let mut seen = Vec::new();
+    assert!(run(&["ax"]).contains("card two"));
+    seen.push(walks());
+    assert!(run(&["ax"]).contains("Row 0"));
+    seen.push(walks());
+    run(&["click", "--selector", "#add"]);
+    seen.push(walks());
+    assert!(run(&["ax"]).contains("Added row"));
+    seen.push(walks());
+    run(&["quit"]);
+    assert_eq!(seen, ["1", "2", "3", "4"], "walks after: ax, ax, click (its read included), ax");
+}
+
 /// A client that pauses between commands (an agent reading what `goto`
 /// said) has the large page read ahead while it pauses: its first `ax`
 /// captures nothing and still shows what changed after `goto`, even when
@@ -2511,6 +2744,63 @@ fn the_first_read_after_a_paused_goto_was_read_ahead() {
     assert_eq!(captures(), before + 1, "a script's read captures for itself");
     run(&["quit"]);
     let _ = std::fs::remove_file(&trace);
+}
+
+/// The first read of a new document doesn't try to patch the last
+/// document's snapshot (its journal went with that document): it asks for
+/// no listeners and arms a journal of its own, fetching the document's
+/// handle in the same round trip. The read after it is patched and asks for
+/// the listeners with its first command, the handle already there.
+#[test]
+fn a_new_documents_first_read_patches_nothing_from_the_last_one() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let trace = std::env::temp_dir().join(format!("nv-interactions-newdoc-{}.jsonl", std::process::id()));
+    let name =
+        std::env::temp_dir().join(format!("nv-interactions-newdoc-{}.sock", std::process::id())).display().to_string();
+    let _ = std::fs::remove_file(&trace);
+    let out = Command::new(tool_exe())
+        .env("NAVIGERA_CDP_TRACE", &trace)
+        .env_remove("NAVIGERA_PRE_READ")
+        .env_remove("NAVIGERA_REST_PRIME")
+        .env_remove("NAVIGERA_DELTA_READ")
+        .args(["--session", &name, "start"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run navigera");
+    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stdout));
+    let run = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .args(["--session", &name])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let lines = || std::fs::read_to_string(&trace).unwrap_or_default().lines().map(str::to_string).collect::<Vec<_>>();
+    let count = |part: &[String], what: &str| part.iter().filter(|l| l.contains(what)).count();
+    let page = format!("{}/clicks", site.url);
+    // Sent at once, as a script does: no read ahead between them.
+    run(&["goto", &page]);
+    assert!(run(&["ax"]).contains("SKU-00000"));
+    run(&["goto", &page]);
+    let at_goto = lines().len();
+    assert!(run(&["ax"]).contains("SKU-00000"));
+    let after_first = lines();
+    assert!(run(&["ax"]).contains("SKU-00000"));
+    let after_second = lines();
+    run(&["quit"]);
+    let _ = std::fs::remove_file(&trace);
+    let first = &after_first[at_goto..];
+    let second = &after_second[after_first.len()..];
+    let (listeners, document) = ("\"DOMDebugger.getEventListeners\"", "\"expression\":\"document\"");
+    assert_eq!(count(first, listeners), 0, "the new document's first read tried a patch: {first:#?}");
+    assert_eq!(count(first, document), 1, "the first read fetches the document's handle as it arms: {first:#?}");
+    assert_eq!(count(first, "\"DOMSnapshot.captureSnapshot\""), 1, "the first read captures: {first:#?}");
+    assert_eq!(count(second, listeners), 1, "the second read is patched: {second:#?}");
+    assert_eq!(count(second, document), 0, "the second read had the handle: {second:#?}");
+    assert_eq!(count(second, "\"DOMSnapshot.captureSnapshot\""), 0, "the second read is patched: {second:#?}");
 }
 
 /// After a click whose fetch has started, the snapshot waits for that fetch
@@ -3011,6 +3301,31 @@ fn a_screenshot_with_a_quality_is_a_jpeg() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// `screenshot` asks Chrome for a PNG encoded for speed: it must hold the
+/// pixels of Chrome's default encoding of the same view, at its size.
+#[test]
+fn a_png_screenshot_has_the_pixels_of_chromes_default_encoding() {
+    use base64::Engine as _;
+    if !chrome() {
+        return;
+    }
+    let s = Session::start("shot-fast-png", &[]);
+    s.ok(&[
+        "goto",
+        "data:text/html,<body style='margin:0;background:linear-gradient(90deg,%23c33,%2339c)'>\
+         <h1 style='color:white'>navigera</h1><p>Every pixel the same.</p></body>",
+    ]);
+    let path = std::env::temp_dir().join(format!("nv-fast-png-{}.png", std::process::id()));
+    s.ok(&["screenshot", "--path", &path.display().to_string()]);
+    let fast = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    let r = s.ok(&["cdp", "Page.captureScreenshot", r#"{"format":"png"}"#]);
+    let data = r["result"]["data"].as_str().unwrap_or_else(|| panic!("{r}"));
+    let default = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+    let digest = |png: &[u8]| navigera::annotate::pixel_digest(png).expect("an 8-bit RGB(A) PNG");
+    assert_eq!(digest(&fast), digest(&default), "{} vs {} bytes", fast.len(), default.len());
+}
+
 /// A capture asked for right after a click that confirm()s, posts and reloads
 /// the page used to go unanswered for the session's whole 35 s timeout.
 #[test]
@@ -3202,4 +3517,80 @@ fn actions_follow_the_document_and_values_arrive_as_written() {
     s.ok(&["fill", "--selector", "textarea", "--value", "x"]);
     s.ok(&["click", "--text", "Go 1"]);
     assert_eq!(s.ok(&["eval", read]), "x");
+}
+
+/// navigera's page functions are kept on an object of its own in each
+/// document: the first call there sends a function and keeps it on that
+/// store, the calls after run it by key. The store is asked for in the
+/// round trip that asks for the document's global object, never after a
+/// call (as an object ask for one function was: Chrome answers that with
+/// the function's whole source), and every call names it first. A new
+/// document gets a store of its own, and clicks count right in both.
+#[test]
+fn page_functions_are_kept_on_a_store_of_each_document() {
+    if !chrome() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("cdp.jsonl");
+    let session = dir.path().join("kept.sock").display().to_string();
+    let run = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env("NAVIGERA_CDP_TRACE", &trace)
+            .env_remove("NAVIGERA_OUTPUT")
+            .args(["--session", &session])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&["start"]);
+    let page = "data:text/html,<button id=b onclick=\"this.textContent=Number(this.textContent)%2B1\">0</button>";
+    // The third document is acted on before its click: that action sets
+    // the document up, and the click asks for nothing of its own.
+    for (doc, clicks, focus) in [(0, 3, false), (1, 2, false), (2, 1, true)] {
+        run(&["goto", &format!("{page}<i>{doc}</i>")]);
+        if focus {
+            run(&["focus", "--selector", "#b"]);
+        }
+        for _ in 0..clicks {
+            run(&["click", "--selector", "#b"]);
+        }
+        assert_eq!(run(&["eval", "document.getElementById('b').textContent"]), clicks.to_string(), "document {doc}");
+    }
+    run(&["quit", "--close-browser"]);
+    let lines: Vec<Value> =
+        std::fs::read_to_string(&trace).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let is_global = |l: &Value| l["method"] == "Runtime.evaluate" && l["params"]["expression"] == "globalThis";
+    // An object asked for the session's own use, other than the global
+    // object: the store, with DevTools' getEventListeners on it in a
+    // document that loaded a moment ago, where a click counts what listens
+    // as its press comes. No round trip of the click's own for that.
+    let asks: Vec<usize> = (0..lines.len())
+        .filter(|&i| {
+            let l = &lines[i];
+            l["method"] == "Runtime.evaluate" && l["params"]["objectGroup"] == "nv-global" && !is_global(l)
+        })
+        .collect();
+    assert_eq!(asks.len(), 3, "one store per document, nothing else: {asks:?}");
+    for i in asks {
+        assert!(
+            lines.get(i + 1).is_some_and(is_global),
+            "the store asked with the global object: {:?}",
+            lines.get(i + 1)
+        );
+        assert!(lines[i]["params"].get("includeCommandLineAPI").is_some(), "the store with the counter: {}", lines[i]);
+    }
+    let calls: Vec<&Value> = lines.iter().filter(|l| l["method"] == "Runtime.callFunctionOn").collect();
+    assert!(calls.len() >= 5, "{} calls", calls.len());
+    for call in calls {
+        assert!(call["params"]["arguments"][0].get("objectId").is_some(), "the store named first: {call}");
+    }
 }

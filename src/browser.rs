@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
 
+use crate::cdp::client::Codec;
 use crate::cdp::{
     self, AxOptions, Browser, DialogPolicy, LaunchOptions, Page, Target, DEFAULT_ELEMENT_WAIT, SIDE_EFFECTS_CHECKED,
     SIDE_EFFECTS_RUN,
@@ -906,6 +907,7 @@ fn launch_chrome(
     headless: bool,
     executable: Option<&str>,
     transport: &str,
+    pipe_codec: Codec,
 ) -> Result<(Browser, String)> {
     // Natural mode wants the full Chrome even headless:
     // chrome-headless-shell is a different program with tells of its
@@ -925,6 +927,7 @@ fn launch_chrome(
                 chrome_flags: flags,
                 debugging_port: None,
                 pipe: transport == "pipe",
+                pipe_codec,
             },
         )?;
         // A browser that cannot start its sandbox dies before the
@@ -947,9 +950,16 @@ fn launch_chrome(
         eprintln!("{NO_SANDBOX_WARNING}");
         flags.push(NO_SANDBOX.into());
     }
+    let started = std::time::Instant::now();
     let browser = match launch(flags.clone()) {
         Ok(browser) => browser,
         Err(e) if !flags.iter().any(|f| f == NO_SANDBOX) && sandbox_unavailable(&format!("{e:#}")) => {
+            // How long the browser took to refuse: Edge on GitHub's Ubuntu
+            // runners takes seconds to reach the sandbox check that aborts it.
+            crate::timing::log(&format!(
+                "[browser] the launch with a sandbox failed after {:.1} s; again with {NO_SANDBOX}",
+                started.elapsed().as_secs_f64()
+            ));
             eprintln!("{NO_SANDBOX_WARNING}");
             if let Some(note) = &note {
                 // The session directory is ours alone (0700, checked),
@@ -962,8 +972,9 @@ fn launch_chrome(
         Err(e) => return Err(e),
     };
     crate::timing::log(&format!(
-        "[browser] engine=chrome launched {} via {exe} (headless={headless})",
+        "[browser] engine=chrome launched {} via {exe} (headless={headless}) in {:.1} s",
         browser.ws_url(),
+        started.elapsed().as_secs_f64()
     ));
     Ok((browser, exe))
 }
@@ -973,8 +984,20 @@ fn launch_chrome(
 /// transport (the private pipe on Linux/macOS).
 pub fn launch_host(headless: bool, executable: Option<&str>) -> Result<(tokio::runtime::Runtime, Browser)> {
     let runtime = engine_runtime()?;
-    let (browser, _) = launch_chrome(runtime.handle(), headless, executable, DEFAULT_TRANSPORT)?;
+    let (browser, _) = launch_chrome(runtime.handle(), headless, executable, DEFAULT_TRANSPORT, pipe_codec())?;
     Ok((runtime, browser))
+}
+
+/// The form of CDP messages on a browser's pipe: Chrome's CBOR, which a
+/// browser writes several times faster than JSON text (a 60,000-element
+/// page's DOM snapshot: ~30 ms of the browser's time against ~270), unless
+/// `NAVIGERA_CDP_CBOR=0` asks for JSON, to compare against.
+pub(crate) fn pipe_codec() -> Codec {
+    if std::env::var("NAVIGERA_CDP_CBOR").is_ok_and(|v| v.trim() == "0") {
+        Codec::Json
+    } else {
+        Codec::Cbor
+    }
 }
 
 /// CDP transport when none is asked for. The pipe (fds 3/4) is Unix-only
@@ -991,6 +1014,38 @@ const TAB_VIEW_WAIT: Duration = Duration::from_millis(1000);
 /// navigation it probably triggers to be requested (it can trail the input
 /// event's CDP reply by a task or two). Ends early once it arrives.
 const NAV_GRACE: Duration = Duration::from_millis(150);
+
+/// How long `quit --close-browser` waits for a `--profile` browser to let
+/// go of its profile.
+const CLOSE_WAIT: Duration = Duration::from_secs(15);
+
+/// True while a Chrome-family browser holds the user data directory `dir`:
+/// its process singleton is there. On Linux and macOS that is the
+/// `SingletonLock` symlink; on Windows the `lockfile` the browser process
+/// opens with FILE_FLAG_DELETE_ON_CLOSE and holds until it ends
+/// (`process_singleton_win.cc`). The DevTools port closes early in a
+/// shutdown, before the profile is written down; on Windows the browser
+/// process (where navigera runs the network service) also keeps its cookie
+/// store locked until then, so a `--from` that copies the profile while the
+/// lock is held fails with "in use", or copies it half written.
+pub(crate) fn profile_held(dir: &std::path::Path) -> bool {
+    let name = if cfg!(windows) { "lockfile" } else { "SingletonLock" };
+    std::fs::symlink_metadata(dir.join(name)).is_ok()
+}
+
+/// The pid of the browser holding the user data directory `dir`, on Linux
+/// and macOS: `SingletonLock` points at `<host>-<pid>`. Chrome removes it
+/// before it writes the profile down at its exit (a copy right after it
+/// went had no cookies: ci 45770033413), so a close is waited out by the
+/// process. None on Windows, where the `lockfile` lasts as long as the
+/// process does.
+pub(crate) fn profile_browser_pid(dir: &std::path::Path) -> Option<u32> {
+    if cfg!(windows) {
+        return None;
+    }
+    let target = std::fs::read_link(dir.join("SingletonLock")).ok()?;
+    target.to_str()?.rsplit_once('-')?.1.parse().ok()
+}
 
 /// A session's `clock`: the settings a new document starts it from, and
 /// per tab (target id) the identifier of the script that does.
@@ -1146,7 +1201,7 @@ impl BrowserSession {
             crate::timing::log(&format!("[browser] engine={} launched {} via {bin}", server.name(), browser.ws_url()));
             (browser, bin)
         } else {
-            launch_chrome(&handle, headless, executable, &transport)?
+            launch_chrome(&handle, headless, executable, &transport, pipe_codec())?
         };
         crate::timing::record("browser_up", launch_started);
         let page_started = std::time::Instant::now();
@@ -1244,6 +1299,7 @@ impl BrowserSession {
         crate::timing::record("shared_connect", started);
         let client = crate::shared::client(stream, &handle)?;
         let browser = Browser::on_host(&handle, client, format!("shared browser {}", socket.display()));
+        let _ = browser.shared().engine.set(crate::cdp::chromium_name(&exe));
         // Other sessions' tabs are in this browser too: popups and closed
         // tabs count only when they are this session's (as for a fork).
         browser.shared().forked.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1374,6 +1430,9 @@ impl BrowserSession {
         // Chrome asks the user to Allow a connection to their own profile:
         // give them time to click.
         let browser = Browser::connect(&handle, &ws_url, Duration::from_secs(120))?;
+        if let Some(exe) = &profile_exe {
+            let _ = browser.shared().engine.set(crate::cdp::chromium_name(exe));
+        }
         crate::timing::log(&format!("[browser] {what}: connected to {ws_url}"));
         crate::timing::record("browser_up", started);
         // An Electron app started with a DevTools port: it has no browser
@@ -1383,6 +1442,7 @@ impl BrowserSession {
             && adopt.is_none()
             && browser.user_agent().is_ok_and(|agent| agent.contains("Electron/"));
         let (pages, active, handed) = if electron {
+            let _ = browser.shared().engine.set("Electron");
             browser.shared().adopt_windows.store(true, std::sync::atomic::Ordering::Relaxed);
             let mut pages = Vec::new();
             for (id, url) in browser.tab_targets()? {
@@ -1614,22 +1674,26 @@ impl BrowserSession {
 
     /// Ask the browser itself to shut down (`quit --close-browser` on an
     /// attached session): Chrome closes its windows and saves its profile.
-    pub fn close_browser(&self) -> Result<()> {
+    /// False when a `--profile` browser still held its profile
+    /// [`CLOSE_WAIT`] later.
+    pub fn close_browser(&self) -> Result<bool> {
+        let pid = self.profile_dir.as_deref().and_then(profile_browser_pid);
         self.browser.close_remote()?;
         // A `--profile` browser is done when its profile is free again, so
-        // the next `start` on it (or a `--from` that replaces it) finds no
-        // browser still on its way out.
-        if let Some(dir) = &self.profile_dir {
-            let deadline = std::time::Instant::now() + Duration::from_secs(15);
-            while std::time::Instant::now() < deadline {
-                let lock = std::fs::symlink_metadata(dir.join("SingletonLock")).is_ok();
-                if cdp::attach::live_endpoint(dir).is_none() && !lock {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
+        // the next `start` on it (or a `--from` that copies or replaces it)
+        // finds no browser still on its way out.
+        let Some(dir) = &self.profile_dir else { return Ok(true) };
+        let deadline = std::time::Instant::now() + CLOSE_WAIT;
+        loop {
+            let ended = pid.is_none_or(crate::proc::process_gone);
+            if ended && cdp::attach::live_endpoint(dir).is_none() && !profile_held(dir) {
+                return Ok(true);
             }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        Ok(())
     }
 
     fn timeout(&self, override_ms: Option<f64>) -> Duration {
@@ -3455,7 +3519,7 @@ impl BrowserSession {
         // Launched as navigera launches any Chrome (its flags, and the
         // `--no-sandbox` fallback where the sandbox cannot start: a bare
         // launch dies there, as on Ubuntu runners), over a port.
-        let (probe, _) = launch_chrome(self.browser.handle(), true, Some(&exe), "port")
+        let (probe, _) = launch_chrome(self.browser.handle(), true, Some(&exe), "port", Codec::Json)
             .context("starting the session's browser once more, with a port, to read its protocol")?;
         let answer = devtools_http(probe.ws_url())
             .ok_or_else(|| anyhow::anyhow!("the second browser gave no DevTools port ({})", probe.ws_url()))
@@ -3617,6 +3681,28 @@ impl BrowserSession {
         self.active_tab().mark_action_pipelined();
     }
 
+    /// [`cdp::Page::mark_action_posted`] on the active tab.
+    pub fn mark_action_posted(&self) {
+        self.active_tab().mark_action_posted();
+    }
+
+    /// [`cdp::Page::want_tail`] on the active tab: the command about to run
+    /// may read the URL, the title and what `also` gives with its last look
+    /// (None: it reads none of them).
+    pub fn want_tail(&self, also: Option<&'static str>) {
+        match also {
+            Some(also) => self.active_tab().want_tail(also),
+            None => drop(self.active_tab().take_tail()),
+        }
+    }
+
+    /// [`cdp::Page::take_tail`] on the active tab: the URL, the title and
+    /// what `also` gave, as [`Self::url_title_and`] would read them now.
+    pub fn take_tail(&self) -> Option<(String, String, Option<serde_json::Value>, Option<crate::docstatus::Doc>)> {
+        let v = self.active_tab().take_tail()?;
+        Some(Self::tail_parts(&v))
+    }
+
     /// [`cdp::Page::settle_unhook`] on the active tab.
     pub fn settle_unhook(&self) {
         self.active_tab().settle_unhook();
@@ -3757,27 +3843,73 @@ impl BrowserSession {
         self.active_tab().is_loading()
     }
 
-    /// Current URL and title in one round trip.
-    pub fn url_title(&self) -> (String, String) {
-        let v = self.active_tab().evaluate("[location.href, document.title]", self.timeout(None)).unwrap_or_default();
-        let get = |i: usize| v.get(i).and_then(|x| x.as_str()).unwrap_or_default().to_string();
-        (get(0), get(1))
+    /// Current URL and title, and what the document is
+    /// ([`crate::docstatus::DOC_JS`]), in one round trip.
+    pub fn url_title(&self) -> (String, String, Option<crate::docstatus::Doc>) {
+        let (url, title, _, doc) = self.url_title_and("null");
+        (url, title, doc)
     }
 
     /// [`Self::url_title`], and what the expression `also` gives there
     /// (None when it throws), in the same round trip.
-    pub fn url_title_and(&self, also: &str) -> (String, String, Option<serde_json::Value>) {
-        let v = self
-            .active_tab()
-            .evaluate(
-                &format!(
-                    "(() => {{ let s = null; try {{ s = {also}; }} catch (_) {{}} return [location.href, document.title, s]; }})()"
-                ),
-                self.timeout(None),
-            )
-            .unwrap_or_default();
+    pub fn url_title_and(
+        &self,
+        also: &str,
+    ) -> (String, String, Option<serde_json::Value>, Option<crate::docstatus::Doc>) {
+        let v = self.active_tab().evaluate(&cdp::page::tail_js(also), self.timeout(None)).unwrap_or_default();
+        Self::tail_parts(&v)
+    }
+
+    /// The parts of a [`cdp::page::tail_js`] read.
+    fn tail_parts(v: &serde_json::Value) -> (String, String, Option<serde_json::Value>, Option<crate::docstatus::Doc>) {
         let get = |i: usize| v.get(i).and_then(|x| x.as_str()).unwrap_or_default().to_string();
-        (get(0), get(1), v.get(2).filter(|s| !s.is_null()).cloned())
+        (get(0), get(1), v.get(2).filter(|s| !s.is_null()).cloned(), v.get(3).and_then(crate::docstatus::Doc::parse))
+    }
+
+    /// The answer's fields and note for the active tab's document at `url`,
+    /// read as `doc`, when it is not the page asked for (an error status, a
+    /// bot challenge). The page's own read first; then, where it can change
+    /// the answer, the document's response in the request log (a challenge
+    /// declared in its headers, a status the page didn't give); on
+    /// Lightpanda, last, `LP.getPageStatus` (one round trip, for such a
+    /// document only).
+    pub fn doc_report(&self, doc: &crate::docstatus::Doc, url: &str) -> Option<(serde_json::Value, String)> {
+        let (mut status, mut challenge) = (doc.status, doc.challenge);
+        if doc.wants_more() && (url.starts_with("http://") || url.starts_with("https://")) {
+            let page = url.split('#').next().unwrap_or(url);
+            let logged = self
+                .requests(false)
+                .into_iter()
+                .rev()
+                .find(|r| r.kind == "Document" && r.url.split('#').next() == Some(page) && r.status.is_some());
+            if let Some(r) = logged {
+                let code = r.status.unwrap_or(0);
+                if status == 0 {
+                    status = u16::try_from(code).ok().filter(|c| *c < 1000).unwrap_or(0);
+                }
+                if u64::from(status) == code {
+                    challenge = challenge.or(crate::docstatus::challenge_from_headers(code, &r.response_headers));
+                }
+            }
+            let still = crate::docstatus::Doc { status, origin: doc.origin, challenge };
+            if self.is_lightpanda() && still.wants_more() {
+                if let Ok(v) = self.active_tab().send_cdp("LP.getPageStatus", serde_json::json!({}), self.timeout(None))
+                {
+                    if status == 0 {
+                        status =
+                            v.get("httpStatus").and_then(serde_json::Value::as_u64).filter(|c| *c < 1000).unwrap_or(0)
+                                as u16;
+                    }
+                    challenge = challenge.or(match v.get("botChallenge").and_then(serde_json::Value::as_str) {
+                        Some("cloudflare") => Some("cloudflare"),
+                        Some("vercel") => Some("vercel"),
+                        Some("aws_waf") => Some("aws-waf"),
+                        _ => None,
+                    });
+                }
+            }
+        }
+        crate::docstatus::report(status, challenge)
     }
 
     /// Current page URL.
@@ -3995,8 +4127,13 @@ impl BrowserSession {
         timeout_ms: Option<f64>,
     ) -> Result<serde_json::Value> {
         let (wait, timeout) = self.element_budget(timeout_ms);
-        let before = self.active_tab().activity();
-        let point = self.active_tab().click(target, opts, wait, timeout)?;
+        let tab = self.active_tab();
+        let before = tab.activity();
+        let point = tab.click(target, opts, wait, timeout);
+        // A click that failed before its press leaves its posted settle
+        // arm unread (see `mark_action_posted`).
+        tab.arm_answered();
+        let point = point?;
         if point.get("nav").and_then(|v| v.as_bool()) == Some(true) {
             self.active_tab().navigation_started_since(before, NAV_GRACE);
         }
@@ -4779,6 +4916,26 @@ fn tab_range(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lock a closing browser is waited on is the one Chrome makes on
+    /// this OS: a held Windows `lockfile` keeps the profile busy there (the
+    /// DevTools port closes before it), and a stray file of that name means
+    /// nothing elsewhere.
+    #[test]
+    fn a_profile_is_held_while_its_browser_lock_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!profile_held(dir.path()));
+        std::fs::write(dir.path().join("lockfile"), b"").unwrap();
+        assert_eq!(profile_held(dir.path()), cfg!(windows));
+        std::fs::remove_file(dir.path().join("lockfile")).unwrap();
+        #[cfg(unix)]
+        {
+            // Chrome's SingletonLock is a dangling symlink to "<host>-<pid>".
+            std::os::unix::fs::symlink("fv-az123-4242", dir.path().join("SingletonLock")).unwrap();
+            assert!(profile_held(dir.path()));
+            assert_eq!(profile_browser_pid(dir.path()), Some(4242), "the pid after the host name's own dashes");
+        }
+    }
 
     #[test]
     fn feature_lists_merge_into_one_flag_each() {

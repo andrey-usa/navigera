@@ -3409,6 +3409,13 @@ pub struct Driver {
     /// turn of the page's event loop (see `page_change`): its state read
     /// asks for the turn first, so the two share a round trip.
     turn_wanted: std::cell::Cell<bool>,
+    /// The document the last state read saw (its time origin, see
+    /// [`crate::docstatus::DOC_JS`]): a document that is not the page
+    /// asked for is said once, on the first answer that shows it.
+    doc_seen: std::cell::Cell<Option<f64>>,
+    /// What to add for such a document (its fields and the note), until
+    /// the op's outcome takes it.
+    doc_said: std::cell::RefCell<Option<(Value, String)>>,
     /// The last report was compact: an agent reads what actions change.
     compact: bool,
     /// Reads are an agent's that reads again (the MCP server's), whatever
@@ -3979,7 +3986,7 @@ mod crash_retry_transport_tests {
     fn framed_pair() -> (CdpClient, UnixStream) {
         let (a, b) = UnixStream::pair().unwrap();
         let (r, w) = a.into_split();
-        (CdpClient::connect_framed(r, w), b)
+        (CdpClient::connect_framed(r, w, crate::cdp::client::Codec::Json), b)
     }
 
     /// One NUL-terminated frame off the peer; None at EOF.
@@ -4143,14 +4150,21 @@ const HISTORY_MAX: usize = 1000;
 
 /// A history entry's `page`: the visible top heading and the status or
 /// alert messages showing, each one line of up to 120 characters.
-const PAGE_SAYS: &str = "(() => {
-  const line = (e) => ((e && (e.innerText || e.textContent)) || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+/// The candidates come from the document's element index (`nvFind`): a
+/// query of the whole document on the first entry, then only what changed.
+const PAGE_SAYS: &str = crate::page_js!(concat!(
+    "(() => {",
+    crate::cdp::page::element_index_js!(),
+    r#"
+  const line = (e) => ((e && (e.innerText || e.textContent)) || '').replace(/\s+/g, ' ').trim().slice(0, 120);
   const shown = (e) => e.getClientRects().length > 0;
-  const h1 = [...document.querySelectorAll('h1')].find(shown);
-  const said = [...document.querySelectorAll('[role=status],[role=alert],[aria-live=polite],[aria-live=assertive],output')]
-    .filter(shown).map(line).filter(Boolean);
+  const says = nvFind(document, 'says');
+  const h1 = says.find((e) => e.matches('h1') && shown(e));
+  const live = '[role=status],[role=alert],[aria-live=polite],[aria-live=assertive],output';
+  const said = says.filter((e) => e.matches(live) && shown(e)).map(line).filter(Boolean);
   return { title: document.title, h1: line(h1), status: [...new Set(said)].slice(0, 3) };
-})()";
+})()"#
+));
 
 /// One op's result plus side effects the agent should know about.
 pub struct Outcome {
@@ -4197,6 +4211,8 @@ impl Driver {
                 owed: None,
                 said: Default::default(),
                 turn_wanted: Default::default(),
+                doc_seen: Default::default(),
+                doc_said: Default::default(),
                 compact: false,
                 agent_reads: false,
                 read_answer: None,
@@ -4221,6 +4237,8 @@ impl Driver {
                 owed: None,
                 said: Default::default(),
                 turn_wanted: Default::default(),
+                doc_seen: Default::default(),
+                doc_said: Default::default(),
                 compact: false,
                 agent_reads: false,
                 read_answer: None,
@@ -4252,6 +4270,8 @@ impl Driver {
             owed: None,
             said: Default::default(),
             turn_wanted: Default::default(),
+            doc_seen: Default::default(),
+            doc_said: Default::default(),
             compact: false,
             agent_reads: false,
             read_answer: None,
@@ -4285,6 +4305,8 @@ impl Driver {
             owed: None,
             said: Default::default(),
             turn_wanted: Default::default(),
+            doc_seen: Default::default(),
+            doc_said: Default::default(),
             compact: false,
             agent_reads: false,
             read_answer: None,
@@ -4333,6 +4355,8 @@ impl Driver {
             owed: None,
             said: Default::default(),
             turn_wanted: Default::default(),
+            doc_seen: Default::default(),
+            doc_said: Default::default(),
             compact: false,
             agent_reads: false,
             read_answer: None,
@@ -4375,16 +4399,32 @@ impl Driver {
         // A recorded command's history entry wants what the page says
         // after it: read here, with the URL and the title, in one round
         // trip instead of one more.
+        // A click read them with its last look at the page, and nothing
+        // has happened on the connection since: no round trip for them.
+        // Taken before the turn below, which is a command of its own.
+        let tail = self.session.take_tail();
         if self.turn_wanted.take() {
             self.session.turn_start(ACTION_TRAFFIC_GRACE);
         }
-        let (url, title) = if self.said.borrow().is_some() {
-            let (url, title, said) = self.session.url_title_and(PAGE_SAYS);
+        let (url, title, doc) = if let Some((url, title, said, doc)) = tail {
+            if self.said.borrow().is_some() {
+                *self.said.borrow_mut() = Some(said);
+            }
+            (url, title, doc)
+        } else if self.said.borrow().is_some() {
+            let (url, title, said, doc) = self.session.url_title_and(PAGE_SAYS);
             *self.said.borrow_mut() = Some(said);
-            (url, title)
+            (url, title, doc)
         } else {
             self.session.url_title()
         };
+        // A document not seen before that is not the page asked for (an
+        // error status, a bot challenge): the op's outcome says so.
+        if let Some(doc) = doc {
+            if self.doc_seen.replace(Some(doc.origin)) != Some(doc.origin) {
+                *self.doc_said.borrow_mut() = self.session.doc_report(&doc, &url);
+            }
+        }
         let mut state = json!({
             "tab": self.session.active_page(),
             "tabs": self.session.page_count(),
@@ -4541,7 +4581,13 @@ impl Driver {
         let timeout_ms = self.session.timeout_ms();
         let new = match self.session.profile_dir() {
             Some(dir) => {
-                self.session.close_browser()?;
+                if !self.session.close_browser()? {
+                    anyhow::bail!(
+                        "{what}: the browser of profile {} still holds it 15 s after it was asked to close; \
+                         run {what} again once it has exited",
+                        dir.display()
+                    );
+                }
                 let target = crate::browser::AttachTarget::Profile {
                     name: dir.display().to_string(),
                     executable: Some(exe),
@@ -5363,9 +5409,24 @@ impl Driver {
         } else if matches!(command, Command::Eval { .. }) {
             // A `Runtime` command itself: its arm needs no round trip.
             self.session.mark_action_pipelined();
+        } else if matches!(command, Command::Click { .. }) {
+            // Its look at the element is `Runtime` commands, run after the
+            // arm: the arm's answer is read before the press, not waited
+            // for on its own.
+            self.session.mark_action_posted();
         } else if command.is_action() {
             self.session.mark_action();
         }
+        // A click's last look at the page can bring the state its answer
+        // reports (see `state_json`).
+        let tail = matches!(command, Command::Click { until_gone: None, .. }).then(|| {
+            if self.said.borrow().is_some() {
+                PAGE_SAYS
+            } else {
+                "null"
+            }
+        });
+        self.session.want_tail(tail);
         if command.steers() {
             self.session.mark_steered();
         }
@@ -5522,11 +5583,21 @@ impl Driver {
             notes.push(format!("this click closed its tab; tab {} is active now", self.session.active_page()));
         }
         let dialogs = self.session.take_dialogs();
-        let result = match (result, new_tabs.is_empty() && notes.is_empty()) {
+        let mut result = match (result, new_tabs.is_empty() && notes.is_empty()) {
             // A click that opened a tab: report the state of the new tab.
             (Ok(r), false) if r.get("tab").is_some() => Ok(self.state_json()),
             (r, _) => r,
         }?;
+        // The document the answer shows is an error page or a bot
+        // challenge: its status and what to do, after the state.
+        if let Some((fields, note)) = self.doc_said.take() {
+            if let (Some(map), Some(add)) =
+                (result.as_object_mut().filter(|m| m.contains_key("url")), fields.as_object())
+            {
+                map.extend(add.clone());
+            }
+            notes.push(note);
+        }
         // Last: what this snapshot itself waited for, if anything. It goes
         // after the tree notes so their order does not change.
         // An app window with nothing in it yet: an Electron app that is still
@@ -6734,8 +6805,15 @@ impl Driver {
             // Attached: the browser stays open, and so do the user's tabs;
             // navigera's own close (all of them stay with `--keep-tabs`).
             Command::Quit { close_browser: true, .. } if s.is_attached() => {
-                s.close_browser()?;
-                Ok(json!({ "bye": true, "browser": "closed" }))
+                if s.close_browser()? {
+                    Ok(json!({ "bye": true, "browser": "closed" }))
+                } else {
+                    Ok(json!({
+                        "bye": true,
+                        "browser": "closing: it still holds its profile 15 s after it was asked to close; \
+                                    wait for it to exit before a start or --from on that profile",
+                    }))
+                }
             }
             Command::Quit { keep_tabs, .. } if s.is_attached() => {
                 let mut bye = json!({ "bye": true, "browser": "left open" });

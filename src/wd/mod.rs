@@ -134,12 +134,42 @@ pub const DIALOG_HOOK: &str = r#"(accept, promptText) => {
     window.prompt = function (m, d) { return answer('prompt', m, d); };
 }"#;
 
-/// The element a ref names, from the snapshot's table.
+/// The element a ref names: the node the snapshot gave that id, found by
+/// walking what the snapshot walks (the page, open shadow roots,
+/// same-origin frames), so only an op by ref pays for the lookup, not
+/// every read. The last few found are kept (weakly) for the next op on
+/// the same ref.
 const REF_EL: &str = r#"function (id, what) {
     const T = window[Symbol.for('navigera.ids')];
-    const n = T && T.byId.get(id);
-    const el = n && n.deref();
-    if (!el || !el.isConnected) throw new Error(what + ': ref ' + id + ' is not on the page any more; run `ax` again for fresh refs');
+    let el = null;
+    if (T) {
+        const hit = T.found && T.found.get(id);
+        const kept = hit && hit.deref();
+        if (kept && kept.isConnected && T.byNode.get(kept) === id) el = kept;
+        const docs = [document];
+        while (!el && docs.length) {
+            const stack = [docs.pop()];
+            while (stack.length) {
+                const n = stack.pop();
+                if (T.byNode.get(n) === id) { el = n; break; }
+                if (n.nodeType === 1) {
+                    const tag = n.tagName;
+                    if (tag === 'IFRAME' || tag === 'FRAME') {
+                        let cd = null;
+                        try { cd = n.contentDocument; } catch (_) {}
+                        if (cd) docs.push(cd);
+                    }
+                    if (n.shadowRoot) stack.push(n.shadowRoot);
+                }
+                for (let c = n.lastChild; c; c = c.previousSibling) stack.push(c);
+            }
+        }
+        if (el && el !== kept) {
+            if (!T.found || T.found.size >= 64) T.found = new Map();
+            T.found.set(id, new WeakRef(el));
+        }
+    }
+    if (!el) throw new Error(what + ': ref ' + id + ' is not on the page any more; run `ax` again for fresh refs');
     return el.nodeType === 1 ? el : el.parentElement;
 }"#;
 
@@ -172,7 +202,7 @@ const POINT_EL: &str = r#"function (el, force) {
 /// document unless the page cancels it (a router's link, a form a script
 /// sends itself, a form that fails validation); anything else navigates
 /// only by script, which the Navigation API reports as it happens.
-const ARM_NAV: &str = concat!(
+const ARM_NAV: &str = crate::page_js!(concat!(
     r#"function (el, key) {
     const K = Symbol.for('navigera.nav');
     if (window[K]) window[K].off();
@@ -306,7 +336,7 @@ const ARM_NAV: &str = concat!(
     // For Enter: whether it can load a document from here at all.
     return !!(el.form || el.closest('a[href], button, [role=button], [role=link]'));
 }"#
-);
+));
 
 /// After the click: the verdict of [`ARM_NAV`], and the page's URL and
 /// title (the page's state when no navigation follows), read once the
@@ -368,6 +398,11 @@ fn move_to(x: i64, y: i64) -> Value {
 
 /// The page's location and title.
 const URL_TITLE: &str = "() => [location.href, document.title]";
+
+/// [`URL_TITLE`] and what the document is ([`crate::docstatus::DOC_JS`]).
+fn url_title_doc() -> String {
+    format!("() => [location.href, document.title, {}]", crate::docstatus::DOC_JS)
+}
 
 /// How long an action is watched for a navigation to start.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -436,6 +471,12 @@ pub trait Wire: Send {
     /// (`clear`: and forget them).
     fn requests(&mut self, _clear: bool) -> Result<Vec<crate::cdp::logs::Request>> {
         bail!("classic WebDriver does not report network requests; use --engine firefox or chrome (or --bidi with a server that has them)")
+    }
+    /// The newest logged response of a document at `url` (its status and
+    /// headers), from a request log that is already on: never one started
+    /// for it (WebDriver BiDi's costs the browser for every request).
+    fn logged_document(&mut self, _url: &str) -> Option<(u64, Value)> {
+        None
     }
     /// What the `requests` just before it should say with its list: that
     /// the log started then (WebDriver BiDi starts it at the first `network`).
@@ -701,6 +742,11 @@ pub struct Driver {
     /// While `set viewport` or `set device` sizes the page: its own viewport,
     /// read before (`null` if that read failed), for `off` to wait for.
     viewport_own: Option<Value>,
+    /// The document the last state read saw (its time origin, see
+    /// [`crate::docstatus::DOC_JS`]), and what to add for one that is not
+    /// the page asked for, until the op's outcome takes it.
+    doc_seen: Option<f64>,
+    doc_said: Option<(Value, String)>,
 }
 
 impl Driver {
@@ -753,6 +799,8 @@ impl Driver {
             tabs_seen: usize::MAX,
             ua_by_device: false,
             viewport_own: None,
+            doc_seen: None,
+            doc_said: None,
         })
     }
 
@@ -789,9 +837,20 @@ impl Driver {
     }
 
     pub fn run_op(&mut self, command: &Command) -> Result<Outcome> {
-        let result = self.dispatch(command)?;
+        let mut result = self.dispatch(command)?;
         let dialogs = self.wire.dialogs();
-        Ok(Outcome { result, dialogs, new_tabs: Vec::new(), notes: Vec::new(), recovered: None })
+        let mut notes = Vec::new();
+        // The document the answer shows is an error page or a bot
+        // challenge: its status and what to do.
+        if let Some((fields, note)) = self.doc_said.take() {
+            if let (Some(map), Some(add)) =
+                (result.as_object_mut().filter(|m| m.contains_key("url")), fields.as_object())
+            {
+                map.extend(add.clone());
+            }
+            notes.push(note);
+        }
+        Ok(Outcome { result, dialogs, new_tabs: Vec::new(), notes, recovered: None })
     }
 
     /// Run `function` in the page with `args`; its answer.
@@ -843,9 +902,32 @@ impl Driver {
     }
 
     fn state(&mut self) -> Result<Value> {
-        let (v, tabs) = self.call_tabs(URL_TITLE, json!([]))?;
+        let (v, tabs) = self.call_tabs(&url_title_doc(), json!([]))?;
         let at = |i: usize| v.get(i).and_then(Value::as_str).unwrap_or("").to_string();
+        if let Some(doc) = v.get(2).and_then(crate::docstatus::Doc::parse) {
+            if self.doc_seen.replace(doc.origin) != Some(doc.origin) {
+                self.doc_said = self.doc_report(&doc, &at(0));
+            }
+        }
         Ok(self.state_of(at(0), at(1), tabs))
+    }
+
+    /// [`crate::browser::BrowserSession::doc_report`] here: the page's own
+    /// read (Safari gives no status, only the challenge marker),
+    /// then a request log that is already on (none is started for this).
+    fn doc_report(&mut self, doc: &crate::docstatus::Doc, url: &str) -> Option<(Value, String)> {
+        let (mut status, mut challenge) = (doc.status, doc.challenge);
+        if doc.wants_more() && (url.starts_with("http://") || url.starts_with("https://")) {
+            if let Some((code, headers)) = self.wire.logged_document(url) {
+                if status == 0 {
+                    status = u16::try_from(code).ok().filter(|c| *c < 1000).unwrap_or(0);
+                }
+                if u64::from(status) == code {
+                    challenge = challenge.or(crate::docstatus::challenge_from_headers(code, &headers));
+                }
+            }
+        }
+        crate::docstatus::report(status, challenge)
     }
 
     fn state_of(&mut self, url: String, title: String, tabs: Vec<String>) -> Value {
@@ -1015,34 +1097,11 @@ impl Driver {
         // Chrome's tree builder trusts Chrome's capture. This one is the
         // page's: whatever the check above let through that it cannot
         // print is an error here, not the end of the session.
-        let printed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Result<Value, String>> {
-            let built = match root {
-                Some(r) => crate::cdp::domax::build_scoped(&snap, r),
-                None => crate::cdp::domax::build(&snap),
-            }
-            .ok_or_else(|| anyhow!("ax: the snapshot has no document"))?;
-            if opts.json_list {
-                return Ok(Ok(flat_list(&built, opts.limit)));
-            }
-            let url = built.url.clone();
-            let (origin, page) = crate::cdp::ax::origin_and_page(&url);
-            let header = format!("page {} {url}", serde_json::to_string(&built.title).unwrap_or_default());
-            let render_opts = crate::cdp::ax::Options {
-                full_text: opts.full_text,
-                all_refs: opts.all_refs,
-                limit: opts.limit,
-                root_backend_id: root,
-                origin,
-                page,
-                clicks: crate::cdp::page::clickables_of(&snap),
-                lazy_budget: None,
-            };
-            let rendered = crate::cdp::ax::render_nodes(&header, &built.nodes, &built.frames, &render_opts);
-            Ok(Err(rendered.text))
-        }))
-        .map_err(|_| {
-            anyhow!("ax: the page's snapshot could not be printed; the page may have changed the built-ins its reader uses: try `text`, or --engine chrome")
-        })??;
+        let printed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| print_snapshot(&snap, root, opts)))
+            .map_err(|_| anyhow!(UNPRINTABLE))??;
+        // Freeing a large snapshot takes milliseconds: not on the way to
+        // the answer.
+        std::thread::spawn(move || drop(snap));
         let mut text = match printed {
             Ok(list) => return Ok(list),
             Err(text) => text,
@@ -1946,6 +2005,9 @@ impl Driver {
     }
 }
 
+/// A page snapshot the printer could not print.
+const UNPRINTABLE: &str = "ax: the page's snapshot could not be printed; the page may have changed the built-ins its reader uses: try `text`, or --engine chrome";
+
 /// What `ax` prints, for the WebDriver engines.
 struct AxView {
     full_text: bool,
@@ -1960,6 +2022,59 @@ const LIST_SKIP: &[&str] = &["generic", "none", "presentation", "InlineTextBox",
 
 /// The flat list of a built tree's nodes (the serve protocol's original
 /// `ax` answer).
+/// What `ax` prints of a page's snapshot: the list (`Ok`), or the tree's
+/// text (`Err`), from `root` down when given. As Chrome's read: the whole
+/// tree is made only for the list or a scope, else the printer makes the
+/// nodes it reaches; the clickable elements are read beside it, and the
+/// tree is freed off the way to the answer.
+fn print_snapshot(snap: &crate::cdp::snap::Snap, root: Option<u64>, opts: &AxView) -> Result<Result<Value, String>> {
+    use crate::cdp::domax;
+    let whole = opts.json_list || root.is_some() || !crate::cdp::page::lazy_build();
+    let strings = domax::strings(snap);
+    let (clicks, built, source) = std::thread::scope(|s| {
+        let clicks = (!opts.json_list).then(|| s.spawn(|| crate::cdp::page::clickables_of(snap)));
+        let (built, source) = match root {
+            Some(r) => (domax::build_scoped(snap, r), None),
+            None if whole => (domax::build(snap), None),
+            None => (None, domax::Lazy::new(snap, &strings)),
+        };
+        (clicks.map(|c| c.join()), built, source)
+    });
+    if let Some(built) = built.as_ref().filter(|_| opts.json_list) {
+        return Ok(Ok(flat_list(built, opts.limit)));
+    }
+    let clicks = match clicks {
+        Some(Ok(clicks)) => clicks,
+        // As a panic on this thread: the page's snapshot, not the session.
+        _ => return Err(anyhow!(UNPRINTABLE)),
+    };
+    let (title, url) = match (&built, &source) {
+        (Some(b), _) => (&b.title, &b.url),
+        (None, Some(l)) => (&l.title, &l.url),
+        (None, None) => return Err(anyhow!("ax: the snapshot has no document")),
+    };
+    let (origin, page) = crate::cdp::ax::origin_and_page(url);
+    let header = format!("page {} {url}", serde_json::to_string(title).unwrap_or_default());
+    let render_opts = crate::cdp::ax::Options {
+        full_text: opts.full_text,
+        all_refs: opts.all_refs,
+        limit: opts.limit,
+        root_backend_id: root,
+        origin,
+        page,
+        clicks,
+        lazy_budget: None,
+    };
+    let rendered = match (&built, &source) {
+        (Some(b), _) => crate::cdp::ax::render_nodes(&header, &b.nodes, &b.frames, &render_opts),
+        (_, Some(l)) => crate::cdp::ax::render_source(&header, l, &render_opts),
+        (None, None) => unreachable!(),
+    };
+    drop(source);
+    std::thread::spawn(move || drop((built, render_opts)));
+    Ok(Err(rendered.text))
+}
+
 fn flat_list(built: &crate::cdp::domax::Built, limit: usize) -> Value {
     let mut out = Vec::new();
     let nodes = built.nodes.iter().chain(built.frames.iter().flat_map(|f| f.nodes.iter()));
@@ -2054,6 +2169,57 @@ mod tests {
         assert_eq!(list[0]["value"], "\u{E009}");
         assert_eq!(list[3]["value"], "\u{E009}");
         assert_eq!(press_actions("+").unwrap()[0]["actions"][0]["value"], "+");
+    }
+
+    /// The page script's answer and the one before it (Chrome's style and
+    /// bounds columns), read on one document, print the same `ax` in every
+    /// view: `<name>.old.json` and `<name>.new.json` pairs in
+    /// `NAVIGERA_WD_SNAP_PAIRS` (run with --ignored).
+    #[test]
+    #[ignore]
+    fn the_page_scripts_formats_print_the_same() {
+        let dir = std::env::var("NAVIGERA_WD_SNAP_PAIRS").expect("NAVIGERA_WD_SNAP_PAIRS");
+        let mut olds: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().ends_with(".old.json"))
+            .collect();
+        olds.sort();
+        assert!(!olds.is_empty(), "no pairs in {dir}");
+        let views = [
+            AxView { full_text: false, all_refs: false, limit: crate::protocol::DEFAULT_AX_LIMIT, json_list: false },
+            AxView { full_text: true, all_refs: true, limit: 1_000_000, json_list: false },
+            AxView { full_text: false, all_refs: false, limit: 1_000_000, json_list: true },
+        ];
+        for old in olds {
+            let new = old.to_string_lossy().replace(".old.json", ".new.json");
+            let read = |p: &str| crate::cdp::snap::Snap::from_page_json(&std::fs::read_to_string(p).unwrap()).unwrap();
+            let (a, b) = (read(&old.to_string_lossy()), read(&new));
+            for (k, v) in views.iter().enumerate() {
+                let (x, y) = (print_snapshot(&a, None, v).unwrap(), print_snapshot(&b, None, v).unwrap());
+                let size = match &x {
+                    Ok(list) => list.to_string().len(),
+                    Err(text) => text.len(),
+                };
+                if x != y {
+                    let show = |v: &std::result::Result<Value, String>| match v {
+                        Ok(list) => serde_json::to_string_pretty(list).unwrap_or_default(),
+                        Err(text) => text.clone(),
+                    };
+                    let (sx, sy) = (show(&x), show(&y));
+                    let at = sx.lines().zip(sy.lines()).position(|(p, q)| p != q).unwrap_or(0);
+                    let near = |t: &str| t.lines().skip(at.saturating_sub(2)).take(6).collect::<Vec<_>>().join("\n");
+                    panic!(
+                        "{}: view {k} differs at line {}:\nold:\n{}\nnew:\n{}",
+                        old.display(),
+                        at + 1,
+                        near(&sx),
+                        near(&sy)
+                    );
+                }
+                eprintln!("{}: view {k} same ({size} B)", old.display());
+            }
+        }
     }
 
     #[test]

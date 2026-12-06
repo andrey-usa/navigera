@@ -14,9 +14,9 @@ run in CI (`.github/workflows/bench.yml`) on identical hardware.
 | `playwright` | `playwright-core`, `channel: 'chrome'` | Node |
 | `playwright-bun` | the same `playwright-core` script, run by Bun | Bun |
 | `puppeteer` | `puppeteer-core`, system Chrome | Node |
-| `chromiumoxide` | `chromiumoxide` 0.7 (bench-only crate in `contenders/`) | native Rust |
-| `chromey` | `chromey` 2.x, maintained chromiumoxide fork (`contenders/`) | native Rust |
-| `chromedp` | `chromedp` v0.19.1 (bench-only module in `contenders/`) | native Go |
+| `chromiumoxide` | `chromiumoxide` 0.9 (bench-only crate in `contenders/`) | native Rust |
+| `chromey` | `chromey` 3.x, maintained chromiumoxide fork (`contenders/`) | native Rust |
+| `chromedp` | `chromedp` v0.24.0 (bench-only module in `contenders/`) | native Go |
 | `gorod` | `go-rod` v0.116.2 (bench-only module in `contenders/`) | native Go |
 | `gorod-shell` | the same go-rod build on chrome-headless-shell (`$SHELL_BIN`): `nv-shell`'s pair | native Go |
 
@@ -25,6 +25,15 @@ All drive the **same headless Chrome** (`--headless=new`) over the
 served from 127.0.0.1 by a threaded server — no network weather, no bot
 walls). Every contender's version (and the browsers') is recorded in
 `publish.json` under `versions`.
+
+The compiled contenders (chromiumoxide, chromey, chromedp, go-rod) are
+built by `build_contender.py`, which deletes the old binary first and
+records the build's exit status, the binary's hash and the library version
+the build resolved (cargo's artifact messages; the module list Go links
+into the binary). With those records (`LADDER_BUILDS`, as `bench.yml` sets
+it) a contender whose build failed is not measured: its cells read
+`build failed (exit N)`, no version is reported, `publish.json` lists it
+under `build_failed`, and the workflow fails after publishing the table.
 
 One per-driver note: `go-rod`'s `Page.Eval` wraps the JS as
 `function() { return (JS).apply(this, arguments) }`, so it invokes a bare
@@ -54,11 +63,26 @@ calls as navigera's skill tells agents to; `navigera (own browser)` and
 `navigera (baseline)` (with `baseline_ref`) are diagnostics.
 
 **Matched operations** (`contenders/ops_agent.py`, scenario `ops`):
-one call per op, warm session, median of 10 — the per-call table the README
-quotes instead of the session's per-step mean. Ops, all on the listing page:
-`goto`, `fill`, `click` (Search, no navigation), `click-submit` (the order
-form's submit, handled by the page script, no navigation), `read-text`,
-`snapshot`, `screenshot`, and `form-batch` (fill two fields, click submit,
+one call per op, warm session, median of 10 with the mean beside it — the
+per-call table the README quotes instead of the session's per-step mean.
+Chrome answers a capture on its 60 Hz frame grid, in one frame or two by the
+moment the request lands, and a fixed rest (0.15 s is 9 frames) would land
+each tool at one moment every rep. So every rest before a timed call (and
+each rep of an op without one) adds an offset in [0, 1/60 s): one sequence
+per op from the run's seed (`LADDER_REST_SEED`, else the run id), the same
+for every tool, recorded in publish.json `ops_rest`. Screenshot cells add the
+one-frame share (reps under 24 ms), and `screenshot-720` ranks by its mean.
+Ops, on the listing page
+unless noted: `goto`, `fill`, `click` (Search, no navigation), `click-submit`
+(the order form's submit, handled by the page script, no navigation),
+`click-large` (a button on `page_c`, ~60,000 elements with 40 open shadow
+roots, no navigation; the page is loaded and clicked once, untimed, before
+the reps), `click-large-first` (the same click as the first action on a
+freshly loaded `page_c`, untimed goto before each rep), `read-text`,
+`snapshot`, `screenshot` (at the tool's own default viewport),
+`screenshot-720` (the same capture after the tool's own resize command set
+a 1280x720 viewport, untimed and undone after the rep: the losses rank this
+row, since the default viewports differ), and `form-batch` (fill two fields, click submit,
 read the status — one call for tools with a batch command, four calls
 otherwise). Tools: navigera (plus `navigera (baseline)` with `baseline_ref`),
 agent-browser, playwright-cli, Playwright MCP, Chrome DevTools MCP, and
@@ -78,8 +102,10 @@ left out of rankings, ratios and the losses page. Snapshot checks assert
 the page's known heading and the Search button; screenshot checks fully
 decode the PNG (chunk CRCs, IDAT decompression, exact raster size, every
 scanline filter byte 0-4) and
-assert its dimensions equal the session's live viewport, read untimed
-(the tools run at different viewports, so no single size is asserted).
+assert its dimensions equal the session's live viewport times its
+devicePixelRatio, read untimed (the tools' default viewports differ, so
+`screenshot` asserts no single size; `screenshot-720` asserts 1280x720).
+Each screenshot cell records the PNG's size and the dpr it was taken at.
 
 ## Accounting
 
@@ -90,8 +116,11 @@ assert its dimensions equal the session's live viewport, read untimed
   VmHWM (the `navigera` binary for `nv-*`, node for the JS contenders).
   Not `wait4`: its rusage includes every child the driver reaped, Chrome
   included.
-* **browser CPU / memory** — the whole browser process tree, sampled from
-  `/proc` (CPU every 50 ms, PSS every 250 ms); approximate, marked `*`.
+* **browser CPU / memory** — the whole browser process tree, from `/proc`:
+  CPU every 50 ms in the timed runs; memory in separate runs of the session
+  (`--mem-reps`, 5), every process's PSS read in one sweep every 50 ms, the
+  median of the runs' peak sweeps (each run's sweeps, process by process, in
+  `pss-<contender>-m<rep>.json`); approximate, marked `*`.
 * **correctness** — every contender must produce identical normalized
   `extract_a.json` and identical counts (titles, card counts, filter result,
   row count); the ladder fails otherwise.
@@ -103,9 +132,8 @@ assert its dimensions equal the session's live viewport, read untimed
 python3 bench/ladder/gen_fixtures.py
 # the released build: static musl (needs musl-tools and the rustup target)
 cargo build --release --locked --bin navigera --target x86_64-unknown-linux-musl
-cargo build --release --manifest-path bench/ladder/contenders/chromiumoxide/Cargo.toml
-cd bench/ladder/contenders/chromedp && go mod tidy && go build -o ladder-chromedp . && cd ../..
-cd bench/ladder/contenders/gorod && go mod tidy && go build -o ladder-gorod . && cd ../..
+export LADDER_BUILDS=$PWD/bench/ladder/out/builds
+for c in chromiumoxide chromey chromedp gorod; do python3 bench/ladder/build_contender.py $c; done
 cd bench/ladder && npm install
 NAVIGERA=$PWD/../../target/x86_64-unknown-linux-musl/release/navigera \
 CHROME_BIN=$(which google-chrome) \

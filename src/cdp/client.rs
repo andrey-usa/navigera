@@ -6,6 +6,7 @@
 //! plain request/response with a timeout; `subscribe` + `wait_event` cover
 //! the few events we need (page load).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -22,7 +23,57 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 /// ended: it was written to a session that was live when it went out.
 pub(crate) const ENDED_WHILE_PENDING: &str = "the tab's session ended while this ran";
 
-type Responder = oneshot::Sender<Result<Value, Refusal>>;
+type Responder = oneshot::Sender<Result<Reply, Refusal>>;
+
+/// How messages are written on a byte stream: Chrome's pipe, or a shared
+/// browser host's socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    /// JSON text, each message ended by a NUL byte.
+    Json,
+    /// Chrome's CBOR (`--remote-debugging-pipe=cbor`, see `cdp::cbor`):
+    /// each message in an envelope that gives its length. The browser
+    /// writes a large answer about ten times faster than as JSON.
+    Cbor,
+}
+
+/// A command's result as the browser wrote it (see
+/// [`CdpClient::send_raw`]): the caller reads it straight into its own
+/// types.
+#[derive(Debug)]
+pub enum RawResult {
+    /// JSON text.
+    Json(String),
+    /// A CBOR message, and where in it the result lies.
+    Cbor(Vec<u8>, std::ops::Range<usize>),
+}
+
+/// What a waiting command is answered with.
+enum Reply {
+    Value(Value),
+    Raw(RawResult),
+}
+
+impl Reply {
+    /// The result as a JSON value: what [`CdpClient::send`] returns.
+    fn into_value(self) -> Result<Value> {
+        match self {
+            Reply::Value(value) => Ok(value),
+            Reply::Raw(RawResult::Json(text)) => Ok(serde_json::from_str(&text)?),
+            Reply::Raw(RawResult::Cbor(bytes, span)) => Ok(super::cbor::to_value(&bytes[span])?),
+        }
+    }
+
+    /// The result as the browser wrote it: what [`CdpClient::send_raw`]
+    /// returns. An answer the reader could not take apart without reading
+    /// it was read as a value: written out again.
+    fn into_raw(self) -> RawResult {
+        match self {
+            Reply::Value(value) => RawResult::Json(value.to_string()),
+            Reply::Raw(raw) => raw,
+        }
+    }
+}
 
 /// What Chrome answers a command sent to a tab that is gone, and what a
 /// command still waiting when its tab's session ends fails with.
@@ -30,6 +81,48 @@ pub const SESSION_GONE: &str = "Session with given id not found";
 
 /// Start of the error for a command the browser did not answer in time.
 pub const NO_ANSWER: &str = "the browser did not answer";
+
+/// The largest message read from a browser over a WebSocket, in one frame
+/// or several. A page's tree on a large page is tens of megabytes
+/// (Lightpanda's `LP.getSemanticTree` on a 60,051-element page: 30.6 MB in
+/// one frame), and tungstenite's defaults (16 MiB a frame, 64 MiB a
+/// message) closed the connection on it, which read as the browser gone.
+/// A larger message still closes it, and the session log says why.
+pub const WS_MESSAGE_MAX: usize = 256 << 20;
+
+/// The WebSocket settings for every connection to a browser (CDP and
+/// WebDriver BiDi): tungstenite's, with [`WS_MESSAGE_MAX`] for a frame
+/// and for a message.
+pub fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(WS_MESSAGE_MAX))
+        .max_frame_size(Some(WS_MESSAGE_MAX))
+}
+
+/// Why a WebSocket read ended the connection, for the session log: a
+/// message over [`WS_MESSAGE_MAX`] is named as such.
+pub fn ws_read_failed(e: &tokio_tungstenite::tungstenite::Error) -> String {
+    use tokio_tungstenite::tungstenite::error::{CapacityError, Error};
+    match e {
+        Error::Capacity(CapacityError::MessageTooLong { size, max_size }) => too_long(Some(*size), *max_size),
+        e => format!("reading from the browser failed: {e}"),
+    }
+}
+
+/// The session log's line for a browser message over `max` bytes: its
+/// size where known (a NUL-framed one is cut off at the bound) and what
+/// to read instead.
+fn too_long(size: Option<usize>, max: usize) -> String {
+    let size = match size {
+        Some(size) => format!("of {} MiB, more than", size >> 20),
+        None => "over".to_string(),
+    };
+    format!(
+        "the browser sent a message {size} the {} MiB navigera reads; the connection is closed \
+         (on a page that large, read a part of it: `ax --grep <words>`, `ax --max-depth <n>` or `text --selector <css>`)",
+        max >> 20
+    )
+}
 
 /// Start of the error for a connection to the browser that has ended.
 pub const CLOSED: &str = "the connection to the browser closed";
@@ -45,7 +138,7 @@ pub const NEVER_REACHED_CODE: i64 = -32099;
 
 /// The hook a failed write hands its frame and the unsent queue to (the
 /// shared-browser host's router classifies them as never-reached).
-type WriteFailed = Arc<Mutex<Option<Box<dyn Fn(String, Vec<String>) + Send + 'static>>>>;
+type WriteFailed = Arc<Mutex<Option<Box<dyn Fn(Vec<u8>, Vec<Vec<u8>>) + Send + 'static>>>>;
 
 /// This request positively never reached the browser: it did not run, so
 /// running it now is not a replay. Carried as a type, never matched by
@@ -72,20 +165,48 @@ enum Refusal {
     Other(String),
 }
 
+/// A command [`CdpClient::post_kept`] wrote, and the way to its answer.
+pub struct Posted {
+    method: String,
+    /// None: nothing was written (the connection had closed).
+    answer: Option<oneshot::Receiver<Result<Reply, Refusal>>>,
+}
+
+impl Posted {
+    /// What the browser answered, waiting up to `timeout` for it. A
+    /// harmless command's errors (see [`CdpClient::send_harmless`]): it
+    /// leaves no effect unproven.
+    pub async fn answer(self, timeout: Duration) -> Result<Value> {
+        let method = self.method;
+        let Some(rx) = self.answer else {
+            return Err(NeverReached(method).into());
+        };
+        match tokio::time::timeout(timeout, rx).await {
+            Err(_) => anyhow::bail!("{NO_ANSWER} within {} ms ({method})", timeout.as_millis()),
+            Ok(Err(_)) | Ok(Ok(Err(Refusal::Closed))) => anyhow::bail!("{CLOSED} ({method})"),
+            Ok(Ok(Err(Refusal::NeverReached))) => Err(NeverReached(method).into()),
+            Ok(Ok(Err(Refusal::Other(e)))) => anyhow::bail!("the browser refused {method}: {e}"),
+            Ok(Ok(Ok(reply))) => reply.into_value(),
+        }
+    }
+}
+
 /// A command waiting for its answer, the tab session it went to, and
-/// whether its result is handed over as JSON text (see [`TEXT_RESULT`]).
+/// whether its result is handed over as the browser wrote it (see
+/// [`CdpClient::send_raw`]).
 type Pending = HashMap<u64, (Option<String>, bool, Responder)>;
 
-/// Commands whose result `send` returns as its JSON text, in a
-/// `Value::String`, not read into a JSON value: the caller reads it
-/// straight into its own types. A 10,000-row table's DOM snapshot is 7 MB,
-/// ~50 ms to read as values (`snap::Snap::from_json` reads it in ~20).
-pub const TEXT_RESULT: [&str; 1] = ["DOMSnapshot.captureSnapshot"];
+/// One incoming message as it came, in its connection's form.
+#[derive(Clone, Copy, Debug)]
+pub enum Frame<'a> {
+    Json(&'a str),
+    Cbor(&'a [u8]),
+}
 
-/// What every incoming message is handed to, as its JSON text, once
+/// What every incoming message is handed to, as it came, once
 /// [`CdpClient::take_raw`] diverted them (the shared-browser host routes
 /// them right there, on the task that read them).
-pub type RawHandler = Box<dyn FnMut(&str) + Send>;
+pub type RawHandler = Box<dyn FnMut(Frame<'_>) + Send>;
 type RawTap = Arc<Mutex<Option<RawHandler>>>;
 
 pub struct CdpClient {
@@ -98,10 +219,13 @@ struct Inner {
     /// reach the `send` caller: every `send` inserts its responder here and the
     /// pump removes it in `dispatch`.
     pending: Arc<Mutex<Pending>>,
-    /// Outgoing JSON texts for the pump task. `shutdown` takes it, which
-    /// makes the pump's `rx.recv()` return `None` and the task exits,
-    /// closing the websocket.
-    writer: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
+    /// Outgoing messages for the pump task, in the connection's form
+    /// without framing. `shutdown` takes it, which makes the pump's
+    /// `rx.recv()` return `None` and the task exits, closing the
+    /// connection.
+    writer: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+    /// The form messages take on this connection (a WebSocket's: JSON).
+    codec: Codec,
     events: broadcast::Sender<Value>,
     /// Events broadcast so far: a subscriber that has handled this many has
     /// seen everything that arrived before the current point.
@@ -116,7 +240,8 @@ struct Inner {
     raw: RawTap,
     on_close: OnClose,
     /// A raw (routed) frame whose write failed, plus everything queued
-    /// behind it: NUL-framed, so a failed write's frame never completed.
+    /// behind it: a failed write's frame never completed (no NUL, or fewer
+    /// bytes than its envelope says).
     write_failed: WriteFailed,
 }
 
@@ -148,9 +273,12 @@ fn drain_closed(pending: &Mutex<Pending>) {
     }
 }
 
-/// The `"id"` of a framed outgoing message, for the writer task to say
-/// which request a failed write concerned.
-fn framed_id(bytes: &[u8]) -> Option<u64> {
+/// The `"id"` of an outgoing message, for the writer task to say which
+/// request a failed write concerned.
+fn framed_id(bytes: &[u8], codec: Codec) -> Option<u64> {
+    if codec == Codec::Cbor {
+        return super::cbor::id_of(bytes);
+    }
     let text = std::str::from_utf8(bytes).ok()?;
     let at = text.find("\"id\":")? + 5;
     text[at..].trim_start().chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
@@ -216,18 +344,18 @@ impl CdpClient {
                 if let Some(proxy) = crate::proxy::Proxy::for_secure(&host)? {
                     let authority = format!("{host}:{}", request.uri().port_u16().unwrap_or(443));
                     let stream = proxy.tunnel(&authority).await?;
-                    return tokio_tungstenite::client_async_tls_with_config(request, stream, None, tls).await.map_err(
-                        |e| {
+                    return tokio_tungstenite::client_async_tls_with_config(request, stream, Some(ws_config()), tls)
+                        .await
+                        .map_err(|e| {
                             anyhow::anyhow!(
                                 "connect to the browser at {shown} through the proxy {}: {}",
                                 proxy.shown(),
                                 connect_error(&e)
                             )
-                        },
-                    );
+                        });
                 }
             }
-            tokio_tungstenite::connect_async_tls_with_config(ws_url, None, false, tls)
+            tokio_tungstenite::connect_async_tls_with_config(ws_url, Some(ws_config()), false, tls)
                 .await
                 .map_err(|e| anyhow::anyhow!("connect to the browser at {shown}: {}", connect_error(&e)))
         };
@@ -235,7 +363,7 @@ impl CdpClient {
             anyhow::anyhow!("could not connect to the browser at {shown} within {} s", bound.as_secs())
         })??;
         let (mut sink, mut stream) = ws.split();
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (event_tx, _) = broadcast::channel::<Value>(512);
         let pending: Arc<Mutex<Pending>> = Arc::new(Mutex::new(HashMap::new()));
         let pending_pump = Arc::clone(&pending);
@@ -256,7 +384,9 @@ impl CdpClient {
                     biased;
                     outgoing = rx.recv() => {
                         match outgoing {
-                            Some(text) => {
+                            Some(bytes) => {
+                                // JSON: this connection's codec.
+                                let Ok(text) = String::from_utf8(bytes) else { continue };
                                 let msg = tokio_tungstenite::tungstenite::Message::Text(text.into());
                                 if sink.send(msg).await.is_err() {
                                     break;
@@ -268,11 +398,15 @@ impl CdpClient {
                     incoming = stream.next() => {
                         match incoming {
                             Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
-                                dispatch(&text, &pending_pump, &event_tx_pump, &sent_pump, &raw_pump);
+                                let route = Route { pending: &pending_pump, events: &event_tx_pump, sent: &sent_pump, raw: &raw_pump };
+                                route.json(&text);
                             }
                             Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => break,
                             Some(Ok(_)) => {} // ping/pong/binary: ignore
-                            Some(Err(_)) => break,
+                            Some(Err(e)) => {
+                                eprintln!("[cdp] {}", ws_read_failed(&e));
+                                break;
+                            }
                         }
                     }
                 }
@@ -281,7 +415,7 @@ impl CdpClient {
             // went out; everything else stays merely unanswered.
             close_all(&closed_pump, &raw_pump, &on_close_pump);
             while let Ok(unsent) = rx.try_recv() {
-                if let Some(id) = framed_id(unsent.as_bytes()) {
+                if let Some(id) = framed_id(&unsent, Codec::Json) {
                     if let Some((_, _, responder)) = pending_pump.lock().unwrap().remove(&id) {
                         let _ = responder.send(Err(Refusal::NeverReached));
                     }
@@ -295,6 +429,7 @@ impl CdpClient {
                 next_id: AtomicU64::new(1),
                 pending,
                 writer: writer_slot,
+                codec: Codec::Json,
                 events: event_tx,
                 events_sent,
                 closed,
@@ -306,27 +441,44 @@ impl CdpClient {
         })
     }
 
-    /// Connect over `--remote-debugging-pipe` fds: NUL-terminated JSON
-    /// messages, one writer task and one reader task.
+    /// Connect over `--remote-debugging-pipe` fds, in the form the browser
+    /// was started with (`--remote-debugging-pipe=cbor`: [`Codec::Cbor`]):
+    /// one writer task and one reader task.
     #[cfg(unix)]
-    pub async fn connect_pipe(from_browser: std::os::fd::OwnedFd, to_browser: std::os::fd::OwnedFd) -> Result<Self> {
+    pub async fn connect_pipe(
+        from_browser: std::os::fd::OwnedFd,
+        to_browser: std::os::fd::OwnedFd,
+        codec: Codec,
+    ) -> Result<Self> {
         use anyhow::Context;
         let reader =
             tokio::net::unix::pipe::Receiver::from_owned_fd(from_browser).context("CDP pipe (browser -> us)")?;
         let writer = tokio::net::unix::pipe::Sender::from_owned_fd(to_browser).context("CDP pipe (us -> browser)")?;
-        Ok(Self::connect_framed(reader, writer))
+        Ok(Self::connect_framed(reader, writer, codec))
     }
 
-    /// Connect over a byte stream carrying NUL-terminated JSON messages, as
-    /// Chrome's pipe does: the pipe itself, or a shared-browser host's
-    /// socket (see `crate::shared`).
-    pub fn connect_framed<R, W>(mut reader: R, mut writer: W) -> Self
+    /// Connect over a byte stream carrying messages as Chrome's pipe does,
+    /// in `codec`'s form: the pipe itself, or a shared-browser host's
+    /// socket (see `crate::shared`). A message is bounded as on a
+    /// WebSocket ([`WS_MESSAGE_MAX`]).
+    pub fn connect_framed<R, W>(reader: R, writer: W, codec: Codec) -> Self
     where
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        Self::connect_framed_max(reader, writer, codec, WS_MESSAGE_MAX)
+    }
+
+    /// [`CdpClient::connect_framed`] in either form, with a message bound
+    /// of `max` bytes: a longer message closes the connection, and the
+    /// session log says why.
+    fn connect_framed_max<R, W>(reader: R, mut writer: W, codec: Codec, max: usize) -> Self
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        use tokio::io::AsyncWriteExt;
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (event_tx, _) = broadcast::channel::<Value>(512);
         let pending: Arc<Mutex<Pending>> = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
@@ -341,17 +493,24 @@ impl CdpClient {
         let writer_end = Arc::clone(&writer_slot);
 
         tokio::spawn(async move {
-            while let Some(text) = rx.recv().await {
-                let mut bytes = text.into_bytes();
-                bytes.push(0);
+            while let Some(mut bytes) = rx.recv().await {
+                // JSON ends with a NUL; a CBOR message's envelope gives
+                // its length.
+                let terminated = codec == Codec::Json;
+                if terminated {
+                    bytes.push(0);
+                }
                 if writer.write_all(&bytes).await.is_err() {
                     // The other end is gone (EPIPE). A failed write_all kept
-                    // back at least the terminating NUL, so this one frame
-                    // can never be dispatched: it positively never ran.
-                    // Answer it apart from everything still merely
-                    // unanswered, which may have been written.
-                    let failed = String::from_utf8_lossy(&bytes[..bytes.len() - 1]).into_owned();
-                    if let Some(id) = framed_id(&bytes) {
+                    // back at least its last byte (the terminating NUL, or
+                    // one the envelope counts), so this one frame can never
+                    // be dispatched: it positively never ran. Answer it
+                    // apart from everything still merely unanswered, which
+                    // may have been written.
+                    if terminated {
+                        bytes.pop();
+                    }
+                    if let Some(id) = framed_id(&bytes, codec) {
                         if let Some((_, _, responder)) = pending_w.lock().unwrap().remove(&id) {
                             let _ = responder.send(Err(Refusal::NeverReached));
                         }
@@ -361,7 +520,7 @@ impl CdpClient {
                     let mut unsent = Vec::new();
                     while let Ok(rest) = rx.try_recv() {
                         // Never attempted a write: never sent, either.
-                        if let Some(id) = framed_id(rest.as_bytes()) {
+                        if let Some(id) = framed_id(&rest, codec) {
                             if let Some((_, _, responder)) = pending_w.lock().unwrap().remove(&id) {
                                 let _ = responder.send(Err(Refusal::NeverReached));
                             }
@@ -369,7 +528,7 @@ impl CdpClient {
                         unsent.push(rest);
                     }
                     if let Some(hook) = write_failed_w.lock().unwrap().take() {
-                        hook(failed, unsent);
+                        hook(bytes, unsent);
                     }
                     close_all(&closed_w, &raw_w, &on_close_w);
                     break;
@@ -390,27 +549,13 @@ impl CdpClient {
         let raw_pump = Arc::clone(&raw);
         let on_close_pump = Arc::clone(&on_close);
         tokio::spawn(async move {
-            let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
-            let mut chunk = vec![0u8; 256 * 1024];
-            let mut scanned = 0;
-            loop {
-                match reader.read(&mut chunk).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        buf.extend_from_slice(&chunk[..n]);
-                        // A capture's answer is megabytes: searched for its
-                        // end a vector at a time, not a byte.
-                        while let Some(pos) = memchr::memchr(0, &buf[scanned..]) {
-                            let end = scanned + pos;
-                            if let Ok(text) = std::str::from_utf8(&buf[..end]) {
-                                dispatch(text, &pending_pump, &event_tx_pump, &sent_pump, &raw_pump);
-                            }
-                            buf.drain(..=end);
-                            scanned = 0;
-                        }
-                        scanned = buf.len();
-                    }
-                }
+            let route = Route { pending: &pending_pump, events: &event_tx_pump, sent: &sent_pump, raw: &raw_pump };
+            let ended = match codec {
+                Codec::Json => read_nul_framed(reader, max, &route).await,
+                Codec::Cbor => read_enveloped(reader, max, &route).await,
+            };
+            if let Some(why) = ended {
+                eprintln!("[cdp] {why}");
             }
             close_all(&closed_pump, &raw_pump, &on_close_pump);
             // Ending the writer task ends the connection: it classifies
@@ -422,6 +567,7 @@ impl CdpClient {
                 next_id: AtomicU64::new(1),
                 pending,
                 writer: writer_slot,
+                codec,
                 events: event_tx,
                 events_sent,
                 closed,
@@ -433,12 +579,18 @@ impl CdpClient {
         }
     }
 
-    /// A sender that writes JSON texts to the browser as they are.
-    pub fn raw_writer(&self) -> Result<mpsc::UnboundedSender<String>> {
+    /// A sender that writes messages to the browser as they are, in the
+    /// connection's form ([`CdpClient::codec`]), without framing.
+    pub fn raw_writer(&self) -> Result<mpsc::UnboundedSender<Vec<u8>>> {
         self.inner.writer.lock().unwrap().clone().ok_or_else(|| anyhow::anyhow!("{CLOSED}"))
     }
 
-    /// From now on every incoming message is handed, as its JSON text, to
+    /// The form messages take on this connection.
+    pub fn codec(&self) -> Codec {
+        self.inner.codec
+    }
+
+    /// From now on every incoming message is handed, as it came, to
     /// `handler`, on the task that read it, instead of to `send` callers and
     /// subscribers. For the shared-browser host, which routes messages
     /// without reading them twice or passing them between threads.
@@ -455,7 +607,21 @@ impl CdpClient {
         session_id: Option<&str>,
         timeout: Duration,
     ) -> Result<Value> {
-        self.send_counted(method, params, session_id, timeout, true).await
+        self.send_counted(method, params, session_id, timeout, true, false).await?.into_value()
+    }
+
+    /// [`CdpClient::send`] for a large result the caller reads straight
+    /// into its own types: handed over as the browser wrote it, never read
+    /// into JSON values here. A 10,000-row table's DOM snapshot is 7 MB,
+    /// ~50 ms to read as values (`snap::Snap::from_json` reads it in ~20).
+    pub async fn send_raw(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<RawResult> {
+        Ok(self.send_counted(method, params, session_id, timeout, true, true).await?.into_raw())
     }
 
     /// [`CdpClient::send`] for a request a crash retry may leave out of
@@ -471,7 +637,7 @@ impl CdpClient {
         session_id: Option<&str>,
         timeout: Duration,
     ) -> Result<Value> {
-        self.send_counted(method, params, session_id, timeout, false).await
+        self.send_counted(method, params, session_id, timeout, false, false).await?.into_value()
     }
 
     /// [`CdpClient::send_harmless`] without waiting for the answer: the
@@ -482,24 +648,43 @@ impl CdpClient {
     /// saves a round trip. A closed connection: nothing is written, and the
     /// next command meets it.
     pub fn post_harmless(&self, method: &str, params: Value, session_id: Option<&str>) {
+        // The answer is read by the reader task as any other and dropped
+        // with the receiver; a connection that closes first answers it
+        // CLOSED to no one.
+        drop(self.post_kept(method, params, session_id));
+    }
+
+    /// [`CdpClient::post_harmless`], keeping the way to its answer: the
+    /// command is written now, and [`Posted::answer`] waits for what the
+    /// browser said, which is already in when a command written after it
+    /// to the same renderer has been answered.
+    pub fn post_kept(&self, method: &str, params: Value, session_id: Option<&str>) -> Posted {
         trace(method, &params);
+        let unsent = Posted { method: method.to_string(), answer: None };
         if self.inner.closed.load(Ordering::SeqCst) {
-            return;
+            return unsent;
         }
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
-        // The answer is read by the reader task as any other and dropped
-        // here, with its receiver; a connection that closes first answers
-        // it CLOSED to no one.
-        let (tx, _) = oneshot::channel();
-        let text = TEXT_RESULT.contains(&method);
-        self.inner.pending.lock().unwrap().insert(id, (session_id.map(str::to_string), text, tx));
+        let (tx, rx) = oneshot::channel();
+        self.inner.pending.lock().unwrap().insert(id, (session_id.map(str::to_string), false, tx));
+        let msg = self.command(id, method, params, session_id);
+        let sent = self.inner.writer.lock().unwrap().as_ref().is_some_and(|w| w.send(msg).is_ok());
+        if !sent {
+            self.inner.pending.lock().unwrap().remove(&id);
+            return unsent;
+        }
+        Posted { method: method.to_string(), answer: Some(rx) }
+    }
+
+    /// A command in this connection's form.
+    fn command(&self, id: u64, method: &str, params: Value, session_id: Option<&str>) -> Vec<u8> {
         let mut msg = serde_json::json!({ "id": id, "method": method, "params": params });
         if let Some(session) = session_id {
             msg["sessionId"] = Value::String(session.to_string());
         }
-        let sent = self.inner.writer.lock().unwrap().as_ref().is_some_and(|w| w.send(msg.to_string()).is_ok());
-        if !sent {
-            self.inner.pending.lock().unwrap().remove(&id);
+        match self.inner.codec {
+            Codec::Json => msg.to_string().into_bytes(),
+            Codec::Cbor => super::cbor::encode(&msg),
         }
     }
 
@@ -516,7 +701,8 @@ impl CdpClient {
         session_id: Option<&str>,
         timeout: Duration,
         counted: bool,
-    ) -> Result<Value> {
+        raw: bool,
+    ) -> Result<Reply> {
         trace(method, &params);
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
@@ -526,8 +712,7 @@ impl CdpClient {
             // whose write may have landed).
             return Err(NeverReached(method.to_string()).into());
         }
-        let text = TEXT_RESULT.contains(&method);
-        self.inner.pending.lock().unwrap().insert(id, (session_id.map(str::to_string), text, tx));
+        self.inner.pending.lock().unwrap().insert(id, (session_id.map(str::to_string), raw, tx));
         // The transport may have closed (and drained `pending`) between the
         // check and the insert.
         if self.inner.closed.load(Ordering::SeqCst) {
@@ -535,16 +720,9 @@ impl CdpClient {
             return Err(NeverReached(method.to_string()).into());
         }
 
-        let mut msg = serde_json::json!({
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        if let Some(session) = session_id {
-            msg["sessionId"] = Value::String(session.to_string());
-        }
+        let msg = self.command(id, method, params, session_id);
         if let Some(writer) = self.inner.writer.lock().unwrap().as_ref() {
-            if writer.send(msg.to_string()).is_err() {
+            if writer.send(msg).is_err() {
                 // The writer task is gone: the message never left.
                 self.inner.pending.lock().unwrap().remove(&id);
                 return Err(NeverReached(method.to_string()).into());
@@ -600,9 +778,10 @@ impl CdpClient {
 
     /// For a raw (routed) connection: run `f` once if a frame's write
     /// fails, with that frame and everything still queued behind it. A
-    /// failed frame never completed (no terminating NUL), and queued
+    /// failed frame never completed (no terminating NUL, or bytes short of
+    /// what its envelope says), and queued
     /// frames were never written: all of it positively never ran.
-    pub fn on_write_failed(&self, f: impl Fn(String, Vec<String>) + Send + 'static) {
+    pub fn on_write_failed(&self, f: impl Fn(Vec<u8>, Vec<Vec<u8>>) + Send + 'static) {
         *self.inner.write_failed.lock().unwrap() = Some(Box::new(f));
     }
 
@@ -616,6 +795,13 @@ impl CdpClient {
     /// How many events have been broadcast to subscribers so far.
     pub fn events_sent(&self) -> u64 {
         self.inner.events_sent.load(Ordering::SeqCst)
+    }
+
+    /// How many commands have been given an id so far (written, or meant
+    /// to be): with [`CdpClient::events_sent`], whether the connection has
+    /// carried anything either way since a moment.
+    pub fn commands_sent(&self) -> u64 {
+        self.inner.next_id.load(Ordering::SeqCst) - 1
     }
 
     /// Subscribe to CDP events (method-keyed messages without `id`).
@@ -693,15 +879,266 @@ fn shape(value: &Value, depth: usize) -> Value {
     }
 }
 
-/// The id and result text of an answer to a [`TEXT_RESULT`] command, when
-/// one is waiting; None for anything else (an error answer included), which
-/// is then read as a JSON value as usual.
-fn text_result(text: &str, pending: &Mutex<Pending>) -> Option<(u64, String)> {
-    if !pending.lock().unwrap().values().any(|(_, text, _)| *text) {
-        return None;
+/// Where an incoming message goes: the command waiting for it, the event
+/// subscribers, or the raw handler that took them all.
+struct Route<'a> {
+    pending: &'a Mutex<Pending>,
+    events: &'a broadcast::Sender<Value>,
+    sent: &'a AtomicU64,
+    raw: &'a RawTap,
+}
+
+/// The size of the reads from a byte stream; a message longer than this is
+/// read into a buffer of its own.
+const READ_CHUNK: usize = 256 * 1024;
+
+/// Read NUL-terminated JSON messages until the stream ends; Some(why) when
+/// it is a message over `max` bytes that ends it.
+async fn read_nul_framed(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    max: usize,
+    route: &Route<'_>,
+) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    // The start of a message that an earlier read ended inside.
+    let mut partial: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; READ_CHUNK];
+    loop {
+        let mut data = match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => &chunk[..n],
+        };
+        // A message that lies whole in this read is handed on from it; only
+        // one that spans reads is copied, once. A capture's answer is
+        // megabytes: its end is searched for a vector at a time, not a byte.
+        while let Some(pos) = memchr::memchr(0, data) {
+            if partial.len() + pos > max {
+                return Some(too_long(None, max));
+            }
+            let message = if partial.is_empty() {
+                &data[..pos]
+            } else {
+                partial.extend_from_slice(&data[..pos]);
+                &partial[..]
+            };
+            route.frame(message, Codec::Json);
+            partial.clear();
+            data = &data[pos + 1..];
+        }
+        if partial.len() + data.len() > max {
+            return Some(too_long(None, max));
+        }
+        partial.extend_from_slice(data);
     }
-    let (id, result) = match result_span(text) {
-        Some((id, span)) => (id, &text[span]),
+}
+
+/// Read CBOR messages, each in an envelope that gives its length, until
+/// the stream ends; Some(why) when a message over `max` bytes or one that
+/// isn't in an envelope ends it. A message that lies whole in a read is
+/// handed on from it; a longer one is read straight into a buffer of its
+/// exact size, which a raw result then keeps: a capture's megabytes are
+/// written to memory once.
+async fn read_enveloped(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    max: usize,
+    route: &Route<'_>,
+) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = vec![0u8; READ_CHUNK];
+    // What has been read and not yet handed on: chunk[start..end].
+    let (mut start, mut end) = (0, 0);
+    loop {
+        while let Some(len) = match super::cbor::frame_len(&chunk[start..end]) {
+            Ok(len) => len,
+            Err(e) => return Some(e.to_string()),
+        } {
+            if len > max {
+                return Some(too_long(Some(len), max));
+            }
+            if end - start >= len {
+                route.frame(&chunk[start..start + len], Codec::Cbor);
+                start += len;
+                continue;
+            }
+            if len <= chunk.len() {
+                break;
+            }
+            let mut own = Vec::with_capacity(len);
+            own.extend_from_slice(&chunk[start..end]);
+            (start, end) = (0, 0);
+            while own.len() < len {
+                // At most the rest of this message: what follows it is the
+                // next one's.
+                let rest = (len - own.len()) as u64;
+                match (&mut reader).take(rest).read_buf(&mut own).await {
+                    Ok(0) | Err(_) => return None,
+                    Ok(_) => {}
+                }
+            }
+            route.owned_cbor(own);
+        }
+        // What is left of a message moves to the front, for the rest of it.
+        chunk.copy_within(start..end, 0);
+        (start, end) = (0, end - start);
+        match reader.read(&mut chunk[end..]).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => end += n,
+        }
+    }
+}
+
+impl Route<'_> {
+    /// A message read from a byte stream, in `codec`'s form.
+    fn frame(&self, message: &[u8], codec: Codec) {
+        match codec {
+            Codec::Json => {
+                if let Ok(text) = std::str::from_utf8(message) {
+                    self.json(text);
+                }
+            }
+            Codec::Cbor => {
+                if !self.to_raw(Frame::Cbor(message)) {
+                    self.cbor(Cow::Borrowed(message));
+                }
+            }
+        }
+    }
+
+    /// A CBOR message in a buffer of its own, which a raw result keeps.
+    fn owned_cbor(&self, message: Vec<u8>) {
+        if !self.to_raw(Frame::Cbor(&message)) {
+            self.cbor(Cow::Owned(message));
+        }
+    }
+
+    /// Hand the message to the raw handler, if one took them all.
+    fn to_raw(&self, frame: Frame<'_>) -> bool {
+        match self.raw.lock().unwrap().as_mut() {
+            Some(handler) => {
+                handler(frame);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether some waiting command wants its result as the browser wrote
+    /// it.
+    fn raw_wanted(&self) -> bool {
+        self.pending.lock().unwrap().values().any(|(_, raw, _)| *raw)
+    }
+
+    /// The waiting command `id`, if it asked for its result as written.
+    fn raw_waiter(&self, id: u64) -> Option<Responder> {
+        let mut pending = self.pending.lock().unwrap();
+        if !matches!(pending.get(&id), Some((_, true, _))) {
+            return None;
+        }
+        pending.remove(&id).map(|(_, _, responder)| responder)
+    }
+
+    /// A JSON message.
+    fn json(&self, text: &str) {
+        if self.to_raw(Frame::Json(text)) {
+            return;
+        }
+        if self.raw_wanted() {
+            if let Some((id, result)) = text_result(text) {
+                if let Some(responder) = self.raw_waiter(id) {
+                    let _ = responder.send(Ok(Reply::Raw(RawResult::Json(result.to_string()))));
+                    return;
+                }
+            }
+        }
+        let parsed = serde_json::from_str::<Value>(text)
+            .or_else(|e| lone_surrogates_replaced(text).map_or(Err(e), |fixed| serde_json::from_str(&fixed)));
+        match parsed {
+            Ok(value) => self.value(value),
+            Err(e) => {
+                self.unreadable(leading_id(text), &format!("not JSON navigera can read ({e}, {} bytes)", text.len()))
+            }
+        }
+    }
+
+    /// A CBOR message: one in a buffer of its own goes to a raw result
+    /// without a copy.
+    fn cbor(&self, message: Cow<'_, [u8]>) {
+        use super::cbor;
+        if self.raw_wanted() {
+            if let (Some(id), Some(span)) = (cbor::id_of(&message), cbor::span_of(&message, "result")) {
+                if let Some(responder) = self.raw_waiter(id) {
+                    let _ = responder.send(Ok(Reply::Raw(RawResult::Cbor(message.into_owned(), span))));
+                    return;
+                }
+            }
+        }
+        match cbor::to_value(&message) {
+            Ok(value) => self.value(value),
+            Err(e) => self.unreadable(cbor::id_of(&message), &format!("{e} ({} bytes)", message.len())),
+        }
+    }
+
+    /// An answer that can't be read still ends its command now: left
+    /// waiting, it would fail only at its timeout, saying nothing.
+    fn unreadable(&self, id: Option<u64>, why: &str) {
+        if let Some(id) = id {
+            if let Some((_, _, responder)) = self.pending.lock().unwrap().remove(&id) {
+                let _ = responder.send(Err(Refusal::Other(format!("the browser's answer is {why}"))));
+            }
+        }
+    }
+
+    /// A message read as a value: an answer to its command, or an event.
+    fn value(&self, mut value: Value) {
+        let pending = self.pending;
+        if let Some(id) = value.get("id").and_then(Value::as_u64) {
+            let responder = pending.lock().unwrap().remove(&id);
+            if let Some((_, _, responder)) = responder {
+                if let Some(error) = value.get("error") {
+                    let refusal = if error.get("code").and_then(Value::as_i64) == Some(NEVER_REACHED_CODE)
+                        && error.get("message").and_then(Value::as_str) == Some(NEVER_REACHED)
+                    {
+                        Refusal::NeverReached
+                    } else {
+                        Refusal::Other(error.to_string())
+                    };
+                    let _ = responder.send(Err(refusal));
+                } else {
+                    // Moved out, not copied: a snapshot's result is megabytes.
+                    let result = value.get_mut("result").map(Value::take).unwrap_or(Value::Null);
+                    let _ = responder.send(Ok(Reply::Value(result)));
+                }
+            }
+            return;
+        }
+        if let Some(method) = value.get("method").and_then(Value::as_str) {
+            // The tab closed (or was detached): Chrome never answers what was
+            // still waiting on it, so it fails now rather than at its timeout.
+            if method == "Target.detachedFromTarget" {
+                if let Some(gone) = value.pointer("/params/sessionId").and_then(Value::as_str) {
+                    let mut pending = pending.lock().unwrap();
+                    let ids: Vec<u64> =
+                        pending.iter().filter(|(_, (s, _, _))| s.as_deref() == Some(gone)).map(|(id, _)| *id).collect();
+                    for id in ids {
+                        if let Some((_, _, responder)) = pending.remove(&id) {
+                            let _ =
+                                responder.send(Err(Refusal::Other(format!("{SESSION_GONE}: {ENDED_WHILE_PENDING}"))));
+                        }
+                    }
+                }
+            }
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            let _ = self.events.send(value);
+        }
+    }
+}
+
+/// The id and result text of an answer, when it is laid out as Chrome
+/// writes one; None for anything else (an error answer included), which
+/// is then read as a JSON value as usual.
+fn text_result(text: &str) -> Option<(u64, &str)> {
+    match result_span(text) {
+        Some((id, span)) => Some((id, &text[span])),
         None => {
             #[derive(serde::Deserialize)]
             struct Answer<'a> {
@@ -710,10 +1147,9 @@ fn text_result(text: &str, pending: &Mutex<Pending>) -> Option<(u64, String)> {
                 result: Option<&'a serde_json::value::RawValue>,
             }
             let answer: Answer = serde_json::from_str(text).ok()?;
-            (answer.id?, answer.result?.get())
+            Some((answer.id?, answer.result?.get()))
         }
-    };
-    matches!(pending.lock().unwrap().get(&id), Some((_, true, _))).then(|| (id, result.to_string()))
+    }
 }
 
 /// The id of an answer laid out as Chrome writes one,
@@ -722,6 +1158,11 @@ fn text_result(text: &str, pending: &Mutex<Pending>) -> Option<(u64, String)> {
 /// only to find its end cost half as much as the caller's own read of it.
 /// None for any other layout (an error, an event, another writer's key
 /// order), which is then read as JSON.
+#[cfg(test)]
+pub(crate) fn result_span_for_tests(text: &str) -> Option<std::ops::Range<usize>> {
+    result_span(text).map(|(_, span)| span)
+}
+
 fn result_span(text: &str) -> Option<(u64, std::ops::Range<usize>)> {
     let after_id = text.strip_prefix("{\"id\":")?;
     let digits = after_id.bytes().take_while(u8::is_ascii_digit).count();
@@ -761,75 +1202,6 @@ fn object_len(text: &[u8]) -> Option<usize> {
             },
         }
         at += 1;
-    }
-}
-
-fn dispatch(text: &str, pending: &Mutex<Pending>, events: &broadcast::Sender<Value>, sent: &AtomicU64, raw: &RawTap) {
-    if let Some(handler) = raw.lock().unwrap().as_mut() {
-        handler(text);
-        return;
-    }
-    if let Some((id, result)) = text_result(text, pending) {
-        if let Some((_, _, responder)) = pending.lock().unwrap().remove(&id) {
-            let _ = responder.send(Ok(Value::String(result)));
-        }
-        return;
-    }
-    let parsed = serde_json::from_str::<Value>(text)
-        .or_else(|e| lone_surrogates_replaced(text).map_or(Err(e), |fixed| serde_json::from_str(&fixed)));
-    let mut value = match parsed {
-        Ok(value) => value,
-        Err(e) => {
-            // An answer that can't be read still ends its command now: left
-            // waiting, it would fail only at its timeout, saying nothing.
-            if let Some(id) = leading_id(text) {
-                if let Some((_, _, responder)) = pending.lock().unwrap().remove(&id) {
-                    let _ = responder.send(Err(Refusal::Other(format!(
-                        "the browser's answer is not JSON navigera can read ({e}, {} bytes)",
-                        text.len()
-                    ))));
-                }
-            }
-            return;
-        }
-    };
-    if let Some(id) = value.get("id").and_then(Value::as_u64) {
-        let responder = pending.lock().unwrap().remove(&id);
-        if let Some((_, _, responder)) = responder {
-            if let Some(error) = value.get("error") {
-                let refusal = if error.get("code").and_then(Value::as_i64) == Some(NEVER_REACHED_CODE)
-                    && error.get("message").and_then(Value::as_str) == Some(NEVER_REACHED)
-                {
-                    Refusal::NeverReached
-                } else {
-                    Refusal::Other(error.to_string())
-                };
-                let _ = responder.send(Err(refusal));
-            } else {
-                // Moved out, not copied: a snapshot's result is megabytes.
-                let result = value.get_mut("result").map(Value::take).unwrap_or(Value::Null);
-                let _ = responder.send(Ok(result));
-            }
-        }
-        return;
-    }
-    if let Some(method) = value.get("method").and_then(Value::as_str) {
-        // The tab closed (or was detached): Chrome never answers what was
-        // still waiting on it, so it fails now rather than at its timeout.
-        if method == "Target.detachedFromTarget" {
-            if let Some(gone) = value.pointer("/params/sessionId").and_then(Value::as_str) {
-                let mut pending = pending.lock().unwrap();
-                let ids: Vec<u64> =
-                    pending.iter().filter(|(_, (s, _, _))| s.as_deref() == Some(gone)).map(|(id, _)| *id).collect();
-                for id in ids {
-                    if let Some((_, _, responder)) = pending.remove(&id) {
-                        let _ = responder.send(Err(Refusal::Other(format!("{SESSION_GONE}: {ENDED_WHILE_PENDING}"))));
-                    }
-                }
-            }
-        }
-        sent.fetch_add(1, Ordering::SeqCst);
-        let _ = events.send(value);
     }
 }
 
@@ -945,61 +1317,211 @@ mod tests {
     fn framed_pair() -> (CdpClient, UnixStream) {
         let (a, b) = UnixStream::pair().unwrap();
         let (r, w) = a.into_split();
-        (CdpClient::connect_framed(r, w), b)
+        (CdpClient::connect_framed(r, w, Codec::Json), b)
     }
 
-    /// A capture's answer is handed over as its JSON text, escapes and all;
-    /// an event and another command's answer around it, and a capture's
-    /// error, arrive as before.
+    /// A NUL-framed message is bounded as on a WebSocket: one of exactly
+    /// the bound arrives, across reads; one byte more closes the
+    /// connection, whether its NUL never comes or comes after the bound,
+    /// and a command still waiting is answered CLOSED, not left to time out.
     #[tokio::test]
-    async fn a_text_result_command_gets_its_answer_as_text() {
-        let (client, mut peer) = framed_pair();
-        let mut events = client.subscribe();
-        tokio::spawn(async move {
+    async fn a_framed_message_over_the_bound_closes_the_connection() {
+        const MAX: usize = 1 << 20;
+        for nul_after_bound in [false, true] {
+            let (a, mut peer) = UnixStream::pair().unwrap();
+            let (r, w) = a.into_split();
+            let client = CdpClient::connect_framed_max(r, w, Codec::Json, MAX);
+            let mut events = client.subscribe();
+            let c = client.clone();
+            let waiting =
+                tokio::spawn(async move { c.send("Runtime.evaluate", json!({ "expression": "1" }), None, T).await });
             let mut buf = Vec::new();
-            let (mut captures, mut eval) = (Vec::new(), 0);
-            // All three may come in one read.
-            while buf.iter().filter(|b| **b == 0).count() < 3 {
-                let mut chunk = [0u8; 8192];
-                let n = peer.read(&mut chunk).await.unwrap();
-                assert!(n > 0, "peer: connection ended");
-                buf.extend_from_slice(&chunk[..n]);
+            read_frame(&mut peer, &mut buf).await;
+            let (head, tail) = (r#"{"method":"Page.loadEventFired","params":{"v":""#, r#""}}"#);
+            let at_bound = format!("{head}{}{tail}", "x".repeat(MAX - head.len() - tail.len()));
+            assert_eq!(at_bound.len(), MAX);
+            for piece in at_bound.as_bytes().chunks(MAX / 3) {
+                peer.write_all(piece).await.unwrap();
             }
-            for frame in buf.split(|b| *b == 0).take(3) {
-                let v: Value = serde_json::from_slice(frame).unwrap();
-                let id = v["id"].as_u64().unwrap();
-                if v["method"] == TEXT_RESULT[0] {
-                    // The one to fail asks for a style (a real parameter: CI checks
-                    // every traced call against the browser's protocol).
-                    captures.push((id, v["params"]["computedStyles"] != json!([])));
-                } else {
-                    eval = id;
-                }
+            peer.write_all(&[0]).await.unwrap();
+            let got = tokio::time::timeout(T, events.recv()).await.unwrap().unwrap();
+            assert_eq!(got["params"]["v"].as_str().map(str::len), Some(MAX - head.len() - tail.len()));
+            // One byte over: unterminated, or its NUL after the bound
+            // (MAX bytes read first, then the last byte and the NUL).
+            let over = vec![b'y'; MAX];
+            peer.write_all(&over).await.unwrap();
+            if nul_after_bound {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                peer.write_all(b"y\0").await.unwrap();
+            } else {
+                peer.write_all(b"y").await.unwrap();
             }
-            captures.sort_by_key(|c| c.1);
-            let ids = [captures[0].0, eval, captures[1].0];
-            let answers = [
-                json!({"method": "Page.loadEventFired", "params": {"timestamp": 1}}),
-                json!({"id": ids[1], "result": {"result": {"type": "number", "value": 2}}}),
-                json!({"id": ids[0], "result": {"strings": ["a\"b\u{e9}"], "documents": []}}),
-                json!({"id": ids[2], "error": {"code": -32000, "message": "no"}}),
-            ];
-            for a in answers {
-                let mut bytes = a.to_string().into_bytes();
+            let err = tokio::time::timeout(T, waiting).await.unwrap().unwrap().unwrap_err();
+            assert!(format!("{err:#}").contains(CLOSED), "nul_after_bound={nul_after_bound}: {err:#}");
+            assert!(client.is_closed());
+            // The client let its end go: the peer reads the end of the stream.
+            let mut rest = [0u8; 64];
+            let n = tokio::time::timeout(T, peer.read(&mut rest)).await.unwrap().unwrap();
+            assert_eq!(n, 0, "nul_after_bound={nul_after_bound}");
+        }
+    }
+
+    /// A CBOR message's envelope says its length up front: one of exactly
+    /// the bound arrives, across reads and in a buffer of its own; one
+    /// whose envelope says a byte more closes the connection before it is
+    /// read, and so does a message that isn't in an envelope.
+    #[tokio::test]
+    async fn an_enveloped_message_over_the_bound_closes_the_connection() {
+        const MAX: usize = 1 << 20;
+        for over in [true, false] {
+            let (a, mut peer) = UnixStream::pair().unwrap();
+            let (r, w) = a.into_split();
+            let client = CdpClient::connect_framed_max(r, w, Codec::Cbor, MAX);
+            let mut events = client.subscribe();
+            let c = client.clone();
+            let waiting =
+                tokio::spawn(async move { c.send("Runtime.evaluate", json!({ "expression": "1" }), None, T).await });
+            let short = super::super::cbor::encode(&json!({ "method": "Page.loadEventFired", "params": { "v": "" } }));
+            let fill = MAX - short.len() - 4; // a 5-byte string head instead of 1
+            let at_bound = super::super::cbor::encode(
+                &json!({ "method": "Page.loadEventFired", "params": { "v": "x".repeat(fill) } }),
+            );
+            assert_eq!(at_bound.len(), MAX);
+            for piece in at_bound.chunks(MAX / 3) {
+                peer.write_all(piece).await.unwrap();
+            }
+            let got = tokio::time::timeout(T, events.recv()).await.unwrap().unwrap();
+            assert_eq!(got["params"]["v"].as_str().map(str::len), Some(fill));
+            if over {
+                let mut head = super::super::cbor::encode(&json!({}))[..3].to_vec();
+                head.extend(((MAX - 6) as u32).to_be_bytes());
+                peer.write_all(&head).await.unwrap();
+            } else {
+                peer.write_all(b"{\"id\":1}\0").await.unwrap();
+            }
+            let err = tokio::time::timeout(T, waiting).await.unwrap().unwrap().unwrap_err();
+            assert!(format!("{err:#}").contains(CLOSED), "over={over}: {err:#}");
+            assert!(client.is_closed());
+        }
+    }
+
+    #[test]
+    fn a_framed_message_over_the_bound_is_named_in_the_log() {
+        let said = too_long(None, WS_MESSAGE_MAX);
+        assert!(said.starts_with("the browser sent a message over the 256 MiB navigera reads"), "{said}");
+        assert!(said.contains("ax --grep"), "{said}");
+    }
+
+    /// A command's frame in `codec`'s form, framing included.
+    fn framed(codec: Codec, v: &Value) -> Vec<u8> {
+        match codec {
+            Codec::Json => {
+                let mut bytes = v.to_string().into_bytes();
                 bytes.push(0);
-                peer.write_all(&bytes).await.unwrap();
+                bytes
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        });
-        let capture = client.send(TEXT_RESULT[0], json!({ "computedStyles": [] }), None, T);
-        let eval = client.send("Runtime.evaluate", json!({ "expression": "2" }), None, T);
-        let failed = client.send(TEXT_RESULT[0], json!({ "computedStyles": ["display"] }), None, T);
-        let (capture, eval, failed) = tokio::join!(capture, eval, failed);
-        let Value::String(text) = capture.unwrap() else { panic!("not text") };
-        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!({"strings": ["a\"b\u{e9}"], "documents": []}));
-        assert_eq!(eval.unwrap()["result"]["value"], 2);
-        assert!(format!("{:#}", failed.unwrap_err()).contains("refused"));
-        assert_eq!(events.recv().await.unwrap()["method"], "Page.loadEventFired");
+            Codec::Cbor => super::super::cbor::encode(v),
+        }
+    }
+
+    /// The first `n` messages a client wrote in `codec`'s form, as values.
+    async fn read_messages(peer: &mut UnixStream, codec: Codec, n: usize) -> Vec<Value> {
+        let (mut buf, mut out) = (Vec::new(), Vec::new());
+        while out.len() < n {
+            let mut chunk = [0u8; 8192];
+            let got = peer.read(&mut chunk).await.unwrap();
+            assert!(got > 0, "peer: connection ended");
+            buf.extend_from_slice(&chunk[..got]);
+            loop {
+                let len = match codec {
+                    Codec::Json => buf.iter().position(|b| *b == 0).map(|at| at + 1),
+                    Codec::Cbor => super::super::cbor::frame_len(&buf).unwrap().filter(|len| *len <= buf.len()),
+                };
+                let Some(len) = len else { break };
+                let frame: Vec<u8> = buf.drain(..len).collect();
+                out.push(match codec {
+                    Codec::Json => serde_json::from_slice(&frame[..len - 1]).unwrap(),
+                    Codec::Cbor => super::super::cbor::to_value(&frame).unwrap(),
+                });
+            }
+        }
+        out
+    }
+
+    /// A capture's answer is handed over as the browser wrote it, escapes
+    /// and all, in either form; one longer than a read (in a buffer of its
+    /// own) too. An event and another command's answer around it, and a
+    /// capture's error, arrive as before.
+    #[tokio::test]
+    async fn a_raw_result_command_gets_its_answer_as_written() {
+        const CAPTURE: &str = "DOMSnapshot.captureSnapshot";
+        for (codec, size) in [(Codec::Json, 10), (Codec::Cbor, 10), (Codec::Cbor, 3 * READ_CHUNK)] {
+            let (a, mut peer) = UnixStream::pair().unwrap();
+            let (r, w) = a.into_split();
+            let client = CdpClient::connect_framed_max(r, w, codec, WS_MESSAGE_MAX);
+            assert_eq!(client.codec(), codec);
+            let mut events = client.subscribe();
+            let result = json!({"strings": ["a\"b\u{e9}", "x".repeat(size)], "documents": []});
+            // Chrome's JSON writes non-ASCII as \u escapes, serde_json
+            // doesn't: what is handed over is the text as written, not one
+            // read and written again.
+            let written = result.to_string().replace('\u{e9}', "\\u00e9");
+            let (sent, sent_text) = (result.clone(), written.clone());
+            tokio::spawn(async move {
+                let (mut captures, mut eval) = (Vec::new(), 0);
+                for v in read_messages(&mut peer, codec, 3).await {
+                    let id = v["id"].as_u64().unwrap();
+                    if v["method"] == CAPTURE {
+                        // The one to fail asks for a style (a real parameter: CI
+                        // checks every traced call against the browser's protocol).
+                        captures.push((id, v["params"]["computedStyles"] != json!([])));
+                    } else {
+                        eval = id;
+                    }
+                }
+                captures.sort_by_key(|c| c.1);
+                let ids = [captures[0].0, eval, captures[1].0];
+                let answers = [
+                    json!({"method": "Page.loadEventFired", "params": {"timestamp": 1}}),
+                    json!({"id": ids[1], "result": {"result": {"type": "number", "value": 2}}}),
+                    json!({"id": ids[0], "result": sent, "sessionId": "S"}),
+                    json!({"id": ids[2], "error": {"code": -32000, "message": "no"}}),
+                ];
+                // One stream: messages split across writes at odd places.
+                let mut bytes = Vec::new();
+                for (i, a) in answers.iter().enumerate() {
+                    if (codec, i) == (Codec::Json, 2) {
+                        bytes.extend(format!(r#"{{"id":{},"result":{sent_text},"sessionId":"S"}}"#, ids[0]).bytes());
+                        bytes.push(0);
+                    } else {
+                        bytes.extend(framed(codec, a));
+                    }
+                }
+                for piece in bytes.chunks(7919) {
+                    peer.write_all(piece).await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            });
+            let capture = client.send_raw(CAPTURE, json!({ "computedStyles": [] }), None, T);
+            let eval = client.send("Runtime.evaluate", json!({ "expression": "2" }), None, T);
+            let failed = client.send_raw(CAPTURE, json!({ "computedStyles": ["display"] }), None, T);
+            let (capture, eval, failed) = tokio::join!(capture, eval, failed);
+            let got = match (codec, capture.unwrap()) {
+                (Codec::Json, RawResult::Json(text)) => {
+                    assert_eq!(text, written);
+                    serde_json::from_str::<Value>(&text).unwrap()
+                }
+                (Codec::Cbor, RawResult::Cbor(bytes, span)) => {
+                    assert_eq!(bytes[span.clone()], super::super::cbor::encode(&result)[..]);
+                    super::super::cbor::to_value(&bytes[span]).unwrap()
+                }
+                (codec, other) => panic!("{codec:?}: {other:?}"),
+            };
+            assert_eq!(got, result, "{codec:?} {size}");
+            assert_eq!(eval.unwrap()["result"]["value"], 2);
+            assert!(format!("{:#}", failed.unwrap_err()).contains("refused"));
+            assert_eq!(events.recv().await.unwrap()["method"], "Page.loadEventFired");
+        }
     }
 
     /// The result found by matching braces is the one a JSON read finds,
@@ -1146,10 +1668,8 @@ mod tests {
             "{{\"id\":7,\"method\":\"Runtime.evaluate\",\"params\":{{\"expression\":\"{}\"}}}}",
             "A".repeat(4 << 20)
         );
-        writer.send(big.clone()).unwrap();
-        writer
-            .send("{\"id\":8,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"1\"}}".to_string())
-            .unwrap();
+        writer.send(big.clone().into_bytes()).unwrap();
+        writer.send(b"{\"id\":8,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"1\"}}".to_vec()).unwrap();
         let mut got = vec![0u8; 100];
         let n = peer.read(&mut got).await.unwrap();
         assert!(n > 0);
@@ -1161,13 +1681,35 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let (failed, unsent) = handed.lock().unwrap().take().expect("write failure reported");
-        assert_eq!(failed, big, "the frame mid-write");
+        assert_eq!(failed, big.as_bytes(), "the frame mid-write");
         assert_eq!(
             unsent,
-            ["{\"id\":8,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"1\"}}"],
+            [b"{\"id\":8,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"1\"}}"],
             "never attempted"
         );
         assert!(client.is_closed());
+    }
+
+    /// In CBOR a failed write is told apart the same way (the envelope's
+    /// length is never met), and the commands it concerned are named by
+    /// the id read from their bytes: the one mid-write and the one queued
+    /// behind it never reached the browser.
+    #[tokio::test]
+    async fn a_failed_cbor_write_never_reached_the_browser() {
+        let (a, mut peer) = UnixStream::pair().unwrap();
+        let (r, w) = a.into_split();
+        let client = CdpClient::connect_framed_max(r, w, Codec::Cbor, WS_MESSAGE_MAX);
+        let big = client.send("Runtime.evaluate", json!({ "expression": "A".repeat(4 << 20) }), None, T);
+        let small = client.send("Runtime.evaluate", json!({ "expression": "1" }), None, T);
+        let reader = async {
+            let mut got = vec![0u8; 100];
+            assert!(peer.read(&mut got).await.unwrap() > 0);
+            drop(peer);
+        };
+        let (big, small, ()) = tokio::join!(big, small, reader);
+        for err in [big.unwrap_err(), small.unwrap_err()] {
+            assert!(err.downcast_ref::<NeverReached>().is_some(), "{err:#}");
+        }
     }
 
     /// A frame the peer never even read - but whose write succeeded -
@@ -1202,6 +1744,44 @@ mod tests {
         assert!(msg.contains(CLOSED) && !msg.contains(NEVER_REACHED), "{msg}");
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(dispatches.load(Ordering::SeqCst), 1, "second mutation never dispatched, never retried");
+    }
+
+    /// A browser's answer of more than tungstenite's default 16 MiB frame
+    /// (Lightpanda sends a large page's tree as one) is read whole, not
+    /// the end of the connection.
+    #[tokio::test]
+    async fn a_websocket_answer_larger_than_sixteen_mib_in_one_frame_is_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message;
+            if let Some(Ok(Message::Text(text))) = ws.next().await {
+                let id = serde_json::from_str::<Value>(&text).unwrap()["id"].clone();
+                let big = "x".repeat(20 << 20);
+                let answer = json!({ "id": id, "result": { "value": big } }).to_string();
+                // One frame: tungstenite's writer sends a message whole.
+                ws.send(Message::Text(answer.into())).await.unwrap();
+            }
+            let _ = ws.next().await;
+        });
+        let client = CdpClient::connect_within(&format!("ws://{addr}"), T).await.unwrap();
+        // A Chrome method with its required parameter: CI checks every traced
+        // command against the browser's protocol, fake servers included.
+        let got =
+            client.send("Runtime.evaluate", json!({ "expression": "1" }), None, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(got["value"].as_str().map(str::len), Some(20 << 20));
+        assert!(!client.is_closed());
+    }
+
+    #[test]
+    fn a_message_over_the_bound_is_named_in_the_log() {
+        use tokio_tungstenite::tungstenite::error::{CapacityError, Error};
+        let e = Error::Capacity(CapacityError::MessageTooLong { size: 300 << 20, max_size: WS_MESSAGE_MAX });
+        let said = ws_read_failed(&e);
+        assert!(said.contains("300 MiB") && said.contains("256 MiB") && said.contains("ax --grep"), "{said}");
     }
 
     /// Over a websocket the same rule holds: a write that may have

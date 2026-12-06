@@ -250,7 +250,14 @@ fn text_of(node: &Node, key: &str) -> String {
 
 /// Collapse runs of whitespace (AX names keep the page's newlines/indent).
 fn squash(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 /// Characters of text a line shows before it cuts.
@@ -416,6 +423,32 @@ struct Tree<'a> {
     /// walk asks for the same node's children many times).
     kids: Vec<Option<std::rc::Rc<[usize]>>>,
 }
+
+/// A node's effective children, made as the walk asks (see
+/// [`Tree::kids_of`]): `seen` holds the ones made so far, in order;
+/// `top` and `inner` where the expansion stands: the node's own children,
+/// then those of the transparent wrappers it is inside (most need none,
+/// so the walk allocates nothing for a node without children).
+struct Kids {
+    seen: Vec<usize>,
+    top: (std::rc::Rc<[usize]>, usize),
+    inner: Vec<(std::rc::Rc<[usize]>, usize)>,
+}
+
+/// The names of siblings in reach of a text (see [`Tree::walk_kids`]):
+/// one per sibling made so far, none for a text, an unnamed node or one
+/// out of reach behind; `named` counts the ones there are, so a text with
+/// no named sibling near looks no further.
+#[derive(Default)]
+struct Names {
+    all: Vec<Option<String>>,
+    named: usize,
+}
+
+/// How many siblings on each side of a text [`Tree::walk_kids`] looks at
+/// for the control it labels. Across 18 public pages, the bench's three
+/// and the tests, a label's text sat at most 5 siblings from its control.
+const LABEL_REACH: usize = 64;
 
 impl<'a> Tree<'a> {
     /// [`clip`], counting the cut (or the text in full with `full_text`).
@@ -602,30 +635,49 @@ impl<'a> Tree<'a> {
     /// not a label, and as a name it would hide the very text it repeats.
     fn name(&mut self, idx: usize) -> String {
         let name = text_of(&self.nodes[idx], "name");
-        let role = Self::role(&self.nodes[idx]).to_string();
-        if name.is_empty() || NAME_FROM_CONTENT.contains(&role.as_str()) || INTERACTIVE.contains(&role.as_str()) {
+        let role = Self::role(&self.nodes[idx]);
+        if name.is_empty() || NAME_FROM_CONTENT.contains(&role) || INTERACTIVE.contains(&role) {
             return name;
         }
-        let mut text = Vec::new();
-        self.descendant_text(idx, &mut text, 0);
-        if !text.is_empty() && squash(&text.join(" ")) == name {
+        // The name is its text when the words of the texts below it, in
+        // order, are the name's words (a squashed name has one space
+        // between words): `at` is where the next word must start, past the
+        // end once the last one matched, `None` once one did not.
+        let mut at = Some(0);
+        self.descendant_texts(idx, 0, &mut |text| {
+            for word in text.split_whitespace() {
+                at = at
+                    .filter(|&p| {
+                        name.get(p..).is_some_and(|rest| rest.starts_with(word))
+                            && matches!(name.as_bytes().get(p + word.len()), None | Some(b' '))
+                    })
+                    .map(|p| p + word.len() + 1);
+            }
+        });
+        if at == Some(name.len() + 1) {
             return String::new();
         }
         name
     }
 
-    fn descendant_text(&mut self, idx: usize, out: &mut Vec<String>, depth: usize) {
+    /// Whether any text below `idx` has a word in it.
+    fn has_descendant_text(&mut self, idx: usize) -> bool {
+        let mut any = false;
+        self.descendant_texts(idx, 0, &mut |text| any |= text.split_whitespace().next().is_some());
+        any
+    }
+
+    /// Each text below `idx` as the page has it, in document order (to 64
+    /// levels down), with nothing allocated.
+    fn descendant_texts(&mut self, idx: usize, depth: usize, each: &mut dyn FnMut(&str)) {
         if depth > 64 {
             return;
         }
         for &child in self.children(idx).iter() {
             if Self::role(&self.nodes[child]) == "StaticText" {
-                let t = text_of(&self.nodes[child], "name");
-                if !t.is_empty() {
-                    out.push(t);
-                }
+                each(&self.nodes[child].name);
             } else {
-                self.descendant_text(child, out, depth + 1);
+                self.descendant_texts(child, depth + 1, each);
             }
         }
     }
@@ -649,16 +701,13 @@ impl<'a> Tree<'a> {
         {
             return true;
         }
-        let mut text = Vec::new();
-        self.descendant_text(idx, &mut text, 0);
-        text.iter().any(|t| !t.trim().is_empty())
+        self.has_descendant_text(idx)
     }
 
     fn holds_actionable(&mut self, idx: usize, depth: usize) -> bool {
         depth < 64
             && self.children(idx).iter().any(|&child| {
-                let role = Self::role(&self.nodes[child]).to_string();
-                INTERACTIVE.contains(&role.as_str())
+                INTERACTIVE.contains(&Self::role(&self.nodes[child]))
                     || backend_id(&self.nodes[child]).is_some_and(|id| self.opts.clicks.nodes.contains(&id))
                     || self.holds_actionable(child, depth + 1)
             })
@@ -678,11 +727,12 @@ impl<'a> Tree<'a> {
         if self.nodes[idx].ignored {
             return true;
         }
-        let role = Self::role(&self.nodes[idx]).to_string();
+        let role = Self::role(&self.nodes[idx]);
+        let wrapper = WRAPPERS.contains(&role);
         if role == "RootWebArea" && !self.is_frame_root(idx) {
             return true;
         }
-        WRAPPERS.contains(&role.as_str()) && self.name(idx).is_empty() && !truthy(self.nodes[idx].prop("focusable"))
+        wrapper && self.name(idx).is_empty() && !truthy(self.nodes[idx].prop("focusable"))
     }
 
     fn is_frame_root(&self, idx: usize) -> bool {
@@ -690,18 +740,79 @@ impl<'a> Tree<'a> {
         self.frame_root_ids.contains(&idx)
     }
 
-    /// Children with transparent wrappers expanded in place.
-    fn effective_children(&mut self, idx: usize, out: &mut Vec<usize>) {
-        for &child in self.children(idx).iter() {
+    /// `idx`'s children with transparent wrappers expanded in place, made
+    /// as they are asked for: a page whose root flattens into every row
+    /// costs the rows the walk reaches, not the page.
+    fn kids_of(&mut self, idx: usize) -> Kids {
+        Kids { seen: Vec::new(), top: (self.children(idx), 0), inner: Vec::new() }
+    }
+
+    /// The next of `kids`' nodes not yet in `kids.seen`, added there.
+    fn pull(&mut self, kids: &mut Kids) -> Option<usize> {
+        loop {
+            let (list, at) = kids.inner.last_mut().unwrap_or(&mut kids.top);
+            let Some(&child) = list.get(*at) else {
+                kids.inner.pop()?;
+                continue;
+            };
+            *at += 1;
             if SILENT.contains(&Self::role(&self.nodes[child])) || self.is_bullet(child) {
                 continue;
             }
             if self.is_transparent(child) {
-                self.effective_children(child, out);
-            } else {
-                out.push(child);
+                let inner = self.children(child);
+                kids.inner.push((inner, 0));
+                continue;
+            }
+            kids.seen.push(child);
+            return Some(child);
+        }
+    }
+
+    /// Whether `kids` has more than `n` nodes from its first unwalked one,
+    /// pulling up to that many.
+    fn has_past(&mut self, kids: &mut Kids, n: usize) -> bool {
+        while kids.seen.len() <= n {
+            if self.pull(kids).is_none() {
+                return false;
             }
         }
+        true
+    }
+
+    /// Whether every effective child of `idx` is text (true for none).
+    fn only_text_kids(&mut self, idx: usize) -> bool {
+        let mut kids = self.kids_of(idx);
+        while let Some(k) = self.pull(&mut kids) {
+            if Self::role(&self.nodes[k]) != "StaticText" {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// An unnamed cell or list item holds one control and only text that
+    /// repeats its name (`<td><input> Email</td>`). Stops at a second
+    /// control, so a large item is not read through.
+    fn echoes_only(&mut self, kids: &mut Kids) -> bool {
+        let mut control = None;
+        let mut at = 0;
+        while at < kids.seen.len() || self.pull(kids).is_some() {
+            let k = kids.seen[at];
+            at += 1;
+            if Self::role(&self.nodes[k]) != "StaticText" {
+                if control.is_some() {
+                    return false;
+                }
+                control = Some(k);
+            }
+        }
+        let Some(control) = control else { return false };
+        let control_name = self.name(control);
+        kids.seen
+            .iter()
+            .filter(|k| Self::role(&self.nodes[**k]) == "StaticText")
+            .all(|k| text_of(&self.nodes[*k], "name").trim().trim_end_matches(':') == control_name.trim())
     }
 
     fn wants_ref(&mut self, idx: usize, role: &str) -> bool {
@@ -822,11 +933,7 @@ impl<'a> Tree<'a> {
         } else if let Some(text) = backend_id(&self.nodes[idx])
             .filter(|_| clickable)
             .and_then(|id| self.opts.clicks.texts.get(&id))
-            .filter(|_| {
-                let mut seen = Vec::new();
-                self.descendant_text(idx, &mut seen, 0);
-                seen.iter().all(|t| t.trim().is_empty())
-            })
+            .filter(|_| !self.has_descendant_text(idx))
         {
             line.push(' ');
             line.push_str(&self.quote_clip(text, NAME_MAX));
@@ -836,19 +943,15 @@ impl<'a> Tree<'a> {
             if self.wants_ref(idx, &role) {
                 // Nothing to read it by (an icon button, an empty `<span>`
                 // with a handler): say which element it is.
-                if name.is_empty() && text_of(&self.nodes[idx], "value").is_empty() {
-                    let mut text = Vec::new();
-                    self.descendant_text(idx, &mut text, 0);
-                    if text.iter().all(|t| t.trim().is_empty()) {
-                        if let Some(hint) = self.opts.clicks.hints.get(&id) {
-                            line.push(' ');
-                            line.push_str(hint);
-                        }
-                        // `aria-describedby`: a tooltip kept elsewhere.
-                        let described = text_of(&self.nodes[idx], "description");
-                        if !described.is_empty() && !line.contains(&quote(&described)) {
-                            line.push_str(&format!(" description={}", quote_clip(&described, 60)));
-                        }
+                if name.is_empty() && text_of(&self.nodes[idx], "value").is_empty() && !self.has_descendant_text(idx) {
+                    if let Some(hint) = self.opts.clicks.hints.get(&id) {
+                        line.push(' ');
+                        line.push_str(hint);
+                    }
+                    // `aria-describedby`: a tooltip kept elsewhere.
+                    let described = text_of(&self.nodes[idx], "description");
+                    if !described.is_empty() && !line.contains(&quote(&described)) {
+                        line.push_str(&format!(" description={}", quote_clip(&described, 60)));
                     }
                 }
                 tags.push(format!("ref={id}"));
@@ -874,9 +977,6 @@ impl<'a> Tree<'a> {
             }
         }
 
-        let mut kids = Vec::new();
-        self.effective_children(idx, &mut kids);
-
         // <select>: list the options on the combobox line, not as a subtree.
         if (role == "combobox" || role == "listbox") && !options.is_empty() {
             let shown: Vec<String> = options.iter().take(25).map(|o| quote_clip(o, 60)).collect();
@@ -888,10 +988,16 @@ impl<'a> Tree<'a> {
             return;
         }
 
+        let mut kids = self.kids_of(idx);
         // Unnamed node holding only text: inline it (`- paragraph: …`).
         let child_cover = if name.is_empty() { covered.to_string() } else { name.clone() };
-        if !kids.is_empty() && kids.iter().all(|k| Self::role(&self.nodes[*k]) == "StaticText") {
+        let mut only_text = true;
+        while only_text && self.pull(&mut kids).is_some() {
+            only_text = kids.seen.last().is_some_and(|&k| Self::role(&self.nodes[k]) == "StaticText");
+        }
+        if only_text && !kids.seen.is_empty() {
             let text: Vec<String> = kids
+                .seen
                 .iter()
                 .map(|k| text_of(&self.nodes[*k], "name"))
                 .filter(|t| !t.is_empty() && !child_cover.contains(t.as_str()) && *t != value)
@@ -904,40 +1010,28 @@ impl<'a> Tree<'a> {
         }
         // A named wrapper around one same-named actionable child (a heading
         // holding its link): one line, name printed once.
-        if kids.len() == 1 && !name.is_empty() && !INTERACTIVE.contains(&role.as_str()) {
-            let only = kids[0];
+        let one_kid = self.has_past(&mut kids, 0) && !self.has_past(&mut kids, 1);
+        if one_kid && !name.is_empty() && !INTERACTIVE.contains(&role.as_str()) {
+            let only = kids.seen[0];
             let only_role = Self::role(&self.nodes[only]).to_string();
-            if text_of(&self.nodes[only], "name") == name && INTERACTIVE.contains(&only_role.as_str()) {
-                let mut grand = Vec::new();
-                self.effective_children(only, &mut grand);
-                let leafish = grand.iter().all(|k| Self::role(&self.nodes[*k]) == "StaticText");
-                if leafish {
-                    let inner = self.describe(only, &only_role);
-                    line.push_str(&format!(": {inner}"));
-                    self.push_line(line);
-                    return;
-                }
+            if text_of(&self.nodes[only], "name") == name
+                && INTERACTIVE.contains(&only_role.as_str())
+                && self.only_text_kids(only)
+            {
+                let inner = self.describe(only, &only_role);
+                line.push_str(&format!(": {inner}"));
+                self.push_line(line);
+                return;
             }
         }
         // An unnamed table cell or list item around one control: one line
         // (Lightpanda leaves cells unnamed, so each checkbox in a table
         // took two lines where Chrome's tree takes one).
-        let controls: Vec<usize> =
-            kids.iter().copied().filter(|k| Self::role(&self.nodes[*k]) != "StaticText").collect();
-        let echoes_only = controls.len() == 1 && {
-            let control_name = self.name(controls[0]);
-            kids.iter()
-                .filter(|k| Self::role(&self.nodes[**k]) == "StaticText")
-                .all(|k| text_of(&self.nodes[*k], "name").trim().trim_end_matches(':') == control_name.trim())
-        };
-        if echoes_only && name.is_empty() && matches!(role.as_str(), "cell" | "gridcell" | "listitem") {
-            let only = controls[0];
+        if name.is_empty() && matches!(role.as_str(), "cell" | "gridcell" | "listitem") && self.echoes_only(&mut kids) {
+            let only = kids.seen.iter().copied().find(|&k| Self::role(&self.nodes[k]) != "StaticText");
+            let only = only.expect("echoes_only found one control");
             let only_role = Self::role(&self.nodes[only]).to_string();
-            let mut grand = Vec::new();
-            self.effective_children(only, &mut grand);
-            if INTERACTIVE.contains(&only_role.as_str())
-                && grand.iter().all(|k| Self::role(&self.nodes[*k]) == "StaticText")
-            {
+            if INTERACTIVE.contains(&only_role.as_str()) && self.only_text_kids(only) {
                 let only_name = self.name(only);
                 let mut inner = self.describe(only, &only_role);
                 if !only_name.is_empty() {
@@ -949,7 +1043,7 @@ impl<'a> Tree<'a> {
             }
         }
         let has_ref = line.contains("ref=");
-        if kids.is_empty()
+        if !self.has_past(&mut kids, 0)
             && name.is_empty()
             && !has_ref
             && value.is_empty()
@@ -976,41 +1070,62 @@ impl<'a> Tree<'a> {
 
     /// Walk sibling nodes, dropping label text that sits next to the control
     /// it names (`<label>Email <input>`): it is already the control's name.
-    fn walk_kids(&mut self, kids: Vec<usize>, depth: usize, cover: &str) {
-        let bare = |t: &str| t.trim_end_matches([':', '*', ' ']).to_string();
-        let non_text: Vec<usize> =
-            kids.iter().copied().filter(|k| Self::role(&self.nodes[*k]) != "StaticText").collect();
-        let sibling_names: Vec<String> = non_text
-            .iter()
-            .map(|k| {
-                let mut options = Vec::new();
-                if matches!(Self::role(&self.nodes[*k]), "combobox" | "listbox") {
-                    collect_options(self, *k, &mut options);
-                }
-                bare(&without_options(text_of(&self.nodes[*k], "name"), &options))
-            })
-            .filter(|n| !n.is_empty())
-            .collect();
+    /// "Next to" is within [`LABEL_REACH`] siblings either way, so the walk
+    /// reads that far ahead of what it prints and no further.
+    fn walk_kids(&mut self, mut kids: Kids, depth: usize, cover: &str) {
+        // The siblings' names, by position. A text reads ahead for its
+        // control; nothing else does.
+        let mut names = Names::default();
+        let mut at = 0;
         let mut run = Vec::new();
-        for child in kids {
-            if self.stopped {
-                break;
-            }
+        while !self.stopped && self.names_to(&mut kids, &mut names, at) {
+            let child = kids.seen[at];
             if Self::role(&self.nodes[child]) == "StaticText" {
                 let t = bare(&text_of(&self.nodes[child], "name"));
-                if !t.is_empty() && sibling_names.contains(&t) {
-                    continue;
+                let labels = !t.is_empty() && {
+                    self.names_to(&mut kids, &mut names, at + LABEL_REACH);
+                    let near = &names.all[at.saturating_sub(LABEL_REACH)..];
+                    names.named > 0 && near.iter().any(|n| n.as_deref() == Some(t.as_str()))
+                };
+                if !labels {
+                    let name = self.name(child);
+                    if !name.trim().is_empty() && (cover.is_empty() || !cover.contains(&name)) {
+                        run.push((name, backend_id(&self.nodes[child])));
+                    }
                 }
-                let name = self.name(child);
-                if !name.trim().is_empty() && (cover.is_empty() || !cover.contains(&name)) {
-                    run.push((name, backend_id(&self.nodes[child])));
-                }
-                continue;
+            } else {
+                self.text_lines(&mut run, depth);
+                self.walk(child, depth, cover);
             }
-            self.text_lines(&mut run, depth);
-            self.walk(child, depth, cover);
+            // The sibling now out of reach behind the next one.
+            if let Some(gone) = at.checked_sub(LABEL_REACH) {
+                names.named -= names.all[gone].take().is_some() as usize;
+            }
+            at += 1;
         }
         self.text_lines(&mut run, depth);
+    }
+
+    /// Fills `names` (see [`Tree::walk_kids`]) through index `to`, as far
+    /// as `kids` goes; whether it got there.
+    fn names_to(&mut self, kids: &mut Kids, names: &mut Names, to: usize) -> bool {
+        while names.all.len() <= to {
+            if kids.seen.len() <= names.all.len() && self.pull(kids).is_none() {
+                return false;
+            }
+            let k = kids.seen[names.all.len()];
+            let name = (Self::role(&self.nodes[k]) != "StaticText").then(|| {
+                let mut options = Vec::new();
+                if matches!(Self::role(&self.nodes[k]), "combobox" | "listbox") {
+                    collect_options(self, k, &mut options);
+                }
+                bare(&without_options(text_of(&self.nodes[k], "name"), &options))
+            });
+            let name = name.filter(|n| !n.is_empty());
+            names.named += name.is_some() as usize;
+            names.all.push(name);
+        }
+        true
     }
 
     /// Adjacent text, packed into `- text:` lines of up to [`TEXT_MAX`]
@@ -1075,6 +1190,11 @@ impl<'a> Tree<'a> {
         }
         line
     }
+}
+
+/// A label's text as it names a control: `Email:` and `Email *` are `Email`.
+fn bare(text: &str) -> String {
+    text.trim_end_matches([':', '*', ' ']).to_string()
 }
 
 /// `name` without the option texts a `<select>`'s name can end with:
@@ -1225,8 +1345,7 @@ fn render_inner<'a>(
     };
     if let Some(root) = start {
         if tree.is_transparent(root) {
-            let mut kids = Vec::new();
-            tree.effective_children(root, &mut kids);
+            let kids = tree.kids_of(root);
             tree.walk_kids(kids, 0, "");
         } else {
             tree.walk(root, 0, "");
@@ -1238,9 +1357,8 @@ fn render_inner<'a>(
     // which is the same answer whenever any of them prints).
     let boundary = std::mem::take(&mut tree.boundary);
     for (at, idx) in boundary {
-        let mut kids = Vec::new();
-        tree.effective_children(idx, &mut kids);
-        if !kids.is_empty() && !tree.lines[at].ends_with(':') {
+        let mut kids = tree.kids_of(idx);
+        if !tree.lines[at].ends_with(':') && tree.pull(&mut kids).is_some() {
             tree.lines[at].push(':');
         }
     }
@@ -1457,6 +1575,66 @@ mod tests {
         // Without them, the row is bare text and the icon is not there.
         let out = render("", &nodes, &[], &Options::default());
         assert_eq!(out.text, "- text: Gilli Quam.\n- button [ref=7]");
+    }
+
+    /// A name that only repeats the text below it (Lightpanda names a list
+    /// with all of its text) is not printed; a name that differs in any word
+    /// is. Words, not spacing, decide.
+    #[test]
+    fn a_name_that_repeats_its_text_word_for_word_is_left_out() {
+        let printed = |name: &str, texts: &[&str]| {
+            let mut nodes = vec![node("1", None, "RootWebArea", "", &["2"], 1)];
+            let ids: Vec<String> = (0..texts.len()).map(|i| format!("{}", 10 + i)).collect();
+            let kids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            // The texts sit one wrapper down: the name's text is read through it.
+            nodes.push(node("2", Some("1"), "list", name, &["3"], 2));
+            nodes.push(node("3", Some("2"), "generic", "", &kids, 3));
+            for (i, t) in texts.iter().enumerate() {
+                nodes.push(node(&ids[i], Some("3"), "StaticText", t, &[], 10 + i as u64));
+            }
+            render("", &nodes, &[], &Options::default()).text.lines().next().unwrap_or("").to_string()
+        };
+        for (name, texts, kept) in [
+            ("Hello world", &["Hello", "  world "][..], false),
+            ("Hello world", &["Hello world"][..], false),
+            ("Hello world", &["Hello", "", " ", "world"][..], false),
+            ("Hello world", &["Hello world!"][..], true),
+            ("Hello", &["Hello", "world"][..], true),
+            ("Hello world", &["Hello"][..], true),
+            ("ab", &["a", "b"][..], true),
+            ("a b", &["ab"][..], true),
+            ("Hel lo", &["Hello"][..], true),
+            ("Hello", &[" "][..], true),
+            ("Hello", &[][..], true),
+        ] {
+            let line = printed(name, texts);
+            assert_eq!(line.contains(&format!("\"{name}\"")), kept, "{name:?} over {texts:?}: {line}");
+        }
+    }
+
+    /// An element the page made clickable is told by its text; blank text
+    /// is none: the hint is printed, and a container with only blank text
+    /// and nothing else to tell it by is no clickable line at all.
+    #[test]
+    fn blank_text_does_not_tell_a_clickable_element() {
+        let nodes = vec![
+            node("1", None, "RootWebArea", "", &["2", "4", "6", "8"], 1),
+            node("2", Some("1"), "generic", "", &["3"], 2),
+            node("3", Some("2"), "StaticText", "   ", &[], 3),
+            node("4", Some("1"), "generic", "", &["5"], 4),
+            node("5", Some("4"), "StaticText", "Go", &[], 5),
+            node("6", Some("1"), "generic", "", &["7"], 6),
+            node("7", Some("6"), "StaticText", " \n ", &[], 7),
+            node("8", Some("1"), "generic", "", &["9"], 8),
+            node("9", Some("8"), "StaticText", "Stop", &[], 9),
+        ];
+        let clicks = Clickables {
+            nodes: [2, 4, 6, 8].into_iter().collect(),
+            hints: [(2, "#blank".to_string()), (4, "#worded".to_string())].into_iter().collect(),
+            ..Clickables::default()
+        };
+        let out = render("", &nodes, &[], &Options { clicks, ..Options::default() });
+        assert_eq!(out.text, "- clickable #blank [ref=2]\n- clickable [ref=4]: Go\n- clickable [ref=8]: Stop");
     }
 
     /// Text in sibling `<div>`s shares lines of up to 300 characters; a
@@ -1748,6 +1926,79 @@ mod tests {
         // One call for the list's items, then windows of item children:
         // far fewer than one call per item.
         assert!(calls.get() < 20, "fetch batches: {} calls", calls.get());
+    }
+
+    /// A [`Source`] over `nodes` that counts the children it is asked for.
+    struct Counted {
+        nodes: Vec<Node>,
+        asked: std::cell::Cell<usize>,
+    }
+
+    impl Source for Counted {
+        fn root(&self) -> Vec<Node> {
+            self.nodes.iter().filter(|n| n.parent.is_none()).cloned().collect()
+        }
+        fn children(&self, id: &str) -> (Vec<Node>, Vec<Node>) {
+            self.asked.set(self.asked.get() + 1);
+            (self.nodes.iter().filter(|n| n.parent.as_deref() == Some(id)).cloned().collect(), Vec::new())
+        }
+    }
+
+    /// The page root, a transparent wrapper, and `rows` in it: each an
+    /// unnamed `<div>` around a paragraph's text, so the root's children
+    /// flatten through every row.
+    fn flat_rows(rows: usize) -> Vec<Value> {
+        let row_ids: Vec<String> = (0..rows).map(|i| format!("r{i}")).collect();
+        let row_refs: Vec<&str> = row_ids.iter().map(String::as_str).collect();
+        let mut nodes =
+            vec![node("1", None, "RootWebArea", "Rows", &["2"], 1), node("2", Some("1"), "generic", "", &row_refs, 2)];
+        for i in 0..rows {
+            let (row, p, t) = (format!("r{i}"), format!("p{i}"), format!("t{i}"));
+            nodes.push(node(&row, Some("2"), "generic", "", &[p.as_str()], 10 + 3 * i as u64));
+            nodes.push(node(&p, Some(row.as_str()), "paragraph", "", &[t.as_str()], 11 + 3 * i as u64));
+            nodes.push(node(&t, Some(p.as_str()), "StaticText", &format!("row {i}"), &[], 12 + 3 * i as u64));
+        }
+        nodes
+    }
+
+    #[test]
+    fn a_page_flattened_into_its_rows_is_read_as_far_as_the_limit() {
+        let nodes = flat_rows(5000);
+        let opts = Options { limit: 20, ..Options::default() };
+        let eager = render("", &nodes, &[], &opts);
+        let source = Counted { nodes: nodes.iter().map(Node::from_value).collect(), asked: Default::default() };
+        let lazy = render_source("", &source, &opts);
+        assert_eq!(lazy.text, eager.text);
+        assert!(lazy.text.starts_with("- paragraph: row 0\n- paragraph: row 1\n"), "{}", lazy.text);
+        // The rows printed, and the label reach past them: not all 5,000.
+        let asked = source.asked.get();
+        assert!(asked < 2 * (20 + LABEL_REACH) + 10, "{asked} nodes' children read for 20 lines");
+    }
+
+    #[test]
+    fn label_text_is_dropped_beside_its_control_and_kept_far_from_it() {
+        // Root > wrapper: "Email", the field it labels, buttons, and the
+        // same word again past the label reach.
+        let far = LABEL_REACH + 5;
+        let mut ids: Vec<String> = vec!["near".into(), "field".into()];
+        ids.extend((0..far).map(|i| format!("b{i}")));
+        ids.push("far".into());
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut nodes =
+            vec![node("1", None, "RootWebArea", "Form", &["2"], 1), node("2", Some("1"), "generic", "", &refs, 2)];
+        nodes.push(node("near", Some("2"), "StaticText", "Email:", &[], 3));
+        nodes.push(node("field", Some("2"), "textbox", "Email", &[], 4));
+        for i in 0..far {
+            nodes.push(node(&format!("b{i}"), Some("2"), "button", &format!("Go {i}"), &[], 100 + i as u64));
+        }
+        nodes.push(node("far", Some("2"), "StaticText", "Email", &[], 5));
+        let text = render("", &nodes, &[], &Options::default()).text;
+        assert!(text.starts_with("- textbox \"Email\" [ref=4]\n"), "{text}");
+        assert!(
+            text.ends_with(&format!("- button \"Go {}\" [ref={}]\n- text: Email", far - 1, 100 + far - 1)),
+            "{text}"
+        );
+        assert_eq!(text.matches("- text: Email").count(), 1, "{text}");
     }
 
     #[test]

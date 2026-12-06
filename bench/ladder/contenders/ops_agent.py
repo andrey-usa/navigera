@@ -9,12 +9,28 @@ Ops (all on the ladder fixtures, page_a unless noted):
   fill          fill #q with "widget"
   click         click #search (client-side filter, no navigation)
   click-submit  click #place (form submit, handled by the page script)
+  click-first   the same click as click, as the first click in a freshly
+                loaded page_a: untimed goto, the tool's own fill of #q and
+                click's reset before each rep, then the timed click
   read-text     eval the h1 text ("Search results")
   snapshot      accessibility snapshot of page_a (default output)
-  screenshot    screenshot to a file
+  snapshot-first
+                the same snapshot as the first read of a freshly loaded
+                page_a (untimed goto and rest before each rep)
+  screenshot    screenshot to a file, at the tool's own default viewport
+  screenshot-720
+                the same capture after the tool's own resize command set a
+                1280x720 viewport (untimed setup, undone after the rep), so
+                every tool captures the same pixels
   form-batch    fill #cust "ada", fill #qty "2", click #place, eval #status
                 — one call for tools with a batch command (navigera batch,
                 agent-browser batch --bail), four calls otherwise.
+  click-large   click #more on page_c (~60,000 elements, 40 open shadow
+                roots; no navigation), a later click: the page is loaded
+                and clicked once (untimed) before the reps
+  click-large-first
+                the same click as the first action on a freshly loaded
+                page_c (untimed goto before each rep)
 
 Timing is the wall of the call itself: one CLI process (or one MCP
 tools/call) per op, against the warm session — the way an agent's tool
@@ -39,7 +55,8 @@ call, for every tool including browser-use. Snapshot checks assert the
 page's known heading ("Search results") and the Search button are present;
 screenshot checks fully decode the PNG (chunk CRCs, IDAT decompression,
 exact raster size, every scanline filter byte 0-4) and assert its dimensions equal the session's live
-viewport, read untimed.
+viewport, read untimed; screenshot-720 also asserts that viewport is 1280x720.
+Both record the PNG's size and the devicePixelRatio it was taken at.
 
 Preflight (bench_harness_checks): the fixture pages are fetched over HTTP
 before any tool runs; a 404 or an empty served directory aborts the run.
@@ -52,14 +69,18 @@ Firefox library arms (pwff-node, pwff-bun, ppff, wdioff, vibiumff) use a
 persistent Node/Bun endpoint. Wall time includes the JSON-line control pipe;
 setup and verification remain untimed. Their form-batch is four library calls
 in one control request, not four CLI starts. --tool nv --engine firefox uses
-the same navigera CLI checks as Chrome.
+the same navigera CLI checks as Chrome, on NAVIGERA_FIREFOX or the binary
+--firefox names (the ladder passes VIBIUM_FIREFOX for the arm on Vibium's
+build).
 
 Env: LADDER_BASE (fixture server base URL), CHROME_BIN, NAVIGERA,
-NAVIGERA_FIREFOX (runner Firefox; Playwright and Vibium use managed builds).
+NAVIGERA_FIREFOX (runner Firefox; Playwright and Vibium use managed builds),
+VIBIUM_FIREFOX (the Firefox Vibium manages, to name that build).
 """
 import argparse
 import json
 import os
+import random
 import re
 import struct
 import subprocess
@@ -272,9 +293,36 @@ def assert_snapshot_known_elements(text: str):
 FIXTURES = HERE.parent / "fixtures"
 # How long the page rests after a state reset before the timed call.
 SETUP_REST_S = 0.15
+# Chrome answers a capture (and anything else that waits for a frame) on
+# its 60 Hz frame grid, and every Chrome on a machine shares that grid.
+# A fixed rest (0.15 s is exactly 9 frames) lands each tool's call at the
+# same phase of the grid every rep, so a cell would measure where its own
+# overhead falls on the grid of that CPU (one frame or two), not the call.
+# Each rest before a timed call therefore adds an offset drawn from
+# U[0, FRAME_S): one seeded sequence per op, the same for every tool
+# (paired: every tool meets the same phases), recorded in the transcript.
+FRAME_S = 1 / 60
 
 OPS = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
-       "screenshot", "form-batch")
+       "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
+       "click-large", "click-large-first")
+# The ops whose timed call follows a rest of their own (a reset's, a
+# resize's or a load's); the others get the rep's offset as their rest.
+OWN_REST_OPS = ("fill", "click", "click-submit", "screenshot-720", "form-batch",
+                "click-first", "snapshot-first", "click-large", "click-large-first")
+# The ops on page_c; the session goes back to page_a (untimed) after each.
+# They run last: after a visit to page_c, every tool's snapshot of page_a
+# took longer (locally navigera 8.3 -> 21.9 ms, agent-browser 33.6 -> 57.0),
+# so ahead of the other ops they would change those cells, not measure them.
+LARGE_OPS = ("click-large", "click-large-first")
+# After an untimed goto to page_c, before the next call: the page has
+# loaded, and an agent's next call comes a model turn later.
+LOAD_REST_S = 0.3
+# The one viewport screenshot-720 sets in every tool, in CSS pixels.
+SHOT_720 = (1280, 720)
+# The captures browser-use's tab may take for two equal viewport reads
+# before screenshot-720's resize (bu_settled_viewport).
+BU_SETTLE_READS = 6
 
 TITLE = "(() => document.title)()"
 HEADING = "(() => document.querySelector('h1').textContent)()"
@@ -283,6 +331,28 @@ Q_VALUE = "(() => document.getElementById('q').value)()"
 VISIBLE = "(() => document.querySelectorAll('.card:not(.hidden)').length)()"
 PLACED = "(() => window.__placed || 0)()"
 URL = "(() => location.href)()"
+# click-first's check: the filtered count, then 1 when the document holds
+# no mark from an earlier rep (a new document), 0 when it does; marks it.
+FIRST_STATE = ("(() => [document.querySelectorAll('.card:not(.hidden)').length, "
+               "window.__clickFirstSeen ? 0 : (window.__clickFirstSeen = 1)].join('|'))()")
+# snapshot-first's check: 1 when the document holds no mark from an earlier
+# rep (a new document), 0 when it does; marks it.
+SNAP_FIRST_STATE = "(() => window.__snapFirstSeen ? 0 : (window.__snapFirstSeen = 1))()"
+# page_c's state in one read: title, element count, open shadow roots,
+# #status, whether #more's row is marked, path. Single quotes only: the
+# browser-use route passes the expression inside a double-quoted string.
+LARGE_STATE = ("(() => [document.title, document.getElementsByTagName('*').length, "
+               "Array.prototype.filter.call(document.getElementsByTagName('x-card'), "
+               "e => e.shadowRoot && e.shadowRoot.mode === 'open').length, "
+               "document.getElementById('status').textContent, "
+               "document.getElementById('{row}').classList.contains('on'), "
+               "location.pathname].join('|'))()")
+# The per-rep read of click-large: #status, the marked row, path.
+LARGE_AFTER = ("(() => [document.getElementById('status').textContent, "
+               "document.getElementById('{row}').classList.contains('on'), "
+               "location.pathname].join('|'))()")
+VIEWPORT = ("(() => window.innerWidth + 'x' + window.innerHeight + '@' "
+            "+ window.devicePixelRatio)()")
 
 # The browser-use harness's documented AX-click workflow (from its skill):
 # AX tree -> DOM box model -> click_at_xy. Reused for its click ops.
@@ -304,7 +374,7 @@ def click_named(name, role="button"):
 
 def preflight(base: str, expected: dict) -> None:
     """Fetch each fixture page over HTTP before any tool runs."""
-    for page in ("page_a.html", "page_b.html"):
+    for page in ("page_a.html", "page_b.html", "page_c.html"):
         url = f"{base}/{page}"
         try:
             with urllib.request.urlopen(url, timeout=10) as r:
@@ -315,7 +385,16 @@ def preflight(base: str, expected: dict) -> None:
             raise RuntimeError(f"preflight: {url} returned {r.status}")
         if not body:
             raise RuntimeError(f"preflight: {url} served an empty page")
-    print(f"preflight: {base}/page_a.html and page_b.html serve over HTTP", flush=True)
+    print(f"preflight: {base}/page_a.html, page_b.html and page_c.html serve over HTTP",
+          flush=True)
+
+
+def rest_offsets(seed: int, op: str, n: int) -> list[float]:
+    """The first n rest offsets (s, each in [0, FRAME_S)) of op's reps for
+    this seed: a function of (seed, op, rep) only, so every tool and both
+    rounds of the ladder draw the same offset for the same rep."""
+    rng = random.Random(f"{seed}/{op}")
+    return [rng.random() * FRAME_S for _ in range(n)]
 
 
 def median(xs: list[float]) -> float:
@@ -346,6 +425,16 @@ class Tool:
         self._uids: dict[str, str] = {}  # cdmcp: element -> uid
         self._bu_chrome: subprocess.Popen | None = None
         self._bu_port: int | None = None
+        # What a screenshot op captured in its last passing rep (PNG size,
+        # viewport, devicePixelRatio); run_op collects it per op.
+        self.shot_info: dict = {}
+        self._before_resize: tuple[int, int] = (0, 0)  # screenshot-720's undo
+        # click-large: page_c is loaded and was clicked once (untimed).
+        self._large_warm = False
+        # Set when a page_c op could not return the session to page_a.
+        self.lost_page = ""
+        # The current rep's rest offset (s); rest() adds it.
+        self.jitter_s = 0.0
 
     # -- generic plumbing -------------------------------------------------
     def log(self, kind: str, op: str, ms: float | None, ok: bool, detail: str = ""):
@@ -402,7 +491,7 @@ class Tool:
             exe = self.args.navigera or os.environ["NAVIGERA"]
             if self.args.engine == "firefox":
                 argv = [exe, "--session", self.session, "start", "--engine", "firefox",
-                        "--executable", os.environ["NAVIGERA_FIREFOX"]]
+                        "--executable", self.firefox_binary()]
             else:
                 chrome = self.args.chrome or os.environ["CHROME_BIN"]
                 argv = [exe, "--session", self.session, "start", "--chromium", chrome]
@@ -410,6 +499,13 @@ class Tool:
                 argv.append("--own-browser")
             ms, _ = self.cli(argv, dict(os.environ), "start")
             self.log("setup", "start", ms, True, "navigera session start")
+            # Every other arm's start opens page_a (a library goto,
+            # agent-browser and playwright-cli open, the MCPs' navigate,
+            # browser-use new_tab), so the browser's first navigation is
+            # their untimed setup. navigera's start opens nothing: without
+            # this its first timed goto per round was that first navigation,
+            # not a goto in a warm session with the page already loaded.
+            self.goto_setup(f"{self.base}/page_a.html")
         elif self.name == "ab":
             exe = os.environ.get("AGENT_BROWSER", "agent-browser")
             env = dict(os.environ)
@@ -484,6 +580,8 @@ class Tool:
                         self.peer.wait()
             elif self.name == "nv":
                 exe = self.args.navigera or os.environ["NAVIGERA"]
+                if self.args.engine == "firefox":
+                    self.record_firefox_build()
                 ms, _ = self.cli([exe, "--session", self.session, "quit"],
                                  dict(os.environ), "close")
                 self.log("setup", "close", ms, True, "")
@@ -512,6 +610,32 @@ class Tool:
                 self._bu_stop()
         except Exception as e:
             self.log("setup", "close", None, False, str(e))
+
+    def firefox_binary(self) -> str:
+        return getattr(self.args, "firefox", "") or os.environ["NAVIGERA_FIREFOX"]
+
+    def record_firefox_build(self):
+        """browser_info for a navigera Firefox arm, like the library arms'.
+
+        Read after the timed ops, at close, so the arm's timed path is the
+        same with or without it: the user agent (what Vibium's arm records)
+        and the binary's own version (the user agent drops the patch level).
+        """
+        binary = self.firefox_binary()
+        build = ("Vibium managed Firefox" if binary == os.environ.get("VIBIUM_FIREFOX")
+                 else "runner Firefox" if binary == os.environ.get("NAVIGERA_FIREFOX")
+                 else "Firefox given by --firefox")
+        info = {"browser_build": build}
+        try:
+            info["browser"] = str(self.eval_value("navigator.userAgent"))
+        except Exception as e:
+            info["browser_error"] = " ".join(str(e).split())[:200]
+        try:
+            r = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30)
+            info["binary_version"] = (r.stdout or r.stderr).strip()
+        except Exception as e:
+            info["binary_version_error"] = " ".join(str(e).split())[:200]
+        self.browser_info = info
 
     # -- browser-use (harness CLI) session --------------------------------
     def _bu_start(self):
@@ -582,7 +706,7 @@ class Tool:
         else:
             self._cd_goto(f"{self.base}/page_a.html")
 
-    def _cd_goto(self, url: str):
+    def _cd_goto(self, url: str, op: str = "start"):
         """chrome-devtools-mcp navigate, with its --page-id-routing."""
         assert self.mcp
         if "pageId" in self.mcp.schemas.get("navigate_page", {}):
@@ -593,7 +717,7 @@ class Tool:
         args = {"type": "url", "url": url}
         if "pageId" in self.mcp.schemas.get("navigate_page", {}) and getattr(self, "_cd_page", None) is not None:
             args["pageId"] = self._cd_page
-        self._mcp_call("navigate_page", args, "start")
+        self._mcp_call("navigate_page", args, op)
 
     def _mcp_call(self, tool_name: str, tool_args: dict, op: str) -> tuple[float, str]:
         """One timed MCP tools/call (or a setup/verify call when op says so)."""
@@ -653,7 +777,8 @@ class Tool:
     # Snapshot patterns for the form elements (cdmcp uid / pwmcp ref).
     # #q is the first textbox (no accessible name); the rest match by name.
     MCP_PATTERNS = {"search": r'button "Search', "cust": r'textbox "Name"',
-                    "qty": r'textbox "Qty"', "place": r'button "Place order"'}
+                    "qty": r'textbox "Qty"', "place": r'button "Place order"',
+                    "more": r'button "More"'}
 
     def _mcp_resolve_one(self, element: str):
         """Resolve one element's ref/uid from a fresh snapshot (untimed setup).
@@ -708,7 +833,8 @@ class Tool:
                 ms, _ = self._mcp_call("browser_click", {"target": f"#{element}"}, op)
             else:
                 self._mcp_resolve_one(element)
-                name = {"search": "Search button", "place": "Place order button"}[element]
+                name = {"search": "Search button", "place": "Place order button",
+                        "more": "More button"}[element]
                 ms, _ = self._mcp_call("browser_click",
                                        {"element": name, "ref": self._refs[element]}, op)
         else:
@@ -762,7 +888,12 @@ class Tool:
         # The reset changes the page. An agent's call comes a model turn
         # after the page last changed, never 5 ms after: the page rests
         # first, the same for every tool, untimed.
-        time.sleep(SETUP_REST_S)
+        self.rest(SETUP_REST_S)
+
+    def rest(self, base_s: float):
+        """The untimed rest before a timed call: base_s plus this rep's
+        offset on the frame grid (FRAME_S)."""
+        time.sleep(base_s + self.jitter_s)
 
     # -- the ops ---------------------------------------------------------------
     def op_goto(self, rep: int):
@@ -798,69 +929,101 @@ class Tool:
             raise RuntimeError(f"goto verify: title {title!r} != {self.expected['title_a']!r}")
         return ms, 1, ""
 
-    def op_fill(self, rep: int):
-        # Same starting state every rep: clear the box first (untimed setup).
-        self.setup("document.getElementById('q').value=''")
+    def fill_q(self, op: str) -> float:
+        """Fill #q with "widget", each tool's own fill; timed when op is."""
         if self.library:
-            ms, _ = self.library_call("fill", selector="#q", value="widget")
+            ms, _ = self.library_call("fill", selector="#q", value="widget",
+                                      **({} if op in OPS else {"phase": op}))
         elif self.name == "nv":
             exe = self.args.navigera or os.environ["NAVIGERA"]
             ms, _ = self.cli([exe, "--session", self.session, "fill",
                               "--selector", "#q", "--value", "widget"],
-                             dict(os.environ), "fill")
+                             dict(os.environ), op)
         elif self.name == "ab":
             exe = os.environ.get("AGENT_BROWSER", "agent-browser")
             ms, _ = self.cli([exe, "--session", self.session,
-                              "fill", "#q", "widget"], dict(os.environ), "fill")
+                              "fill", "#q", "widget"], dict(os.environ), op)
         elif self.name == "pw":
             exe = os.environ.get("PLAYWRIGHT_CLI", "playwright-cli")
             ms, out = self.cli([exe, f"-s={self.session}", "fill", "#q", "widget"],
-                               dict(os.environ), "fill", cwd=self.cwd)
+                               dict(os.environ), op, cwd=self.cwd)
         elif self.name in ("pwmcp", "cdmcp"):
-            ms = self._mcp_fill("q", "widget", "fill")
+            ms = self._mcp_fill("q", "widget", op)
         else:  # bu
             # Timed work is the fill only; the value read is the shared
-            # untimed verification below, like every other tool.
-            ms, _ = self._bu_exec('fill_input("#q", "widget")\n', "fill")
+            # untimed verification, like every other tool.
+            ms, _ = self._bu_exec('fill_input("#q", "widget")\n', op)
+        return ms
+
+    def op_fill(self, rep: int):
+        # Same starting state every rep: clear the box first (untimed setup).
+        self.setup("document.getElementById('q').value=''")
+        ms = self.fill_q("fill")
         value = self.eval_value(Q_VALUE)
         if value != "widget":
             raise RuntimeError(f"fill verify: value {value!r} != 'widget'")
         return ms, 1, ""
 
-    def op_click(self, rep: int):
-        # Same starting state every rep (untimed setup): the box holds
-        # "widget" and every card shows, so the click filters the list each
-        # time. Left filtered from the rep before, the click changed nothing
-        # on the page, and a tool that reports that (navigera: "nothing
-        # changed" after its 200 ms watch) was timed on a wait the others do
-        # not make: 19 ms on the first rep, 215 on the rest (run 43068761390).
-        self.setup("document.getElementById('q').value='widget';"
-                   "for (const c of document.querySelectorAll('.card.hidden')) "
-                   "c.classList.remove('hidden')")
+    def click_search(self, op: str) -> float:
+        """Click #search, each tool's own click; timed when op is."""
         if self.library:
-            ms, _ = self.library_call("click", selector="#search")
+            ms, _ = self.library_call("click", selector="#search",
+                                      **({} if op in OPS else {"phase": op}))
         elif self.name == "nv":
             exe = self.args.navigera or os.environ["NAVIGERA"]
             ms, _ = self.cli([exe, "--session", self.session, "click",
-                              "--selector", "#search"], dict(os.environ), "click")
+                              "--selector", "#search"], dict(os.environ), op)
         elif self.name == "ab":
             exe = os.environ.get("AGENT_BROWSER", "agent-browser")
             ms, _ = self.cli([exe, "--session", self.session,
-                              "click", "#search"], dict(os.environ), "click")
+                              "click", "#search"], dict(os.environ), op)
         elif self.name == "pw":
             exe = os.environ.get("PLAYWRIGHT_CLI", "playwright-cli")
             ms, out = self.cli([exe, f"-s={self.session}", "click", "#search"],
-                               dict(os.environ), "click", cwd=self.cwd)
+                               dict(os.environ), op, cwd=self.cwd)
         elif self.name in ("pwmcp", "cdmcp"):
-            ms = self._mcp_click("search", "click")
+            ms = self._mcp_click("search", op)
         else:  # bu
             # Timed work is the click only; the visible-count read is the
-            # shared untimed verification below, like every other tool.
-            ms, _ = self._bu_exec(BU_CLICK + 'click_named("Search")\n', "click")
+            # shared untimed verification, like every other tool.
+            ms, _ = self._bu_exec(BU_CLICK + 'click_named("Search")\n', op)
+        return ms
+
+    # Same starting state for every timed click on #search (untimed setup):
+    # the box holds "widget" and every card shows, so the click filters the
+    # list each time. Left filtered from the rep before, the click changed
+    # nothing on the page, and a tool that reports that (navigera: "nothing
+    # changed" after its 200 ms watch) was timed on a wait the others do
+    # not make: 19 ms on the first rep, 215 on the rest (run 43068761390).
+    SEARCH_RESET = ("document.getElementById('q').value='widget';"
+                    "for (const c of document.querySelectorAll('.card.hidden')) "
+                    "c.classList.remove('hidden')")
+
+    def op_click(self, rep: int):
+        self.setup(self.SEARCH_RESET)
+        ms = self.click_search("click")
         visible = self.eval_value(VISIBLE)
         if visible != self.expected["visible_after_filter_widget"]:
             raise RuntimeError(
                 f"click verify: visible {visible} != {self.expected['visible_after_filter_widget']}")
+        return ms, 1, ""
+
+    def op_click_first(self, rep: int):
+        # The first click in a freshly loaded page_a, after the tool's own
+        # fill: an agent's fill-then-click on a new document, so the
+        # per-document cost of a page's first click is in every rep, not
+        # only in each round's first rep of click. The goto, the fill and
+        # the reset are untimed; the click is the same as click's.
+        self.goto_setup(f"{self.base}/page_a.html")
+        self.fill_q("setup")
+        self.setup(self.SEARCH_RESET)
+        ms = self.click_search("click-first")
+        # One untimed read: the filtered count, and whether this document
+        # is new (no mark from an earlier rep), then the mark is set.
+        got = str(self.eval_value(FIRST_STATE))
+        want = f"{self.expected['visible_after_filter_widget']}|1"
+        if got != want:
+            raise RuntimeError(f"click-first verify: visible|new document {got!r} != {want!r}")
         return ms, 1, ""
 
     def op_click_submit(self, rep: int):
@@ -898,6 +1061,94 @@ class Tool:
             raise RuntimeError(f"click-submit verify: navigation happened: {url}")
         return ms, 1, ""
 
+    def goto_setup(self, url: str):
+        """Untimed navigation (setup), each tool's own goto, then a rest."""
+        if self.library:
+            self.library_call("goto", url=url, phase="setup")
+        elif self.name == "nv":
+            exe = self.args.navigera or os.environ["NAVIGERA"]
+            self.cli([exe, "--session", self.session, "goto", url], dict(os.environ), "setup")
+        elif self.name == "ab":
+            exe = os.environ.get("AGENT_BROWSER", "agent-browser")
+            self.cli([exe, "--session", self.session, "open", url], dict(os.environ), "setup")
+        elif self.name == "pw":
+            exe = os.environ.get("PLAYWRIGHT_CLI", "playwright-cli")
+            self.cli([exe, f"-s={self.session}", "goto", url], dict(os.environ), "setup",
+                     cwd=self.cwd)
+        elif self.name == "pwmcp":
+            self._mcp_call("browser_navigate", {"url": url}, "setup")
+        elif self.name == "cdmcp":
+            self._cd_goto(url, "setup")
+        else:  # bu
+            self._bu_exec(f'goto_url("{url}")\nwait_for_load()\n', "setup")
+        self._large_warm = False
+        self.rest(LOAD_REST_S)
+
+    def click_more(self, op: str) -> float:
+        """One click on page_c's #more, each tool's own click; timed when op is."""
+        if self.library:
+            ms, _ = self.library_call("click", selector="#more",
+                                      **({} if op in OPS else {"phase": op}))
+        elif self.name == "nv":
+            exe = self.args.navigera or os.environ["NAVIGERA"]
+            ms, _ = self.cli([exe, "--session", self.session, "click",
+                              "--selector", "#more"], dict(os.environ), op)
+        elif self.name == "ab":
+            exe = os.environ.get("AGENT_BROWSER", "agent-browser")
+            ms, _ = self.cli([exe, "--session", self.session,
+                              "click", "#more"], dict(os.environ), op)
+        elif self.name == "pw":
+            exe = os.environ.get("PLAYWRIGHT_CLI", "playwright-cli")
+            ms, _ = self.cli([exe, f"-s={self.session}", "click", "#more"],
+                             dict(os.environ), op, cwd=self.cwd)
+        elif self.name in ("pwmcp", "cdmcp"):
+            ms = self._mcp_click("more", op)
+        else:  # bu
+            # The same AX-click route as its other clicks: on page_c the AX
+            # tree it reads is the large page's, part of its timed click.
+            ms, _ = self._bu_exec(BU_CLICK + 'click_named("More")\n', op)
+        return ms
+
+    def check_large(self, op: str, marked_status: str):
+        """Untimed: page_c is the page, whole (elements, open shadow roots),
+        and #status/#more's row read as one click from a reset left them."""
+        row = self.expected["mark_row_c"]
+        got = str(self.eval_value(LARGE_STATE.replace("{row}", row)))
+        want = "|".join([self.expected["title_c"], str(self.expected["elements_c"]),
+                         str(self.expected["shadow_roots_c"]), marked_status,
+                         "true", "/page_c.html"])
+        if got != want:
+            raise RuntimeError(f"{op} verify: page state {got!r} != {want!r}")
+
+    def op_click_large(self, rep: int):
+        # A later click on the large page: the first rep loads page_c and
+        # clicks #more once (untimed), so every timed rep is a click after
+        # the first one in the document, the same for every tool.
+        row = self.expected["mark_row_c"]
+        if not self._large_warm:
+            self.goto_setup(f"{self.base}/page_c.html")
+            self.click_more("setup")
+            self.check_large("click-large", self.expected["status_after_more"])
+            self._large_warm = True
+        # Same starting state every rep (untimed): status cleared, counter
+        # 0, the row unmarked, so the click changes the page each time.
+        self.setup("document.getElementById('status').textContent=''; window.__more=0; "
+                   f"document.getElementById('{row}').classList.remove('on')")
+        ms = self.click_more("click-large")
+        got = str(self.eval_value(LARGE_AFTER.replace("{row}", row)))
+        want = f"{self.expected['status_after_more']}|true|/page_c.html"
+        if got != want:
+            raise RuntimeError(f"click-large verify: {got!r} != {want!r}")
+        return ms, 1, ""
+
+    def op_click_large_first(self, rep: int):
+        # The first click in a freshly loaded page_c: what an agent's click
+        # right after a goto costs, per-document warm-up included.
+        self.goto_setup(f"{self.base}/page_c.html")
+        ms = self.click_more("click-large-first")
+        self.check_large("click-large-first", self.expected["status_after_more"])
+        return ms, 1, ""
+
     def op_read_text(self, rep: int):
         # The timed call's own output IS the value, in each tool's default mode.
         if self.library:
@@ -930,29 +1181,46 @@ class Tool:
         return ms, 1, ""
 
     def op_snapshot(self, rep: int):
+        return self.snapshot_call("snapshot")
+
+    def op_snapshot_first(self, rep: int):
+        # The first snapshot of a freshly loaded page_a: an agent's goto
+        # then snapshot. The goto and its rest are untimed; the snapshot is
+        # the snapshot op's call, checked the same way.
+        self.goto_setup(f"{self.base}/page_a.html")
+        ms, calls, detail = self.snapshot_call("snapshot-first")
+        # Untimed: the document read is a new one (no mark from an earlier
+        # rep), then the mark is set.
+        new = str(self.eval_value(SNAP_FIRST_STATE))
+        if new != "1":
+            raise RuntimeError(f"snapshot-first verify: new document {new!r} != '1'")
+        return ms, calls, detail
+
+    def snapshot_call(self, op: str):
+        """One snapshot, each tool's default output; timed when op is."""
         if self.library:
-            ms, out = self.library_call("snapshot")
+            ms, out = self.library_call("snapshot", **({} if op in OPS else {"phase": op}))
             nbytes = len(out.encode())
         elif self.name == "nv":
             exe = self.args.navigera or os.environ["NAVIGERA"]
             # Default (compact) output: what an agent reads.
             snap_env = {k: v for k, v in os.environ.items() if k != "NAVIGERA_OUTPUT"}
             ms, out = self.cli([exe, "--session", self.session, "ax"],
-                               snap_env, "snapshot")
+                               snap_env, op)
             nbytes = len(out.encode())
         elif self.name == "ab":
             exe = os.environ.get("AGENT_BROWSER", "agent-browser")
             ms, out = self.cli([exe, "--session", self.session, "snapshot"],
-                               dict(os.environ), "snapshot")
+                               dict(os.environ), op)
             nbytes = len(out.encode())
         elif self.name == "pw":
             exe = os.environ.get("PLAYWRIGHT_CLI", "playwright-cli")
             ms, out = self.cli([exe, f"-s={self.session}", "snapshot"],
-                               dict(os.environ), "snapshot", cwd=self.cwd)
+                               dict(os.environ), op, cwd=self.cwd)
             nbytes = len(out.encode())
         elif self.name in ("pwmcp", "cdmcp"):
             t0 = time.perf_counter()
-            text = self._mcp_snapshot_text("snapshot")
+            text = self._mcp_snapshot_text(op)
             ms = (time.perf_counter() - t0) * 1000
             nbytes = len(text.encode())
         else:  # bu: no built-in snapshot; the documented raw cdp() route.
@@ -961,7 +1229,7 @@ class Tool:
                 'def _nm(n):\n    v = n.get("name")\n    return v.get("value") if isinstance(v, dict) else v\n'
                 'def _rl(n):\n    v = n.get("role")\n    return v.get("value") if isinstance(v, dict) else v\n'
                 'print("\\n".join(f"{_rl(n)} {_nm(n) or \'\'}" for n in nodes))\n',
-                "snapshot")
+                op)
             nbytes = len(out.encode())
         if nbytes < 100:
             raise RuntimeError(f"snapshot verify: only {nbytes} bytes")
@@ -988,8 +1256,8 @@ class Tool:
             assert_snapshot_known_elements(snap_text)
         return ms, 1, f"{nbytes} bytes"
 
-    def op_screenshot(self, rep: int):
-        shot = self.out_dir / f"ops-shot-{self.tag}-r{rep}.png"
+    def take_screenshot(self, shot: Path) -> tuple[float, Path]:
+        """One timed capture of the viewport; returns (ms, where the PNG is)."""
         if self.library:
             ms, _ = self.library_call("screenshot", path=str(shot.resolve()))
         elif self.name == "nv":
@@ -1019,26 +1287,141 @@ class Tool:
         else:  # bu
             ms, out = self._bu_exec(
                 f'print(capture_screenshot("{shot}"))\n', "screenshot")
-        if not shot.exists() or shot.stat().st_size == 0:
-            raise RuntimeError(f"screenshot verify: {shot} missing or empty")
-        # existence and nonzero size are not a content
-        # check. Decode the PNG for real and assert it is exactly the
-        # session's live viewport (times devicePixelRatio), read untimed.
-        # The tools do not share one viewport here (run6: navigera
-        # 1440x900, agent-browser and playwright-cli 1280x720, browser-use
-        # and Chrome DevTools MCP 800x600), so a single hardcoded size
-        # would fail honest screenshots; the live viewport is the expected
-        # size for the session that took the shot.
-        viewport = self.eval_value(
-            "(() => window.innerWidth + 'x' + window.innerHeight + '@' "
-            "+ window.devicePixelRatio)()")
+        return ms, shot
+
+    def live_viewport(self) -> tuple[int, int, float]:
+        """The session's viewport in CSS pixels and its devicePixelRatio (untimed)."""
+        viewport = self.eval_value(VIEWPORT)
         m = re.fullmatch(r"(\d+)x(\d+)@([0-9.]+)", str(viewport).strip())
         if not m:
             raise RuntimeError(f"screenshot verify: unreadable viewport {viewport!r}")
-        ew = round(int(m.group(1)) * float(m.group(3)))
-        eh = round(int(m.group(2)) * float(m.group(3)))
+        return int(m.group(1)), int(m.group(2)), float(m.group(3))
+
+    def check_shot(self, shot: Path, want: tuple[int, int] | None = None) -> str:
+        """Decode the PNG and assert it is the live viewport times devicePixelRatio.
+
+        Existence and nonzero size are not a content check. The live
+        viewport is the expected size for the session that took the shot:
+        the tools' defaults differ (bench run 45739217756 on CI: navigera
+        1440x813, agent-browser 1280x633, playwright-cli and Playwright MCP
+        1280x720, Chrome DevTools MCP 1905x2053, browser-use 780x437 or
+        780x493). With `want`, that viewport must also be exactly `want`.
+        """
+        if not shot.exists() or shot.stat().st_size == 0:
+            raise RuntimeError(f"screenshot verify: {shot} missing or empty")
+        vw, vh, dpr = self.live_viewport()
+        if want and (vw, vh) != want:
+            raise RuntimeError(f"screenshot verify: the viewport was {vw}x{vh} at the "
+                               f"capture, expected {want[0]}x{want[1]}")
+        ew, eh = round(vw * dpr), round(vh * dpr)
         w, h = check_screenshot_png(shot, ew, eh)
-        return ms, 1, f"{shot.stat().st_size} bytes, {w}x{h} == viewport {ew}x{eh}"
+        nbytes = shot.stat().st_size
+        self.shot_info = {"png": f"{w}x{h}", "viewport": f"{vw}x{vh}", "dpr": dpr,
+                          "bytes": nbytes}
+        return f"{nbytes} bytes, {w}x{h} == viewport {vw}x{vh} x dpr {dpr:g}"
+
+    def resize(self, width: int | None, height: int | None):
+        """Untimed setup: the tool's own resize command; None, None undoes it.
+
+        Each tool's documented command for the viewport: navigera `set
+        viewport` (`off` clears it), agent-browser `set viewport`,
+        playwright-cli `resize`, Playwright MCP `browser_resize`, Chrome
+        DevTools MCP `resize_page`, the Firefox libraries' viewport setters.
+        browser-use has no viewport helper; its documented route for what
+        has none is raw `cdp()`, here Emulation.setDeviceMetricsOverride
+        (cleared to undo). The tools without a clear command are undone
+        by resizing back to the size read before.
+        """
+        undo = width is None
+        if undo and self.name not in ("nv", "bu"):
+            width, height = self._before_resize
+        size = [str(width), str(height)]
+        if self.library:
+            self.library_call("resize", width=width, height=height, phase="setup")
+        elif self.name == "nv":
+            exe = self.args.navigera or os.environ["NAVIGERA"]
+            self.cli([exe, "--session", self.session, "set", "viewport",
+                      *(["off"] if undo else size)], dict(os.environ), "setup")
+        elif self.name == "ab":
+            exe = os.environ.get("AGENT_BROWSER", "agent-browser")
+            self.cli([exe, "--session", self.session, "set", "viewport", *size],
+                     dict(os.environ), "setup")
+        elif self.name == "pw":
+            exe = os.environ.get("PLAYWRIGHT_CLI", "playwright-cli")
+            self.cli([exe, f"-s={self.session}", "resize", *size], dict(os.environ),
+                     "setup", cwd=self.cwd)
+        elif self.name == "pwmcp":
+            self._mcp_call("browser_resize", {"width": width, "height": height}, "setup")
+        elif self.name == "cdmcp":
+            self._cd_call("resize_page", {"width": width, "height": height}, "setup")
+        elif undo:  # bu
+            self._bu_exec('cdp("Emulation.clearDeviceMetricsOverride")\n', "setup")
+        else:
+            self._bu_exec(f'cdp("Emulation.setDeviceMetricsOverride", width={width}, '
+                          f'height={height}, deviceScaleFactor=0, mobile=False)\n', "setup")
+
+    def bu_settled_viewport(self) -> tuple[int, int, float]:
+        """browser-use's viewport once its tab has taken its own size (untimed).
+
+        new_tab opens a background tab, and its innerHeight can read a size
+        the tab no longer has, on the same 780x580 window: on CI 780x437
+        until the first resize and 780x493 after it, so a round's first rep
+        failed the undo check (bench 45741832137, 45744792761); locally
+        780x380 until a capture that takes 10 s, 780x437 after it. A hidden
+        tab paints no frame unless it is captured, so a read can also lag a
+        resize until the next capture. So the read before the resize comes
+        after one set, capture and clear, the calls the rep makes, then
+        captures until two reads a frame apart agree.
+        """
+        first = self.live_viewport()
+        shot = self.out_dir / f"ops-settle-{self.tag}.png"
+        self.resize(*SHOT_720)
+        self._bu_exec(f'capture_screenshot("{shot}")\n', "setup")
+        self.resize(None, None)
+        prev = None
+        for _ in range(BU_SETTLE_READS):
+            self._bu_exec(f'capture_screenshot("{shot}")\n', "setup")
+            cur = self.live_viewport()
+            if cur == prev:
+                break
+            prev = cur
+        else:
+            raise RuntimeError(f"screenshot-720: browser-use's viewport did not settle in "
+                               f"{BU_SETTLE_READS} captures (last read {prev[0]}x{prev[1]})")
+        # A clear that leaves the override on is the undo failure the rep
+        # checks for; it must not become the rep's starting point.
+        if cur[:2] == SHOT_720 != first[:2]:
+            raise RuntimeError(f"screenshot-720 undo: the viewport is {SHOT_720[0]}x{SHOT_720[1]} "
+                               f"after the clear, it was {first[0]}x{first[1]} before the resize")
+        # What the read was before the settle, and what it settled to.
+        self.settle_info = f"{first[0]}x{first[1]}->{cur[0]}x{cur[1]}"
+        return cur
+
+    def op_screenshot(self, rep: int):
+        ms, shot = self.take_screenshot(self.out_dir / f"ops-shot-{self.tag}-r{rep}.png")
+        return ms, 1, self.check_shot(shot)
+
+    def op_screenshot_720(self, rep: int):
+        # The same capture at one viewport for every tool: the default
+        # screenshot row compares different pixel counts (1440x813 against
+        # 1280x633 against 1905x2053). The resize and its undo are untimed.
+        vw, vh, _ = self.bu_settled_viewport() if self.name == "bu" else self.live_viewport()
+        self._before_resize = (vw, vh)
+        self.resize(*SHOT_720)
+        try:
+            # The resize relayouts the page; it rests first, as after a reset.
+            self.rest(SETUP_REST_S)
+            ms, shot = self.take_screenshot(
+                self.out_dir / f"ops-shot720-{self.tag}-r{rep}.png")
+            detail = self.check_shot(shot, SHOT_720)
+        finally:
+            self.resize(None, None)
+        # Undone means back where the rep started, for the ops after it.
+        after = self.live_viewport()[:2]
+        if after != (vw, vh):
+            raise RuntimeError(f"screenshot-720 undo: the viewport is {after[0]}x{after[1]}, "
+                               f"it was {vw}x{vh} before the resize")
+        return ms, 1, detail
 
     def op_form_batch(self, rep: int):
         # Same starting state every rep: clear the status + counter (untimed).
@@ -1114,13 +1497,14 @@ class Tool:
 
     OP_METHODS = {
         "goto": op_goto, "fill": op_fill, "click": op_click,
-        "click-submit": op_click_submit, "read-text": op_read_text,
+        "click-first": op_click_first, "snapshot-first": op_snapshot_first, "click-submit": op_click_submit, "click-large": op_click_large,
+        "click-large-first": op_click_large_first, "read-text": op_read_text,
         "snapshot": op_snapshot, "screenshot": op_screenshot,
-        "form-batch": op_form_batch,
+        "screenshot-720": op_screenshot_720, "form-batch": op_form_batch,
     }
 
-    def run_op(self, op: str, reps: int) -> dict:
-        if self.library and op == "snapshot" and self.name in ("ppff", "wdioff"):
+    def run_op(self, op: str, reps: int, seed: int = 0, rep_offset: int = 0) -> dict:
+        if self.library and op in ("snapshot", "snapshot-first") and self.name in ("ppff", "wdioff"):
             reason = ("Puppeteer BiDi has no accessibility snapshot API" if self.name == "ppff"
                       else "WebdriverIO has no Firefox accessibility snapshot API")
             return {"runs_ms": [], "median_ms": None, "calls": 0, "ok": False,
@@ -1130,24 +1514,63 @@ class Tool:
         errors: list[str] = []
         calls = 1
         extra: dict = {}
+        pngs: list[str] = []
+        dprs: list[float] = []
+        # One PNG file size per passing rep, in rep order: a tool can trade
+        # bytes for capture time, so the time alone is half the trade.
+        png_bytes: list[int] = []
+        settled: list[str] = []
+        # This round's reps are reps rep_offset.. of the cell.
+        offsets = rest_offsets(seed, op, rep_offset + reps)[rep_offset:]
         for rep in range(reps):
+            self.shot_info = {}
+            self.settle_info = ""
+            self.jitter_s = offsets[rep]
+            if op not in OWN_REST_OPS:
+                # No rest of its own before the timed call: the offset alone.
+                time.sleep(self.jitter_s)
             try:
                 ms, calls, detail = method(self, rep)
                 runs.append(ms)
                 if detail:
                     extra["detail"] = detail
+                if self.shot_info:
+                    if self.shot_info["png"] not in pngs:
+                        pngs.append(self.shot_info["png"])
+                    if self.shot_info["dpr"] not in dprs:
+                        dprs.append(self.shot_info["dpr"])
+                    extra["viewport"] = self.shot_info["viewport"]
+                    png_bytes.append(self.shot_info["bytes"])
+                if self.settle_info and self.settle_info not in settled:
+                    settled.append(self.settle_info)
             except Exception as e:
                 errors.append(f"rep {rep}: {' '.join(str(e).split())[:300]}")
                 print(f"  [ops] {self.name} {op} rep {rep + 1}/{reps}: FAILED ({e})",
                       flush=True)
+        if op in LARGE_OPS:
+            # The ops after it run on page_a. Not back there, this op's
+            # cell is failed and main ends the round: their reps could not
+            # pass.
+            try:
+                self.goto_setup(f"{self.base}/page_a.html")
+                title = self.eval_value(TITLE)
+                if title != self.expected["title_a"]:
+                    raise RuntimeError(f"title {title!r} != {self.expected['title_a']!r}")
+            except Exception as e:
+                self.lost_page = f"{op}: not back on page_a: {' '.join(str(e).split())[:300]}"
+                errors.append(self.lost_page)
         ok = len(runs) == reps and not errors
         print(f"  [ops] {self.name} {op}: "
               + (f"median {median(runs):.1f} ms over {len(runs)} reps, {calls} call(s)"
                  if runs else "no passing reps"), flush=True)
+        self.jitter_s = 0.0
         return {"runs_ms": [round(x, 2) for x in runs],
                 "median_ms": round(median(runs), 2) if runs else None,
                 "calls": calls, "ok": ok,
+                "rest_offsets_ms": [round(x * 1000, 3) for x in offsets],
                 **({"errors": errors} if errors else {}),
+                **({"png": pngs, "dpr": dprs, "png_bytes": png_bytes} if pngs else {}),
+                **({"settled": settled} if settled else {}),
                 **extra}
 
 
@@ -1185,9 +1608,15 @@ def main() -> int:
                          "overwrite each other's transcript in one round dir.")
     ap.add_argument("--navigera", default="")
     ap.add_argument("--engine", choices=["chrome", "firefox"], default="chrome")
+    ap.add_argument("--firefox", default="",
+                    help="--engine firefox: the Firefox binary (default NAVIGERA_FIREFOX)")
     ap.add_argument("--chrome", default="")
     ap.add_argument("--browser-use", default="")
     ap.add_argument("--own-browser", action="store_true")
+    ap.add_argument("--rest-seed", type=int, default=0,
+                    help="seed of the rests' frame offsets; the same for every tool in a run")
+    ap.add_argument("--rep-offset", type=int, default=0,
+                    help="index of this round's first rep in the cell (round 2: 5)")
     args = ap.parse_args()
 
     base = os.environ["LADDER_BASE"]
@@ -1203,13 +1632,16 @@ def main() -> int:
     try:
         tool.start()
         for op in OPS:
-            results[op] = tool.run_op(op, args.reps)
+            results[op] = tool.run_op(op, args.reps, args.rest_seed, args.rep_offset)
+            if tool.lost_page:
+                raise RuntimeError(tool.lost_page)
     except Exception as e:
         error = " ".join(str(e).split())
         print(f"[ops] {args.tool}: ABORTED: {error}", flush=True)
     finally:
         tool.close()
     doc = {"tool": args.tool, "tag": tool.tag, "reps": args.reps, "ops": results,
+           "rest_seed": args.rest_seed, "rep_offset": args.rep_offset,
            "calls": tool.calls, "browser_info": tool.browser_info, **({"error": error} if error else {})}
     (out_dir / f"ops-{tool.tag}.json").write_text(json.dumps(doc, indent=2) + "\n",
                                                 encoding="utf-8")

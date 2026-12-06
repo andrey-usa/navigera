@@ -23,13 +23,25 @@ on:
         required: false
         default: 'false'
       only:
-        description: "comma-separated contenders (empty = all), e.g. nv-serve,gorod — fast narrow runs"
+        description: "comma-separated contenders (empty = all), e.g. nv-serve,gorod — fast narrow runs; ops arm slugs (navigera-firefox, vibium-firefox-api) narrow the ops stage"
         required: false
         default: ''
       scenarios:
         description: "optional stages besides the session gate: eval,cold,realworld,browse,agent,parallel,ops"
         required: false
         default: 'eval,cold,realworld,browse,agent,parallel,ops'
+      ops_rounds:
+        description: 'ops stage: rounds of 5 reps per op (1-12; 6 gives n=30 for a noisy cell)'
+        required: false
+        default: '2'
+      mem_reps:
+        description: 'Browser memory runs per contender (sessions apart from the timed reps)'
+        required: false
+        default: '5'
+      pss_ms:
+        description: "browser memory runs: how often every browser process's PSS is read together, ms (multiple of 50)"
+        required: false
+        default: '50'
       baseline_ref:
         description: "A/B: also run navigera built from this ref (branch, tag or FULL commit SHA) as nv-baseline; same machine, same run"
         required: false
@@ -53,10 +65,29 @@ jobs:
     timeout-minutes: 90
     env:
       REPS: ${{ inputs.reps || '3' }}
+      MEM_REPS: ${{ inputs.mem_reps || '5' }}
+      OPS_ROUNDS: ${{ inputs.ops_rounds || '2' }}
+      LADDER_PSS_MS: ${{ inputs.pss_ms || '50' }}
+      # build_contender.py's records; ladder.py measures a compiled
+      # contender only from the binary its record describes.
+      LADDER_BUILDS: ${{ github.workspace }}/bench/ladder/out/builds
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          # Full history: the baseline step below checks a base ref out of
+          # the local objects, and GitHub does not serve a bare SHA fetch
+          # (`git fetch origin <sha>` -> "couldn't find remote ref").
+          fetch-depth: 0
+
+      - name: Check inputs
+        # Before the builds: a bad value fails in seconds, not at the ladder.
+        run: |
+          case "$OPS_ROUNDS" in
+            [1-9]|1[0-2]) ;;
+            *) echo "::error title=ops_rounds::ops_rounds must be a whole number from 1 to 12 (rounds of 5 reps per op, default 2); got '${OPS_ROUNDS//[^0-9A-Za-z.+-]/?}'"
+               exit 1 ;;
+          esac
 
       - name: Set up Rust
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
@@ -85,6 +116,10 @@ jobs:
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version: "1.27"
+          # The Go contenders build from their committed go.sum (-mod=readonly).
+          cache-dependency-path: |
+            bench/ladder/contenders/chromedp/go.sum
+            bench/ladder/contenders/gorod/go.sum
 
       - name: Chrome version
         run: |
@@ -189,8 +224,11 @@ jobs:
         # .cargo/config.toml from the working directory, and the baseline's
         # build settings are part of what the A/B compares.
         run: |
-          git fetch --depth=1 origin "$BASELINE_REF"
-          git worktree add /tmp/nv-baseline FETCH_HEAD
+          # A bare SHA is not fetchable from GitHub, so take the base from
+          # the local objects (the checkout above is full history); a branch
+          # or tag name still fetches as before.
+          git cat-file -e "$BASELINE_REF" 2>/dev/null || git fetch --depth=1 origin "$BASELINE_REF"
+          git worktree add /tmp/nv-baseline "$BASELINE_REF"
           cd /tmp/nv-baseline
           # A released tree: a warning a newer cargo has for it can't be
           # fixed there, so it is not denied there.
@@ -202,43 +240,49 @@ jobs:
           echo "NAVIGERA_BASELINE_COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           echo "baseline: $(git rev-parse --short HEAD)"
 
+      # Each compiled contender: the binary is deleted first (the Cargo cache
+      # restores contenders/*/target), then built, and the build's exit
+      # status, binary hash and library version recorded in $LADDER_BUILDS.
+      # A failed build does not stop the run: the ladder reports its cells
+      # as "build failed" with no version, and the last step fails the job.
       - name: Build chromiumoxide contender (release)
-        run: |
-          cargo build --release \
-            --manifest-path bench/ladder/contenders/chromiumoxide/Cargo.toml
+        run: python3 bench/ladder/build_contender.py chromiumoxide
 
       - name: Build chromey contender (release)
-        # Optional (crates.io latest): a build failure shows under "Skipped".
-        continue-on-error: true
-        run: |
-          cargo build --release \
-            --manifest-path bench/ladder/contenders/chromey/Cargo.toml
+        run: python3 bench/ladder/build_contender.py chromey
 
       - name: Build Go contenders
         run: |
-          set -e
-          cd bench/ladder/contenders/chromedp
-          go mod tidy
-          go build -o ladder-chromedp .
-          cd ../gorod
-          go mod tidy
-          go build -o ladder-gorod .
+          python3 bench/ladder/build_contender.py chromedp
+          python3 bench/ladder/build_contender.py gorod
 
       - name: Install node contenders
         working-directory: bench/ladder
         run: |
           npm install --no-audit --no-fund
-          npm install --no-audit --no-fund playwright@latest puppeteer-core@latest webdriverio@latest vibium@latest
+          npm install --no-audit --no-fund --legacy-peer-deps playwright@latest puppeteer-core@latest webdriverio@latest vibium@latest
 
       - name: Install Playwright Firefox (patched build, Node and Bun API arms)
         working-directory: bench/ladder
         run: |
           npx playwright install --with-deps firefox
           npx vibium install --engine firefox
+          # The Firefox Vibium's arm runs, for navigera's arm on the same
+          # build; without it that arm is recorded as skipped.
+          vibium_ff=$(npx vibium --engine firefox paths --json \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"].get("firefox", ""))' || true)
+          if [ -x "$vibium_ff" ]; then
+            echo "VIBIUM_FIREFOX=$vibium_ff" >> "$GITHUB_ENV"
+            "$vibium_ff" --version
+          else
+            echo "::warning title=Vibium Firefox::vibium paths named no Firefox binary ('$vibium_ff')"
+          fi
 
-      - name: Check Firefox ops harness
+      - name: Check ladder harness
         run: |
           python3 bench/ladder/test_firefox_ops.py
+          python3 bench/ladder/test_contender_builds.py
+          python3 bench/ladder/test_ops_rest.py
           node --check bench/ladder/contenders/firefox_library.mjs
 
       - name: Generate fixtures
@@ -254,7 +298,7 @@ jobs:
           export CHROME_BIN
           mkdir -p bench/ladder/out
           python3 bench/ladder/ladder.py --out-dir bench/ladder/out \
-            --reps "$REPS" --only "$ONLY" \
+            --reps "$REPS" --mem-reps "$MEM_REPS" --ops-rounds "$OPS_ROUNDS" --only "$ONLY" \
             --scenarios "$SCENARIOS" 2>&1 | tee bench/ladder/out/ladder.log
 
       - name: Table as annotations (readable via the checks API)
@@ -294,3 +338,21 @@ jobs:
             cat bench/ladder/out/table.md
           } >> "$GITHUB_STEP_SUMMARY"
           cat bench/ladder/out/table.md
+
+      - name: Contender builds
+        # After the table and the results are published: a contender that did
+        # not build fails the run, so a missing row is never green.
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import json, os, pathlib, sys
+          failed = []
+          for p in sorted(pathlib.Path(os.environ["LADDER_BUILDS"]).glob("*.json")):
+              r = json.loads(p.read_text())
+              if r.get("exit") != 0:
+                  why = r.get("error") or f"`{r.get('failed_command')}` exited {r.get('exit')}"
+                  failed.append(f"{r['name']}: {why}")
+          for line in failed:
+              print(f"::error title=contender build failed::{line}")
+          sys.exit(1 if failed else 0)
+          EOF

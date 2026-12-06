@@ -797,6 +797,101 @@ fn click_until_gone_loads_a_whole_list() {
     }
 }
 
+/// `text` reads what open shadow roots show, as the page shows it: a
+/// custom element's content, a root inside a root, a slot's light child in
+/// the slot's place. Neither engine's `innerText` has any of it. A light
+/// child no slot shows and a closed root's text stay out.
+#[test]
+fn text_reads_open_shadow_roots() {
+    let Some(site) = edge_site() else { return };
+    for (engine, bin) in engines() {
+        let a = Agent::new("shadow", engine, bin);
+        a.ok(&["goto", &format!("{}/shadow", site.base)]);
+        let text = a.text(&["text"]);
+        assert_eq!(
+            text, "Orders\ncard Open\n\nnested root text\n\nshadow paragraph\n\nslotted line\n\nFooter",
+            "[{engine}]"
+        );
+        assert_eq!(a.text(&["text", "--selector", "x-card"]), "card Open\n\nnested root text", "[{engine}]");
+        // The same page without roots reads as before: the engine's own
+        // innerText, untouched.
+        a.ok(&["goto", &format!("{}/form", site.base)]);
+        assert_eq!(a.text(&["text"]), a.text(&["eval", "document.body.innerText"]), "[{engine}]");
+    }
+}
+
+/// A long list with a few custom elements in it: each card's text in its
+/// place, whether text reads the list by one `innerText` (rows of their
+/// own text) or row by row (identical rows: a card's place is not sure).
+#[test]
+fn text_reads_shadow_roots_in_a_long_list() {
+    let Some(site) = edge_site() else { return };
+    for (engine, bin) in engines() {
+        let a = Agent::new("shadowrows", engine, bin);
+        for (path, same) in [("/shadow-rows", false), ("/shadow-same", true)] {
+            let row = |i: usize| if same { "same row".to_string() } else { format!("row {i}") };
+            let mut want = String::new();
+            for i in 0..100 {
+                if i > 0 {
+                    want += if i % 25 == 0 { "\n\n" } else { "\n" };
+                }
+                want += &row(i);
+                if i % 25 == 24 {
+                    want += &format!("\n\ncard {i}");
+                }
+            }
+            a.ok(&["goto", &format!("{}{path}", site.base)]);
+            assert_eq!(a.text(&["text"]), want, "[{engine}] {path}");
+        }
+    }
+}
+
+/// `text` calls the reader it left in the document by name after the first
+/// call there, and sends it again where the page replaced or removed it,
+/// or the document is a new one.
+#[test]
+fn text_reads_the_same_when_the_page_replaces_its_reader() {
+    let Some(site) = edge_site() else { return };
+    for (engine, bin) in engines() {
+        let a = Agent::new("textkept", engine, bin);
+        a.ok(&["goto", &format!("{}/shadow-rows", site.base)]);
+        let want = a.text(&["text"]);
+        assert!(want.starts_with("row 0\nrow 1\n") && want.contains("card 99"), "[{engine}] {want}");
+        assert_eq!(a.text(&["text"]), want, "[{engine}] the kept reader");
+        a.ok(&["eval", "window.__nvText = () => 'not the text'; 0"]);
+        assert_eq!(a.text(&["text"]), want, "[{engine}] a replaced reader");
+        assert_eq!(a.text(&["text"]), want, "[{engine}] a replaced reader, again");
+        a.ok(&["goto", &format!("{}/form", site.base)]);
+        let list = a.text(&["text", "--selector", "ul"]);
+        assert!(list.contains("one") && list.contains("three"), "[{engine}] {list}");
+        assert_eq!(a.text(&["text", "--selector", "ul"]), list, "[{engine}] the kept reader, an element");
+        a.ok(&["eval", "delete window.__nvText; 0"]);
+        assert_eq!(a.text(&["text", "--selector", "ul"]), list, "[{engine}] a removed reader, an element");
+        assert!(a.text(&["text"]).contains("three"), "[{engine}]");
+    }
+}
+
+/// A navigation the browser refuses names that browser: Lightpanda said
+/// "Chrome refuses to open that port".
+#[test]
+fn a_refused_port_names_the_engine_that_refused() {
+    for (engine, bin) in engines() {
+        let a = Agent::new("port", engine, bin);
+        let e = a.err(&["goto", "http://127.0.0.1:9/"]);
+        assert!(e.contains("ERR_UNSAFE_PORT"), "[{engine}] {e}");
+        // On a Chrome leg the binary may be Edge or Chromium: named as such.
+        let name = match engine {
+            "lightpanda" => "Lightpanda",
+            _ => navigera::browser::resolve_executable_for(None, true)
+                .map_or("Chrome", |exe| navigera::cdp::chromium_name(&exe)),
+        };
+        assert!(e.contains(&format!("{name} refuses to open that port")), "[{engine}] {e}");
+        if engine == "lightpanda" {
+            assert!(!e.contains("Chrome"), "[{engine}] {e}");
+        }
+    }
+}
+
 #[test]
 fn locators_reads_states_and_keys() {
     let Some(site) = edge_site() else { return };

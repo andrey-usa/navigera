@@ -6,6 +6,420 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-05
+
+### Added
+
+- An answer that shows a document which is not the page asked for says so:
+  the server's error page carries `status` (404, 500, ...) and a bot
+  challenge carries `challenge` (`cloudflare`, `vercel`, `aws-waf`), each
+  with a note saying what to do. `goto` answered "ok" with the title for a
+  404, a 500 and Cloudflare's "Just a moment..." page before; only `errors`
+  showed the failed load. Said once per document, on the answer that first
+  shows it (a `goto`, a click that navigates, `back`, `reload`), and never
+  for a page that is fine. The status comes from the page's own navigation
+  entry, read with the URL and the title, so it costs no round trip; a
+  challenge is recognized by the script of Cloudflare's challenge page or
+  by the headers each service marks its challenge with, from the request
+  log. Lightpanda asks `LP.getPageStatus` when neither tells. Safari gives
+  a page no status: there the challenge page is still said, and a
+  status once a `network` log is on. No cost measured: in
+  [bench 46043211348](https://github.com/andrey-usa/navigera/actions/runs/46043211348)
+  (10 reps, against the build before it on the same runner) goto took
+  26.5 vs 25.4 ms by median and 26.2 vs 26.7 by mean, and every other
+  action's fastest rep is within 0.4 ms of the build before, except the
+  two screenshots, which take one or two 60 Hz frames either way.
+
+- A `plugin/` bundle for the Claude plugin directory: a text-only skill
+  that teaches navigera's own launched browser only (no attaching to the
+  user's browser, no sign-in copying), whose setup points at the install
+  instructions instead of downloading anything. The full skill under
+  `skills/` is unchanged and stays the one the project's own marketplace
+  serves.
+
+### Changed
+
+- A document's first click by selector, text or locator that comes after
+  another action there by selector, text or locator (a `fill`, say) takes
+  one round trip less. A click on a page that loaded under 10 s ago
+  counts what listens as its press comes, with DevTools'
+  `getEventListeners`, and asked for it in a round trip of its own when
+  an earlier action had already set the document up. That action now
+  asks for it in the evaluation it makes anyway. Locally (Chrome 153,
+  raw CDP, 100 fresh documents each) that evaluation takes 1.78 ms
+  instead of 1.43, and the click's own 1.60 ms round trip is gone. In
+  [bench 46640250314](https://github.com/andrey-usa/navigera/actions/runs/46640250314)
+  (Chrome 158, 40 freshly loaded listings each, a fill and then the timed
+  click, against the build before it on the same runner) a document's
+  first click took 7.36 ms instead of 8.86 by median, 1.05 ms less by mean
+  (95% interval 0.37-1.72); the fill before it is not timed there. Reads,
+  actions by ref and older documents don't ask for it, since a click by
+  ref counts none. The read after each click and the state read at the
+  end of each action also leave out comment lines and indentation now,
+  like navigera's other page scripts: 6,048 -> 4,244 bytes and 5,477 ->
+  3,777.
+- The first `ax` on a new document no longer tries to patch the last
+  document's tree. A read keeps its snapshot, so the read after an action
+  captures only what changed; on a new document that snapshot's change
+  journal went with the old page, yet the read still asked for the
+  document's listeners and sent the 27 KB patch function before it
+  captured the page whole. It now captures straight away, arming a
+  journal with the 11 KB function alone, and fetches the document's
+  handle in the same round trip, so the patched read after it asks for
+  the listeners with its first command. On a page large enough for a
+  journal (the bench's page_a, Chrome 153, CDP trace) a document's first
+  read makes 4 round trips before its capture instead of 6, and the
+  second read 3 as before. The patch function now goes with the first
+  read that patches, once per document, so that read's call carries
+  27 KB instead of 0.2 KB: locally the first read's call took 0.5 ms less
+  and the second's 0.56 ms more. In
+  [bench 46481746483](https://github.com/andrey-usa/navigera/actions/runs/46481746483)
+  (Chrome 158, 20 freshly loaded listings each, against the build before
+  it on the same runner) a document's first `ax` took 20.70 ms instead of
+  22.20 by median, 1.50 ms less by mean (95% interval 1.14-1.86), and an
+  `ax` repeated on one document 5.90 vs 5.97 by median.
+- `ax` on Firefox, Safari and WebDriver servers reads the page with less
+  work in the page's own script: children by sibling instead of each
+  node's `childNodes` list, attributes by index, and its stack in four
+  columns instead of an array per node. The snapshot is the same, byte
+  for byte (the bench's three pages, Chrome; its listing, Firefox). On
+  Firefox 161 (raw WebDriver BiDi, 30 freshly loaded listings in each of
+  four browsers,
+  [run 46641870036](https://github.com/andrey-usa/navigera/actions/runs/46641870036)
+  and [run 46644432671](https://github.com/andrey-usa/navigera/actions/runs/46644432671))
+  a document's first read took 14.2-15.0 ms by median instead of
+  15.2-17.5, and its second 9.6-11.0 instead of 12.5-16.0.
+- `ax` on Firefox, Safari and WebDriver servers makes no map from ids to
+  nodes as it reads: an action by ref finds its element by walking the
+  page, as the read does, until it meets the node with that id, and keeps
+  up to 64 it found for later actions. The read's answer is smaller
+  too: a layout row's computed styles as one index into a table of the
+  page's few distinct sets, and boxes only for elements, four numbers each
+  in one list (the bench's listing on Firefox 161: 205,876 -> 165,721
+  bytes). The tree printed is the same, byte for byte (the bench's three
+  pages, Chrome and Firefox). In
+  [run 46711016503](https://github.com/andrey-usa/navigera/actions/runs/46711016503)
+  (Firefox 161, 60 freshly loaded listings per build, against the build
+  before it on the same runner) a document's first `ax` took 26.13 ms
+  instead of 28.66 by median (the difference's 95% interval 1.07-3.97 ms,
+  p 0.0001), reading the answer 0.91 ms instead of 1.27, and a third `ax`
+  on one document 19.03 instead of 20.50. Finding an element by ref costs
+  the page 0.40 ms for the listing's last node, 0.20 for one halfway, and
+  0.01 for the same ref again.
+- `ax` on Firefox, Safari and WebDriver servers prints the page as Chrome's
+  read does: the printer makes only the tree nodes it reaches, the
+  clickable elements are read on a second thread beside it, and the tree
+  and the snapshot are freed after the answer, not before it. On every
+  engine the printer makes fewer strings: a name compared with the text
+  below it word by word instead of joined into a new one, a test for
+  "any text below" that copies none, whitespace squashed in one pass. The
+  tree printed is the same, byte for byte (the bench's three pages, both
+  snapshot kinds, at the default limit, in full text and with every ref).
+  Locally (glibc build, medians of 20) the printer runs 12.6% fewer
+  instructions on a whole tree of the bench's listing (3,040 nodes) and
+  7.7% fewer on Chrome's lazy one, and a WebDriver read of the listing
+  spends 3.18 ms between the page's answer and the text instead of 3.89;
+  of the 117,308-node page, 72 ms instead of 146. On CI the gain on the
+  listing is smaller: in
+  [run 46812745406](https://github.com/andrey-usa/navigera/actions/runs/46812745406)
+  (Firefox 161, static musl builds, 60 freshly loaded listings per build,
+  against the build before it on the same runner) printing took 3.92 ms
+  instead of 4.10 by median (mean 0.24 ms less, 95% interval 0.50 less to
+  0.04 more), reading the page's answer 0.06 ms longer (that code is
+  unchanged; the cause is not found), and a document's first `ax` as a
+  whole is within the run's noise (26.45 ms against 26.90 by median, the
+  shift's 95% interval -2.14 to +1.03).
+- `ax` stops reading a page at its line limit when the page flattens into
+  its rows (rows of plain wrappers under the body): to drop label text
+  that repeats a control's name, the printer read every row before its
+  first line, because the control could be anywhere among them. Such text
+  is now dropped only within 64 siblings of its control (on 18 public
+  pages the farthest was 5), and a node's children are made as the
+  printer reaches them. The tree printed is the same, byte for byte, on
+  the bench's three pages (both snapshot kinds, at the default limit, in
+  full text and with every ref) and on those 18 pages. Locally (static
+  musl build with its mimalloc allocator, medians of 20, against the
+  build before it) the default `ax` of the bench's 117,308-node page
+  spends 9-12 ms in the printer instead of 60-85; the listing (3,040
+  nodes) and the 8,018-node page are within noise of the build before.
+  In [run 47026860922](https://github.com/andrey-usa/navigera/actions/runs/47026860922)
+  (Chrome 158 and Firefox 161, static musl builds, 30 freshly loaded
+  documents of the large page and 60 of the listing per build, against
+  the build before it on the same runner) the large page's first `ax`
+  took 709 ms instead of 757 on Chrome by median (the shift's 95%
+  interval 35-59 ms less) and a repeated one 49 instead of 87; on
+  Firefox printing took 25 ms instead of 65 and the first `ax` 457
+  instead of 485 (22-39 ms less). On the listing the first `ax` is within
+  the run's noise on both (Chrome 20.33 against 20.21 ms, the shift's
+  95% interval -0.10 to +0.31) and Firefox's printing is the same (4.04
+  against 4.00); a third `ax` there took 0.50 ms longer on Firefox
+  (+0.11 to +0.92), all of it in Firefox's own answer to the page call,
+  whose code is unchanged.
+- The search for a page's open shadow roots walks it with a tree walker,
+  not a loop over `getElementsByTagName('*')`: the same elements in the
+  same order, fewer calls into the page per element. A click makes that
+  search on a document's first click and again before it says nothing
+  changed, and the change journal makes it before every `ax` an agent
+  reads and on the read after an action. On a page of 60,000 elements
+  with 40 roots (Chrome 158, timed inside the page) it takes 6.1 ms
+  instead of 8.5 on a document no script walked before and 2.6 instead
+  of 3.2 on one walked already; the journal's arming before the first
+  read of that page took 20.1 ms instead of 29.1 by median, faster in 11
+  of 12 paired runs (fresh sessions, glibc build, 4 vCPU). On a page of
+  1,500 elements the walk is 0.37 ms instead of 0.48.
+- A plain `ax` after a read, and the read after an action, walk the page
+  for open shadow roots once instead of twice: the check of what changed
+  since the last read hands the frames and roots it found to the change
+  journal it arms next, in the same evaluation. The journal's walks also
+  keep the list a click watches up to date, so the first click after a
+  read walks only what the page inserted since. The read that primes the
+  next one counts the page's elements only as far as it needs (half the
+  style rules it would walk), not all of them. The output is the same
+  byte for byte; on a page with two shadow roots the page counted 4 walks
+  of its document for `ax`, `ax`, `click`, `ax`, where it counted 8. On a
+  page of 60,051 elements with 40 roots (Chrome 158, 4 vCPU, 16 paired
+  fresh sessions on one browser) the repeat `ax`'s check and arming took
+  17.3 ms instead of 25.2 by median (paired -8.8 ms, 95% interval -11.1
+  to -6.0, 15 of 16 faster) and the whole repeat read 69.5 instead of
+  78.2; a click after two reads 160.6 instead of 171.0; the first read's
+  arming 17.9 instead of 19.5. On a page of 1,516 elements the first
+  read's arming is 0.70 ms slower (5.20 vs 4.68, 3 of 16 faster): the
+  journal's script is 1.5 KB larger, which a renderer compiles once (a
+  new tab's first arming 6.11 ms instead of 5.56, its time in the page
+  3.10 vs 3.00); later documents in that tab arm in the same time.
+- navigera talks to Chrome over its pipe (Linux and macOS: a session's own
+  browser and the shared one) in Chrome's binary form of the protocol
+  (CBOR, `--remote-debugging-pipe=cbor`) instead of JSON text. Writing a
+  large answer as JSON cost Chrome more than making it: a 60,051-element
+  page's DOM snapshot (14 MB) took 101 ms in the renderer and 171 ms on the
+  browser's main thread to write as JSON, and 9.5 + 19.6 ms as CBOR, by
+  Chrome's own trace. navigera reads the snapshot straight from the binary
+  answer into its columns, a long message into one buffer of its exact
+  size, and every other message into the same JSON values as before (a
+  lone surrogate in page text reads as U+FFFD, as it did); the shared
+  browser's host passes answers and events on as Chrome wrote them,
+  renumbered in place. Locally (Chrome 158, 4 vCPU, 8 fresh sessions per
+  page in each form, interleaved) the first `ax` on the shared browser
+  took 517 ms instead of 814 by median on that page (8 of 8 faster), 35.3
+  instead of 48.5 on a 1,000-row table (5 of 8) and 17.3 instead of 24.2
+  on a 500-card listing (8 of 8), with the same output; on a browser of
+  its own (`--own-browser`) 645 instead of 888 (8 of 8), 40.5 instead of
+  57.0 (7 of 8) and 23.2 instead of 27.9 (8 of 8). On CI (run
+  47196876508: the static Linux build and macOS 15, Chrome 158, 24 fresh
+  sessions per page on each build's own shared browser, the builds' order
+  turned each round) the first `ax` took 527 ms instead of 790 on that
+  page on Linux (24 of 24 faster) and 472 instead of 739 on macOS (23 of
+  24), 34.9 instead of 49.4 and 42.2 instead of 56.7 on the table, and
+  21.1 instead of 25.1 and 27.1 instead of 32.0 on the listing; a repeated
+  `ax` was 3 to 5 ms faster on the listing and the large page, and on
+  Linux 1.1 ms slower on the table (10.6 instead of 9.5: rendering the
+  patched tree, not yet explained). A `click` just after those reads took
+  longer by itself (38.5 ms instead of 25.9 on the listing on Linux): it
+  starts sooner after the page loaded, and waits for the element's box to
+  settle; from `goto` to the end of the click the session took as long
+  (+0.4 ms, 95% -1.9..+2.7) on the listing, and 259 ms less on the large
+  page. Output and screenshots were the same. `NAVIGERA_CDP_CBOR=0`
+  keeps JSON. A WebSocket (`--transport ws`, Windows, `--attach`) still
+  carries JSON.
+- The Moli engine now starts `moli serve --layout --realtime` (Moli
+  1.1.28+, which rejects the flag before that): with realtime layout the
+  probe finds Moli's layout live, so navigera takes no 1x1 screenshot
+  before it reads boxes or text. Moli before 1.1.28 is started with
+  `--layout` only instead, with a launch note saying so, and still works
+  through the 1x1 refresh. A CDP-server engine (Moli, Obscura,
+  Lightpanda) whose server process exits before it listens now fails the
+  launch at once with its exit status and the last lines of its output,
+  instead of waiting the full 60 s. The November 22 example from
+  [issue #27](https://github.com/andrey-usa/navigera/issues/27) — a button a
+  script adds, then a scroll — now reads its box at once and clicks it, and
+  `getBoundingClientRect()` follows the scroll (verified locally against
+  Moli 1.1.28; the Moli leg of `tests/cdp_servers.rs` passes). Measured on
+  CI in [bench 45954451657](https://github.com/andrey-usa/navigera/actions/runs/45954451657)
+  (median of 10, Moli 1.1.28 both arms): idle Moli CPU 0.4% vs 0.3% of one
+  core, text on a 4,509-node page 12.6 vs 125.9 ms; the one loss is goto on
+  the small page, 5.59 → 13.67 ms on all 10 reps.
+- The static Linux binaries reserve mimalloc's memory 32 MiB at a time
+  instead of 1 GiB. Every CLI call is a process, and some machines run an
+  agent that spends CPU on each process mapping that much: on GitHub's
+  Linux runner a daemon took 11.9 ms of CPU per call from the browser.
+  Per call there, click 9.39 -> 6.33 ms, `eval` 1.62 -> 1.10 ms,
+  `--version` 0.85 -> 0.62 ms, and the 2,000-row `ax` 125 -> 121 ms
+  ([run 45911059272](https://github.com/andrey-usa/navigera/actions/runs/45911059272)).
+- A screenshot of the viewport asks Chrome for a PNG encoded for speed:
+  the same pixels in a larger file (1.2-1.4x on the pages measured, up
+  to 5x on a view filled by a gradient). A 1280x720 screenshot took
+  28.7 ms in [bench 45916330375](https://github.com/andrey-usa/navigera/actions/runs/45916330375)
+  and 17.4 ms in [bench 45918635350](https://github.com/andrey-usa/navigera/actions/runs/45918635350)
+  (Chrome DevTools MCP 18.7 ms). A full page or an element, which can be
+  as large as the page, keeps the smaller encoding.
+- A click finds the page's shadow roots, which it watches for what the
+  click changes, in a list kept for each document: the first click in a
+  document walks every element for them, as every click did before, and
+  later clicks walk only what the page inserted since. Before a click
+  says that nothing changed, the whole document is walked again, so a
+  root attached to an element that was already there is not missed. The
+  form controls a click compares are looked up once per click instead of
+  at each look, and the page is no longer searched for open dialogs and
+  popovers before each click: a popover that the click opens or closes
+  is told by its `beforetoggle`, which fires inside the call that changes
+  it, and a dialog or a `<details>` by its `open` attribute. A later click
+  on a page of 60,051 elements and 40 open shadow roots took 57.70 ms
+  before and 50.89 ms after, on one runner (agent-browser 79.61 ms;
+  [bench 45942016287](https://github.com/andrey-usa/navigera/actions/runs/45942016287)).
+- The heading and status messages an action's history entry records,
+  and the form controls a click compares, come from an index kept for
+  each document: the first action in a document queries it whole, as
+  every action did before, and later ones look only at what the page
+  inserted, removed or changed `role` or `aria-live` on since; each
+  query was a pass over the whole document. An engine whose DOM observer
+  misses a change is queried whole every time. On one runner, a later
+  click on the 60,051-element page took 76.50 ms before and 71.34 ms
+  after (agent-browser 91.78 ms), the first click there 95.16 and
+  91.95 ms (agent-browser 99.56), and a click on the small listing page
+  11.77 and 10.47 ms (agent-browser 7.71)
+  ([bench 45946428618](https://github.com/andrey-usa/navigera/actions/runs/45946428618)).
+- A click makes two round trips to the page fewer. The page's timers and
+  DOM changes start being counted for the click with the first command
+  of its look at the element instead of one before it, and the press
+  still waits until that has happened. The URL, title, heading and
+  status messages its answer reports are read with its last look at
+  where the press arrived, when nothing has crossed the connection
+  since; a click that navigates, logs, fetches or opens anything reads
+  them again after it, as before. On a fast runner the saving is inside
+  the noise: click 7.93 and 8.23 ms before and after, a click that
+  submits 5.98 and 5.21, the large page's later click 46.60 and 46.59
+  ([bench 45984473497](https://github.com/andrey-usa/navigera/actions/runs/45984473497));
+  on a slower machine each of the two took 0.6-0.7 ms.
+- navigera's page functions are sent to a document once: the first call
+  keeps the function on an object only navigera holds, and later calls
+  run that same function, warm, by name. Before, the second call sent
+  the text again (the click's was 53 KB) and asked for it as an object,
+  whose answer carries the whole source, ahead of the click's own mouse
+  events. The scripts also leave out comment lines, blank lines and
+  indentation, stripped when navigera is compiled (the click's is now
+  about 30 KB). On one runner, against the build before, in two
+  documents of five clicks each, each of the first three clicks was
+  faster in both: the second 7.5 and 7.3 ms vs 14.5 and 12.8, the first
+  15.7 and 18.1 vs 23.0 and 20.9. Over all ten the median is 7.8 vs
+  9.8 ms (agent-browser 7.8), a difference inside that run's noise, and
+  no other action's median moved beyond it
+  ([bench 46175896970](https://github.com/andrey-usa/navigera/actions/runs/46175896970)).
+  The first click of a document is still slower than agent-browser's
+  (10.1 and 13.4 ms there).
+- A `start` whose session server is not listening after 60 s gives the
+  last 20 lines of the session's log with its path, as one whose server
+  exits during startup does; it gave only the path. With
+  `NAVIGERA_VERBOSE` set the log also says how long the browser took to
+  start, and how long a launch with a sandbox took to fail before
+  navigera tried again without one.
+
+- A scoped `ax` read no longer reads the whole page first. It rendered
+  the full tree and cut the scope out of it, which made a scoped read of
+  the bench's listing 117-125 ms slower than reading the page whole. The
+  read is now rooted at the scope node and lazy: it makes only the tree
+  nodes the scoped answer reaches, as the whole-page read already did.
+  The scoped answer is the same, byte for byte (a unit test holds the
+  lazy and eager scoped reads to identical bytes), and on the bench's
+  listing a scoped read of `#list` now returns no more than the whole
+  read (1,149 vs 1,172 bytes at the default limit; 40,601 vs 40,618 in
+  full). On CI (Windows, Chrome, the bench's page_c through axc.py) the
+  reads took 98.52 and 110.80 ms warm after a 944.48 ms cold read.
+
+### Fixed
+
+- A shared browser whose directory was removed closes. When the
+  directory holding its socket went (a test's temp dir, a temp cleaner),
+  no session could reach the browser again, yet its host and browser
+  stayed up until killed: after the grace period the host looked for a
+  lock file that no longer existed and tried again, every 250 ms. A host
+  with no session now checks that its socket is still the one it made,
+  and if not, closes at once. Once the directory is made again a new host
+  can be at the same paths: the old host no longer removes that host's
+  socket and pid file on its way out (it did, so the next session found
+  no browser to join and started a second one).
+- `ax` on Firefox, Safari and WebDriver servers shows what a page's open
+  shadow roots hold. The page's snapshot listed each shadow root as a
+  node of its own, which the tree builder never shows, so a shadow host's
+  whole shadow tree was left out (a web component's buttons, links and
+  text), and with it the light children its slots show. It now lists the
+  flat tree, as Chrome's snapshot does: a host's children are its shadow
+  root's, each marked with the root's type, and a slot's are the nodes
+  assigned to it. On a page with a shadow root and a slot the snapshot is
+  node for node Chrome's own capture (Chrome 153), and the bench's
+  largest page now shows the parts of it in shadow roots.
+- A screencast's `ms` is never shorter than its last frame's time. Chrome
+  stamps each frame by its own clock, which ran up to 10 ms ahead of
+  navigera's when the frame arrived, so a frame that came just before
+  `screencast stop` was timed after the recording's end.
+- `text` (and `text --selector`) leaves out nothing an open shadow root
+  shows: a custom element's content, a root inside a root, a slot's light
+  child in the slot's place. The browsers' `innerText` has none of it, on
+  Chrome as on Lightpanda; a page with no open shadow root reads as before.
+  The cost, timed in the page per call (Chrome, local, 9 calls each): the
+  search for roots walks every element, 4-5 ms on the bench's
+  60,051-element page and about 0.1 ms on 2,000 elements. With roots, the
+  elements on the way to them are walked and the rest read by their own
+  `innerText`; a long list with a few custom elements in it is read by one
+  `innerText` with each card's text put in its place, and the function is
+  kept in the page so later calls run it warm. The bench's large page with
+  40 roots reads in 16-19 ms (24-26 ms on the first calls in a document)
+  against 12-13 for the bare `innerText`; reading each row on its own took
+  19-29 ms every call. After a document's first `text`, the reader is
+  called by name instead of being sent again (9 KB a call). End to end, a
+  `text` call costs more than before shadow roots were read
+  ([run 46124046488](https://github.com/andrey-usa/navigera/actions/runs/46124046488),
+  static builds as released, on one runner, median of 150 calls each): the
+  large page 19.4 -> 24.9 ms on Chrome and 9.4 -> 17.9 ms on Lightpanda,
+  where finding the roots means visiting all 60,051 elements (no faster
+  walk was found on either engine); a 2,000-element page with no root
+  2.2 -> 2.3 and 2.0 -> 2.3 ms.
+- A navigation the browser refuses names that browser: on Lightpanda the
+  unsafe-port error said "Chrome refuses to open that port".
+- `network` over chromedriver 158's WebDriver BiDi could list a redirect's
+  target with the redirect's status (`302` for a page that answered
+  `200 OK`), about once in 400 redirects on macOS: chromium-bidi 17 gives
+  the target the redirect's late raw response when the server spells its
+  header `Location`. A redirect status that comes with a reason phrase of
+  no redirect ("OK", "Not Found") now lists the phrase's status until a
+  later hop of the request shows it did redirect. HTTP/2 has no phrase,
+  so there the mix-up can remain; Chrome 159 fixes it at the source.
+- A browser's answer of more than 16 MiB over a WebSocket (an engine that
+  is its own CDP server, an attached browser, WebDriver BiDi) ended the
+  connection, and the session read as "the browser is gone": Lightpanda
+  sends a large page's tree as one frame (30.6 MB for a page of 60,051
+  elements). Every such connection now reads messages up to 256 MiB, in
+  one frame or several; a larger one still closes it, and the session's
+  log (over WebDriver BiDi, the command's error) says how large it was
+  and how to read a part of the page instead.
+- Chrome's pipe (the default on Linux and macOS) and the shared browser's
+  socket had no bound: a message whose end never came was kept in memory
+  for as long as bytes kept coming. They are bounded as a WebSocket is: a
+  message over 256 MiB closes the connection, a command still waiting is
+  answered "the connection to the browser closed" at once, and the
+  session's log says why and how to read a part of the page instead; the
+  shared browser's host drops a client that sends one and says so in its
+  log. Reading the pipe also stopped moving the rest of a read once per
+  message in it: on the framing alone (local, best of 15), a burst of
+  200,000 events of about 370 bytes takes 15 ms instead of 99 when they
+  come 64 KiB at a time and 580 when they come 256 KiB at a time; a 6 MB
+  capture takes the same 1 ms.
+- `quit --close-browser` on a `--profile` session could answer while
+  Chrome was still writing the profile down. It waited for the DevTools
+  port to close, which happens early in a shutdown, and for
+  `SingletonLock`, which Chrome removes before it writes its cookies and
+  which Windows doesn't have. A `--from` that copied the profile right
+  after copied it without its cookies (Linux,
+  [run 45770033413](https://github.com/andrey-usa/navigera/actions/runs/45770033413);
+  Windows, [run 45709982704](https://github.com/andrey-usa/navigera/actions/runs/45709982704))
+  or failed with "Default\\Network is in use" (Windows, 3 of 30 runs in
+  [run 45770126034](https://github.com/andrey-usa/navigera/actions/runs/45770126034)).
+  It now waits for the browser process to end: on Linux and macOS the
+  process `SingletonLock` named, on Windows the `lockfile` Chrome holds
+  until its process ends. When the browser is still there 15 s after it
+  was asked to close, `quit` says so instead of answering `closed`;
+  `show` and `hide` on a `--profile` session wait the same way before
+  they start it again.
+
 ## [0.18.0] - 2026-11-25
 
 ### Added

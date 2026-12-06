@@ -10,6 +10,7 @@ pub mod browser;
 pub mod cdp;
 pub mod cli;
 pub mod clock;
+pub mod docstatus;
 pub mod domains;
 pub mod emulate;
 pub mod grep;
@@ -17,6 +18,8 @@ mod help_examples;
 #[cfg(feature = "http")]
 pub mod http;
 pub mod install;
+#[doc(hidden)]
+pub mod jsmin;
 pub mod mcp;
 pub mod passkey;
 pub mod proc;

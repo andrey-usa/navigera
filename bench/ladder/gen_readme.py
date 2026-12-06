@@ -98,6 +98,19 @@ low_cpu = min(r["session"]["driver_cpu_s"] for r in chrome)
 low_rss = min(r["session"]["driver_rss_mb"] for r in chrome)
 
 
+if doc.get("mem_reps"):
+    mem_method = (
+        f"Browser memory is the whole process tree in {doc['mem_reps']} more runs of the\n"
+        "session, apart from the timed ones: every browser process's PSS (shared pages\n"
+        f"split, so each counts once) read together every {doc.get('pss_ms', 50)} ms; the median of\n"
+        "the runs' peaks. (Readings taken at different moments and summed, as before,\n"
+        "can count shared pages twice when the browser starts a process, and miss short peaks.)")
+else:
+    mem_method = (
+        "Browser memory is the whole process tree, sampled as summed PSS every\n"
+        f"{doc.get('pss_ms', 250)} ms (shared pages counted once); the median of the reps' peaks.")
+
+
 def mem(v):
     # 0 = the run ended between PSS samples (fixed in the ladder since).
     return f"{v:.0f} MB" if v else "n/a"
@@ -117,6 +130,35 @@ def best_of(stage):
     """' (best)' after a median."""
     w = (stage or {}).get("wall_s")
     return f" ({w:.2f})" if w is not None else ""
+
+
+def png_kb(cell, sep=""):
+    """A screenshot cell's median PNG file size, `sep` + "49 KB"; "" without one."""
+    b = cell.get("png_bytes_median")
+    return f"{sep}{b / 1024:.0f} KB" if b is not None else ""
+
+
+# Captures answer on Chrome's frame grid (one frame or two by the request's
+# moment; the bench spreads the moments evenly), so ten reps split between
+# two modes and their median jumps: these ops rank by the mean. Runs from
+# before means were recorded rank by the median.
+MEAN_RANKED = ("screenshot-720",)
+
+
+def calls_note(cell):
+    """", 4 calls" for an op that took more than one call; "" for one."""
+    n = cell.get("calls", 1)
+    return f", {n} calls" if n != 1 else ""
+
+
+def paren(note):
+    """' (a, b)' from ', a, b'; "" when empty."""
+    return f" ({note[2:]})" if note else ""
+
+
+def png_note(cell):
+    """' (49 KB PNG)' after a loss line's time; "" without a size."""
+    return f" ({png_kb(cell)} PNG)" if png_kb(cell) else ""
 
 
 lines = [
@@ -165,11 +207,13 @@ lines += [
     "read from its zombie's `/proc/<pid>/stat` before reaping (`waitid` with",
     "`WNOWAIT`), and its own VmHWM; the kernel's 10 ms ticks make anything under",
     "~50 ms a tie (`wait4` would add in every reaped child, the artifact earlier",
-    "versions of this table reported). Browser memory is the whole process tree,",
-    "sampled as summed PSS every 250 ms (shared pages counted once); the median",
-    "of the reps' peaks, since one short session's peak is caught or missed by phase.",
+    "versions of this table reported). " + mem_method,
     "",
 ]
+# A contender whose build failed in this run has no row: say so, not nothing.
+if doc.get("build_failed"):
+    lines += ["Not measured in this run: " + ", ".join(
+        f"`{n}` ({why})" for n, why in doc["build_failed"].items()) + ".", ""]
 nv_best = next(r for r in chrome if r["name"].startswith("nv-"))
 serve_row = next((r for r in chrome if r["name"] == "nv-serve"), None)
 # Rows on chrome-headless-shell: compared with each other, not with Chrome.
@@ -323,10 +367,12 @@ if ops:
     ops_cols.sort(key=lambda o: ops_order.index(o["name"]))
     ops_cols += [o for o in ops if o["name"] not in ops_order]
     op_names = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
-                "screenshot", "form-batch")
+                "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
+                "click-large", "click-large-first")
     ops_label = {**label,
                  "navigera (baseline)": "`navigera` (baseline build)",
                  "browser-use": f"`browser-use` {ver('browser-use', '')} (exec model)".replace("  ", " ")}
+    rest = doc.get("ops_rest")
     ops_lines = [
         "### Matched operations (one call per op, warm session, median of 10)",
         "",
@@ -335,24 +381,51 @@ if ops:
         "One CLI process (or one MCP `tools/call`) per op, against a warm session,",
         "on the same fixture page. `goto` re-navigates to the listing; `fill` fills",
         "the search box; `click` clicks Search (client-side filter, no navigation);",
+        "`click-first` is the same click as the first click on a freshly loaded listing,",
+        "after the tool's own fill (untimed);",
         "`click-submit` clicks the order form's submit, which a script handles (no",
-        "navigation); `read-text` reads the heading; `snapshot` is each tool's default",
-        "accessibility output; `screenshot` writes a PNG; `form-batch` fills two fields,",
+        "navigation); `click-large` clicks a button on a large page (~60,000 elements,",
+        "40 open shadow roots; no navigation) that was loaded and clicked once before",
+        "(untimed), and `click-large-first` is the same click as the first action on the",
+        "freshly loaded page: a cost that grows with the page shows there;",
+        "`read-text` reads the heading; `snapshot` is each tool's default",
+        "accessibility output, and `snapshot-first` the same read as the first on a",
+        "freshly loaded listing (goto untimed); `screenshot` writes a PNG at the tool's own default",
+        "viewport (the PNG's size in the cell); `screenshot-720` is the same capture after",
+        "the tool's own resize command set a 1280x720 viewport (untimed, undone after), so",
+        "every tool captures the same pixels; `form-batch` fills two fields,",
         "clicks submit and reads the status — one call for tools with a batch command,",
         "four calls otherwise. Two rounds of 5 reps: rounds are the outer loop and tools",
         "the inner loop, with the second round in reversed tool order. Each tool runs in",
         "its default output mode (MCP tools over JSON-RPC, their only interface); no tool",
         "is switched into a machine mode. A cell is complete only with all 10 reps and no",
         "round error; a partial cell is shown as `incomplete (n/N)` and left out of the",
-        "per-op losses below.",
+        "per-op losses, which rank `screenshot-720`, not the default-viewport row.",
         "",
+    ] + ([
+        "Each cell gives the median of the 10 reps (the mean too where it ranks; every",
+        "rep's time is in publish.json) and its calls where there were more than one. Chrome answers a",
+        "capture on its 60 Hz frame grid, in one frame (~17 ms) or two (~31 ms) by the",
+        "moment the request lands, so each rest before a timed call is lengthened by an",
+        "offset in [0, 1/60 s), one seeded sequence that every tool shares",
+        f"(seed {rest['seed']}, in publish.json): every tool meets the same moments. A",
+        "screenshot cell adds its one-frame share (reps under 24 ms), and `screenshot-720`",
+        "is ranked by its mean, the time expected over the frame grid; the other ops by",
+        "the median.",
+        "",
+    ] if rest else []) + [
         "| op | " + " | ".join(ops_label.get(o["name"], o["name"]) for o in ops_cols) + " |",
         "|---|" + "---|" * len(ops_cols),
     ]
     for op in op_names:
+        # A run from before an op existed has no row for it.
+        if not any(op in (o.get("cells") or {}) for o in ops_cols):
+            continue
         row = [f"`{op}`"]
         for o in ops_cols:
             cell = (o.get("cells") or {}).get(op) or {}
+            size = (", " + "/".join(cell["png"])) if cell.get("png") else ""
+            size += png_kb(cell, ", ")
             if cell.get("not_run"):
                 row.append("not run: " + cell["not_run"])
             elif cell.get("median_ms") is None:
@@ -360,12 +433,24 @@ if ops:
             elif cell.get("incomplete"):
                 n = cell.get("reps", 0)
                 n_expected = cell.get("expected_reps", 10)
-                row.append(f"incomplete ({n}/{n_expected}) {cell['median_ms']:.1f} ms "
-                           f"({cell['calls']} call{'s' if cell['calls'] != 1 else ''})")
+                row.append(f"incomplete ({n}/{n_expected}) {cell['median_ms']:.1f} ms"
+                           + paren(calls_note(cell) + size))
             else:
-                row.append(f"{cell['median_ms']:.1f} ms ({cell['calls']} call"
-                           f"{'s' if cell['calls'] != 1 else ''})")
+                # The mean only where it ranks the op; one-frame shares
+                # only on the captures: the page stays under the site's
+                # word limit, and publish.json keeps the rest.
+                mean = (f", mean {cell['mean_ms']:.1f}"
+                        if op in MEAN_RANKED and cell.get("mean_ms") is not None else "")
+                frames = (f", one frame {cell['one_frame']}/{cell.get('reps', 10)}"
+                          if "one_frame" in cell else "")
+                row.append(f"{cell['median_ms']:.1f} ms{mean}" + paren(calls_note(cell) + size + frames))
         ops_lines.append("| " + " | ".join(row) + " |")
+    if any(png_kb(c) for o in ops_cols for c in (o.get("cells") or {}).values()):
+        ops_lines += [
+            "",
+            "The KB in a screenshot cell is the median PNG file size over its reps (1 KB =",
+            "1,024 bytes): a tool may trade bytes for time, a faster encoding writing a larger file.",
+        ]
     ops_lines += [
         "",
         "Firefox API arms use persistent library sessions, with the JSON-line control pipe",
@@ -487,31 +572,76 @@ if nav_agent:
         v, a = min(rivals, key=lambda t: t[0])
         if v < mine * (1 - TIE):
             losses.append(f"{what}: {tool(a)} {fmt(v)}, navigera {fmt(mine)}")
-nav_ops = next((o for o in ops if o["name"] == "navigera"), None)
-if nav_ops:
-    # Per-op losses: only against tools that took the same number of calls
-    # (the form-batch cell is 1 call for batch tools, 4 for the rest).
-    # Incomplete cells are left out entirely: a partial median
-    # is not a ranking, for navigera or for a rival.
+def ops_engine(o):
+    """The browser an ops arm drives: the Firefox arms say so in their name."""
+    return "Firefox" if "Firefox" in o["name"] else "Chrome"
+
+
+def ops_build(o):
+    """The browser build an ops arm recorded (publish.json browser_info), or None."""
+    info = o.get("browser_info") or []
+    info = info[0] if isinstance(info, list) and info else info
+    return info.get("browser_build") if isinstance(info, dict) else None
+
+
+def nav_partner(o, nav_arms):
+    """The navigera arm a rival is ranked against: the one on the rival's own
+    browser build when the run has one (Vibium against navigera on Vibium's
+    Firefox), else the plain arm for its engine (navigera / navigera Firefox)."""
+    engine = ops_engine(o)
+    same = [n for n in nav_arms if ops_engine(n) == engine]
+    build = ops_build(o)
+    for n in same:
+        if build and ops_build(n) == build:
+            return n
+    plain = "navigera Firefox" if engine == "Firefox" else "navigera"
+    return next((n for n in same if n["name"] == plain), same[0] if same else None)
+
+
+def rank_ms(op, cell):
+    if op in MEAN_RANKED and cell.get("mean_ms") is not None:
+        return cell["mean_ms"]
+    return cell.get("median_ms")
+
+
+# Per-op losses: each navigera arm against the tools on its own browser
+# (navigera against the Chrome tools, navigera Firefox against the Firefox
+# ones): a capture or a read on another browser is another engine's cost.
+# Only against tools that took the same number of calls (the form-batch
+# cell is 1 call for batch tools, 4 for the rest). Incomplete cells are
+# left out entirely: a partial median is not a ranking, for navigera or for
+# a rival. The screenshot is ranked at one viewport (screenshot-720): the
+# default-viewport row captures each tool's own size, unequal pixel counts.
+# A Firefox tool on another build than navigera's is ranked against
+# navigera on that same build when the run has such an arm (nav_partner).
+nav_arms = [o for o in ops if o["name"].startswith("navigera")]
+for nav_ops in nav_arms:
+    engine = ops_engine(nav_ops)
     for op in ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
-               "screenshot", "form-batch"):
+               "screenshot-720", "form-batch", "click-first", "snapshot-first",
+               "click-large", "click-large-first"):
         mine = (nav_ops.get("cells") or {}).get(op) or {}
-        mine_ms, mine_calls = mine.get("median_ms"), mine.get("calls")
+        mine_ms, mine_calls = rank_ms(op, mine), mine.get("calls")
         if mine_ms is None or mine.get("incomplete"):
             continue
         rivals = []
         for o in ops:
-            if o["name"].startswith("navigera") or not o.get("cells"):
+            if (o["name"].startswith("navigera") or not o.get("cells") or ops_engine(o) != engine
+                    or nav_partner(o, nav_arms) is not nav_ops):
                 continue
             cell = o["cells"].get(op) or {}
-            if (cell.get("median_ms") is not None and not cell.get("incomplete")
+            if (rank_ms(op, cell) is not None and not cell.get("incomplete")
                     and cell.get("calls") == mine_calls):
-                rivals.append((cell["median_ms"], o))
+                rivals.append((rank_ms(op, cell), o))
         if not rivals:
             continue
         v, o = min(rivals, key=lambda t: t[0])
         if v < mine_ms * (1 - TIE):
-            losses.append(f"{op} per call: {tool(o)} {v:.1f} ms, navigera {mine_ms:.1f} ms")
+            on = "" if engine == "Chrome" else f" on {engine}"
+            # A screenshot loss names both PNG sizes: the faster file can be the larger.
+            stat = " (mean)" if op in MEAN_RANKED and mine.get("mean_ms") is not None else ""
+            losses.append(f"{op} per call{on}{stat}: {tool(o)} {v:.1f} ms{png_note(o['cells'][op])}, "
+                          f"{nav_ops['name']} {mine_ms:.1f} ms{png_note(mine)}")
 loss_text = ("Where another tool did better in this run (by more than 2%): " + "; ".join(losses) + "."
              if losses else "No other tool did better than navigera by more than 2% on any measure in this run.")
 
@@ -521,7 +651,10 @@ if page_path:
             "Each measure of the benchmarks on which another tool beat navigera in this",
             "run by more than 2%, from its publish.json: navigera on Chrome against every",
             "other driver on the same Chrome, navigera on chrome-headless-shell against",
-            "go-rod on it, and navigera against every other agent tool. Closer",
+            "go-rod on it, navigera against every other agent tool, and each op",
+            "against the tools on the same browser (Chrome, or Firefox for navigera",
+            "Firefox; a Firefox tool against navigera on that tool's own Firefox build",
+            "when the run has navigera on it). Closer",
             "than 2% is a tie. Driver CPU is left out: the kernel counts it in 10 ms",
             "ticks, so every native driver ties.", ""]
     lose += [f"- {x[0].upper() + x[1:]}." for x in losses] or ["- None in this run."]

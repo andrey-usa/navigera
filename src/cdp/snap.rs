@@ -108,10 +108,19 @@ impl Snap {
     /// 10,000-row table's 7 MB: ~50 ms as values, see `wire`). None when
     /// the text isn't a capture.
     pub fn from_json(text: &str) -> Option<Snap> {
-        let capture: wire::Capture = serde_json::from_str(text).ok()?;
+        Some(Self::from_capture(serde_json::from_str(text).ok()?))
+    }
+
+    /// [`Snap::from_json`] from the answer in Chrome's binary form (see
+    /// `cdp::cbor`): no number written out as text and read back.
+    pub fn from_cbor(bytes: &[u8]) -> Option<Snap> {
+        Some(Self::from_capture(super::cbor::from_slice(bytes).ok()?))
+    }
+
+    fn from_capture(capture: wire::Capture) -> Snap {
         let words = Self::words(&capture.strings);
         let docs = capture.documents.into_iter().map(|d| SnapDoc::from_wire(d, words[0])).collect();
-        Some(Self::unlocked(capture.strings, docs, words))
+        Self::unlocked(capture.strings, docs, words)
     }
 
     /// [`Snap::from_json`] for a capture a page's own script made (the
@@ -686,24 +695,39 @@ impl SnapDoc {
         let mut attrs = n.attributes;
         attrs.resize_with(count, Vec::new);
         let mut cv_hidden = Vec::new();
-        let (styles, bounds) = (l.styles.0, l.bounds.0);
-        let layout = l
-            .node_index
-            .into_iter()
-            .enumerate()
-            .filter(|(_, node)| *node >= 0)
-            .map(|(k, node)| {
-                let mut st = [-1; STYLES];
-                if let Some(s) = styles.get(k) {
-                    st.copy_from_slice(&s[..STYLES]);
-                    if hidden >= 0 && s[STYLES] == hidden {
-                        cv_hidden.push(node as usize);
-                    }
+        let (styles, bounds, table) = (l.styles.0, l.bounds.0, l.style_table.0);
+        let (by_index, flat) = (!l.style_index.is_empty(), !l.boxes.is_empty());
+        let mut boxes = l.boxes.chunks(4);
+        let mut layout = Vec::with_capacity(l.node_index.len());
+        for (k, node) in l.node_index.into_iter().enumerate() {
+            let text = l.text.get(k).copied().unwrap_or(-1);
+            // Boxes are taken in row order, rows on no node included, so a
+            // bad row moves no other row's box.
+            let b = match (flat, text < 0) {
+                (true, true) => boxes.next().map_or([0.0; 4], |c| {
+                    let mut b = [0.0; 4];
+                    b[..c.len()].copy_from_slice(c);
+                    b
+                }),
+                (true, false) => [0.0; 4],
+                (false, _) => bounds.get(k).copied().unwrap_or([0.0; 4]),
+            };
+            if node < 0 {
+                continue;
+            }
+            let row = match by_index {
+                true => l.style_index.get(k).and_then(|&i| usize::try_from(i).ok()).and_then(|i| table.get(i)),
+                false => styles.get(k),
+            };
+            let mut st = [-1; STYLES];
+            if let Some(s) = row {
+                st.copy_from_slice(&s[..STYLES]);
+                if hidden >= 0 && s[STYLES] == hidden {
+                    cv_hidden.push(node as usize);
                 }
-                let b = bounds.get(k).copied().unwrap_or([0.0; 4]);
-                Layout { node: node as usize, text: l.text.get(k).copied().unwrap_or(-1), styles: st, bounds: b }
-            })
-            .collect();
+            }
+            layout.push(Layout { node: node as usize, text, styles: st, bounds: b });
+        }
         let doc = SnapDoc {
             url: document_url,
             base: base_url,
@@ -960,6 +984,15 @@ mod wire {
         pub styles: Rows<i64, { STYLES + 1 }>,
         pub bounds: Rows<f64, 4>,
         pub text: Vec<i64>,
+        /// The WebDriver engines' page script (`wd/snapshot.js`) in place
+        /// of `styles`: each row's index into `style_table`, the distinct
+        /// tuples (-1 or past the end: none).
+        pub style_index: Vec<i64>,
+        pub style_table: Rows<i64, { STYLES + 1 }>,
+        /// And in place of `bounds`: four numbers for each row whose
+        /// `text` is -1 (an element's), in row order; other rows' boxes
+        /// are zeros.
+        pub boxes: Vec<f64>,
     }
 
     /// What a row's missing places hold.
@@ -1027,6 +1060,107 @@ mod wire {
 
 #[cfg(test)]
 mod tests {
+    /// Chrome's answer to one capture in both pipe forms (`NV_CBOR_DIR`:
+    /// json-<page>.json, a JSON-mode message; cbor-<page>.bin, a CBOR-mode
+    /// one, from two browsers): the same columns from each (the browsers'
+    /// random ids aside), and the time of each read.
+    #[test]
+    #[ignore]
+    fn probe_a_capture_reads_the_same_from_cbor() {
+        let dir = std::env::var("NV_CBOR_DIR").expect("NV_CBOR_DIR");
+        let reps: usize = std::env::var("REPS").ok().and_then(|r| r.parse().ok()).unwrap_or(9);
+        let med = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let ids = |snap: &Snap| {
+            let mut snap = snap.clone();
+            for s in &mut snap.strings {
+                if s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    *s = "ID".into();
+                }
+            }
+            format!("{snap:?}")
+        };
+        for p in ["page_a", "page_b", "page_c"] {
+            let text = std::fs::read_to_string(format!("{dir}/json-{p}.json")).unwrap();
+            let bytes = std::fs::read(format!("{dir}/cbor-{p}.bin")).unwrap();
+            let result = &text[super::super::client::result_span_for_tests(&text).unwrap()];
+            let span = super::super::cbor::span_of(&bytes, "result").unwrap();
+            let (a, b) = (Snap::from_json(result).unwrap(), Snap::from_cbor(&bytes[span.clone()]).unwrap());
+            assert!(ids(&a) == ids(&b), "{p}: the columns differ");
+            let (mut tj, mut tc) = (vec![], vec![]);
+            for _ in 0..reps {
+                let t = std::time::Instant::now();
+                drop(Snap::from_json(result));
+                tj.push(t.elapsed().as_secs_f64() * 1e3);
+                let t = std::time::Instant::now();
+                drop(Snap::from_cbor(&bytes[span.clone()]));
+                tc.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            eprintln!(
+                "{p}: same columns; read from JSON {:.2} ms ({} B), from CBOR {:.2} ms ({} B)",
+                med(tj),
+                result.len(),
+                med(tc),
+                span.len()
+            );
+        }
+    }
+
+    /// The WebDriver page script's layout (a style index into a table of
+    /// tuples, boxes only for elements' rows) reads as the same rows as
+    /// Chrome's columns; a bad index or a short box list fills, as a short
+    /// row does.
+    #[test]
+    fn a_style_table_and_element_boxes_read_as_chromes_columns() {
+        use super::*;
+        let doc = |layout: &str| {
+            format!(
+                r##"{{"documents":[{{"documentURL":0,"baseURL":0,"title":0,"nodes":{{"parentIndex":[-1,0,1,1,1],"nodeType":[9,1,3,1,1],"nodeName":[0,1,2,1,1],"nodeValue":[-1,-1,3,-1,-1],"backendNodeId":[1,2,3,4,5],"attributes":[[],[],[],[],[]]}},"layout":{layout}}}],"strings":["x","DIV","#text","hi","pointer","auto","1","visible","block","normal","hidden"]}}"##
+            )
+        };
+        let rows = |s: &Snap| -> Vec<String> { s.docs[0].layout.iter().map(|l| format!("{l:?}")).collect() };
+        let chrome = Snap::from_page_json(&doc(
+            r#"{"nodeIndex":[1,2,3,4],"styles":[[4,5,6,7,8,9,9],[],[5,5,6,7,8,9,9],[4,5,6,7,8,9,9]],"bounds":[[1,2,3.5,4],[0,0,0,0],[5,6,7,8.25],[9,10,11,12]],"text":[-1,3,-1,-1]}"#,
+        ))
+        .unwrap();
+        let page = Snap::from_page_json(&doc(
+            r#"{"nodeIndex":[1,2,3,4],"styleIndex":[0,-1,1,0],"styleTable":[[4,5,6,7,8,9,9],[5,5,6,7,8,9,9]],"boxes":[1,2,3.5,4,5,6,7,8.25,9,10,11,12],"text":[-1,3,-1,-1]}"#,
+        ))
+        .unwrap();
+        assert_eq!(rows(&page), rows(&chrome));
+        assert_eq!(
+            rows(&page)[1],
+            "Layout { node: 2, text: 3, styles: [-1, -1, -1, -1, -1, -1], bounds: [0.0, 0.0, 0.0, 0.0] }"
+        );
+        // content-visibility: hidden, by the table too.
+        let hidden = Snap::from_page_json(&doc(
+            r#"{"nodeIndex":[1,2,3,4],"styleIndex":[0,-1,1,0],"styleTable":[[4,5,6,7,8,9,10],[5,5,6,7,8,9,9]],"boxes":[1,2,3.5,4,5,6,7,8.25,9,10,11,12],"text":[-1,3,-1,-1]}"#,
+        ))
+        .unwrap();
+        assert!(hidden.docs[0].layout.iter().all(|l| l.node != 2 && l.node != 3), "{:?}", rows(&hidden));
+        // An index past the table, a negative one and boxes cut short: no
+        // styles, zero boxes, every row still on its own node.
+        let bad = Snap::from_page_json(&doc(
+            r#"{"nodeIndex":[1,2,3,-4,4],"styleIndex":[7,-1,-9,0,0],"styleTable":[[4,5,6,7,8,9,9]],"boxes":[1,2,3,4,5,6,7,8,9,10],"text":[-1,3,-1,-1,-1]}"#,
+        ))
+        .unwrap();
+        let got = rows(&bad);
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert!(got[0].contains("styles: [-1, -1, -1, -1, -1, -1], bounds: [1.0, 2.0, 3.0, 4.0]"), "{got:?}");
+        assert!(
+            got[2].contains("node: 3, text: -1, styles: [-1, -1, -1, -1, -1, -1], bounds: [5.0, 6.0, 7.0, 8.0]"),
+            "{got:?}"
+        );
+        // The row on no node took the next box (9, 10, cut short): the
+        // last row's is zeros.
+        assert!(
+            got[3].contains("node: 4, text: -1, styles: [4, 5, 6, 7, 8, 9], bounds: [0.0, 0.0, 0.0, 0.0]"),
+            "{got:?}"
+        );
+    }
+
     #[test]
     fn a_page_made_capture_whose_columns_disagree_is_refused() {
         use super::*;
@@ -1148,11 +1282,14 @@ mod tests {
     use serde_json::json;
 
     /// html > body > [div#a > "x", p > "y"]
-    /// The snapshot read from values and from its text, which must agree.
+    /// The snapshot read from values, from its text and from its CBOR as
+    /// Chrome writes it, which must agree.
     fn read_both(v: &Value) -> Snap {
         let from_value = Snap::from_value(v).unwrap();
         let from_json = Snap::from_json(&v.to_string()).expect("typed read");
         assert_eq!(format!("{from_json:?}"), format!("{from_value:?}"), "typed read differs");
+        let from_cbor = Snap::from_cbor(&super::super::cbor::chrome_form(v)).expect("CBOR read");
+        assert_eq!(format!("{from_cbor:?}"), format!("{from_value:?}"), "CBOR read differs");
         from_json
     }
 
@@ -1161,7 +1298,7 @@ mod tests {
     #[test]
     fn the_typed_read_takes_what_the_value_read_takes() {
         let v = json!({
-            "strings": ["#document", "HTML", "hidden", "x"],
+            "strings": ["#document", "HTML", "hidden", "x", "\u{e9}\u{2014}\u{1d11e}"],
             "documents": [{
                 "nodes": {
                     "parentIndex": [-1, 0, 1],

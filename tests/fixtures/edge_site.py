@@ -18,6 +18,19 @@ from local_server import Server
 
 OTHER = {"port": 0}
 
+def shadow_rows(row):
+    """100 rows of `row` ({i}: the row's number), a card after every 25th."""
+    return (
+        "<!doctype html><title>rows</title><div id=list>\n"
+        + "\n".join(f"<div>{row.replace('{i}', str(i))}</div>"
+                    + (f'<x-row-card data-n="{i}"></x-row-card>' if i % 25 == 24 else "") for i in range(100))
+        + """</div><script>
+customElements.define('x-row-card', class extends HTMLElement { constructor() { super();
+  this.attachShadow({ mode: 'open' }).innerHTML = '<p>card ' + this.dataset.n + '</p>'; } });
+</script>"""
+    )
+
+
 PAGES = {
     # A visually hidden checkbox under a styled box, inside its label.
     "/checkbox": """<!doctype html><title>cb</title><style>
@@ -100,6 +113,30 @@ async function login() { try {
   const c = await navigator.credentials.get({ publicKey: pk({ rpId: location.hostname, userVerification: 'required' }) });
   out.textContent = 'signed in as ' + new TextDecoder().decode(c.response.userHandle); } catch (e) { out.textContent = 'error ' + e.name; } }
 </script>""",
+    "/to-missing": """<!doctype html><title>start</title><a href="/status?code=404">gone</a>""",
+    # Text in open shadow roots: a custom element defined after its tag
+    # was parsed (so its root is attached late), a root inside a root, a
+    # slot showing a light child, a light child no slot shows, and a
+    # closed root, which a page's own scripts cannot read either.
+    "/shadow": """<!doctype html><title>shadow</title><h1>Orders</h1>
+<x-card></x-card>
+<div id=host><span slot=s>slotted line</span><span>unslotted light text</span></div>
+<p>Footer</p>
+<script>
+customElements.define('x-inner', class extends HTMLElement { constructor() { super();
+  this.attachShadow({ mode: 'open' }).innerHTML = '<p>nested root text</p>'; } });
+customElements.define('x-card', class extends HTMLElement { constructor() { super();
+  this.attachShadow({ mode: 'open' }).innerHTML = '<div><span>card</span> <button type=button>Open</button></div><x-inner></x-inner>'; } });
+host.attachShadow({ mode: 'open' }).innerHTML = '<style>p { color: red }</style><p>shadow paragraph</p><slot name=s></slot>';
+const closed = document.createElement('div'); document.body.appendChild(closed);
+closed.attachShadow({ mode: 'closed' }).innerHTML = '<p>closed root text</p>';
+</script>""",
+    # A long list with a custom element after every 25th row: text reads
+    # the list by one innerText and puts each card's text in its place.
+    # "/shadow-same": the rows are all alike, so a card's place is not
+    # sure and text walks the rows one by one; the same text either way.
+    "/shadow-rows": shadow_rows("row {i}"),
+    "/shadow-same": shadow_rows("same row"),
     "/keys": """<!doctype html><title>keys</title><input id=i autofocus><p id=p>no form here</p>""",
     # A single-page app: the list arrives by fetch, then renders a beat later.
     "/spa": """<!doctype html><title>spa</title><p id=s role=status>Loading items…</p><script>
@@ -172,6 +209,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(404)
             self.send_header("Content-Length", "0")
             self.end_headers()
+            return
+        if url.path == "/status":
+            # A document that is not the page asked for: the server's error
+            # page (?code=), or a bot challenge as its service answers one
+            # (?challenge=cloudflare|vercel|aws); &marker=1 adds the script
+            # Cloudflare's challenge page defines `_cf_chl_opt` in.
+            code = int(query.get("code", ["404"])[0])
+            kind = query.get("challenge", [""])[0]
+            title, headers, script = "error %d" % code, {}, ""
+            if kind == "cloudflare":
+                code, title, headers = 403, "Just a moment...", {"cf-mitigated": "challenge", "Server": "cloudflare"}
+                if query.get("marker"):
+                    script = "<script>window._cf_chl_opt = { cType: 'managed' };</script>"
+            elif kind == "vercel":
+                code, title, headers = 429, "Vercel Security Checkpoint", {"x-vercel-mitigated": "challenge"}
+            elif kind == "aws":
+                code, title, headers = 202, "", {"x-amzn-waf-action": "challenge"}
+            body = ("<!doctype html><title>%s</title>%s<h1>%s</h1>" % (title, script, title or "checking")).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html")
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         if url.path == "/slow":
             time.sleep(int(query.get("ms", ["1000"])[0]) / 1000)

@@ -60,6 +60,16 @@ pub(crate) mod endpoint_unix {
         UnixStream::connect(path)
     }
 
+    /// Which socket file `path` names: its device, inode and change time
+    /// (an inode number alone can come back for a socket made later).
+    pub type Identity = (u64, u64, i64, i64);
+
+    pub fn identity(path: &Path) -> io::Result<Identity> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+    }
+
     impl Listener {
         pub fn bind(path: &Path) -> io::Result<Listener> {
             UnixListener::bind(path).map(Listener)
@@ -83,6 +93,14 @@ pub(crate) mod endpoint_windows {
     pub struct Listener {
         inner: TcpListener,
         token: String,
+    }
+
+    /// Which listener `path` names: the session file's address and token,
+    /// new for every bind.
+    pub type Identity = Vec<u8>;
+
+    pub fn identity(path: &Path) -> io::Result<Identity> {
+        std::fs::read(path)
     }
 
     /// The session file holds `127.0.0.1:<port> <token>`.
@@ -769,6 +787,18 @@ fn localize_request(request: &mut Value, config: &SessionConfig) {
 }
 
 /// The last `n` lines of a session log ("" when there is none).
+/// `start`'s error when the session server is still starting at the
+/// deadline: the last lines of its log (the launch step it was in, the
+/// browser's own words) beside the log's path, as when it exits.
+fn no_listen_message(wait: u64, log_path: &std::path::Path) -> String {
+    let tail = log_tail(log_path, 20);
+    let shown = if tail.is_empty() { "(empty)".to_string() } else { tail };
+    format!(
+        "session server did not listen within {wait}s, so it was stopped; the last lines of {}:\n{shown}",
+        log_path.display()
+    )
+}
+
 pub(crate) fn log_tail(path: &std::path::Path, n: usize) -> String {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -1010,11 +1040,7 @@ pub fn start(config: &SessionConfig, name: &str, output: &mut dyn Write) -> Exit
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return fail(
-                output,
-                config,
-                format!("session server did not listen within {wait}s; see {}", log_path.display()),
-            );
+            return fail(output, config, no_listen_message(wait, &log_path));
         }
         // A failed connect costs microseconds, and the server is usually up
         // within a few hundred ms: checking every 5 ms keeps `start` from
@@ -1028,6 +1054,21 @@ pub fn start(config: &SessionConfig, name: &str, output: &mut dyn Write) -> Exit
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn a_server_that_never_listens_is_reported_with_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("s.log");
+        let mut text: String = (0..30).map(|i| format!("line {i}\n")).collect();
+        text += "\n[browser] the sandboxed launch failed after 18.8 s\n";
+        std::fs::write(&log, text).unwrap();
+        let msg = no_listen_message(60, &log);
+        assert!(msg.starts_with("session server did not listen within 60s, so it was stopped"), "{msg}");
+        assert!(msg.contains(&log.display().to_string()), "{msg}");
+        assert!(msg.ends_with("line 29\n[browser] the sandboxed launch failed after 18.8 s"), "{msg}");
+        assert!(msg.contains("line 11\n") && !msg.contains("line 10\n"), "the last 20 lines only: {msg}");
+        assert!(no_listen_message(60, &dir.path().join("none.log")).ends_with(":\n(empty)"));
+    }
 
     #[test]
     fn a_headless_browser_is_not_called_the_users_and_has_nothing_behind() {
