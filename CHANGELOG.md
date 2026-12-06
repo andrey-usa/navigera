@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-05
+
 ### Added
 
 - An answer that shows a document which is not the page asked for says so:
@@ -27,6 +29,13 @@ All notable changes to this project are documented here. The format follows
   26.5 vs 25.4 ms by median and 26.2 vs 26.7 by mean, and every other
   action's fastest rep is within 0.4 ms of the build before, except the
   two screenshots, which take one or two 60 Hz frames either way.
+
+- A `plugin/` bundle for the Claude plugin directory: a text-only skill
+  that teaches navigera's own launched browser only (no attaching to the
+  user's browser, no sign-in copying), whose setup points at the install
+  instructions instead of downloading anything. The full skill under
+  `skills/` is unchanged and stays the one the project's own marketplace
+  serves.
 
 ### Changed
 
@@ -303,6 +312,18 @@ All notable changes to this project are documented here. The format follows
   `NAVIGERA_VERBOSE` set the log also says how long the browser took to
   start, and how long a launch with a sandbox took to fail before
   navigera tried again without one.
+
+- A scoped `ax` read no longer reads the whole page first. It rendered
+  the full tree and cut the scope out of it, which made a scoped read of
+  the bench's listing 117-125 ms slower than reading the page whole. The
+  read is now rooted at the scope node and lazy: it makes only the tree
+  nodes the scoped answer reaches, as the whole-page read already did.
+  The scoped answer is the same, byte for byte (a unit test holds the
+  lazy and eager scoped reads to identical bytes), and on the bench's
+  listing a scoped read of `#list` now returns no more than the whole
+  read (1,149 vs 1,172 bytes at the default limit; 40,601 vs 40,618 in
+  full). On CI (Windows, Chrome, the bench's page_c through axc.py) the
+  reads took 98.52 and 110.80 ms warm after a 944.48 ms cold read.
 
 ### Fixed
 
