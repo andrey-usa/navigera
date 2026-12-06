@@ -132,8 +132,18 @@ fn the_directory_bundle_stays_inside_directory_policy() {
     }
     fn walk(dir: &Path, found: &mut Vec<String>) {
         const TRIGGERS: &[&str] = &[
-            "auto-connect", "--attach", "attach to", "stealth", "passkey",
-            "state save", "state load", "--natural", "curl", "irm", "| sh", "| iex",
+            "auto-connect",
+            "--attach",
+            "attach to",
+            "stealth",
+            "passkey",
+            "state save",
+            "state load",
+            "--natural",
+            "curl",
+            "irm",
+            "| sh",
+            "| iex",
         ];
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
