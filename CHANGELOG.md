@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650). A page could
+  end a session: an `eval` that returns a crafted 1.7 MB object (nested
+  `$serde_json::private::RawValue` keys) overflowed the stack of the
+  session's CDP thread and aborted it. Now the `eval` fails with an error
+  that names the cause, and the session goes on.
+
 ## [0.19.0] - 2026-12-05
 
 ### Added
