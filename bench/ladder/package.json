@@ -8,7 +8,7 @@
   },
   "overrides": {
     "readdir-glob": {
-      "minimatch": "^11.0.9"
+      "minimatch": "^11.0.10"
     }
   },
   "description": "Node contenders for the browser-driver ladder (bench/ladder).",
