@@ -62,7 +62,10 @@ The skill needs the `navigera` binary on the machine. Its first step
 checks for it and, when it is missing, asks the user to install it
 from the project's install instructions
 (https://andrey-usa.github.io/navigera/). The skill downloads nothing
-itself. navigera is also on crates.io, npm and PyPI.
+itself. The same binary is the `navigera` package on
+[crates.io](https://crates.io/crates/navigera),
+[npm](https://www.npmjs.com/package/navigera) and
+[PyPI](https://pypi.org/project/navigera/).
 
 ## What this plugin runs and fetches
 

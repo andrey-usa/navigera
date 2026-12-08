@@ -91,7 +91,7 @@ for it. Upload only files the user named.
 
 ## References: read when the topic comes up
 
-Installed beside this file by `navigera install-skill`:
+In `references/`, beside this file:
 
 - `references/acting.md` - every action command, the locators, what the
   tool handles for you (tabs, dialogs, covered elements, iframes).
