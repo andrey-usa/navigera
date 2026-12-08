@@ -179,7 +179,11 @@ jobs:
             case "$REF" in refs/*) target="$GITHUB_SHA" ;; *) target="$REF" ;; esac
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes --target "$target"
           fi
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*
+          # dist also holds the packages job's npm/ and wheels/ subdirectories;
+          # upload files only (gh release upload rejects directories).
+          files=()
+          for f in dist/*; do [ -f "$f" ] && files+=("$f"); done
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber "${files[@]}"
           echo "::notice title=release::$TAG published with $(ls dist | wc -l) files: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
 
   packages:
