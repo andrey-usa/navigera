@@ -5406,8 +5406,9 @@ impl Driver {
         self.was_read = self.read_answer.is_some();
         if self.was_read {
             // A read: no arm.
-        } else if matches!(command, Command::Eval { .. }) {
-            // A `Runtime` command itself: its arm needs no round trip.
+        } else if matches!(command, Command::Eval { .. } | Command::Fill { keys: false, .. }) {
+            // `Runtime` commands themselves (a fill sets the value in the
+            // page, no `Input` command): the arm needs no round trip.
             self.session.mark_action_pipelined();
         } else if matches!(command, Command::Click { .. }) {
             // Its look at the element is `Runtime` commands, run after the

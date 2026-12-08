@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `fill` sends the arm of its settle proof without waiting for its
+  answer, as `eval` does: the page runs it before the fill, which comes
+  right behind it on the same connection, so the proof is the same and
+  the fill is one round trip shorter. `fill --keys`, which types with
+  key events the browser may deliver first, still waits. Measured
+  locally (Chrome 153, 40 paired reps against the build before, the
+  benchmark's order form through a session): one fill 8.29 -> 7.67 ms by
+  median, faster in 33 of 40 pairs; the benchmark's four-step form batch
+  18.84 -> 17.13 ms, faster in 27 of 40.
+
 ## [0.19.1] - 2026-12-07
 
 ### Security

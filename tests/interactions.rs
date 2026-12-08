@@ -2114,6 +2114,36 @@ fn an_action_reports_the_end_of_a_fetch_chained_by_a_timer() {
     assert_chain_reports_its_end("/action-chain-timer");
 }
 
+/// A fill whose input handler starts a fetch and sets a 100 ms timer for a
+/// second one: the read after the fill shows the second one's render,
+/// whether the settle proof counted that timer (its arm, written ahead of
+/// the fill without waiting, ran first) or fell back to the plain window.
+#[test]
+fn a_read_after_a_fill_waits_for_a_timer_its_handler_set() {
+    let _alone = timed_alone();
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("fill-chain-timer", &[]);
+    let compact = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .arg("--session")
+            .arg(&s.name)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    for word in ["ab", "cd", "ef"] {
+        s.ok(&["goto", &format!("{}/fill-chain-timer", site.url)]);
+        compact(&["ax"]);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        s.ok(&["fill", "--selector", "#q", word]);
+        let out = compact(&["ax"]);
+        assert!(out.contains("chain complete"), "{word}: {out}");
+    }
+}
+
 /// What an action changed is read after the requests it started, also one
 /// a timer starts a turn later with nothing shown first (typing that asks
 /// for suggestions): the report has the answer, not the page as it was. The

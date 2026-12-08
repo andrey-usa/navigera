@@ -364,6 +364,18 @@ go.onclick = () => {
 };
 </script>""")
 
+PAGES["/fill-chain-timer"] = ("fill chain timer", "", """
+<input id=q aria-label=Query><div id=out>idle</div>
+<script>
+// Typing starts a fetch and, from the same handler, a second one 100 ms
+// later (the longest timer the settle proof counts). The read after the
+// fill must show what the second one rendered.
+q.oninput = () => {
+  fetch('/slow-echo?ms=30').then((r) => r.text()).then(() => { out.textContent = 'phase one'; });
+  setTimeout(() => fetch('/slow-echo?ms=30').then((r) => r.text()).then(() => { out.textContent = 'chain complete'; }), 100);
+};
+</script>""")
+
 PAGES["/big-table"] = ("big table", "", """
 <table><tbody id=rows></tbody></table><p id=out></p>
 <script>
