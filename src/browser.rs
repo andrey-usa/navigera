@@ -1055,6 +1055,13 @@ struct Clock {
     ids: std::collections::HashMap<String, String>,
 }
 
+/// A state read written without waiting (see
+/// [`BrowserSession::post_url_title_and`]), and the tab it went to.
+pub struct PostedRead {
+    posted: cdp::client::Posted,
+    target: String,
+}
+
 /// One browser + tab list, driven by the from-scratch CDP engine.
 pub struct BrowserSession {
     browser: std::sync::Arc<Browser>,
@@ -3858,6 +3865,25 @@ impl BrowserSession {
     ) -> (String, String, Option<serde_json::Value>, Option<crate::docstatus::Doc>) {
         let v = self.active_tab().evaluate(&cdp::page::tail_js(also), self.timeout(None)).unwrap_or_default();
         Self::tail_parts(&v)
+    }
+
+    /// [`Self::url_title_and`], written without waiting for its answer
+    /// (see [`cdp::Page::post_read`]): the page as it is now, read once a
+    /// later command has been answered, with [`Self::posted_url_title`].
+    pub fn post_url_title_and(&self, also: &str) -> PostedRead {
+        let tab = self.active_tab();
+        PostedRead { posted: tab.post_read(&cdp::page::tail_js(also)), target: tab.target_id().to_string() }
+    }
+
+    /// What a read [`Self::post_url_title_and`] wrote gave: None when it
+    /// failed (the tab went away, the browser did not answer).
+    pub fn posted_url_title(
+        &self,
+        read: PostedRead,
+    ) -> Option<(String, String, Option<serde_json::Value>, Option<crate::docstatus::Doc>)> {
+        let tab = self.pages.iter().find(|p| p.target_id() == read.target)?;
+        let v = tab.posted_value(read.posted, self.timeout(None)).ok()?;
+        Some(Self::tail_parts(&v))
     }
 
     /// The parts of a [`cdp::page::tail_js`] read.

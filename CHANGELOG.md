@@ -17,6 +17,15 @@ All notable changes to this project are documented here. The format follows
   benchmark's order form through a session): one fill 8.29 -> 7.67 ms by
   median, faster in 33 of 40 pairs; the benchmark's four-step form batch
   18.84 -> 17.13 ms, faster in 27 of 40.
+- In a compact `batch`, a step whose change report a later action gives
+  (a `fill` before a `click`) no longer waits for its own read of the URL,
+  the title and what the page says: the later step's read supersedes it.
+  The read is still written at once, so the step's `history` entry says
+  what the page said after that step, and its answer is taken once a later
+  command's is in. Measured locally (Chrome 153, 40 paired reps against
+  the build before, the benchmark's four-step form batch through a
+  session): 12.06 -> 11.00 ms by median, paired -1.44 ms, faster in 29 of
+  40.
 
 ## [0.19.1] - 2026-12-07
 

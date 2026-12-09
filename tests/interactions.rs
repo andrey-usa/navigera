@@ -2144,6 +2144,39 @@ fn a_read_after_a_fill_waits_for_a_timer_its_handler_set() {
     }
 }
 
+/// In a compact batch a fill before a click leaves its report to the click
+/// and does not wait for its own state read; its history entry still says
+/// what the page said after the fill, not after the click.
+#[test]
+fn a_deferred_batch_step_keeps_its_own_history_entry() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("batch-says", &[]);
+    let flow = std::env::temp_dir().join(format!("nv-batch-says-{}.txt", std::process::id()));
+    std::fs::write(&flow, "fill --selector #q ada\nclick --selector #go\n").unwrap();
+    for round in 0..2 {
+        s.ok(&["goto", &format!("{}/batch-says", site.url)]);
+        s.ok(&["history", "--clear"]);
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .arg("--session")
+            .arg(&s.name)
+            .arg("batch")
+            .arg(&flow)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        assert!(out.status.success(), "{round}: {}", String::from_utf8_lossy(&out.stderr));
+        let h = s.ok(&["history"]);
+        let h = h["history"].as_array().unwrap();
+        assert_eq!(h.len(), 2, "{round}: {h:?}");
+        let says = |e: &Value| e["page"].to_string();
+        assert!(says(&h[0]).contains("typed ada") && !says(&h[0]).contains("saved"), "{round}: {h:?}");
+        assert!(h[0]["url"].as_str().unwrap().ends_with("/batch-says"), "{round}: {h:?}");
+        assert!(says(&h[1]).contains("saved"), "{round}: {h:?}");
+    }
+    let _ = std::fs::remove_file(&flow);
+}
+
 /// What an action changed is read after the requests it started, also one
 /// a timer starts a turn later with nothing shown first (typing that asks
 /// for suggestions): the report has the answer, not the page as it was. The

@@ -376,6 +376,17 @@ q.oninput = () => {
 };
 </script>""")
 
+PAGES["/batch-says"] = ("batch says", "", """
+<h1>Sign up</h1>
+<input id=q aria-label=Name><button id=go>Save</button>
+<p role=status id=st>empty</p>
+<script>
+// Typing and saving each change what the page says: a history entry
+// says what it said after its own step.
+q.oninput = () => { st.textContent = 'typed ' + q.value; };
+go.onclick = () => { st.textContent = 'saved'; };
+</script>""")
+
 PAGES["/big-table"] = ("big table", "", """
 <table><tbody id=rows></tbody></table><p id=out></p>
 <script>

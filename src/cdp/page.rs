@@ -5764,6 +5764,28 @@ impl Page {
         Ok(res.get("result").and_then(|r| r.get("value")).cloned().unwrap_or(Value::Null))
     }
 
+    /// [`Self::evaluate`] of a read whose answer is wanted later: written
+    /// now, without waiting. The renderer runs it before any `Runtime`
+    /// command written after it, so it sees the page as it is now; its
+    /// answer is in once such a command has been answered (see
+    /// [`Self::posted_value`]).
+    pub fn post_read(&self, expression: &str) -> super::client::Posted {
+        self.client.post_kept(
+            "Runtime.evaluate",
+            json!({ "expression": call_if_function(expression), "returnByValue": true, "awaitPromise": true }),
+            Some(&self.session_id),
+        )
+    }
+
+    /// What a read [`Self::post_read`] wrote gave, waiting up to `timeout`.
+    pub fn posted_value(&self, posted: super::client::Posted, timeout: Duration) -> Result<Value> {
+        let res = self.block_on(posted.answer(timeout))?;
+        if let Some(details) = res.get("exceptionDetails") {
+            return Err(script_error(details));
+        }
+        Ok(res.get("result").and_then(|r| r.get("value")).cloned().unwrap_or(Value::Null))
+    }
+
     fn evaluate_raw(&self, expression: &str, timeout: Duration) -> Result<Value> {
         let res = self.send(
             "Runtime.evaluate",

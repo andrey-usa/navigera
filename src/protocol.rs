@@ -3378,6 +3378,15 @@ fn write_file(path: &std::path::Path, bytes: &[u8], private: bool) -> std::io::R
     file.write_all(bytes)
 }
 
+/// A state read [`Driver::state_json`] wrote without waiting.
+struct PostedState {
+    read: crate::browser::PostedRead,
+    /// The history entry it fills in: its serial (see `history_taken`).
+    entry: Option<u64>,
+    /// Written by the op running: its answer may not be in yet.
+    current: bool,
+}
+
 /// A live browser plus the policy defaults the model gets for free.
 ///
 /// Construct once per session; every [`Command`] runs against the same warm
@@ -3386,6 +3395,13 @@ pub struct Driver {
     session: BrowserSession,
     /// What `history` returns (the newest [`HISTORY_MAX`]).
     history: Vec<Value>,
+    /// Entries `history` has taken so far, dropped ones included: an
+    /// entry's serial, for a posted read that fills it in later.
+    history_taken: u64,
+    /// State reads of batch steps whose report a later step gives (see
+    /// `state_json`), written without waiting: each with the serial of the
+    /// history entry it fills in and whether the op running wrote it.
+    posted: std::cell::RefCell<Vec<PostedState>>,
     /// What a shared browser's crash is recovered from.
     crash: Crash,
     /// The page state the last op reported (`--compact` says only what
@@ -4204,6 +4220,8 @@ impl Driver {
             return Ok(Self {
                 session,
                 history: Vec::new(),
+                history_taken: 0,
+                posted: Default::default(),
                 crash: Crash::default(),
                 reported: None,
                 look: None,
@@ -4230,6 +4248,8 @@ impl Driver {
             return Ok(Self {
                 session,
                 history: Vec::new(),
+                history_taken: 0,
+                posted: Default::default(),
                 crash: Crash::default(),
                 reported: None,
                 look: None,
@@ -4263,6 +4283,8 @@ impl Driver {
         Ok(Self {
             session,
             history: Vec::new(),
+            history_taken: 0,
+            posted: Default::default(),
             crash: Crash::default(),
             reported: None,
             look: None,
@@ -4298,6 +4320,8 @@ impl Driver {
         Ok(Self {
             session,
             history: Vec::new(),
+            history_taken: 0,
+            posted: Default::default(),
             crash,
             reported: None,
             look: None,
@@ -4348,6 +4372,8 @@ impl Driver {
         Ok(Self {
             session: self.session.fork()?,
             history: Vec::new(),
+            history_taken: 0,
+            posted: Default::default(),
             crash,
             reported: None,
             look: None,
@@ -4406,11 +4432,27 @@ impl Driver {
         if self.turn_wanted.take() {
             self.session.turn_start(ACTION_TRAFFIC_GRACE);
         }
+        // A batch step whose change report a later action gives: that
+        // action's state read supersedes this one (the batch prints the last
+        // state), so it is not waited for. The read is written all the same,
+        // for what the history entry says after this step, and its answer
+        // taken once a later command's is in (see `take_posted`). Until then
+        // the step says the URL and title the last report did: unchanged, in
+        // its compact report; a change shows in the later step's.
+        let last = self.reported.as_ref().filter(|r| r["tab"] == json!(self.session.active_page()));
         let (url, title, doc) = if let Some((url, title, said, doc)) = tail {
             if self.said.borrow().is_some() {
                 *self.said.borrow_mut() = Some(said);
             }
             (url, title, doc)
+        } else if let (Some(last), true) = (last, self.defer.is_some()) {
+            // Only a history entry wants it.
+            if self.said.borrow().is_some() {
+                let read = self.session.post_url_title_and(PAGE_SAYS);
+                self.posted.borrow_mut().push(PostedState { read, entry: None, current: true });
+            }
+            let get = |k: &str| last[k].as_str().unwrap_or_default().to_string();
+            (get("url"), get("title"), None)
         } else if self.said.borrow().is_some() {
             let (url, title, said, doc) = self.session.url_title_and(PAGE_SAYS);
             *self.said.borrow_mut() = Some(said);
@@ -4718,6 +4760,9 @@ impl Driver {
         self.compact = compact;
         self.report_state_inner(command, result, compact);
         self.defer = None;
+        // State reads earlier steps posted: in by now, behind this op's own
+        // commands. This op's wait for the next.
+        self.take_posted(false);
         // After an action, put the page's timer functions back (see
         // [`crate::cdp::Page::settle_unhook`]) unless a settle proof still
         // needs them: once the action's requests have started, the read
@@ -4737,12 +4782,33 @@ impl Driver {
         self.defer = Some(id);
     }
 
+    /// Take the answers of the state reads `state_json` posted (all of them,
+    /// or only those an earlier op wrote) into the history entries they
+    /// were for; the rest wait, no longer counted as the running op's.
+    fn take_posted(&mut self, all: bool) {
+        let posted = std::mem::take(self.posted.get_mut());
+        let (take, mut keep): (Vec<_>, Vec<_>) = posted.into_iter().partition(|p| all || !p.current);
+        for p in take {
+            let read = self.session.posted_url_title(p.read);
+            let first = self.history_taken - self.history.len() as u64;
+            let (Some((url, _, said, _)), Some(serial)) = (read, p.entry) else { continue };
+            let Some(e) = serial.checked_sub(first).and_then(|i| self.history.get_mut(i as usize)) else { continue };
+            e["url"] = json!(url);
+            if let Some(page) = said {
+                e["page"] = page;
+            }
+        }
+        keep.iter_mut().for_each(|p| p.current = false);
+        *self.posted.get_mut() = keep;
+    }
+
     /// The report a batch step left to a later one that never made it (it
     /// failed, or the batch stopped before it): the step's id and what it
     /// says now, the change since the last look included. None when no
     /// report is owed or nothing the look showed changed.
     pub(crate) fn owed_report(&mut self) -> Option<(Value, Value)> {
         self.defer = None;
+        self.take_posted(true);
         let (id, command, short) = self.owed.clone()?;
         self.session.turn_drop();
         let report = self.page_change(&command, &short);
@@ -5521,10 +5587,13 @@ impl Driver {
                 e["no_effect"] = json!(true);
             }
             // What the page says after it: its heading, and messages it
-            // announces (what a test would check next).
-            match self.said.borrow_mut().take().flatten() {
-                Some(page) => e["page"] = page,
-                None => {
+            // announces (what a test would check next). A state read posted
+            // for it brings that, and the URL, once it is in.
+            let posted = self.posted.get_mut().iter_mut().rev().find(|p| p.current && p.entry.is_none());
+            match (self.said.borrow_mut().take().flatten(), posted) {
+                (Some(page), _) => e["page"] = page,
+                (None, Some(p)) => p.entry = Some(self.history_taken),
+                (None, None) => {
                     if let Ok(page) = self.session.evaluate_with_timeout::<Value>(PAGE_SAYS, Some(1000.0)) {
                         e["page"] = page;
                     }
@@ -5534,6 +5603,7 @@ impl Driver {
                 self.history.remove(0);
             }
             self.history.push(e);
+            self.history_taken += 1;
         }
         let mut notes = if result.is_ok() { self.session.follow_popups(op_timeout_ms(command)) } else { Vec::new() };
         notes.extend(refound.filter(|_| result.is_ok()));
@@ -6667,6 +6737,7 @@ impl Driver {
                 s.locate(&t, *timeout_ms).map_err(|e| e.context(format!("locate {}", t.label())))
             }
             Command::History { clear } => {
+                self.take_posted(true);
                 let all = Value::Array(if *clear { std::mem::take(&mut self.history) } else { self.history.clone() });
                 Ok(json!({ "history": all }))
             }
@@ -8383,13 +8454,14 @@ fn run_batch(source: Option<&str>, keep_going: bool, config: &SessionConfig, out
     for (i, step) in steps.iter().enumerate() {
         let t = Instant::now();
         let id = json!(i + 1);
+        // Before the op, as a session's batch asks: its state read sees it.
+        if defers.get(i) == Some(&true) {
+            driver.defer_report(id.clone());
+        }
         let mut response = match driver.run_op(&step.command) {
             Ok(outcome) => outcome_response(id.clone(), outcome, t),
             Err(e) => err_response(id.clone(), format!("{e:#}"), t),
         };
-        if defers.get(i) == Some(&true) {
-            driver.defer_report(id);
-        }
         driver.report_state(&step.command, &mut response.result, config.compact);
         let response = serde_json::to_value(&response).unwrap_or(Value::Null);
         let failed = response["ok"] != true;
