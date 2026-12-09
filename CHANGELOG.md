@@ -16,7 +16,10 @@ All notable changes to this project are documented here. The format follows
   locally (Chrome 153, 40 paired reps against the build before, the
   benchmark's order form through a session): one fill 8.29 -> 7.67 ms by
   median, faster in 33 of 40 pairs; the benchmark's four-step form batch
-  18.84 -> 17.13 ms, faster in 27 of 40.
+  18.84 -> 17.13 ms, faster in 27 of 40. On CI it is not resolvable: the
+  ops benchmark's A/B (30 reps in 6 sessions a build) gave one fill
+  -0.4 ms (run 48216188975), and the same build against itself differed
+  by more, -0.8 ms in all 6 sessions (run 48348193534).
 - In a compact `batch`, a step whose change report a later action gives
   (a `fill` before a `click`) no longer waits for its own read of the URL,
   the title and what the page says: the later step's read supersedes it.
@@ -25,7 +28,9 @@ All notable changes to this project are documented here. The format follows
   command's is in. Measured locally (Chrome 153, 40 paired reps against
   the build before, the benchmark's four-step form batch through a
   session): 12.06 -> 11.00 ms by median, paired -1.44 ms, faster in 29 of
-  40.
+  40. On CI it is not resolvable: against the build before, the form batch
+  was faster in 4 and 3 of 6 sessions (runs 48218400185, 48348210492), and
+  the same build against itself differed by about 2 ms (run 48348193534).
 
 ### Fixed
 
