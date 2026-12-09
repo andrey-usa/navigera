@@ -27,6 +27,10 @@ All notable changes to this project are documented here. The format follows
   session): 12.06 -> 11.00 ms by median, paired -1.44 ms, faster in 29 of
   40.
 
+### Fixed
+
+- serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
+
 ## [0.19.1] - 2026-12-07
 
 ### Security
