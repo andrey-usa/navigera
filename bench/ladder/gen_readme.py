@@ -360,7 +360,7 @@ if agent:
     ]
 ops = doc.get("ops") or []
 if ops:
-    ops_order = ["navigera", "navigera (baseline)", "agent-browser",
+    ops_order = ["navigera", "navigera (baseline)", "navigera (A/A)", "agent-browser",
                  "playwright-cli", "Playwright MCP", "Chrome DevTools MCP",
                  "browser-use"]
     ops_cols = [o for o in ops if o["name"] in ops_order]
@@ -371,6 +371,7 @@ if ops:
                 "click-large", "click-large-first")
     ops_label = {**label,
                  "navigera (baseline)": "`navigera` (baseline build)",
+                 "navigera (A/A)": "`navigera` (this build again)",
                  "browser-use": f"`browser-use` {ver('browser-use', '')} (exec model)".replace("  ", " ")}
     rest = doc.get("ops_rest")
     ops_lines = [

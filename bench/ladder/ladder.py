@@ -1055,11 +1055,74 @@ def bench_parallel(tools: dict[str, str], env: dict, chrome_tag: str) -> dict:
     return results
 
 
+AA_LABEL = "navigera (A/A)"
+AB_RESAMPLES = 4000
+
+
+def median_ci(xs: list[float], seed: int) -> tuple[float, float, float]:
+    """The median of `xs` and its 95% percentile-bootstrap interval
+    (a fixed seed: the same data give the same interval)."""
+    import random
+    rng = random.Random(seed)
+    meds = sorted(statistics.median(rng.choices(xs, k=len(xs))) for _ in range(AB_RESAMPLES))
+    return statistics.median(xs), meds[int(0.025 * AB_RESAMPLES)], meds[int(0.975 * AB_RESAMPLES) - 1]
+
+
+def round_diffs(head: dict, other: dict) -> list[float]:
+    """Per round, this build's median minus the other arm's (rounds where
+    both have one)."""
+    return [a - b for a, b in zip(head.get("round_ms") or [], other.get("round_ms") or [])
+            if a is not None and b is not None]
+
+
+def ab_verdict(ops_results: dict) -> list[dict]:
+    """Per op: this build against the baseline, judged by the A/A.
+
+    The unit is the round (a session per arm per round): d = this build's
+    round median - the other arm's. The A/B and the A/A (this build
+    against itself, run as the baseline is) each get the median d and its
+    95% bootstrap interval. An A/A whose interval leaves out 0 means the
+    run favours one slot (the same build reads differently as the
+    baseline does): nothing is called. Otherwise a change is called when
+    the A/B interval leaves out 0 and the A/B median is past the A/A's
+    widest bound: what the same build differs from itself by in this run
+    is the noise floor."""
+    head = ops_results.get("navigera")
+    base = ops_results.get("navigera (baseline)")
+    aa = ops_results.get(AA_LABEL)
+    if not (head and base and aa):
+        return []
+    out = []
+    for i, op in enumerate(OPS):
+        cells = [r["cells"].get(op) or {} for r in (head, base, aa)]
+        ab, same = round_diffs(cells[0], cells[1]), round_diffs(cells[0], cells[2])
+        if len(ab) < 3 or len(same) < 3:
+            out.append({"op": op, "verdict": f"not judged ({min(len(ab), len(same))} paired rounds)"})
+            continue
+        d, lo, hi = median_ci(ab, seed=2 * i)
+        a, alo, ahi = median_ci(same, seed=2 * i + 1)
+        floor = max(abs(alo), abs(ahi))
+        if alo > 0 or ahi < 0:
+            verdict = "not judged: the A/A differs from itself (a slot bias)"
+        elif hi < 0 and d < -floor:
+            verdict = "faster"
+        elif lo > 0 and d > floor:
+            verdict = "slower"
+        else:
+            verdict = "no change resolved"
+        out.append({"op": op, "rounds": len(ab), "ab_ms": [round(d, 2), round(lo, 2), round(hi, 2)],
+                    "aa_ms": [round(a, 2), round(alo, 2), round(ahi, 2)], "verdict": verdict})
+    return out
+
+
 def merge_ops_cell(merged: dict, cell: dict) -> None:
     """Add one round's transcript cell for an op to the tool's merged cell."""
     if cell.get("not_run"):
         merged["not_run"] = cell["not_run"]
     merged["runs_ms"].extend(cell.get("runs_ms") or [])
+    # The round's own median: the A/B verdict's unit (see ab_verdict).
+    runs = cell.get("runs_ms") or []
+    merged.setdefault("round_ms", []).append(round(statistics.median(runs), 3) if runs else None)
     merged["calls"] = cell.get("calls", 1)
     merged["errors"].extend(cell.get("errors") or [])
     # What the screenshot ops captured: PNG size and dpr; and
@@ -1126,7 +1189,7 @@ def ops_slug(label: str) -> str:
 
 
 OPS_ARM_SLUGS = {ops_slug(label) for label in (
-    "navigera", "navigera (baseline)", "navigera Firefox", NV_VIBIUM_FIREFOX,
+    "navigera", "navigera (baseline)", AA_LABEL, "navigera Firefox", NV_VIBIUM_FIREFOX,
     *(t[0] for t in OPS_CLI_TOOLS), *(t[0] for t in OPS_FIREFOX_LIBS))}
 
 
@@ -1160,6 +1223,10 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
         if "nv-baseline" in contenders:
             tools["navigera (baseline)"] = ["--tool", "nv", "--navigera",
                                             NAVIGERA_BINARY["nv-baseline"]]
+            # The yardstick: this build again, named as the baseline is
+            # (--navigera), so the A/B is judged against what the same
+            # build differs from itself in this run (ab_verdict).
+            tools[AA_LABEL] = ["--tool", "nv", "--navigera", NAVIGERA_BINARY["nv-serve"]]
     for label, tool, env_var, binary, hint in OPS_CLI_TOOLS:
         found = os.environ.get(env_var) or shutil.which(binary)
         if found:
@@ -1182,6 +1249,9 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
     else:
         SKIPPED["Firefox operations"] = "NAVIGERA_FIREFOX is not set"
     if ops_only:
+        # The A/A goes with the baseline: it is that A/B's yardstick.
+        if ops_slug("navigera (baseline)") in ops_only:
+            ops_only = ops_only | {ops_slug(AA_LABEL)}
         for label in list(tools):
             if ops_slug(label) not in ops_only:
                 tools.pop(label)
@@ -1886,6 +1956,18 @@ def main() -> int:
     if "ops" in scenarios:
         ops_results, _ = bench_ops(contenders, env, out_dir, chrome_tag, expected, ops_only,
                                    args.ops_rounds)
+        verdicts = ab_verdict(ops_results)
+        if verdicts:
+            (out_dir / "ab-verdict.json").write_text(json.dumps(verdicts, indent=1), encoding="utf-8")
+        for v in verdicts:
+            if "ab_ms" in v:
+                d, lo, hi = v["ab_ms"]
+                a, alo, ahi = v["aa_ms"]
+                print(f"::notice title=A/B {v['op']}::{v['verdict']}: this build - baseline "
+                      f"{d:+.2f} ms [{lo:+.2f}, {hi:+.2f}]; A/A {a:+.2f} [{alo:+.2f}, {ahi:+.2f}]; "
+                      f"{v['rounds']} rounds", flush=True)
+            else:
+                print(f"::notice title=A/B {v['op']}::{v['verdict']}", flush=True)
 
     summary = {
         "contenders": list(contenders),
@@ -2059,7 +2141,7 @@ def main() -> int:
     if ops_results:
         # Fixed column order: navigera first, then the baseline A/B build,
         # then the other agent tools.
-        ops_order = ["navigera", "navigera (baseline)", "agent-browser",
+        ops_order = ["navigera", "navigera (baseline)", AA_LABEL, "agent-browser",
                      "playwright-cli", "Playwright MCP", "Chrome DevTools MCP",
                      "browser-use"]
         ops_cols = [n for n in ops_order if n in ops_results]
