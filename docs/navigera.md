@@ -681,6 +681,34 @@ MCP Registry, as `io.github.andrey-usa/navigera`.
 | `--profile <name> --from <browser>` | the same, its profile first replaced with a copy of one of your browser's profiles (`chrome`, `beta`, `dev`, `canary`, `chromium`, `edge`, or a user data directory; `--from-profile` picks one by directory, name or email, default the one used last): cookies (HttpOnly too), Local Storage, IndexedDB, saved logins and autofill, bookmarks, preferences, and `Local State` with the cookie key. Not caches, history, tabs, sync or extensions. The key stays where Chrome keeps it (Keychain, DPAPI, the desktop keyring), so the copy opens for the same user on the same machine. Refused while that profile's browser runs, and for a directory that is not a browser profile. On Windows close Chrome for the copy; it locks its cookie database | only with `quit --close-browser` |
 | `--profile <name>` | a visible Chrome on its own persistent profile (`%LOCALAPPDATA%\navigera\profiles\<name>`, `~/Library/Application Support/navigera/profiles/<name>`, `~/.local/share/navigera/profiles/<name>`; a path works too), started when it isn't running and reused when it is. Sign in once; cookies, settings and extensions stay. `--headless` hides it | only with `quit --close-browser` |
 
+For a cloud browser, first create or resume a disposable browser you control and
+obtain its CDP WebSocket endpoint (for example, see [Cloudbrowser's connection
+guide](https://cloudbrowser.tv/docs/connections)). Have your secret manager
+supply `NAVIGERA_ATTACH` to the process environment; don't paste a bearer URL
+into the command line, source control or shared logs. The remote browser has
+its own network; a `localhost` URL is relative to that host, not your workstation.
+
+A small connection smoke test, using only synthetic markup in the new session's
+blank tab:
+
+```sh
+: "${NAVIGERA_ATTACH:?Set NAVIGERA_ATTACH from your secret manager}"
+navigera -s remote-qa start
+navigera -s remote-qa eval 'document.body.innerHTML="<button id=go>Start</button><output id=result>Waiting</output>"; document.querySelector("#go").onclick=()=>{document.querySelector("#result").textContent="Done"}; true'
+navigera -s remote-qa ax
+navigera -s remote-qa click --selector '#go'
+navigera -s remote-qa text
+navigera -s remote-qa screenshot --path /tmp/remote-qa.png
+navigera -s remote-qa quit
+```
+
+The text should contain `Done`. Use this only in the session's own test tab;
+never run the fixture in a personal or shared production tab. `quit` closes the
+session's tabs and disconnects, but leaves the remote browser running. Revoke
+any temporary CDP grant and stop or pause the remote browser yourself if it is
+no longer needed. This was checked with navigera 0.19.1 and an owned Cloudbrowser
+Chrome with all website network access blocked.
+
 In your own browser the agent gets a window of its own, opened behind
 yours so the window you are typing in keeps the keyboard; `tab-new` opens
 another such window rather than a tab among yours. `start` says which
