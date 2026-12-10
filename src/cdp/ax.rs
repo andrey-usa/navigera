@@ -24,7 +24,6 @@
 //! fraction of the raw tree's size.
 
 use super::fxhash::{FxMap, FxSet};
-use std::collections::HashMap;
 
 use serde_json::Value;
 
@@ -141,11 +140,11 @@ pub const LAZY_PROBE: usize = 24;
 /// with no name or text, so `[ref=7]` and `[ref=8]` aren't two blanks.
 #[derive(Clone, Debug, Default)]
 pub struct Clickables {
-    pub nodes: std::collections::HashSet<u64>,
-    pub hints: HashMap<u64, String>,
+    pub nodes: FxSet<u64>,
+    pub hints: FxMap<u64, String>,
     /// The page's own text of a marked element, for one the tree shows
     /// without any (a label Chrome leaves out with its hidden control).
-    pub texts: HashMap<u64, String>,
+    pub texts: FxMap<u64, String>,
 }
 
 /// One frame's AX nodes, spliced under the AX node of its owner element
@@ -1847,8 +1846,8 @@ mod tests {
 
     /// A lazy fetch over a map from parent id to child objects.
     fn lazy_fetch(all: Vec<Value>) -> (AxFetch, std::rc::Rc<std::cell::Cell<usize>>) {
-        let by_parent: HashMap<String, Vec<Value>> = {
-            let mut m: HashMap<String, Vec<Value>> = HashMap::new();
+        let by_parent: std::collections::HashMap<String, Vec<Value>> = {
+            let mut m: std::collections::HashMap<String, Vec<Value>> = std::collections::HashMap::new();
             for n in &all {
                 if let Some(p) = n.get("parentId").and_then(Value::as_str) {
                     m.entry(p.to_string()).or_default().push(n.clone());

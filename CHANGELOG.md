@@ -17,6 +17,10 @@ All notable changes to this project are documented here. The format follows
   static release build, Chrome 153, the benchmark's page_a, 20 `ax`
   calls): the read 9.85M -> 7.72M instructions a call, the whole `ax`
   34.45M -> 32.41M.
+- `ax` looks up the elements it marks clickable, and their hints and
+  texts, with the fast hasher the tree's other node-id maps use, not
+  SipHash: 32.41M -> 31.22M instructions a call (same measurement), the
+  same tree printed.
 - `fill` sends the arm of its settle proof without waiting for its
   answer, as `eval` does: the page runs it before the fill, which comes
   right behind it on the same connection, so the proof is the same and
