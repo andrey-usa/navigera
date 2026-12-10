@@ -490,8 +490,44 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         visitor.visit_unit()
     }
 
+    // The snapshot's columns are long arrays of numbers: the common
+    // one-byte integer and the plain double are read here, the rest as
+    // `deserialize_any` reads it (with the same visits).
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.bytes.get(self.at) {
+            Some(&b) if b < 24 => {
+                self.at += 1;
+                visitor.visit_u64(u64::from(b))
+            }
+            Some(&b) if (0x20..0x38).contains(&b) => {
+                self.at += 1;
+                visitor.visit_i64(-1 - i64::from(b - 0x20))
+            }
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_i64(visitor)
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.bytes.get(self.at) {
+            Some(&b) if b < 24 => {
+                self.at += 1;
+                visitor.visit_u64(u64::from(b))
+            }
+            Some(0xfb) if self.bytes.len() - self.at > 8 => {
+                let bits: [u8; 8] = self.bytes[self.at + 1..self.at + 9].try_into().unwrap();
+                self.at += 9;
+                visit_double(f64::from_be_bytes(bits), visitor)
+            }
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
     forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bool i8 i16 i32 i128 u8 u16 u32 u128 f32 char str string
         bytes byte_buf unit unit_struct newtype_struct seq tuple
         tuple_struct map struct enum identifier
     }
@@ -522,8 +558,22 @@ impl<'de> Items<'_, 'de> {
     }
 }
 
+impl Items<'_, '_> {
+    /// The count an array or map gives, never more than the bytes left
+    /// (an item takes one at least): a Vec made to it is never larger
+    /// than the input.
+    fn hint(&self) -> Option<usize> {
+        let left = self.d.bytes.len() - self.d.at;
+        self.left.map(|n| usize::try_from(n).map_or(left, |n| n.min(left)))
+    }
+}
+
 impl<'de> SeqAccess<'de> for Items<'_, 'de> {
     type Error = Error;
+
+    fn size_hint(&self) -> Option<usize> {
+        self.hint()
+    }
 
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Error> {
         if !self.more()? {
@@ -535,6 +585,10 @@ impl<'de> SeqAccess<'de> for Items<'_, 'de> {
 
 impl<'de> MapAccess<'de> for Items<'_, 'de> {
     type Error = Error;
+
+    fn size_hint(&self) -> Option<usize> {
+        self.hint()
+    }
 
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Error> {
         if !self.more()? {
@@ -590,6 +644,48 @@ mod tests {
         assert_eq!(read(f64::INFINITY), Value::Null);
         let single = [0xfa, 0x3f, 0xc0, 0x00, 0x00];
         assert_eq!(to_value(&single).unwrap().as_f64(), Some(1.5));
+    }
+
+    #[test]
+    fn typed_number_reads_match_the_value_read() {
+        // Every head width, both signs, doubles integral or not, and the
+        // halves: as i64, u64 and f64 the fast reads give what the generic
+        // read (through a Value) gives, or fail where it fails.
+        let mut items: Vec<Vec<u8>> = Vec::new();
+        for n in [0u64, 1, 23, 24, 255, 256, 65535, 65536, 0xffff_ffff, 0x1_0000_0000, u64::MAX] {
+            let mut b = Vec::new();
+            head(0, n, &mut b);
+            items.push(b.clone());
+            b[0] |= 0x20;
+            items.push(b);
+        }
+        for f in [0.0, -0.0, 1.0, -1.0, 1.5, -2.25, 1e21, 3e300, f64::NAN, f64::INFINITY, 9007199254740993.0] {
+            items.push([&[0xfb][..], &f.to_be_bytes()].concat());
+        }
+        items.push(vec![0xfa, 0x3f, 0xc0, 0x00, 0x00]);
+        items.push(vec![0xf6]);
+        items.push(vec![0x61, b'7']);
+        items.push(vec![0xfb, 0, 0]);
+        for item in &items {
+            let mut array = vec![0x81];
+            array.extend(item);
+            let reference = to_value(&array).ok();
+            let i: Option<Vec<i64>> = from_slice(&array).ok();
+            let u: Option<Vec<u64>> = from_slice(&array).ok();
+            let f: Option<Vec<f64>> = from_slice(&array).ok();
+            let want_i: Option<Vec<i64>> = reference.clone().and_then(|v| serde_json::from_value(v).ok());
+            let want_u: Option<Vec<u64>> = reference.clone().and_then(|v| serde_json::from_value(v).ok());
+            let want_f: Option<Vec<f64>> = reference.clone().and_then(|v| serde_json::from_value(v).ok());
+            assert_eq!(i, want_i, "i64 of {item:02x?}");
+            assert_eq!(u, want_u, "u64 of {item:02x?}");
+            assert_eq!(
+                f.map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
+                want_f.map(|v| v.iter().map(|x| x.to_bits()).collect()),
+                "f64 of {item:02x?}"
+            );
+        }
+        // A count larger than the input makes no larger Vec: it fails short.
+        assert!(from_slice::<Vec<i64>>(&[0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1]).is_err());
     }
 
     #[test]

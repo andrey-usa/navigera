@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Chrome's page snapshot is read with less work: its columns of numbers
+  are read without the general item path for the common one-byte integer
+  and the plain double, and each list is made at the length the message
+  gives (never more than the bytes left) instead of growing. The same
+  values are read (a test checks every number form against the general
+  read), and `ax` prints the same tree. Measured with callgrind (the
+  static release build, Chrome 153, the benchmark's page_a, 20 `ax`
+  calls): the read 9.85M -> 7.72M instructions a call, the whole `ax`
+  34.45M -> 32.41M.
 - `fill` sends the arm of its settle proof without waiting for its
   answer, as `eval` does: the page runs it before the fill, which comes
   right behind it on the same connection, so the proof is the same and
