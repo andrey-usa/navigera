@@ -466,6 +466,13 @@ if ops:
         "includes process start (CLI) or JSON-RPC (MCP) and the daemon hop. An `incomplete",
         "(n/N)` cell has only n of the 10 expected reps; its median is partial evidence.",
         "",
+        "On Firefox navigera's `snapshot` trails Vibium's (12.9 against 9.2 ms; first on a",
+        "page 23.6 against 12.1). navigera reads the page with a script in the page, and",
+        "Firefox warms that script anew in each document: its first read of a page costs",
+        "6-8 ms more there, while Vibium's own reader pays about 3 (CI run 48404796789).",
+        "Defining navigera's reader as the page loads did not shorten it (run 48570589999).",
+        "The rest of the gap is navigera's own work on the tree, outside the page.",
+        "",
     ]
     if ops_path:
         # Its own page: the heading becomes the title, and the results page
