@@ -243,13 +243,33 @@ pub struct Rendered {
     pub refs: Vec<(u64, String, String)>,
 }
 
-fn text_of(node: &Node, key: &str) -> String {
-    squash(match key {
+fn text_of<'n>(node: &'n Node, key: &str) -> Cow<'n, str> {
+    squashed(match key {
         "name" => &node.name,
         "value" => &node.value,
         "description" => &node.description,
         _ => "",
     })
+}
+
+/// [`squash`], borrowed when there is nothing to collapse (a tree made from
+/// a snapshot squashes its texts already).
+fn squashed(s: &str) -> Cow<'_, str> {
+    let mut after_space = true;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            if after_space || c != ' ' {
+                return Cow::Owned(squash(s));
+            }
+            after_space = true;
+        } else {
+            after_space = false;
+        }
+    }
+    if after_space && !s.is_empty() {
+        return Cow::Owned(squash(s));
+    }
+    Cow::Borrowed(s)
 }
 
 /// Collapse runs of whitespace (AX names keep the page's newlines/indent).
@@ -666,7 +686,7 @@ impl<'a> Tree<'a> {
     /// name a table, list or `<b>` with all of its text: that is content,
     /// not a label, and as a name it would hide the very text it repeats.
     fn name(&mut self, idx: usize) -> String {
-        let name = text_of(&self.nodes[idx], "name");
+        let name = text_of(&self.nodes[idx], "name").into_owned();
         let role = Self::role(&self.nodes[idx]);
         if name.is_empty() || NAME_FROM_CONTENT.contains(&role) || INTERACTIVE.contains(&role) {
             return name;
@@ -997,7 +1017,11 @@ impl<'a> Tree<'a> {
         }
         // A checkbox's or radio's state is [checked]; its value attribute
         // ("on" unless set, which Lightpanda reports) reads like a state.
-        let value = if CHECKABLE.contains(&role.as_str()) { String::new() } else { text_of(&self.nodes[idx], "value") };
+        let value = if CHECKABLE.contains(&role.as_str()) {
+            String::new()
+        } else {
+            text_of(&self.nodes[idx], "value").into_owned()
+        };
         if !value.is_empty() && value != name {
             line.push_str(&format!(" value={}", self.quote_clip(&value, NAME_MAX)));
         }
@@ -1031,7 +1055,7 @@ impl<'a> Tree<'a> {
             let text: Vec<String> = kids
                 .seen
                 .iter()
-                .map(|k| text_of(&self.nodes[*k], "name"))
+                .map(|k| text_of(&self.nodes[*k], "name").into_owned())
                 .filter(|t| !t.is_empty() && !child_cover.contains(t.as_str()) && *t != value)
                 .collect();
             if !text.is_empty() {
@@ -1151,7 +1175,7 @@ impl<'a> Tree<'a> {
                 if matches!(Self::role(&self.nodes[k]), "combobox" | "listbox") {
                     collect_options(self, k, &mut options);
                 }
-                bare(&without_options(text_of(&self.nodes[k], "name"), &options))
+                bare(&without_options(text_of(&self.nodes[k], "name").into_owned(), &options))
             });
             let name = name.filter(|n| !n.is_empty());
             names.named += name.is_some() as usize;
@@ -1247,7 +1271,7 @@ const CHECKABLE: &[&str] = &["checkbox", "radio", "switch", "menuitemcheckbox", 
 fn collect_options(tree: &mut Tree<'_>, idx: usize, out: &mut Vec<String>) {
     for &child in tree.children(idx).iter() {
         if Tree::role(&tree.nodes[child]) == "option" {
-            let mut label = text_of(&tree.nodes[child], "name");
+            let mut label = text_of(&tree.nodes[child], "name").into_owned();
             if truthy(tree.nodes[child].prop("selected")) {
                 label.push_str(" (selected)");
             }
@@ -1515,6 +1539,32 @@ mod tests {
             n["parentId"] = json!(p);
         }
         n
+    }
+
+    #[test]
+    fn a_text_is_squashed_the_same_borrowed_or_copied() {
+        for t in [
+            "",
+            " ",
+            "a",
+            "a b",
+            " a",
+            "a ",
+            "a  b",
+            "a\tb",
+            "a\nb",
+            "a\u{a0}b",
+            "a \u{2003}b",
+            "\u{3000}",
+            "ab cd ef",
+            "é ü",
+            "x\r\n",
+            "  ",
+        ] {
+            let got = squashed(t);
+            assert_eq!(got, squash(t), "{t:?}");
+            assert_eq!(matches!(got, Cow::Borrowed(_)), squash(t) == t, "{t:?} borrowed only when unchanged");
+        }
     }
 
     #[test]

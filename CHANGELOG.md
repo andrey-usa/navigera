@@ -24,10 +24,11 @@ All notable changes to this project are documented here. The format follows
 - `ax` on a page read from Chrome's snapshot (and the WebDriver engines'
   print) makes each tree node by its index in the snapshot, not by a
   string id: no id, parent id or child list written for each node, roles
-  and property names borrowed, not copied. The same tree printed (page_a,
+  and property names borrowed, not copied; a text with no whitespace to
+  collapse is read in place, not copied. The same tree printed (page_a,
   page_b, page_c: whole, cut, in full, scoped, as JSON). Same measurement:
   the tree's printing 17.4M -> 12.7M instructions a call, the whole `ax`
-  31.22M -> 26.54M.
+  31.22M -> 26.11M.
 - `fill` sends the arm of its settle proof without waiting for its
   answer, as `eval` does: the page runs it before the fill, which comes
   right behind it on the same connection, so the proof is the same and
