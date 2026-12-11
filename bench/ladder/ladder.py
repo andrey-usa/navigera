@@ -1185,7 +1185,8 @@ OPS_CLI_TOOLS = (
 
 def ops_slug(label: str) -> str:
     """An ops arm's tag: its transcript name and its name in --only."""
-    return label.lower().replace(" ", "-").replace("(", "").replace(")", "")
+    return (label.lower().replace(" ", "-").replace("(", "")
+            .replace(")", "").replace("/", "-"))
 
 
 OPS_ARM_SLUGS = {ops_slug(label) for label in (

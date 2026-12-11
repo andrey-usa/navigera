@@ -31,7 +31,7 @@ on:
         required: false
         default: 'eval,cold,realworld,browse,agent,parallel,ops'
       ops_rounds:
-        description: 'ops stage: rounds of 5 reps per op (1-12; 6 gives n=30 for a noisy cell)'
+        description: 'ops stage: rounds of 5 reps per op (1-12; 6 gives n=30 for a noisy cell). An A/B at 12 rounds fits the job only with only=nv-serve,nv-baseline,navigera,navigera-baseline'
         required: false
         default: '2'
       mem_reps:

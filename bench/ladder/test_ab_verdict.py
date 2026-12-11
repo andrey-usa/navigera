@@ -62,6 +62,13 @@ class Verdict(unittest.TestCase):
         no_aa.pop(ladder.AA_LABEL)
         self.assertEqual(ladder.ab_verdict(no_aa), [])
 
+    def test_the_aa_arm_has_a_file_safe_slug(self):
+        # The slug names the arm's transcript file: a '/' there lost the
+        # A/A arm's whole transcript.
+        slug = ladder.ops_slug(ladder.AA_LABEL)
+        self.assertNotIn('/', slug)
+        self.assertIn(slug, ladder.OPS_ARM_SLUGS)
+
     def test_a_failed_round_is_left_out_of_the_pairs(self):
         r = arms(0, 3, 0)
         for arm in r.values():
