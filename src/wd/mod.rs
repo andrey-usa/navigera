@@ -2078,7 +2078,7 @@ fn print_snapshot(snap: &crate::cdp::snap::Snap, root: Option<u64>, opts: &AxVie
 fn flat_list(built: &crate::cdp::domax::Built, limit: usize) -> Value {
     let mut out = Vec::new();
     let nodes = built.nodes.iter().chain(built.frames.iter().flat_map(|f| f.nodes.iter()));
-    for n in nodes.filter(|n| !n.ignored && !LIST_SKIP.contains(&n.role.as_str())) {
+    for n in nodes.filter(|n| !n.ignored && !LIST_SKIP.contains(&&*n.role)) {
         let mut item = json!({ "ref": n.backend, "role": n.role, "name": n.name });
         if !n.value.is_empty() {
             item["value"] = json!(n.value);

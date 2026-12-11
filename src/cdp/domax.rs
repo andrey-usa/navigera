@@ -17,11 +17,12 @@
 //! trace in the DOM), and closed shadow roots (not in the snapshot). Small
 //! pages keep Chrome's tree; this is for the ones where it is slow.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
-use super::ax::{Frame, Node};
+use super::ax::{Frame, Made, Node};
 use super::snap::{Snap, SnapDoc};
 
 /// The tree of a snapshot's main document, and of each same-process frame.
@@ -622,7 +623,7 @@ impl<'a> Doc<'a> {
         None
     }
 
-    fn role(&self, i: usize) -> String {
+    fn role(&self, i: usize) -> Cow<'static, str> {
         if let Some(role) = self.attr(i, "role") {
             if let Some(first) = role.split_whitespace().next() {
                 let r = first.to_ascii_lowercase();
@@ -631,7 +632,7 @@ impl<'a> Doc<'a> {
                     // Presentation is ignored on what can be focused.
                     "none" | "presentation" if !self.focusable(i) => return "none".into(),
                     "none" | "presentation" => {}
-                    _ if r.chars().all(|c| c.is_ascii_lowercase() || c == '-') => return r,
+                    _ if r.chars().all(|c| c.is_ascii_lowercase() || c == '-') => return r.into(),
                     _ => {}
                 }
             }
@@ -775,7 +776,7 @@ impl<'a> Doc<'a> {
             _ if self.attr(i, "draggable").is_some_and(|d| d.trim() == "true") => "group",
             _ => "generic",
         }
-        .to_string()
+        .into()
     }
 
     /// Something to act on inside (a link, a control, a focusable box).
@@ -1151,9 +1152,9 @@ impl<'a> Doc<'a> {
         out
     }
 
-    fn properties(&self, i: usize, role: &str) -> Vec<(String, Option<Value>)> {
+    fn properties(&self, i: usize, role: &str) -> Vec<(Cow<'static, str>, Option<Value>)> {
         let mut props = Vec::new();
-        let mut push = |name: &str, value: Value| props.push((name.to_string(), Some(value)));
+        let mut push = |name: &'static str, value: Value| props.push((Cow::Borrowed(name), Some(value)));
         if self.focusable(i) {
             push("focusable", json!(true));
         }
@@ -1262,36 +1263,36 @@ impl<'a> Doc<'a> {
     /// The tree node of DOM node `i` (one [`Doc::shown`] keeps), without
     /// its children, and the text of the child it gets: generated
     /// content's text, or a form field's (below).
-    fn node(&self, d: usize, i: usize) -> (Node, Option<String>) {
-        let mut node = Node { id: node_id(d, i), ..Node::default() };
+    fn node(&self, i: usize) -> (Node, Option<String>) {
+        let mut node = Node::default();
         // A text child the node gets: generated content's text, or a
         // form field's (below).
         let mut generated: Option<String> = None;
         match self.ty[i] {
             9 => {
-                node.role = "RootWebArea".to_string();
+                node.role = Cow::Borrowed("RootWebArea");
                 node.name = self.title.to_string();
                 node.props = vec![
-                    ("focusable".to_string(), Some(Value::Bool(true))),
-                    ("url".to_string(), Some(Value::String(self.url.to_string()))),
+                    (Cow::Borrowed("focusable"), Some(Value::Bool(true))),
+                    (Cow::Borrowed("url"), Some(Value::String(self.url.to_string()))),
                 ];
             }
             3 => {
-                node.role = "StaticText".to_string();
+                node.role = Cow::Borrowed("StaticText");
                 node.name = squash(self.text_of_node(i));
             }
             _ if self.is_marker(i) => {
-                node.role = "ListMarker".to_string();
+                node.role = Cow::Borrowed("ListMarker");
                 node.name = squash(self.text_of_node(i));
             }
             // Generated content: Chrome's ignored box around its text.
             _ if self.pseudo.contains(&i) => {
-                node.role = "none".to_string();
+                node.role = Cow::Borrowed("none");
                 generated = Some(squash(&self.generated_text(i)));
             }
             // `visibility: hidden`: not there for a user, though a
             // child that sets it visible is.
-            _ if self.invisible(i) => node.role = "generic".to_string(),
+            _ if self.invisible(i) => node.role = Cow::Borrowed("generic"),
             _ => {
                 let role = self.role(i);
                 // What a form field's text child would be: its name
@@ -1329,7 +1330,7 @@ impl<'a> Doc<'a> {
                 // value) is a text node inside it in Chrome's tree, as
                 // names compare with.
                 if self.tag[i] == "INPUT" {
-                    generated = match role.as_str() {
+                    generated = match &*role {
                         "button" if self.input_type(i) != "image" && !node.name.is_empty() => Some(node.name.clone()),
                         "textbox" | "searchbox" | "spinbutton" | "combobox" => value_given,
                         _ => None,
@@ -1375,7 +1376,8 @@ impl<'a> Doc<'a> {
             if !self.shown(i) {
                 continue;
             }
-            let (mut node, generated) = self.node(d, i);
+            let (mut node, generated) = self.node(i);
+            node.id = node_id(d, i);
             if let Some(p) = parent {
                 node.parent = Some(out[p].id.clone());
                 out[p].children.push(node.id.clone());
@@ -1421,18 +1423,12 @@ fn push_number(out: &mut String, mut n: usize) {
     out.extend(digits[at..].iter().map(|&b| b as char));
 }
 
-/// The document and index a [`node_id`] names (`None` for a text child's).
-fn parse_id(id: &str) -> Option<(usize, usize)> {
-    let (d, i) = id.strip_prefix('d')?.split_once('n')?;
-    Some((d.parse().ok()?, i.parse().ok()?))
-}
-
 /// The text node a form field or generated content holds in Chrome's
 /// tree, named `node`'s first child.
 fn text_child(node: &mut Node, text: String) -> Node {
     let id = format!("{}t", node.id);
     node.children.push(id.clone());
-    Node { id, parent: Some(node.id.clone()), role: "StaticText".to_string(), name: text, ..Node::default() }
+    Node { id, parent: Some(node.id.clone()), role: Cow::Borrowed("StaticText"), name: text, ..Node::default() }
 }
 
 /// The tree of a snapshot, built as the printer reaches it (see
@@ -1474,13 +1470,17 @@ impl<'a> Lazy<'a> {
     }
 
     /// Shown node `i` of document `d` and the text child it holds.
-    fn push(&self, d: usize, i: usize, parent: Option<&str>, out: &mut Vec<Node>) {
-        let (mut node, generated) = self.docs[d].node(d, i);
-        node.parent = parent.map(str::to_string);
-        let text = generated.map(|t| text_child(&mut node, t));
-        out.push(node);
-        out.extend(text);
+    fn made(&self, d: usize, i: usize) -> Made {
+        let (node, generated) = self.docs[d].node(i);
+        let text = generated.map(|name| Node { role: Cow::Borrowed("StaticText"), name, ..Node::default() });
+        Made { key: made_key(d, i), node, text }
     }
+}
+
+/// A node's [`Made::key`]: its document and its index there (a
+/// snapshot holds far fewer than 2^32 nodes or documents).
+fn made_key(d: usize, i: usize) -> u64 {
+    ((d as u64) << 32) | i as u64
 }
 
 /// A snapshot's strings, borrowed, as the tree reads them.
@@ -1489,48 +1489,35 @@ pub fn strings(snap: &Snap) -> Vec<&str> {
 }
 
 impl super::ax::Source for Lazy<'_> {
-    fn root(&self) -> Vec<Node> {
-        let mut out = Vec::new();
+    fn root(&self) -> Option<Made> {
         match self.scope {
+            // A scoped source starts at the scope element; the frame's own
+            // document hangs under it as usual (its `children`). A hidden
+            // scope (it, or an ancestor, not exposed) prints nothing, as
+            // the eager scoped build did.
             Some((d, i)) => {
-                // A scoped source starts at the scope element; the frame's
-                // own document hangs under it as usual (its `children`). A
-                // hidden scope (it, or an ancestor, not exposed) prints
-                // nothing, as the eager scoped build did.
-                if let Some(doc) = self.docs.get(d) {
-                    if doc.exposed_with_ancestors(i) && doc.shown(i) {
-                        self.push(d, i, None, &mut out);
-                    }
-                }
+                let doc = self.docs.get(d)?;
+                (doc.exposed_with_ancestors(i) && doc.shown(i)).then(|| self.made(d, i))
             }
             None => {
                 let main = &self.docs[0];
-                if let Some(root) = main.root(None).filter(|&r| main.shown(r)) {
-                    self.push(0, root, None, &mut out);
-                }
+                main.root(None).filter(|&r| main.shown(r)).map(|root| self.made(0, root))
             }
         }
-        out
     }
 
-    fn children(&self, id: &str) -> (Vec<Node>, Vec<Node>) {
-        let (mut kids, mut frame) = (Vec::new(), Vec::new());
-        let Some((d, i)) = parse_id(id) else { return (kids, frame) };
-        let Some(doc) = self.docs.get(d) else { return (kids, frame) };
+    fn children(&self, key: u64, kids: &mut Vec<Made>) -> Option<Made> {
+        let (d, i) = ((key >> 32) as usize, (key & u64::from(u32::MAX)) as usize);
+        let doc = self.docs.get(d)?;
         for k in doc.tree_kids(i) {
             if doc.shown(k) {
-                self.push(d, k, Some(id), &mut kids);
+                kids.push(self.made(d, k));
             }
         }
         // A frame's document hangs under its owner, a tree of its own.
-        if let Some((_, fd)) = doc.frame_of(i).filter(|&(_, fd)| fd != d) {
-            if let Some(f) = self.docs.get(fd) {
-                if let Some(root) = f.root(None).filter(|&r| f.shown(r)) {
-                    self.push(fd, root, None, &mut frame);
-                }
-            }
-        }
-        (kids, frame)
+        let (_, fd) = doc.frame_of(i).filter(|&(_, fd)| fd != d)?;
+        let f = self.docs.get(fd)?;
+        f.root(None).filter(|&r| f.shown(r)).map(|root| self.made(fd, root))
     }
 }
 
@@ -1582,7 +1569,6 @@ mod tests {
         for (d, i) in [(0, 0), (0, 9), (0, 10), (3, 12_345), (17, 999_999), (usize::MAX, usize::MAX), (100, 1_000_000)]
         {
             assert_eq!(node_id(d, i), format!("d{d}n{i}"));
-            assert_eq!(parse_id(&node_id(d, i)), Some((d, i)));
         }
     }
 
@@ -1712,9 +1698,9 @@ mod tests {
         let lazy_out = super::super::ax::render_source("", &lazy, &opts).text;
         assert_eq!(lazy_out, out, "lazy scoped == eager scoped");
         let hidden = Lazy::scoped(&snapshot, &strings, 9).unwrap();
-        assert!(super::super::ax::Source::root(&hidden).is_empty(), "a hidden scope is empty");
+        assert!(super::super::ax::Source::root(&hidden).is_none(), "a hidden scope is empty");
         let hidden = Lazy::scoped(&snapshot, &strings, 11).unwrap();
-        assert!(super::super::ax::Source::root(&hidden).is_empty(), "inside an aria-hidden ancestor");
+        assert!(super::super::ax::Source::root(&hidden).is_none(), "inside an aria-hidden ancestor");
         assert!(Lazy::scoped(&snapshot, &strings, 999).is_none(), "not in the snapshot");
     }
 
