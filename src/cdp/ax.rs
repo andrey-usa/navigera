@@ -510,9 +510,13 @@ impl<'a> Tree<'a> {
         }
         self.made.push((made.key, made.text.is_some()));
         self.nodes.push(std::borrow::Cow::Owned(made.node));
-        if let Some(text) = made.text {
+        if let Some(name) = made.text {
             self.made.push((NO_KEY, false));
-            self.nodes.push(std::borrow::Cow::Owned(text));
+            self.nodes.push(std::borrow::Cow::Owned(Node {
+                role: Cow::Borrowed("StaticText"),
+                name,
+                ..Node::default()
+            }));
         }
         i
     }
@@ -1294,12 +1298,12 @@ pub trait Source {
 
 /// A node a [`Source`] makes: the key it knows the node by, the node
 /// (its ids, parent and children left empty: the tree keeps them by
-/// index), and the text child it holds in Chrome's tree (a form field's
-/// value, generated content's text), which has no children.
+/// index), and the text of the text child it holds in Chrome's tree (a
+/// form field's value, generated content's text), which has no children.
 pub struct Made {
     pub key: u64,
     pub node: Node,
-    pub text: Option<Node>,
+    pub text: Option<String>,
 }
 
 /// [`render_nodes`] of the tree `source` makes: the same text, made

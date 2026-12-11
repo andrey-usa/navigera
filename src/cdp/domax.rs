@@ -1472,8 +1472,7 @@ impl<'a> Lazy<'a> {
     /// Shown node `i` of document `d` and the text child it holds.
     fn made(&self, d: usize, i: usize) -> Made {
         let (node, generated) = self.docs[d].node(i);
-        let text = generated.map(|name| Node { role: Cow::Borrowed("StaticText"), name, ..Node::default() });
-        Made { key: made_key(d, i), node, text }
+        Made { key: made_key(d, i), node, text: generated }
     }
 }
 
@@ -1577,6 +1576,12 @@ mod tests {
 
     /// A snapshot of one document from node specs.
     fn snap(nodes: &[Spec]) -> Snap {
+        snap_docs(&[nodes], None)
+    }
+
+    /// A snapshot of `docs`, the first the page; `frame` = (node, document):
+    /// that node of the first holds that document.
+    fn snap_docs(docs: &[&[Spec]], frame: Option<(usize, usize)>) -> Snap {
         let mut strings: Vec<String> = Vec::new();
         let mut idx = |s: &str| -> i64 {
             match strings.iter().position(|x| x == s) {
@@ -1587,52 +1592,63 @@ mod tests {
                 }
             }
         };
-        let mut parent = vec![-1];
-        let mut ty = vec![9];
-        let mut name = vec![idx("#document")];
-        let mut value = vec![-1];
-        let mut backend = vec![1];
-        let mut attributes = vec![json!([])];
-        let mut layout_nodes = vec![];
-        let mut styles = vec![];
-        let mut texts = vec![];
-        let (vis, disp) = (idx("visible"), idx("block"));
-        for (k, (tag, p, attrs, text, laid)) in nodes.iter().enumerate() {
-            let i = k + 1;
-            parent.push(*p);
-            let is_text = *tag == "#text";
-            ty.push(if is_text { 3 } else { 1 });
-            name.push(idx(tag));
-            value.push(text.map(&mut idx).unwrap_or(-1));
-            backend.push(i as i64 + 1);
-            let a: Vec<i64> = attrs.iter().flat_map(|(n, v)| [idx(n), idx(v)]).collect();
-            attributes.push(json!(a));
-            if *laid {
-                layout_nodes.push(i as i64);
-                styles.push(json!([-1, -1, -1, vis, disp]));
-                texts.push(text.map(&mut idx).unwrap_or(-1));
-            }
-        }
         let (url, title) = (idx("http://x.test/a/b"), idx("T"));
-        let value = json!({
-            "strings": strings,
-            "documents": [{
+        let mut documents = Vec::new();
+        for (d, nodes) in docs.iter().enumerate() {
+            let mut parent = vec![-1];
+            let mut ty = vec![9];
+            let mut name = vec![idx("#document")];
+            let mut value = vec![-1];
+            let mut backend = vec![1000 * d as i64 + 1];
+            let mut attributes = vec![json!([])];
+            let mut layout_nodes = vec![];
+            let mut styles = vec![];
+            let mut texts = vec![];
+            let (vis, disp) = (idx("visible"), idx("block"));
+            for (k, (tag, p, attrs, text, laid)) in nodes.iter().enumerate() {
+                let i = k + 1;
+                parent.push(*p);
+                let is_text = *tag == "#text";
+                ty.push(if is_text { 3 } else { 1 });
+                name.push(idx(tag));
+                value.push(text.map(&mut idx).unwrap_or(-1));
+                backend.push(1000 * d as i64 + i as i64 + 1);
+                let a: Vec<i64> = attrs.iter().flat_map(|(n, v)| [idx(n), idx(v)]).collect();
+                attributes.push(json!(a));
+                if *laid {
+                    layout_nodes.push(i as i64);
+                    styles.push(json!([-1, -1, -1, vis, disp]));
+                    texts.push(text.map(&mut idx).unwrap_or(-1));
+                }
+            }
+            let held = frame.filter(|_| d == 0).map(|(n, doc)| json!({"index": [n], "value": [doc]}));
+            documents.push(json!({
                 "documentURL": url,
                 "baseURL": -1,
                 "title": title,
                 "nodes": {
                     "parentIndex": parent, "nodeType": ty, "nodeName": name, "nodeValue": value,
                     "backendNodeId": backend, "attributes": attributes,
+                    "contentDocumentIndex": held.unwrap_or(json!({"index": [], "value": []})),
                 },
                 "layout": { "nodeIndex": layout_nodes, "styles": styles, "text": texts },
-            }],
-        });
+            }));
+        }
+        let value = json!({ "strings": strings, "documents": documents });
         Snap::from_value(&value).unwrap()
     }
 
+    /// The tree as printed, made whole and made as the walk goes (the
+    /// two must agree).
     fn render(nodes: &[Spec]) -> String {
-        let built = build(&snap(nodes)).unwrap();
-        super::super::ax::render_nodes("", &built.nodes, &built.frames, &super::super::ax::Options::default()).text
+        let snapshot = snap(nodes);
+        let built = build(&snapshot).unwrap();
+        let opts = super::super::ax::Options::default();
+        let whole = super::super::ax::render_nodes("", &built.nodes, &built.frames, &opts).text;
+        let strings = strings(&snapshot);
+        let lazy = Lazy::new(&snapshot, &strings).unwrap();
+        assert_eq!(super::super::ax::render_source("", &lazy, &opts).text, whole, "made as the walk goes");
+        whole
     }
 
     #[test]
@@ -1664,6 +1680,29 @@ mod tests {
     /// whole tree (a `<label for>` outside the scope still names a field);
     /// a hidden element, or one inside a hidden ancestor, gives no nodes;
     /// an element not in the snapshot gives none at all.
+    /// What the walk makes as it goes holds a field's text child and a
+    /// frame's document as the whole build does: a name the text below
+    /// repeats is left out, and the frame prints as a document.
+    #[test]
+    fn text_children_and_frames_made_as_the_walk_goes() {
+        let page: &[Spec] = &[
+            ("DIV", 0, &[("role", "group"), ("aria-label", "Send")], None, true),
+            ("INPUT", 1, &[("type", "submit"), ("value", "Send")], None, true),
+            ("IFRAME", 0, &[], None, true),
+        ];
+        let inner: &[Spec] = &[("BUTTON", 0, &[], None, true), ("#text", 1, &[], Some("Inside"), true)];
+        let snapshot = snap_docs(&[page, inner], Some((3, 1)));
+        let built = build(&snapshot).unwrap();
+        let opts = super::super::ax::Options::default();
+        let whole = super::super::ax::render_nodes("", &built.nodes, &built.frames, &opts).text;
+        let strings = strings(&snapshot);
+        let lazy = Lazy::new(&snapshot, &strings).unwrap();
+        assert_eq!(super::super::ax::render_source("", &lazy, &opts).text, whole);
+        assert!(whole.contains("- group:\n  - button \"Send\""), "{whole}");
+        assert!(whole.contains("- document \"T\""), "{whole}");
+        assert!(whole.contains("button \"Inside\""), "{whole}");
+    }
+
     #[test]
     fn a_scoped_build_holds_the_scope_only() {
         let specs: &[Spec] = &[
