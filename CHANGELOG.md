@@ -29,6 +29,14 @@ All notable changes to this project are documented here. The format follows
   page_b, page_c: whole, cut, in full, scoped, as JSON). Same measurement:
   the tree's printing 17.4M -> 12.7M instructions a call, the whole `ax`
   31.22M -> 26.11M.
+- Chrome's page snapshot: each column of numbers (and each row of a
+  layout's styles and boxes) is read in one loop over its bytes, not
+  number by number through the general reader; anything the loop is not
+  sure of (a form Chrome does not write, a broken length) is read the old
+  way from the same bytes. A test checks the loop against the old read on
+  20,000 made-up columns. `ax` prints the same tree (page_a, page_b,
+  page_c, eight ways). Same measurement: the snapshot's read 7.72M ->
+  4.29M instructions a call, the whole `ax` 26.10M -> 22.67M.
 - `fill` sends the arm of its settle proof without waiting for its
   answer, as `eval` does: the page runs it before the fill, which comes
   right behind it on the same connection, so the proof is the same and
