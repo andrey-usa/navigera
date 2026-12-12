@@ -205,10 +205,9 @@ impl Snap {
                 {
                     return Some("a canvas with fallback content");
                 }
-                let class = d
-                    .attrs
-                    .get(i)
-                    .and_then(|a| a.chunks_exact(2).find(|kv| self.at(kv[0]) == "class").map(|kv| self.at(kv[1])));
+                let class = d.attrs.get(i).and_then(|a| {
+                    a.as_chunks::<2>().0.iter().find(|[k, _]| self.at(*k) == "class").map(|[_, v]| self.at(*v))
+                });
                 class
                     .is_some_and(|c| c.split_ascii_whitespace().any(|c| c == "json-formatter-container"))
                     .then_some("Chrome's JSON viewer")
