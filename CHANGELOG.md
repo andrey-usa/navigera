@@ -47,6 +47,14 @@ All notable changes to this project are documented here. The format follows
   before: a canvas with fallback content (Chrome shows it; it has no box)
   and Chrome's JSON viewer (its controls are not in the snapshot). A test
   checks both trees print the same on such pages.
+- `ax` again on a large page (past 2,500 nodes), as an agent reads it,
+  reads only what changed again when the page has a form's submit or
+  reset button: Chrome marks those clickable by their kind, not by a
+  listener, and the read took that mark with no listener behind it for a
+  listener taken off, and captured the page whole every time. The
+  benchmark's page_a (one such button): `ax` again 12.1-12.8 -> 5.7 ms
+  (local, the same build otherwise). A test reads a page with such
+  buttons five times: no capture after the second read.
 - `fill` sends the arm of its settle proof without waiting for its
   answer, as `eval` does: the page runs it before the fill, which comes
   right behind it on the same connection, so the proof is the same and
