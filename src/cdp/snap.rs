@@ -190,6 +190,32 @@ impl Snap {
         self.docs.iter().any(|d| d.shadow_root_type.iter().any(|&(_, v)| self.at(v) == "closed"))
     }
 
+    /// What this snapshot's tree would print otherwise than Chrome's own
+    /// accessibility tree, if anything: a canvas's fallback content (it
+    /// has no box, and Chrome exposes it) or Chrome's JSON viewer (whose
+    /// controls the snapshot doesn't hold).
+    pub fn reads_unlike_chrome(&self) -> Option<&'static str> {
+        self.docs.iter().find_map(|d| {
+            (0..d.parent.len()).find_map(|i| {
+                let p = d.parent[i];
+                if p >= 0
+                    && d.ty[p as usize] == 1
+                    && self.at(d.name[p as usize]) == "CANVAS"
+                    && (d.ty[i] == 1 || (d.ty[i] == 3 && !self.at(d.value[i]).trim().is_empty()))
+                {
+                    return Some("a canvas with fallback content");
+                }
+                let class = d
+                    .attrs
+                    .get(i)
+                    .and_then(|a| a.chunks_exact(2).find(|kv| self.at(kv[0]) == "class").map(|kv| self.at(kv[1])));
+                class
+                    .is_some_and(|c| c.split_ascii_whitespace().any(|c| c == "json-formatter-container"))
+                    .then_some("Chrome's JSON viewer")
+            })
+        })
+    }
+
     /// The main document with `ops` applied: each subtree an op names is
     /// read from the page again, the rest kept. An error when an op names
     /// a node the snapshot doesn't hold, or the ops overlap; the caller

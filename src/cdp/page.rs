@@ -9310,7 +9310,7 @@ impl Page {
         // the same page load (for checking one against the other).
         if tree_opts && forced.as_deref().map(str::trim) == Some("both") {
             let chrome = self.ax_tree_full(timeout, opts, None)?;
-            let dom = self.ax_tree_dom(timeout, opts, None)?;
+            let dom = self.ax_tree_dom(timeout, opts, None, false)?;
             return Ok(Value::String(format!(
                 "{}\n=== DOM snapshot tree ===\n{}",
                 chrome.as_str().unwrap_or(""),
@@ -9321,12 +9321,15 @@ impl Page {
             && match forced.as_deref().map(str::trim) {
                 Some("dom") => true,
                 Some(_) => false,
-                None => nodes.is_some_and(|n| n > DOM_TREE_NODES),
+                None => nodes.is_some(),
             };
         if from_dom {
             // A journal pays where reading again costs more than keeping it.
             let journal = opts.journal && nodes.is_some_and(|n| n > JOURNAL_NODES);
-            match self.ax_tree_dom(timeout, &AxOptions { journal, ..opts.clone() }, prior) {
+            // A small page reads Chrome's tree where the snapshot's would
+            // print otherwise (see DOM_TREE_NODES).
+            let small = forced.is_none() && nodes.is_some_and(|n| n <= DOM_TREE_NODES);
+            match self.ax_tree_dom(timeout, &AxOptions { journal, ..opts.clone() }, prior, small) {
                 Ok(text) => return Ok(text),
                 Err(e) => crate::timing::log(&format!("[ax] DOM snapshot tree failed, reading Chrome's: {e:#}")),
             }
@@ -9365,7 +9368,9 @@ impl Page {
 
     /// The text tree built from the DOM snapshot (see `domax`): one
     /// snapshot serves the tree and the clickable elements.
-    fn ax_tree_dom(&self, timeout: Duration, opts: &AxOptions, prior: Option<Kept>) -> Result<Value> {
+    /// `small`: the page is small enough that Chrome's tree is read instead
+    /// where the snapshot's would print otherwise (see DOM_TREE_NODES).
+    fn ax_tree_dom(&self, timeout: Duration, opts: &AxOptions, prior: Option<Kept>, small: bool) -> Result<Value> {
         // Taken before anything is armed: a navigation from here on leaves
         // what this read keeps older than the next read's document.
         let generation = self.nav_generation();
@@ -9432,6 +9437,9 @@ impl Page {
                 snap
             }
         };
+        if let Some(why) = small.then(|| snap.reads_unlike_chrome()).flatten() {
+            anyhow::bail!("{why}: Chrome's tree prints it");
+        }
         // It speaks for the read only if it watched every document the
         // snapshot holds (a frame of another origin in the page's process
         // can't be watched from the page).
@@ -10151,8 +10159,13 @@ const LAZY_CALLS_PER_NODE: f64 = 0.25;
 /// 0.19 s for the snapshot; a 1,500-element page 166-201 ms against 29-40.
 /// The snapshot tree is the same text on 43 of the 45 fixture pages (not:
 /// Chrome's JSON viewer, whose controls the snapshot doesn't hold, and a
-/// canvas role since mapped). Small pages, where the difference is a few
-/// ms, keep Chrome's tree.
+/// canvas role since mapped). A page of this many nodes or fewer is read
+/// from the snapshot too, unless the snapshot holds what it prints
+/// otherwise (`Snap::reads_unlike_chrome`): then from Chrome's tree, as
+/// before. The snapshot is the faster read there as well: a 400-node
+/// article 6.0 ms an `ax` against 25.1 (Chrome's answer turned into JSON
+/// values cost more than the snapshot's whole tree), a 6-element page 1.7
+/// against 2.6.
 const DOM_TREE_NODES: u64 = 800;
 
 /// Past this many DOM nodes a tree read arms the change journal (see
