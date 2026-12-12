@@ -877,6 +877,7 @@ mod wire {
     use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
     use serde::Deserialize;
 
+    use super::super::cbor;
     use super::STYLES;
 
     #[derive(Deserialize)]
@@ -943,11 +944,17 @@ mod wire {
     #[derive(Deserialize, Default)]
     #[serde(rename_all = "camelCase", default)]
     pub struct Nodes {
+        #[serde(deserialize_with = "column")]
         pub parent_index: Vec<i64>,
+        #[serde(deserialize_with = "column")]
         pub node_type: Vec<i64>,
+        #[serde(deserialize_with = "column")]
         pub node_name: Vec<i64>,
+        #[serde(deserialize_with = "column")]
         pub node_value: Vec<i64>,
+        #[serde(deserialize_with = "column")]
         pub backend_node_id: Vec<i64>,
+        #[serde(deserialize_with = "column")]
         pub attributes: Vec<Vec<i64>>,
         pub shadow_root_type: Rare,
         pub input_value: Rare,
@@ -963,7 +970,9 @@ mod wire {
     #[derive(Deserialize, Default)]
     #[serde(default)]
     pub struct Rare {
+        #[serde(deserialize_with = "column")]
         index: Vec<i64>,
+        #[serde(deserialize_with = "column")]
         value: Vec<i64>,
     }
 
@@ -980,13 +989,16 @@ mod wire {
     #[derive(Deserialize, Default)]
     #[serde(rename_all = "camelCase", default)]
     pub struct Layout {
+        #[serde(deserialize_with = "column")]
         pub node_index: Vec<i64>,
         pub styles: Rows<i64, { STYLES + 1 }>,
         pub bounds: Rows<f64, 4>,
+        #[serde(deserialize_with = "column")]
         pub text: Vec<i64>,
         /// The WebDriver engines' page script (`wd/snapshot.js`) in place
         /// of `styles`: each row's index into `style_table`, the distinct
         /// tuples (-1 or past the end: none).
+        #[serde(deserialize_with = "column")]
         pub style_index: Vec<i64>,
         pub style_table: Rows<i64, { STYLES + 1 }>,
         /// And in place of `bounds`: four numbers for each row whose
@@ -1013,53 +1025,303 @@ mod wire {
     #[derive(Default)]
     pub struct Rows<T, const W: usize>(pub Vec<[T; W]>);
 
-    impl<'de, T: Fill + Deserialize<'de>, const W: usize> Deserialize<'de> for Rows<T, W> {
+    impl<'de, T: Num + serde::de::DeserializeOwned, const W: usize> Deserialize<'de> for Rows<T, W> {
         fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            struct Outer<T, const W: usize>(std::marker::PhantomData<T>);
-            struct Row<T, const W: usize>(std::marker::PhantomData<T>);
-            struct Cells<T, const W: usize>([T; W]);
-            impl<'de, T: Fill + Deserialize<'de>, const W: usize> Visitor<'de> for Row<T, W> {
-                type Value = Cells<T, W>;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    f.write_str("a list")
-                }
-                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                    let mut row = [T::FILL; W];
-                    for slot in row.iter_mut() {
-                        match seq.next_element()? {
-                            Some(v) => *slot = v,
-                            None => return Ok(Cells(row)),
-                        }
-                    }
-                    while seq.next_element::<IgnoredAny>()?.is_some() {}
-                    Ok(Cells(row))
-                }
-            }
-            impl<'de, T: Fill + Deserialize<'de>, const W: usize> Deserialize<'de> for Cells<T, W> {
-                fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                    d.deserialize_seq(Row::<T, W>(std::marker::PhantomData))
-                }
-            }
-            impl<'de, T: Fill + Deserialize<'de>, const W: usize> Visitor<'de> for Outer<T, W> {
-                type Value = Rows<T, W>;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    f.write_str("a list of lists")
-                }
-                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                    let mut rows = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-                    while let Some(Cells(row)) = seq.next_element::<Cells<T, W>>()? {
-                        rows.push(row);
-                    }
-                    Ok(Rows(rows))
-                }
-            }
-            d.deserialize_seq(Outer::<T, W>(std::marker::PhantomData))
+            column(d)
         }
+    }
+
+    /// A column of numbers: read from CBOR bytes in one loop ([`cbor::Nums`]),
+    /// or, as from JSON, through serde (`slow`). The loop reads only what
+    /// the serde read would read the same; on anything else it gives up and
+    /// the same bytes are read through serde.
+    pub trait Column: Sized {
+        fn fast(r: &mut cbor::Nums) -> Option<Self>;
+        fn slow<'de, D: Deserializer<'de>>(d: D) -> Result<Self, D::Error>;
+    }
+
+    /// A number a column holds, read from CBOR as serde reads it.
+    pub trait Num: Fill {
+        fn read(r: &mut cbor::Nums) -> Option<Self>;
+    }
+
+    impl Num for i64 {
+        fn read(r: &mut cbor::Nums) -> Option<i64> {
+            r.i64()
+        }
+    }
+
+    impl Num for f64 {
+        fn read(r: &mut cbor::Nums) -> Option<f64> {
+            r.f64()
+        }
+    }
+
+    impl Column for Vec<i64> {
+        fn fast(r: &mut cbor::Nums) -> Option<Self> {
+            let mut left = r.array()?;
+            let mut out = Vec::with_capacity(r.room(&left));
+            while r.more(&mut left)? {
+                out.push(r.i64()?);
+            }
+            Some(out)
+        }
+        fn slow<'de, D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            Vec::deserialize(d)
+        }
+    }
+
+    impl Column for Vec<Vec<i64>> {
+        fn fast(r: &mut cbor::Nums) -> Option<Self> {
+            let mut left = r.array()?;
+            let mut out = Vec::with_capacity(r.room(&left));
+            while r.more(&mut left)? {
+                out.push(Vec::<i64>::fast(r)?);
+            }
+            Some(out)
+        }
+        fn slow<'de, D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            Vec::deserialize(d)
+        }
+    }
+
+    impl<T: Num + serde::de::DeserializeOwned, const W: usize> Column for Rows<T, W> {
+        fn fast(r: &mut cbor::Nums) -> Option<Self> {
+            let mut left = r.array()?;
+            let mut out = Vec::with_capacity(r.room(&left));
+            while r.more(&mut left)? {
+                let mut cells = r.array()?;
+                let mut row = [T::FILL; W];
+                for slot in row.iter_mut() {
+                    if !r.more(&mut cells)? {
+                        break;
+                    }
+                    *slot = T::read(r)?;
+                }
+                // Places past W: skipped, if they are numbers.
+                while r.more(&mut cells)? {
+                    T::read(r)?;
+                }
+                out.push(row);
+            }
+            Some(Rows(out))
+        }
+        fn slow<'de, D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            rows_slow(d)
+        }
+    }
+
+    /// A column as [`Column`] says: the bytes CBOR hands over read in one
+    /// loop, else through serde; from JSON, through serde.
+    pub fn column<'de, D: Deserializer<'de>, C: Column>(d: D) -> Result<C, D::Error> {
+        struct Slow<C>(C);
+        impl<'de, C: Column> Deserialize<'de> for Slow<C> {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                C::slow(d).map(Slow)
+            }
+        }
+        struct Raw<C>(std::marker::PhantomData<C>);
+        impl<'de, C: Column> Visitor<'de> for Raw<C> {
+            type Value = C;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a column")
+            }
+            fn visit_borrowed_bytes<E: serde::de::Error>(self, bytes: &'de [u8]) -> Result<C, E> {
+                let mut r = cbor::Nums::new(bytes);
+                match C::fast(&mut r) {
+                    Some(c) if r.done() => Ok(c),
+                    _ => cbor::from_slice::<Slow<C>>(bytes).map(|s| s.0).map_err(E::custom),
+                }
+            }
+            fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<C, D::Error> {
+                C::slow(d)
+            }
+        }
+        d.deserialize_newtype_struct(cbor::RAW, Raw(std::marker::PhantomData))
+    }
+
+    /// [`Rows`] through serde, item by item.
+    fn rows_slow<'de, D: Deserializer<'de>, T: Fill + Deserialize<'de>, const W: usize>(
+        d: D,
+    ) -> Result<Rows<T, W>, D::Error> {
+        struct Outer<T, const W: usize>(std::marker::PhantomData<T>);
+        struct Row<T, const W: usize>(std::marker::PhantomData<T>);
+        struct Cells<T, const W: usize>([T; W]);
+        impl<'de, T: Fill + Deserialize<'de>, const W: usize> Visitor<'de> for Row<T, W> {
+            type Value = Cells<T, W>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut row = [T::FILL; W];
+                for slot in row.iter_mut() {
+                    match seq.next_element()? {
+                        Some(v) => *slot = v,
+                        None => return Ok(Cells(row)),
+                    }
+                }
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Cells(row))
+            }
+        }
+        impl<'de, T: Fill + Deserialize<'de>, const W: usize> Deserialize<'de> for Cells<T, W> {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                d.deserialize_seq(Row::<T, W>(std::marker::PhantomData))
+            }
+        }
+        impl<'de, T: Fill + Deserialize<'de>, const W: usize> Visitor<'de> for Outer<T, W> {
+            type Value = Rows<T, W>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list of lists")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut rows = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(Cells(row)) = seq.next_element::<Cells<T, W>>()? {
+                    rows.push(row);
+                }
+                Ok(Rows(rows))
+            }
+        }
+        d.deserialize_seq(Outer::<T, W>(std::marker::PhantomData))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// A column's fast CBOR read against the serde read of the same bytes
+    /// (the reference): random columns of every number form Chrome writes
+    /// and of forms it doesn't (f32, null, strings, nesting, huge or
+    /// non-finite numbers, cut-off bytes). Same value, or both refused.
+    #[test]
+    fn a_column_reads_from_cbor_as_serde_reads_it() {
+        use super::super::cbor;
+        use super::wire::{column, Column, Rows};
+        use serde::{Deserialize, Deserializer};
+        use std::fmt::Debug;
+
+        struct Fast<C>(C);
+        impl<'de, C: Column> Deserialize<'de> for Fast<C> {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                column(d).map(Fast)
+            }
+        }
+        struct Slow<C>(C);
+        impl<'de, C: Column> Deserialize<'de> for Slow<C> {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                C::slow(d).map(Slow)
+            }
+        }
+        // Whether serde read it, and whether the loop alone did.
+        fn same<C: Column, K: PartialEq + Debug>(bytes: &[u8], key: impl Fn(&C) -> K) -> (bool, bool) {
+            let fast = cbor::from_slice::<Fast<C>>(bytes).map(|c| key(&c.0));
+            let slow = cbor::from_slice::<Slow<C>>(bytes).map(|c| key(&c.0));
+            assert_eq!(fast.as_ref().ok(), slow.as_ref().ok(), "{bytes:02x?}");
+            let mut r = cbor::Nums::new(bytes);
+            let alone = C::fast(&mut r).filter(|_| r.done()).map(|c| key(&c));
+            if let Some(v) = &alone {
+                assert_eq!(Some(v), slow.as_ref().ok(), "the loop alone: {bytes:02x?}");
+            }
+            (slow.is_ok(), alone.is_some())
+        }
+
+        // Writes one made-up item, from a source of random numbers.
+        type Gen<'a> = dyn Fn(&mut dyn FnMut(u64) -> u64, &mut Vec<u8>) + 'a;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        // One item: mostly what Chrome writes, now and then what it doesn't.
+        let item = |rand: &mut dyn FnMut(u64) -> u64, out: &mut Vec<u8>| match rand(24) {
+            0..=7 => out.push(rand(24) as u8),
+            8..=10 => out.push(0x20 + rand(24) as u8),
+            11 => out.extend([0x19, rand(256) as u8, rand(256) as u8]),
+            12 => out.extend([0x3a, 0, 1, rand(256) as u8, 7]),
+            13 => {
+                out.push(if rand(2) == 0 { 0x1b } else { 0x3b });
+                out.extend([0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf0 + rand(16) as u8]);
+            }
+            14..=18 => {
+                let f = [
+                    rand(2000) as f64 / 8.0 - 100.0,
+                    rand(100) as f64,
+                    -0.0,
+                    f64::NAN,
+                    f64::INFINITY,
+                    1e20,
+                    1e22,
+                    9.3e18,
+                    i64::MIN as f64,
+                    1.5e-300,
+                ][rand(10) as usize];
+                out.push(0xfb);
+                out.extend(f.to_be_bytes());
+            }
+            19 => out.extend([0xfa, 0x3f, 0xc0, 0, 0]),
+            20 => out.push(0xf6),
+            21 => out.extend([0x61, b'x']),
+            22 => out.extend([0x9f, 0x01, 0xff]),
+            _ => out.extend([0xf5]),
+        };
+        let array = |rand: &mut dyn FnMut(u64) -> u64, out: &mut Vec<u8>, inner: &Gen<'_>| {
+            let n = rand(9);
+            let counted = rand(3) == 0;
+            // In an envelope mostly, as Chrome writes them; now and then
+            // with a length that is wrong.
+            let envelope = rand(4) != 0;
+            let start = out.len();
+            if envelope {
+                out.extend([0xd8, 0x18, 0x5a, 0, 0, 0, 0]);
+            }
+            out.push(if counted { 0x80 + n as u8 } else { 0x9f });
+            for _ in 0..n {
+                inner(rand, out);
+            }
+            if !counted {
+                out.push(0xff);
+            }
+            if envelope {
+                let len = ((out.len() - start - 7) as u32)
+                    .wrapping_add([0, 0, 0, 0, 0, 0, 0, 0, 1, u32::MAX][rand(10) as usize]);
+                out[start + 3..start + 7].copy_from_slice(&len.to_be_bytes());
+            }
+        };
+        let flat = |rand: &mut dyn FnMut(u64) -> u64, out: &mut Vec<u8>| array(rand, out, &item);
+        let (mut read, mut looped) = ([0usize; 4], [0usize; 4]);
+        for case in 0..20_000 {
+            let mut bytes = Vec::new();
+            let kind = case % 4;
+            if kind == 0 {
+                flat(&mut rand, &mut bytes);
+            } else {
+                array(&mut rand, &mut bytes, &flat);
+            }
+            // Now and then cut short, or with a byte after.
+            match rand(20) {
+                0 if !bytes.is_empty() => {
+                    let at = rand(bytes.len() as u64) as usize;
+                    bytes.truncate(at);
+                }
+                1 => bytes.push(0),
+                _ => {}
+            }
+            let ok = match kind {
+                0 => same::<Vec<i64>, _>(&bytes, |c| c.clone()),
+                1 => same::<Vec<Vec<i64>>, _>(&bytes, |c| c.clone()),
+                2 => same::<Rows<i64, 3>, _>(&bytes, |c| c.0.clone()),
+                _ => same::<Rows<f64, 4>, _>(&bytes, |c| c.0.iter().map(|r| r.map(f64::to_bits)).collect::<Vec<_>>()),
+            };
+            read[kind] += ok.0 as usize;
+            looped[kind] += ok.1 as usize;
+        }
+        // Both outcomes came up for every kind, and the loop read most of
+        // what serde did.
+        assert!(read.iter().all(|n| (500..4_500).contains(n)), "{read:?}");
+        assert!(read.iter().zip(looped).all(|(r, l)| l * 10 >= r * 7), "{read:?} {looped:?}");
+    }
+
     /// Chrome's answer to one capture in both pipe forms (`NV_CBOR_DIR`:
     /// json-<page>.json, a JSON-mode message; cbor-<page>.bin, a CBOR-mode
     /// one, from two browsers): the same columns from each (the browsers'
