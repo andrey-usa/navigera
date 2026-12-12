@@ -39,8 +39,8 @@ All notable changes to this project are documented here. The format follows
   4.29M instructions a call, the whole `ax` 26.10M -> 22.67M.
 - `ax` on a page of 800 DOM nodes or fewer is read from Chrome's page
   snapshot too, as a larger page already was, not from Chrome's own
-  accessibility tree: the same text, refs aside, in 3.6 times less time
-  on a 400-node article (23.7 -> 6.6 ms a call, 45.4M -> 13.2M
+  accessibility tree: the same text, refs aside, in 3.6 times less time (local
+  timing) on a 400-node article (23.7 -> 6.6 ms a call, 45.4M -> 13.2M
   instructions; most of the old cost was Chrome's answer turned into JSON
   values) and a third less on a six-element page (3.3 -> 2.2 ms). A page
   whose snapshot would print otherwise is read from Chrome's tree as
