@@ -1355,3 +1355,48 @@ fn a_small_page_reads_as_chromes_tree_does() {
     a.ok(&["goto", pages[2]]);
     assert!(a.text(&["ax"]).contains("Pretty-print"));
 }
+
+/// An `ax` again on a large page nothing changed is patched, not captured
+/// whole, where the page has buttons Chrome counts clickable by their kind
+/// (a form's submit and reset buttons, one outside naming its form), not
+/// by a listener: the snapshot's mark on them is no listener taken off.
+/// Read as an agent reads (compact output), where the journal is kept.
+#[test]
+fn an_unchanged_page_with_form_buttons_is_read_again_patched() {
+    if navigera::browser::resolve_executable_for(None, true).is_none() {
+        return;
+    }
+    let trace = std::env::temp_dir().join(format!("nv-cmd-buttons-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&trace);
+    let a = Agent::with_env("buttons", "chrome", None, &[("NAVIGERA_CDP_TRACE", trace.to_str().unwrap())]);
+    let page = "data:text/html,<form id=f><input id=q><button>Go</button><button type=submit>Send</button>\
+                <button type=reset>Clear</button><button type=button>Plain</button></form>\
+                <button type=submit form=f>Outside</button><div id=list></div>\
+                <script>for(let i=0;i<3000;i++){const p=document.createElement('p');p.textContent='row '+i;list.append(p)}</script>";
+    a.ok(&["goto", page]);
+    let captures = || {
+        std::fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("\"DOMSnapshot.captureSnapshot\""))
+            .count()
+    };
+    // As an agent reads it (compact output: the change journal kept).
+    let ax = || {
+        let out = a.command().env_remove("NAVIGERA_OUTPUT").arg("ax").stdin(Stdio::null()).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    // The first read captures the page and arms the journal; the next
+    // may capture again (the journal had not rested); from then on, reads
+    // are patched.
+    let first = ax();
+    assert!(first.contains("row ") && first.contains("Outside"), "{first}");
+    assert_eq!(ax(), first);
+    let settled = captures();
+    for _ in 0..3 {
+        assert_eq!(ax(), first);
+    }
+    assert_eq!(captures(), settled, "an unchanged page read again captured whole:\n{}", a.log_tail());
+    drop(a);
+    let _ = std::fs::remove_file(&trace);
+}

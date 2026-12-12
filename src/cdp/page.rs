@@ -8560,6 +8560,50 @@ fn clickable_by_rule(snap: &Snap, d: usize, i: usize) -> Option<bool> {
             }
             None
         }
+        // A submit or reset button with a form (Chrome's
+        // `HTMLButtonElement::WillRespondToMouseClickEvents`): its form
+        // the one its `form` attribute names, else the form it is in.
+        "BUTTON" => {
+            if has(i, "disabled") {
+                return Some(false);
+            }
+            if attr(i, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("button")) {
+                return Some(false);
+            }
+            let form = match attr(i, "form") {
+                Some(id) => (0..doc.parent.len())
+                    .find(|&k| doc.ty[k] == 1 && attr(k, "id") == Some(id))
+                    .is_some_and(|k| snap.at(doc.name[k]) == "FORM"),
+                None => {
+                    let mut at = doc.parent[i];
+                    let mut found = false;
+                    for _ in 0..256 {
+                        if at < 0 {
+                            break;
+                        }
+                        if snap.at(doc.name[at as usize]) == "FORM" {
+                            found = true;
+                            break;
+                        }
+                        at = doc.parent[at as usize];
+                    }
+                    found
+                }
+            };
+            // A disabled fieldset around it: this can't tell (its legend's
+            // first one stays enabled).
+            let mut at = doc.parent[i];
+            for _ in 0..256 {
+                if at < 0 {
+                    break;
+                }
+                if snap.at(doc.name[at as usize]) == "FIELDSET" && has(at as usize, "disabled") {
+                    return None;
+                }
+                at = doc.parent[at as usize];
+            }
+            Some(form)
+        }
         "SUMMARY" => {
             let p = doc.parent[i];
             if p < 0 || snap.at(doc.name[p as usize]) != "DETAILS" {
