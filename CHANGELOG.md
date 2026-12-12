@@ -37,6 +37,16 @@ All notable changes to this project are documented here. The format follows
   20,000 made-up columns. `ax` prints the same tree (page_a, page_b,
   page_c, eight ways). Same measurement: the snapshot's read 7.72M ->
   4.29M instructions a call, the whole `ax` 26.10M -> 22.67M.
+- `ax` on a page of 800 DOM nodes or fewer is read from Chrome's page
+  snapshot too, as a larger page already was, not from Chrome's own
+  accessibility tree: the same text, refs aside, in 3.6 times less time
+  on a 400-node article (23.7 -> 6.6 ms a call, 45.4M -> 13.2M
+  instructions; most of the old cost was Chrome's answer turned into JSON
+  values) and a third less on a six-element page (3.3 -> 2.2 ms). A page
+  whose snapshot would print otherwise is read from Chrome's tree as
+  before: a canvas with fallback content (Chrome shows it; it has no box)
+  and Chrome's JSON viewer (its controls are not in the snapshot). A test
+  checks both trees print the same on such pages.
 - `fill` sends the arm of its settle proof without waiting for its
   answer, as `eval` does: the page runs it before the fill, which comes
   right behind it on the same connection, so the proof is the same and
