@@ -298,5 +298,94 @@ class SnapshotFirst(unittest.TestCase):
         self.assertTrue(all(ops_agent.OPS.index(op) > i for op in ops_agent.LARGE_OPS))
 
 
+
+class SnapshotAgain(unittest.TestCase):
+    """snapshot-again: per rep a fresh page_a (untimed goto), the tool's own
+    first snapshot untimed and a rest, then the snapshot op's own timed call
+    and checks."""
+    SNAP = SnapshotFirst.SNAP
+
+    def nv(self, keep_document=False):
+        t = tool('nv')
+        page = {'seen': False}
+
+        def cli(argv, env, op, **kw):
+            if argv[3] == 'goto' and not keep_document:
+                page['seen'] = False
+            t.log('timed' if op in ops_agent.OPS else op, op, 1.0, True, ' '.join(argv[3:]))
+            return 1.0, self.SNAP if argv[3] == 'ax' else ''
+
+        def eval_value(expr):
+            self.assertEqual(expr, ops_agent.SNAP_AGAIN_STATE)
+            new = 0 if page['seen'] else 1
+            page['seen'] = True
+            return new
+        t.cli, t.eval_value = cli, eval_value
+        return t
+
+    def test_goto_and_first_snapshot_untimed_then_the_second_timed(self):
+        t = self.nv()
+        with patch.object(ops_agent.time, 'sleep'):
+            cell = t.run_op('snapshot-again', 3)
+        self.assertTrue(cell['ok'], cell)
+        self.assertEqual(cell['detail'], f'{len(self.SNAP.encode())} bytes')
+        self.assertEqual([(c['kind'], c['detail']) for c in t.calls],
+                         [('setup', 'goto http://fixture/page_a.html'), ('setup', 'ax'),
+                          ('timed', 'ax')] * 3)
+
+    def test_a_rest_between_the_two_reads(self):
+        t = self.nv()
+        order = []
+        cli = t.cli
+        t.cli = lambda argv, env, op, **kw: (order.append(argv[3]), cli(argv, env, op, **kw))[1]
+        with patch.object(ops_agent.time, 'sleep', side_effect=lambda s: order.append('rest')):
+            t.op_snapshot_again(0)
+        self.assertEqual(order, ['goto', 'rest', 'ax', 'rest', 'ax'])
+
+    def test_a_document_seen_before_fails_the_rep(self):
+        t = self.nv(keep_document=True)
+        with patch.object(ops_agent.time, 'sleep'):
+            cell = t.run_op('snapshot-again', 2)
+        self.assertFalse(cell['ok'])
+        self.assertEqual(len(cell['runs_ms']), 1)
+        self.assertIn('new document', cell['errors'][0])
+
+    def test_a_failed_first_read_fails_the_rep(self):
+        t = self.nv()
+        cli = t.cli
+        def bad_first(argv, env, op, **kw):
+            ms, out = cli(argv, env, op, **kw)
+            return ms, ('- generic\n' if op == 'setup' and argv[3] == 'ax' else out)
+        t.cli = bad_first
+        with patch.object(ops_agent.time, 'sleep'):
+            cell = t.run_op('snapshot-again', 2)
+        self.assertFalse(cell['ok'])
+        self.assertEqual(cell['runs_ms'], [])
+        self.assertEqual(len(cell['errors']), 2)
+
+    def test_library_without_a_snapshot_api_is_not_run(self):
+        for code in ('ppff', 'wdioff'):
+            cell = tool(code).run_op('snapshot-again', 10)
+            self.assertIsNone(cell['median_ms'])
+            self.assertIn('snapshot API', cell['not_run'])
+
+    def test_library_first_snapshot_setup_second_timed(self):
+        t = tool('pwff-node')
+        with patch.object(t, 'library_call', return_value=(2.0, self.SNAP)) as call, \
+                patch.object(t, 'eval_value', return_value=1), \
+                patch.object(ops_agent.time, 'sleep'):
+            self.assertEqual(t.op_snapshot_again(0), (2.0, 1, f'{len(self.SNAP.encode())} bytes'))
+        self.assertEqual([(c.args, c.kwargs) for c in call.call_args_list],
+                         [(('goto',), {'url': 'http://fixture/page_a.html', 'phase': 'setup'}),
+                          (('snapshot',), {'phase': 'setup'}),
+                          (('snapshot',), {})])
+
+    def test_after_snapshot_first_before_the_page_c_ops(self):
+        self.assertIn('snapshot-again', ops_agent.OWN_REST_OPS)
+        self.assertEqual(ladder.OPS, ops_agent.OPS)
+        i = ops_agent.OPS.index('snapshot-again')
+        self.assertEqual(ops_agent.OPS[i - 1], 'snapshot-first')
+        self.assertTrue(all(ops_agent.OPS.index(op) > i for op in ops_agent.LARGE_OPS))
+
 if __name__ == '__main__':
     unittest.main()

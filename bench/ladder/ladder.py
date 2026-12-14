@@ -204,7 +204,7 @@ OPTIONAL_SCENARIOS = ("eval", "cold", "realworld", "browse", "agent", "parallel"
 # Matched-operation per-call stage: one call per op, warm session.
 OPS = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
        "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
-       "click-large", "click-large-first")
+       "snapshot-again", "click-large", "click-large-first")
 # The default-viewport screenshot captures each tool's own viewport (different
 # pixel counts), so the losses compare screenshot-720 (one viewport) instead.
 OPS_NOT_RANKED = ("screenshot",)
@@ -2166,7 +2166,9 @@ def main() -> int:
                      "grows with the page shows; "
                      "`read-text` reads the heading; `snapshot` is each tool's default "
                      "accessibility output, and `snapshot-first` the same read as the "
-                     "first on a freshly loaded listing (goto untimed); `screenshot` writes a PNG at the tool's "
+                     "first on a freshly loaded listing (goto untimed), `snapshot-again` the "
+                     "second read of it before any action (goto and first read untimed); "
+                     "`screenshot` writes a PNG at the tool's "
                      "own default viewport (its size in the cell); `screenshot-720` "
                      "is the same capture after the tool's own resize command set "
                      "1280x720 (untimed, undone after); `form-batch` "

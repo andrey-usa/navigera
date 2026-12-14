@@ -17,6 +17,10 @@ Ops (all on the ladder fixtures, page_a unless noted):
   snapshot-first
                 the same snapshot as the first read of a freshly loaded
                 page_a (untimed goto and rest before each rep)
+  snapshot-again
+                the same snapshot as the second read of a freshly loaded
+                page_a, before any action: untimed goto, the tool's own
+                first snapshot and a rest before each rep
   screenshot    screenshot to a file, at the tool's own default viewport
   screenshot-720
                 the same capture after the tool's own resize command set a
@@ -305,11 +309,12 @@ FRAME_S = 1 / 60
 
 OPS = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
        "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
-       "click-large", "click-large-first")
+       "snapshot-again", "click-large", "click-large-first")
 # The ops whose timed call follows a rest of their own (a reset's, a
 # resize's or a load's); the others get the rep's offset as their rest.
 OWN_REST_OPS = ("fill", "click", "click-submit", "screenshot-720", "form-batch",
-                "click-first", "snapshot-first", "click-large", "click-large-first")
+                "click-first", "snapshot-first", "snapshot-again", "click-large",
+                "click-large-first")
 # The ops on page_c; the session goes back to page_a (untimed) after each.
 # They run last: after a visit to page_c, every tool's snapshot of page_a
 # took longer (locally navigera 8.3 -> 21.9 ms, agent-browser 33.6 -> 57.0),
@@ -338,6 +343,8 @@ FIRST_STATE = ("(() => [document.querySelectorAll('.card:not(.hidden)').length, 
 # snapshot-first's check: 1 when the document holds no mark from an earlier
 # rep (a new document), 0 when it does; marks it.
 SNAP_FIRST_STATE = "(() => window.__snapFirstSeen ? 0 : (window.__snapFirstSeen = 1))()"
+# snapshot-again's check, the same with its own mark.
+SNAP_AGAIN_STATE = "(() => window.__snapAgainSeen ? 0 : (window.__snapAgainSeen = 1))()"
 # page_c's state in one read: title, element count, open shadow roots,
 # #status, whether #more's row is marked, path. Single quotes only: the
 # browser-use route passes the expression inside a double-quoted string.
@@ -1196,6 +1203,21 @@ class Tool:
             raise RuntimeError(f"snapshot-first verify: new document {new!r} != '1'")
         return ms, calls, detail
 
+    def op_snapshot_again(self, rep: int):
+        # An agent's second look at a page it has not acted on yet: goto,
+        # snapshot, a model turn, snapshot. The goto, the first snapshot
+        # (the same call, untimed) and the rest are setup; the second
+        # snapshot is the snapshot op's call, checked the same way.
+        self.goto_setup(f"{self.base}/page_a.html")
+        self.snapshot_call("setup")
+        self.rest(SETUP_REST_S)
+        ms, calls, detail = self.snapshot_call("snapshot-again")
+        # Untimed, after both reads: the document read is a new one.
+        new = str(self.eval_value(SNAP_AGAIN_STATE))
+        if new != "1":
+            raise RuntimeError(f"snapshot-again verify: new document {new!r} != '1'")
+        return ms, calls, detail
+
     def snapshot_call(self, op: str):
         """One snapshot, each tool's default output; timed when op is."""
         if self.library:
@@ -1497,14 +1519,16 @@ class Tool:
 
     OP_METHODS = {
         "goto": op_goto, "fill": op_fill, "click": op_click,
-        "click-first": op_click_first, "snapshot-first": op_snapshot_first, "click-submit": op_click_submit, "click-large": op_click_large,
+        "click-first": op_click_first, "snapshot-first": op_snapshot_first,
+        "snapshot-again": op_snapshot_again, "click-submit": op_click_submit, "click-large": op_click_large,
         "click-large-first": op_click_large_first, "read-text": op_read_text,
         "snapshot": op_snapshot, "screenshot": op_screenshot,
         "screenshot-720": op_screenshot_720, "form-batch": op_form_batch,
     }
 
     def run_op(self, op: str, reps: int, seed: int = 0, rep_offset: int = 0) -> dict:
-        if self.library and op in ("snapshot", "snapshot-first") and self.name in ("ppff", "wdioff"):
+        if (self.library and op in ("snapshot", "snapshot-first", "snapshot-again")
+                and self.name in ("ppff", "wdioff")):
             reason = ("Puppeteer BiDi has no accessibility snapshot API" if self.name == "ppff"
                       else "WebdriverIO has no Firefox accessibility snapshot API")
             return {"runs_ms": [], "median_ms": None, "calls": 0, "ok": False,
