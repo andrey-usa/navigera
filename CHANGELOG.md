@@ -53,7 +53,10 @@ All notable changes to this project are documented here. The format follows
   listener, and the read took that mark with no listener behind it for a
   listener taken off, and captured the page whole every time. The
   benchmark's page_a (one such button): `ax` again 12.1-12.8 -> 5.7 ms
-  (local, the same build otherwise). A test reads a page with such
+  (local, the same build otherwise); on CI, the ops benchmark's
+  `snapshot-again` (a freshly loaded page_a read a second time, before
+  any action; run 49202099061, n=30 each) 15.2 -> 6.5 ms median, 8.40 ms
+  faster [7.99, 8.80]. A test reads a page with such
   buttons five times: no capture after the second read.
 - `fill` sends the arm of its settle proof without waiting for its
   answer, as `eval` does: the page runs it before the fill, which comes
