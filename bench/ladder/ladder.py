@@ -474,6 +474,8 @@ class BrowserSampler(threading.Thread):
         self._types: dict[int, str] = {}
 
     def run(self):
+        if os.environ.get("LADDER_NO_SAMPLER"):
+            return
         t0 = time.perf_counter()
         stride = max(1, round(PSS_MS / 50))
         tick = 0

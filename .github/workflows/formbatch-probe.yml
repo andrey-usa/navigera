@@ -32,6 +32,7 @@ jobs:
         run: |
           rustup target add x86_64-unknown-linux-musl
           cargo build --release --locked --bin navigera --target x86_64-unknown-linux-musl
+          echo "NAVIGERA=$PWD/target/x86_64-unknown-linux-musl/release/navigera" >> "$GITHUB_ENV"
       - name: Chrome version
         run: |
           echo "CHROME_BIN=$(which google-chrome)" >> "$GITHUB_ENV"
@@ -39,16 +40,24 @@ jobs:
           lscpu | grep 'Model name'
       - name: Fixtures
         run: python3 bench/ladder/gen_fixtures.py
-      - name: Probe
+      - name: Ladder ops (sampler on)
+        env: { NV_T: "${{ runner.temp }}/ladder-on.txt", LADDER_OUT: "${{ runner.temp }}/lad-on" }
+        run: bash bench/probe/ladder-ops.sh
+      - name: Ladder ops (sampler off)
+        env: { NV_T: "${{ runner.temp }}/ladder-off.txt", LADDER_OUT: "${{ runner.temp }}/lad-off", LADDER_NO_SAMPLER: "1" }
+        run: bash bench/probe/ladder-ops.sh
+      - name: Probe (control)
         run: |
-          python3 bench/probe/formbatch.py --navigera "$PWD/target/x86_64-unknown-linux-musl/release/navigera" \
-            --agent-browser "$(which agent-browser)" --reps 40 --out "$RUNNER_TEMP/fb" --fixtures bench/ladder/fixtures
-      - name: Probe again (same runner)
-        run: |
-          python3 bench/probe/formbatch.py --navigera "$PWD/target/x86_64-unknown-linux-musl/release/navigera" \
-            --agent-browser "$(which agent-browser)" --reps 40 --out "$RUNNER_TEMP/fb2" --fixtures bench/ladder/fixtures
+          python3 bench/probe/formbatch.py --navigera "$NAVIGERA" \
+            --agent-browser "$(which agent-browser)" --reps 20 --out "$RUNNER_TEMP/fb" --fixtures bench/ladder/fixtures
+      - name: Ladder ops (sampler on, again)
+        env: { NV_T: "${{ runner.temp }}/ladder-on2.txt", LADDER_OUT: "${{ runner.temp }}/lad-on2" }
+        run: bash bench/probe/ladder-ops.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: formbatch-traces
-          path: ${{ runner.temp }}/fb*
+          path: |
+            ${{ runner.temp }}/fb
+            ${{ runner.temp }}/ladder-*.txt
+            ${{ runner.temp }}/lad-*/ops

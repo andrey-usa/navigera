@@ -10,13 +10,44 @@ from collections import defaultdict
 from pathlib import Path
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--navigera", required=True)
+if len(sys.argv) > 2 and sys.argv[1] == "--summarize":
+    SUMMARIZE = sys.argv[2:]
+else:
+    SUMMARIZE = None
+ap.add_argument("--navigera", required=not SUMMARIZE)
 ap.add_argument("--agent-browser", default="")
 ap.add_argument("--reps", type=int, default=30)
-ap.add_argument("--out", required=True)
-ap.add_argument("--fixtures", required=True)
+ap.add_argument("--out", required=not SUMMARIZE)
+ap.add_argument("--fixtures", required=not SUMMARIZE)
 ap.add_argument("--file-url", action="store_true", help="file:// instead of a local http server")
-a = ap.parse_args()
+a = ap.parse_args([] if SUMMARIZE else None)
+def notice(title, lines):
+    msg = "%0A".join(l.replace("%", "%25") for l in lines)
+    print(f"::notice title={title}::{msg}", flush=True)
+
+def timeline(path, start, end):
+    rows = [l.rstrip("\n").split(" ", 5) for l in open(path)]
+    rows.sort(key=lambda r: int(r[0]))
+    reps, cur = [], None
+    for r in rows:
+        if r[2] == "MARK" and r[4] == start: cur = {"t0": int(r[0]), "cmds": []}
+        elif r[2] == "MARK" and r[4] == end and cur: cur["tot"] = (int(r[0]) - cur["t0"]) / 1000; reps.append(cur); cur = None
+        elif cur and r[2] in ("send", "post"): cur["cmds"].append(r)
+    # the most common command sequence
+    seqs = defaultdict(list)
+    for x in reps: seqs[tuple((r[2], r[4], r[5][:40]) for r in x["cmds"])].append(x)
+    seq, xs = max(seqs.items(), key=lambda kv: len(kv[1]))
+    lines = [f"{start}..{end}: {len(xs)}/{len(reps)} reps share this sequence; total median {st.median(x['tot'] for x in xs):.2f} ms"]
+    for k, c in enumerate(seq):
+        s = st.median((int(x["cmds"][k][0]) - x["t0"]) / 1000 for x in xs)
+        d = st.median(int(x["cmds"][k][1]) / 1000 for x in xs)
+        lines.append(f"{k:2d} +{s:6.2f} dur {d:5.2f} {c[0]} {c[1]} {c[2]}")
+    return lines
+
+if SUMMARIZE:
+    for f in SUMMARIZE:
+        l = timeline(f, "B-start", "B-end"); print("\n".join(l)); notice(f"batch per command: {Path(f).name}", l)
+    sys.exit(0)
 out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
 if a.file_url:
     url = f"file://{Path(a.fixtures).resolve()}/page_a.html"

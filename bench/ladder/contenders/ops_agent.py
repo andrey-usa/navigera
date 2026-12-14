@@ -107,6 +107,14 @@ from cli_agent import Mcp, mcp_json, ref_for, run, uid_for  # noqa: E402
 os.environ.pop("NAVIGERA_OUTPUT", None)
 
 
+def nvt_mark(m: str):
+    """Experiment: a mark line in navigera's NV_T command trace."""
+    p = os.environ.get("NV_T")
+    if p:
+        with open(p, "a") as f:
+            f.write(f"{time.time_ns() // 1000} 0 MARK 0 {m}\n")
+
+
 def parse_scalar(text: str):
     """Parse a tool's printed scalar value: JSON when it parses, else raw text.
 
@@ -1461,8 +1469,10 @@ class Tool:
             ]) + "\n"
             # Compact (default) output: a failed step exits nonzero, which
             # run() raises on; the status is verified untimed below.
+            nvt_mark("B-start")
             ms, _ = self.cli([exe, "--session", self.session, "batch", "-"],
                              dict(os.environ), "form-batch", stdin=lines)
+            nvt_mark("B-end")
             calls = 1
         elif self.name == "ab":
             exe = os.environ.get("AGENT_BROWSER", "agent-browser")
