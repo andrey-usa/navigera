@@ -6,11 +6,64 @@
 /// caller's job when that job allows it (Node's child-process job does),
 /// and without a copy of our stdio handles — an inherited stdout would keep
 /// the caller's pipe open, and a shell waiting for EOF would hang until the
-/// detached process exits.
+/// detached process exits. On Unix the same holds for every other
+/// descriptor this process was handed open across exec (`start 9>&1 | cat`,
+/// or a pipe a multithreaded caller made while another thread spawned us:
+/// on macOS Rust sets close-on-exec on a new pipe after making it): the
+/// detached process gets none of them.
 #[cfg(unix)]
 pub fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
-    cmd.process_group(0).spawn()
+    cmd.process_group(0);
+    let handed = open_across_exec();
+    if !handed.is_empty() {
+        // SAFETY: only fcntl, async-signal-safe, between fork and exec; the
+        // list was made before the fork and is only read here. Ours keep
+        // their flags: the child's copies close at its exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                for &fd in &handed {
+                    fcntl(fd, F_SETFD, FD_CLOEXEC);
+                }
+                Ok(())
+            });
+        }
+    }
+    cmd.spawn()
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+}
+// Linux and macOS values.
+#[cfg(unix)]
+const F_GETFD: i32 = 1;
+#[cfg(unix)]
+const F_SETFD: i32 = 2;
+#[cfg(unix)]
+const FD_CLOEXEC: i32 = 1;
+
+/// This process's descriptors above stderr that an exec would pass on:
+/// Rust opens its own close-on-exec, so these were handed to us. Listed
+/// from /dev/fd (/proc/self/fd on Linux); without it, the first 1024 are
+/// probed.
+#[cfg(unix)]
+fn open_across_exec() -> Vec<i32> {
+    let listed: Option<Vec<i32>> = std::fs::read_dir("/dev/fd")
+        .ok()
+        .map(|dir| dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect());
+    let candidates = listed.unwrap_or_else(|| (3..1024).collect());
+    candidates
+        .into_iter()
+        .filter(|&fd| fd > 2)
+        // SAFETY: F_GETFD only reads the descriptor's flags; a closed one
+        // (the listing's own) answers -1.
+        .filter(|&fd| {
+            let flags = unsafe { fcntl(fd, F_GETFD) };
+            flags >= 0 && flags & FD_CLOEXEC == 0
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -284,6 +337,39 @@ pub(crate) fn write_script(path: &std::path::Path, body: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// A descriptor this process was handed open across exec reaches a
+    /// plain child but not a detached one; the parent's copy stays open
+    /// and keeps its flags.
+    #[cfg(unix)]
+    #[test]
+    fn a_detached_child_gets_no_descriptor_handed_to_us() {
+        use std::os::fd::AsRawFd;
+        const F_DUPFD: i32 = 0;
+        let (_read, write) = std::io::pipe().unwrap();
+        // SAFETY: F_DUPFD makes a copy without close-on-exec (as a caller's
+        // `9>&1` would hand us), closed below.
+        let handed = unsafe { super::fcntl(write.as_raw_fd(), F_DUPFD, 3) };
+        assert!(handed > 2);
+        let holds = |detached: bool| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", "if [ -e /dev/fd/$0 ]; then echo held; else echo none; fi"])
+                .arg(handed.to_string())
+                .stdout(std::process::Stdio::piped());
+            let child = if detached { super::spawn_detached(&mut cmd) } else { cmd.spawn() }.unwrap();
+            String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap().trim().to_string()
+        };
+        assert_eq!(holds(false), "held", "the test's descriptor does not reach a plain child");
+        assert_eq!(holds(true), "none", "a detached child got the descriptor");
+        // SAFETY: plain flag reads and the close of our own copy.
+        unsafe {
+            assert_eq!(super::fcntl(handed, super::F_GETFD) & super::FD_CLOEXEC, 0, "our copy changed");
+            close(handed);
+        }
+        extern "C" {
+            fn close(fd: i32) -> i32;
+        }
+    }
+
     /// A child that exits is gone once reaped (not a zombie counted as
     /// running); a running child and a live process not ours are not gone.
     #[cfg(unix)]
