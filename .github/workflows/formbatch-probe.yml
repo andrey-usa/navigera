@@ -1,0 +1,54 @@
+name: formbatch-probe
+# Experiment: per-command times of the bench's form-batch flow on the bench's runner.
+on:
+  push:
+    branches: [experiment-68]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          toolchain: stable
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - name: Install agent-browser
+        run: npm install -g agent-browser@latest && agent-browser --version
+      - uses: ./.github/actions/apt-install
+        with:
+          packages: musl-tools
+      - name: Build navigera (static musl, as released)
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked --bin navigera --target x86_64-unknown-linux-musl
+      - name: Chrome version
+        run: |
+          echo "CHROME_BIN=$(which google-chrome)" >> "$GITHUB_ENV"
+          google-chrome --version
+          lscpu | grep 'Model name'
+      - name: Fixtures
+        run: python3 bench/ladder/gen_fixtures.py
+      - name: Probe
+        run: |
+          python3 bench/probe/formbatch.py --navigera "$PWD/target/x86_64-unknown-linux-musl/release/navigera" \
+            --agent-browser "$(which agent-browser)" --reps 40 --out "$RUNNER_TEMP/fb" --fixtures bench/ladder/fixtures
+      - name: Probe again (same runner)
+        run: |
+          python3 bench/probe/formbatch.py --navigera "$PWD/target/x86_64-unknown-linux-musl/release/navigera" \
+            --agent-browser "$(which agent-browser)" --reps 40 --out "$RUNNER_TEMP/fb2" --fixtures bench/ladder/fixtures
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: formbatch-traces
+          path: ${{ runner.temp }}/fb*

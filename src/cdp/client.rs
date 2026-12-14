@@ -660,6 +660,7 @@ impl CdpClient {
     /// to the same renderer has been answered.
     pub fn post_kept(&self, method: &str, params: Value, session_id: Option<&str>) -> Posted {
         trace(method, &params);
+        tline(method, "post", tline_head(method, &params));
         let unsent = Posted { method: method.to_string(), answer: None };
         if self.inner.closed.load(Ordering::SeqCst) {
             return unsent;
@@ -704,6 +705,7 @@ impl CdpClient {
         raw: bool,
     ) -> Result<Reply> {
         trace(method, &params);
+        let tl = tline_head(method, &params);
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         if self.inner.closed.load(Ordering::SeqCst) {
@@ -746,6 +748,7 @@ impl CdpClient {
             }
             Ok(Ok(response)) => response,
         };
+        tline(method, "send", tl);
         match response {
             Ok(value) => {
                 self.unproven(counted);
@@ -833,6 +836,28 @@ impl CdpClient {
     /// After this, `send` fails fast.
     pub fn shutdown(&self) {
         self.inner.writer.lock().unwrap().take();
+    }
+}
+
+
+/// local probe: NV_T=<file> gets one line per command: start (us since epoch), duration (us), method, head.
+fn tline_head(method: &str, params: &Value) -> Option<(std::time::SystemTime, std::time::Instant, String)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("NV_T").is_some()) { return None; }
+    let src = params.get("functionDeclaration").or_else(|| params.get("expression")).and_then(Value::as_str).unwrap_or("");
+    let mut h: String = src.chars().filter(|c| !c.is_whitespace()).take(70).collect();
+    if method.starts_with("Input.") { h = params.get("type").and_then(Value::as_str).unwrap_or("").to_string(); }
+    h.push_str(&format!(" len={}", src.len()));
+    Some((std::time::SystemTime::now(), std::time::Instant::now(), h))
+}
+fn tline(method: &str, kind: &str, t: Option<(std::time::SystemTime, std::time::Instant, String)>) {
+    use std::io::Write as _;
+    let Some((wall, t0, head)) = t else { return };
+    let us = wall.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
+    let d = t0.elapsed().as_micros();
+    let line = format!("{us} {d} {kind} {} {method} {head}\n", std::process::id());
+    if let Some(path) = std::env::var_os("NV_T") {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) { let _ = f.write_all(line.as_bytes()); }
     }
 }
 
