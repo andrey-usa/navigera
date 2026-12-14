@@ -82,6 +82,21 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
+- On Linux and macOS, `start` no longer leaves its caller waiting for up
+  to the session's idle timeout (600 s): the session server, the shared
+  browser's host and a `--profile` browser kept every descriptor the
+  caller had handed `start` open across exec, so a caller reading a pipe
+  to its end hung until the session ended. `navigera start 9>&1 | cat`
+  hung (40 s timeout here); it now ends in 0.13 s. On macOS a program
+  that starts several sessions at once from threads (Rust sets
+  close-on-exec on a new pipe there only after making it) could hand one
+  `start` another's output pipe without meaning to. A detached process now
+  gets none of them; `start`'s own descriptors are left as they are.
+- `fcntl`, used to hand a Chrome launched on a pipe its two descriptors,
+  is declared variadic, as in C. Declared with a fixed third argument, on
+  Apple silicon that argument went into a register while `fcntl` reads it
+  from the stack (Apple's arm64 convention for variadic arguments). No
+  failure was seen from it.
 
 ## [0.19.1] - 2026-12-07
 
