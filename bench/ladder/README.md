@@ -112,6 +112,18 @@ devicePixelRatio, read untimed (the tools' default viewports differ, so
 `screenshot` asserts no single size; `screenshot-720` asserts 1280x720).
 Each screenshot cell records the PNG's size and the dpr it was taken at.
 
+The agent tools install at their newest release, except agent-browser,
+pinned to 0.45.0 (`AB_VERSION` in `bench.yml`; the `agent_browser`
+dispatch input takes another version or `latest`). 0.45.1 waits for
+scrolling to settle after every input command (`click`, `fill`, `focus`,
+`press`, `check`, `select`, `scroll`, ...) before it answers: at least two
+frames and 32 ms with nothing scrolling, and no option turns the wait off.
+On the same CPU and Chrome that put 39-45 ms on each input call (click
+6.66 -> 46.05 ms, fill 6.37 -> 48.79, form-batch 19.75 -> 161.34; runs
+47910851421 and 49476792123), while read-text, snapshot and screenshot
+stayed level. 0.45.0 is its fastest current release; the pin is checked
+again at each agent-browser release.
+
 ## Accounting
 
 * **wall** — best of N, `perf_counter` around the run; `publish.json` also
