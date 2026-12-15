@@ -207,6 +207,10 @@ jobs:
         run: |
           npm install -g "agent-browser@$AB_VERSION" @playwright/cli@latest @playwright/mcp@latest chrome-devtools-mcp@latest
           npm ls -g --depth=0
+          newest=$(npm view agent-browser version 2>/dev/null || true)
+          if [ -n "$newest" ] && [ "$AB_VERSION" != latest ] && [ "$AB_VERSION" != "$newest" ]; then
+            echo "::notice title=agent-browser pin::measured $AB_VERSION, newest is $newest: check the pin (bench/ladder/README.md, Agent tools)"
+          fi
 
       - name: Install browser-use CLI (ops stage)
         # Optional: the ops stage drives it via its exec model (one Python
