@@ -368,7 +368,7 @@ if ops:
     ops_cols += [o for o in ops if o["name"] not in ops_order]
     op_names = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
                 "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
-                "snapshot-again", "click-large", "click-large-first")
+                "snapshot-again", "click-after-read", "click-large", "click-large-first")
     ops_label = {**label,
                  "navigera (baseline)": "`navigera` (baseline build)",
                  "navigera (A/A)": "`navigera` (this build again)",
@@ -392,7 +392,9 @@ if ops:
         "`read-text` reads the heading; `snapshot` is each tool's default",
         "accessibility output, and `snapshot-first` the same read as the first on a",
         "freshly loaded listing (goto untimed), `snapshot-again` the second read of it",
-        "before any action (goto and first read untimed); `screenshot` writes a PNG at the tool's own default",
+        "before any action (goto and first read untimed); `click-after-read` is",
+        "click-submit's click after the tool's own snapshot (untimed), an agent's",
+        "read-then-act; `screenshot` writes a PNG at the tool's own default",
         "viewport (the PNG's size in the cell); `screenshot-720` is the same capture after",
         "the tool's own resize command set a 1280x720 viewport (untimed, undone after), so",
         "every tool captures the same pixels; `form-batch` fills two fields,",
@@ -628,7 +630,7 @@ for nav_ops in nav_arms:
     engine = ops_engine(nav_ops)
     for op in ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
                "screenshot-720", "form-batch", "click-first", "snapshot-first",
-               "snapshot-again", "click-large", "click-large-first"):
+               "snapshot-again", "click-after-read", "click-large", "click-large-first"):
         mine = (nav_ops.get("cells") or {}).get(op) or {}
         mine_ms, mine_calls = rank_ms(op, mine), mine.get("calls")
         if mine_ms is None or mine.get("incomplete"):

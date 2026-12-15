@@ -21,6 +21,10 @@ Ops (all on the ladder fixtures, page_a unless noted):
                 the same snapshot as the second read of a freshly loaded
                 page_a, before any action: untimed goto, the tool's own
                 first snapshot and a rest before each rep
+  click-after-read
+                the same click as click-submit, after the tool's own read:
+                click-submit's reset, then the tool's own snapshot and a
+                rest before each rep (untimed), then the timed click
   screenshot    screenshot to a file, at the tool's own default viewport
   screenshot-720
                 the same capture after the tool's own resize command set a
@@ -309,12 +313,12 @@ FRAME_S = 1 / 60
 
 OPS = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
        "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
-       "snapshot-again", "click-large", "click-large-first")
+       "snapshot-again", "click-after-read", "click-large", "click-large-first")
 # The ops whose timed call follows a rest of their own (a reset's, a
 # resize's or a load's); the others get the rep's offset as their rest.
 OWN_REST_OPS = ("fill", "click", "click-submit", "screenshot-720", "form-batch",
-                "click-first", "snapshot-first", "snapshot-again", "click-large",
-                "click-large-first")
+                "click-first", "snapshot-first", "snapshot-again", "click-after-read",
+                "click-large", "click-large-first")
 # The ops on page_c; the session goes back to page_a (untimed) after each.
 # They run last: after a visit to page_c, every tool's snapshot of page_a
 # took longer (locally navigera 8.3 -> 21.9 ms, agent-browser 33.6 -> 57.0),
@@ -442,6 +446,8 @@ class Tool:
         self.lost_page = ""
         # The current rep's rest offset (s); rest() adds it.
         self.jitter_s = 0.0
+        # The MCP tools' last snapshot text (snapshot_call), else None.
+        self.last_snap = None
 
     # -- generic plumbing -------------------------------------------------
     def log(self, kind: str, op: str, ms: float | None, ok: bool, detail: str = ""):
@@ -787,16 +793,18 @@ class Tool:
                     "qty": r'textbox "Qty"', "place": r'button "Place order"',
                     "more": r'button "More"'}
 
-    def _mcp_resolve_one(self, element: str):
+    def _mcp_resolve_one(self, element: str, snap: str | None = None):
         """Resolve one element's ref/uid from a fresh snapshot (untimed setup).
 
         chrome-devtools-mcp uids (and Playwright MCP refs on releases without
         selector targets) are per-snapshot: a navigation, or another snapshot,
         invalidates them. Resolving right before the timed call is the tool's
         own workflow (snapshot, then act) — the snapshot itself is setup, not
-        part of the timed op.
+        part of the timed op. snap is a snapshot the caller just took, so
+        the read before an action is not taken twice.
         """
-        snap = self._mcp_snapshot_text("setup")
+        if snap is None:
+            snap = self._mcp_snapshot_text("setup")
         if self.name == "pwmcp":
             if element == "q":
                 self._refs["q"] = first_textbox_ref(snap)
@@ -833,19 +841,19 @@ class Tool:
             ms, _ = self._cd_call("fill", {"uid": self._uids[element], "value": value}, op)
         return ms
 
-    def _mcp_click(self, element: str, op: str) -> float:
+    def _mcp_click(self, element: str, op: str, snap: str | None = None) -> float:
         assert self.mcp
         if self.name == "pwmcp":
             if "target" in self.mcp.schemas.get("browser_type", {}):
                 ms, _ = self._mcp_call("browser_click", {"target": f"#{element}"}, op)
             else:
-                self._mcp_resolve_one(element)
+                self._mcp_resolve_one(element, snap)
                 name = {"search": "Search button", "place": "Place order button",
                         "more": "More button"}[element]
                 ms, _ = self._mcp_call("browser_click",
                                        {"element": name, "ref": self._refs[element]}, op)
         else:
-            self._mcp_resolve_one(element)
+            self._mcp_resolve_one(element, snap)
             ms, _ = self._cd_call("click", {"uid": self._uids[element]}, op)
         return ms
 
@@ -1033,39 +1041,63 @@ class Tool:
             raise RuntimeError(f"click-first verify: visible|new document {got!r} != {want!r}")
         return ms, 1, ""
 
-    def op_click_submit(self, rep: int):
-        # Same starting state every rep: clear the status + counter (untimed).
-        self.setup("document.getElementById('status').textContent=''; window.__placed=0")
+    # click-submit's starting state every rep: the status and the counter
+    # cleared (untimed).
+    PLACE_RESET = "document.getElementById('status').textContent=''; window.__placed=0"
+
+    def click_place(self, op: str, snap: str | None = None) -> float:
+        """Click #place, each tool's own click; timed (op is one of OPS).
+        snap: the MCP snapshot just read, for the tools that click by ref."""
         if self.library:
             ms, _ = self.library_call("click", selector="#place")
         elif self.name == "nv":
             exe = self.args.navigera or os.environ["NAVIGERA"]
             ms, _ = self.cli([exe, "--session", self.session, "click",
-                              "--selector", "#place"], dict(os.environ), "click-submit")
+                              "--selector", "#place"], dict(os.environ), op)
         elif self.name == "ab":
             exe = os.environ.get("AGENT_BROWSER", "agent-browser")
             ms, _ = self.cli([exe, "--session", self.session,
-                              "click", "#place"], dict(os.environ), "click-submit")
+                              "click", "#place"], dict(os.environ), op)
         elif self.name == "pw":
             exe = os.environ.get("PLAYWRIGHT_CLI", "playwright-cli")
             ms, out = self.cli([exe, f"-s={self.session}", "click", "#place"],
-                               dict(os.environ), "click-submit", cwd=self.cwd)
+                               dict(os.environ), op, cwd=self.cwd)
         elif self.name in ("pwmcp", "cdmcp"):
-            ms = self._mcp_click("place", "click-submit")
+            ms = self._mcp_click("place", op, snap)
         else:  # bu
             # Timed work is the click only; the placed/status reads are the
-            # shared untimed verification below, like every other tool.
-            ms, _ = self._bu_exec(BU_CLICK + 'click_named("Place order")\n',
-                                  "click-submit")
+            # shared untimed verification, like every other tool.
+            ms, _ = self._bu_exec(BU_CLICK + 'click_named("Place order")\n', op)
+        return ms
+
+    def check_placed(self, op: str):
+        """Untimed: one order placed by the click, and no navigation."""
         placed = self.eval_value(PLACED)
         status = self.eval_value(STATUS)
         url = self.eval_value(URL)
         if placed != 1:
-            raise RuntimeError(f"click-submit verify: __placed {placed} != 1")
+            raise RuntimeError(f"{op} verify: __placed {placed} != 1")
         if not isinstance(status, str) or not status.startswith("placed:"):
-            raise RuntimeError(f"click-submit verify: status {status!r} has no 'placed:'")
+            raise RuntimeError(f"{op} verify: status {status!r} has no 'placed:'")
         if not url.startswith(self.base):
-            raise RuntimeError(f"click-submit verify: navigation happened: {url}")
+            raise RuntimeError(f"{op} verify: navigation happened: {url}")
+
+    def op_click_submit(self, rep: int):
+        self.setup(self.PLACE_RESET)
+        ms = self.click_place("click-submit")
+        self.check_placed("click-submit")
+        return ms, 1, ""
+
+    def op_click_after_read(self, rep: int):
+        # An agent's usual path: read the page, then act on it. The reset
+        # comes first, so the page read is the page clicked; then the
+        # tool's own snapshot (the snapshot op's call and checks, untimed)
+        # and a model turn's rest; the click is click-submit's.
+        self.setup(self.PLACE_RESET)
+        self.snapshot_call("setup")
+        self.rest(SETUP_REST_S)
+        ms = self.click_place("click-after-read", self.last_snap)
+        self.check_placed("click-after-read")
         return ms, 1, ""
 
     def goto_setup(self, url: str):
@@ -1260,6 +1292,8 @@ class Tool:
         # MCP tools the text is the snapshot text; for the rest it is the
         # timed call's output.
         snap_text = text if self.name in ("pwmcp", "cdmcp") else out
+        # The MCP tools click by a ref from the snapshot an agent read.
+        self.last_snap = snap_text if self.name in ("pwmcp", "cdmcp") else None
         if self.name == "vibiumff":
             # Inspect the library's actual AX data, never replace absent names
             # with DOM text to manufacture an equivalent-looking snapshot.
@@ -1520,17 +1554,21 @@ class Tool:
     OP_METHODS = {
         "goto": op_goto, "fill": op_fill, "click": op_click,
         "click-first": op_click_first, "snapshot-first": op_snapshot_first,
-        "snapshot-again": op_snapshot_again, "click-submit": op_click_submit, "click-large": op_click_large,
+        "snapshot-again": op_snapshot_again, "click-after-read": op_click_after_read,
+        "click-submit": op_click_submit, "click-large": op_click_large,
         "click-large-first": op_click_large_first, "read-text": op_read_text,
         "snapshot": op_snapshot, "screenshot": op_screenshot,
         "screenshot-720": op_screenshot_720, "form-batch": op_form_batch,
     }
 
     def run_op(self, op: str, reps: int, seed: int = 0, rep_offset: int = 0) -> dict:
-        if (self.library and op in ("snapshot", "snapshot-first", "snapshot-again")
+        if (self.library and op in ("snapshot", "snapshot-first", "snapshot-again",
+                                    "click-after-read")
                 and self.name in ("ppff", "wdioff")):
             reason = ("Puppeteer BiDi has no accessibility snapshot API" if self.name == "ppff"
                       else "WebdriverIO has no Firefox accessibility snapshot API")
+            if op == "click-after-read":
+                reason += ", so no read before the click"
             return {"runs_ms": [], "median_ms": None, "calls": 0, "ok": False,
                     "not_run": reason}
         method = self.OP_METHODS[op]

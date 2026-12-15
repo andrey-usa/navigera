@@ -82,7 +82,9 @@ freshly loaded `page_c`, untimed goto before each rep), `read-text`,
 `snapshot`, `snapshot-first` (the same read as the first of a freshly
 loaded `page_a`, untimed goto before each rep), `snapshot-again` (the second
 read of a freshly loaded `page_a`, before any action: untimed goto and first
-read before each rep), `screenshot` (at the tool's own default viewport),
+read before each rep), `click-after-read` (`click-submit`'s click after the
+tool's own snapshot, an agent's read-then-act: reset and snapshot untimed
+before each rep), `screenshot` (at the tool's own default viewport),
 `screenshot-720` (the same capture after the tool's own resize command set
 a 1280x720 viewport, untimed and undone after the rep: the losses rank this
 row, since the default viewports differ), and `form-batch` (fill two fields, click submit,

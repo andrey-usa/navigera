@@ -37,8 +37,15 @@ class Verdict(unittest.TestCase):
         self.assertFalse(seen & {'faster', 'slower'})
 
     def test_a_clear_shift_is_called_in_its_direction(self):
-        self.assertEqual(verdicts(arms(0, 3, 0)), {'faster'})
-        self.assertEqual(verdicts(arms(3, 0, 3)), {'slower'})
+        # Each op's A/A interval is a 95% one: about one op in twenty leaves
+        # out 0 by chance and is not judged, so the count of such ops moves
+        # with the number of ops. Every other op is called, in the shift's
+        # direction.
+        slot = 'not judged: the A/A differs from itself (a slot bias)'
+        for shift, want in (((0, 3, 0), 'faster'), ((3, 0, 3), 'slower')):
+            got = [v['verdict'] for v in ladder.ab_verdict(arms(*shift))]
+            self.assertLessEqual(set(got), {want, slot})
+            self.assertGreaterEqual(got.count(want), len(ladder.OPS) - 2)
 
     def test_a_shift_inside_a_noisy_aa_is_not_called(self):
         # The same build swings by several ms against itself: a 1 ms A/B
