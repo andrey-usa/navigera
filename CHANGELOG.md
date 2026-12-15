@@ -17,10 +17,12 @@ All notable changes to this project are documented here. The format follows
   engines that are their own CDP server. It was not free: after typing
   into a form's fields, Chrome holds the turn's zero-delay timer until its
   next frame, so a click right after fills paid up to a frame (6-8 ms here)
-  for a turn that found nothing. Locally (release build, Chrome 153, the
-  benchmark's page_a, two fills, a click and an eval as one batch after an
-  `ax`, 12 reps, three interleaved passes): median 32.1 / 33.1 / 33.3 ms
-  -> 27.9 / 22.4 / 25.4, the same report. A test clicks buttons that start
+  for a turn that found nothing. The benchmark's ops A/B on CI (run
+  49573905588, Chrome 158, 12 rounds, against the build before): form-batch
+  24.8 -> 17.5 ms (-8.13 [-8.80, -6.97], its A/A -0.02) and click-after-read
+  23.4 -> 14.2 ms (-9.68 [-10.13, -6.77]); every other op no change
+  resolved but read-text (-0.18 ms) and screenshot (not judged: its A/A
+  moved). A test clicks buttons that start
   a request at once, in a microtask, a zero-delay timer, a posted message
   and a scheduler task, alone and right after typing, and checks the
   report shows each answer.
