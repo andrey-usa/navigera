@@ -3746,9 +3746,12 @@ impl BrowserSession {
         self.action_traffic_seen()
     }
 
-    /// [`cdp::Page::turn_start`] on the active tab.
+    /// [`cdp::Page::turn_start`] on the active tab. The turn may be
+    /// skipped on Chrome's family only: an engine that is its own CDP
+    /// server may report a request a handler started only once its loop
+    /// runs again.
     pub fn turn_start(&self, max: Duration) {
-        self.active_tab().turn_start(max);
+        self.active_tab().turn_start(max, !is_cdp_server(self.engine));
     }
 
     /// [`cdp::Page::turn_drop`] on the active tab.

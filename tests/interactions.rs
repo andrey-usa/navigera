@@ -2239,6 +2239,59 @@ fn an_action_reports_what_a_request_it_started_a_turn_later_changed() {
     assert!(reported < plain + 40.0, "saying what a fill changed took {reported:.0} ms against {plain:.0} ms");
 }
 
+/// A click's report shows the answer to a request its handler started,
+/// however the handler queued it: at once, in a microtask, a zero-delay
+/// timer, a posted message or a scheduler task. The event-loop turn that
+/// lets such a request show before the page is read again is skipped when
+/// the click's last look found nothing queued still to run; a request
+/// queued any of these ways keeps it. Each handler changes the page at
+/// once too, so the click's own wait for an effect is over before the
+/// request starts. Run alone and as the last step of a
+/// batch that types into the page's fields first: after that, Chrome holds
+/// a zero-delay timer until its next frame, so the timer is still to run
+/// when the click looks at the page, and a skipped turn would report the
+/// page before the request.
+#[test]
+fn a_click_reports_the_request_its_handler_queued_any_way() {
+    let _alone = timed_alone();
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("click-posts", &[]);
+    let flow = std::env::temp_dir().join(format!("nv-click-posts-{}.txt", std::process::id()));
+    let compact = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .arg("--session")
+            .arg(&s.name)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    for typed in [false, true] {
+        for kind in ["sync", "micro", "timer", "message", "task", "plain"] {
+            for round in 0..2 {
+                s.ok(&["goto", &format!("{}/click-posts", site.url)]);
+                compact(&["ax"]);
+                // Longer than the quiet window: the read after the click
+                // does not wait for a request it has not seen start.
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                let out = if typed {
+                    let steps =
+                        format!("fill --selector #first ada\nfill --selector #second 2\nclick --selector #{kind}\n");
+                    std::fs::write(&flow, steps).unwrap();
+                    compact(&["batch", flow.to_str().unwrap()])
+                } else {
+                    compact(&["click", "--selector", &format!("#{kind}")])
+                };
+                let want = if kind == "plain" { "asked plain".to_string() } else { format!("done {kind}") };
+                assert!(out.contains(&want), "typed {typed}, {kind}, round {round}: {out}");
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&flow);
+}
+
 /// On a large page, text entered into a field that changes nothing else
 /// is reported without reading the page again: the journal armed with the
 /// last read proves it. The report is what a read after the entry says,

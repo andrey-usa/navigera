@@ -8,6 +8,22 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- A click after a read no longer waits for one more turn of the page's
+  event loop when its look at the page, made after the click's handlers
+  and their microtasks had run, finds nothing they queued still to run:
+  no short timer (theirs or the last action's), no frame or idle callback,
+  posted message or scheduler task. A request they started was sent before
+  that look's answer. The turn stays whenever anything is queued, and on
+  engines that are their own CDP server. It was not free: after typing
+  into a form's fields, Chrome holds the turn's zero-delay timer until its
+  next frame, so a click right after fills paid up to a frame (6-8 ms here)
+  for a turn that found nothing. Locally (release build, Chrome 153, the
+  benchmark's page_a, two fills, a click and an eval as one batch after an
+  `ax`, 12 reps, three interleaved passes): median 32.1 / 33.1 / 33.3 ms
+  -> 27.9 / 22.4 / 25.4, the same report. A test clicks buttons that start
+  a request at once, in a microtask, a zero-delay timer, a posted message
+  and a scheduler task, alone and right after typing, and checks the
+  report shows each answer.
 - Chrome's page snapshot is read with less work: its columns of numbers
   are read without the general item path for the common one-byte integer
   and the plain double, and each list is made at the length the message

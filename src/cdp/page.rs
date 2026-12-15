@@ -1246,6 +1246,12 @@ const CLICK_PREP: &str = crate::page_js!(concat!(
 /// action there sends [`SETTLE_REARM`] instead: a page compiles a script
 /// sent by `Runtime.evaluate` each time it gets one, and this one costs it
 /// about 0.1 ms to compile against 4 us to run.
+///
+/// It also counts (`c.q`) the work the page posts from then on by other
+/// means than a timer (a frame callback, an idle callback, a posted
+/// message, a scheduler task), and keeps the last action's timer set
+/// (`c.pp`): [`TURN_QUIET`] reads both to tell whether anything the action
+/// queued is still to run.
 const SETTLE_ARM: &str = crate::page_js!(
     r#"(() => {
     let c = window.__nvMut;
@@ -1260,7 +1266,7 @@ const SETTLE_ARM: &str = crate::page_js!(
     if (c.unT) c.unT();
     const T = c.T || (c.T = { st: window.setTimeout, ct: window.clearTimeout, si: window.setInterval, ci: window.clearInterval });
     const p = new Set();
-    c.p = p; c.e = null; c.lim = 100;
+    c.pp = c.p; c.p = p; c.e = null; c.lim = 100; c.q = 0;
     const done = (id) => { if (p.delete(id) && !p.size && c.p === p && c.e) { const e = c.e; c.e = null; e(); } };
     const short = (f, d) => typeof f === 'function' && (Number(d) || 0) <= c.lim && !(window.__nvClock && window.__nvClock.paused());
     const st = { setTimeout(f, d, ...a) {
@@ -1277,11 +1283,17 @@ const SETTLE_ARM: &str = crate::page_js!(
     const ci = { clearInterval(id) { T.ci.call(window, id); done(id); } }.clearInterval;
     const ours = { setTimeout: st, setInterval: si, clearTimeout: ct, clearInterval: ci };
     for (const k in ours) window[k] = ours[k];
+    const posts = [[window, 'requestAnimationFrame'], [window, 'requestIdleCallback'], [window, 'postMessage'],
+        [window.MessagePort && MessagePort.prototype, 'postMessage'], [window.Scheduler && Scheduler.prototype, 'postTask']]
+        .filter(([o, k]) => o && typeof o[k] === 'function')
+        .map(([o, k]) => { const f = o[k]; return [o, k, f, { [k](...a) { c.q++; return f.apply(this, a); } }[k]]; });
+    for (const [o, k, , w] of posts) o[k] = w;
     const g = (c.g || 0) + 1; c.g = g;
     c.unT = () => {
         c.unT = null;
         const orig = { setTimeout: T.st, setInterval: T.si, clearTimeout: T.ct, clearInterval: T.ci };
         for (const k in ours) if (window[k] === ours[k]) window[k] = orig[k];
+        for (const [o, k, f, w] of posts) if (o[k] === w) o[k] = f;
     };
     T.st.call(window, () => { if (c.g === g && c.unT) c.unT(); }, 10000);
     return 0;
@@ -1301,8 +1313,9 @@ pub fn tail_js(also: &str) -> String {
 }
 
 /// A read made for [`Page::want_tail`]: the connection's command and event
-/// counts from before it was written, and what it read.
-type TailRead = ([u64; 2], Value);
+/// counts from before it was written, what it read, and what
+/// [`TURN_QUIET`] said with it.
+type TailRead = ([u64; 2], Value, bool);
 
 /// What decides whether [`Page::fresh_layout`] lays the page out again:
 /// the document (a random id kept in it), its DOM changes so far (a
@@ -1320,6 +1333,14 @@ const LAYOUT_TOKEN: &str = "(() => { const tok = (w) => { try { let c = w.__nvLa
 /// [`SETTLE_ARM`] again in a document that has it: the kept function, or
 /// -1 when the document has none (a new one, or the counter stopped).
 const SETTLE_REARM: &str = "(() => { const c = window.__nvMut; return c && c.arm ? c.arm() : -1; })()";
+
+/// True when nothing the action since [`SETTLE_ARM`] queued is still to
+/// run: no short timer of its own or of the action before it, and no work
+/// posted another way (see `c.q`). Read with the action's last look at the
+/// page (see [`Page::turn_start`]); false wherever the arm's hooks are not
+/// in place.
+const TURN_QUIET: &str =
+    "(() => { const c = window.__nvMut; return !!(c && c.unT && c.p && !c.p.size && !(c.pp && c.pp.size) && !c.q); })()";
 
 /// The settle proof's minimum span after the last response (see
 /// [`Page::action_settle_wait`]): half the window.
@@ -4357,6 +4378,9 @@ pub struct Page {
     /// with the connection's counts from before it was written.
     tail_also: Arc<std::sync::Mutex<Option<&'static str>>>,
     tail_read: Arc<std::sync::Mutex<Option<TailRead>>>,
+    /// The last [`Page::take_tail`] found its read current and nothing the
+    /// action queued still to run ([`TURN_QUIET`]).
+    tail_quiet: Arc<std::sync::atomic::AtomicBool>,
     /// Whether this tab has a device metrics override (`set viewport`, `set
     /// device`, or one sent with `cdp`): Chrome then emulates for every
     /// capture, so none is asked twice at once (see [`Page::screenshot_clip`]).
@@ -4379,6 +4403,9 @@ pub struct Page {
     listeners_started: Arc<std::sync::Mutex<Option<Started>>>,
     /// An event loop turn asked for ahead (see [`Page::turn_start`]).
     turn_started: Arc<std::sync::Mutex<Option<Started>>>,
+    /// The turn [`Page::turn_start`] was asked for is not needed: the
+    /// action's last look found nothing it queued still to run.
+    turn_skipped: Arc<std::sync::atomic::AtomicBool>,
     /// Where navigera's own functions are kept in the top document (see
     /// [`Page::call_fn`]).
     functions: Arc<std::sync::Mutex<KeptFns>>,
@@ -4587,6 +4614,7 @@ impl Page {
             prime_started: Default::default(),
             listeners_started: Default::default(),
             turn_started: Default::default(),
+            turn_skipped: Default::default(),
             functions: Default::default(),
             seen_refs: Default::default(),
             journal: Default::default(),
@@ -4597,6 +4625,7 @@ impl Page {
             posted_arm: Default::default(),
             tail_also: Default::default(),
             tail_read: Default::default(),
+            tail_quiet: Default::default(),
             metrics: Default::default(),
             layout_token: Default::default(),
             text_fn: Default::default(),
@@ -4784,6 +4813,9 @@ impl Page {
     /// answer on the same connection. False when no script could run (the
     /// page is gone or busy past `max`).
     pub fn event_loop_turn(&self, max: Duration) -> bool {
+        if self.turn_skipped.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
         let started = self.turn_started.lock().unwrap().take();
         let answer = match started {
             Some(started) => self.finish(started),
@@ -4796,7 +4828,24 @@ impl Page {
     /// read it when the turn is wanted: what is read in between (the
     /// action's state) shares its round trip. [`Self::turn_drop`] forgets
     /// one nobody read.
-    pub fn turn_start(&self, max: Duration) {
+    ///
+    /// With `may_skip`, no turn is asked for when the action's last look
+    /// at the page, read after its handlers and their microtasks had run,
+    /// found nothing it queued still to run ([`TURN_QUIET`], taken by
+    /// [`Self::take_tail`]): a request they started was sent before that
+    /// look's answer, and nothing is left to start one. The turn is not
+    /// free there: after a trusted click on a form whose fields were typed
+    /// into, Chrome holds zero-delay timers until its next frame, up to a
+    /// frame (16.7 ms) for a turn that would find nothing.
+    pub fn turn_start(&self, max: Duration, may_skip: bool) {
+        use std::sync::atomic::Ordering;
+        let quiet = self.tail_quiet.swap(false, Ordering::Relaxed);
+        if may_skip && quiet {
+            *self.turn_started.lock().unwrap() = None;
+            self.turn_skipped.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.turn_skipped.store(false, Ordering::Relaxed);
         let started = self.start("Runtime.evaluate", turn_params(max), max + Duration::from_secs(1));
         *self.turn_started.lock().unwrap() = Some(started);
     }
@@ -4804,6 +4853,7 @@ impl Page {
     /// Forget a turn asked for ahead and never read (see [`Self::turn_start`]).
     pub fn turn_drop(&self) {
         *self.turn_started.lock().unwrap() = None;
+        self.turn_skipped.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Arm the change journal in the top document (see [`JOURNAL_ARM`]):
@@ -5213,6 +5263,7 @@ impl Page {
     pub fn want_tail(&self, also: &'static str) {
         *self.tail_also.lock().unwrap() = Some(also);
         *self.tail_read.lock().unwrap() = None;
+        self.tail_quiet.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// What the last look read for [`Page::want_tail`], if the connection
@@ -5220,10 +5271,18 @@ impl Page {
     /// and no event of any tab (a navigation, a request, a dialog, a log
     /// line: anything the page did since). Otherwise None, and the caller
     /// reads the page as it would have.
+    ///
+    /// Also keeps, for [`Page::turn_start`], whether that read found
+    /// nothing the action queued still to run; false when there is no
+    /// current read.
     pub fn take_tail(&self) -> Option<Value> {
+        use std::sync::atomic::Ordering;
         self.tail_also.lock().unwrap().take();
-        let (before, read) = self.tail_read.lock().unwrap().take()?;
-        (self.client.commands_sent() == before[0] + 1 && self.client.events_sent() == before[1]).then_some(read)
+        self.tail_quiet.store(false, Ordering::Relaxed);
+        let (before, read, quiet) = self.tail_read.lock().unwrap().take()?;
+        let current = self.client.commands_sent() == before[0] + 1 && self.client.events_sent() == before[1];
+        self.tail_quiet.store(current && quiet, Ordering::Relaxed);
+        current.then_some(read)
     }
 
     /// The expression [`Page::want_tail`] adds to a look, if one is wanted.
@@ -7129,7 +7188,7 @@ impl Page {
             // one may be the action's last read; see `want_tail`).
             let tail = self.tail_expression();
             let (also, tail_part) = match &tail {
-                Some(t) => (if also.is_empty() { ", null".to_string() } else { also }, format!(", {t}")),
+                Some(t) => (if also.is_empty() { ", null".to_string() } else { also }, format!(", {t}, {TURN_QUIET}")),
                 None => (also, String::new()),
             };
             let expression = format!(
@@ -7146,7 +7205,8 @@ impl Page {
                 .map(|r| {
                     let v = r.pointer("/result/value");
                     if let Some(read) = v.and_then(|v| v.get(5)).filter(|t| tail.is_some() && t.is_array()) {
-                        *self.tail_read.lock().unwrap() = Some((before, read.clone()));
+                        let quiet = v.and_then(|v| v.get(6)).and_then(Value::as_bool) == Some(true);
+                        *self.tail_read.lock().unwrap() = Some((before, read.clone(), quiet));
                     }
                     if first {
                         heard = v.and_then(|v| v.get(3)).and_then(Value::as_u64);
