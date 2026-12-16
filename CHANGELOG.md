@@ -8,6 +8,27 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- A read of the page after a change prints again only what the change
+  reached: the lines of every other element are copied from the last
+  print. "Reached" counts what reads the change from outside the changed
+  element: a label names its control, an element is named or described by
+  another, a table's rows make it a data table, a row's cells make a
+  header cell a row header, a fieldset's first legend keeps its controls
+  enabled, a radio group's checked one clears its required radios, a
+  shadow host's light nodes fill its slots, and the page's click handlers
+  make an element clickable. A print the line limit cut keeps what it
+  printed too. The print is the same: a debug build checks every print
+  made this way against one made from scratch, and a test does in every
+  build, on 4,901 prints of random pages changed at random and on the
+  rows, fieldsets, moves and slots they rarely reach. Another document, a
+  scoped read or other read options print
+  from scratch, as before. Measured with callgrind (the static release
+  build, Chrome 158, the benchmark's page_a, 20 reps): the click's change
+  report 22.56M -> 12.27M instructions (its print of the page 12.30M ->
+  1.62M), and the `ax` before it, made after a script cleared two fields,
+  18.18M -> 7.80M. A first read, with nothing to reuse, pays for keeping
+  what it printed: 21.36M -> 21.69M (+1.5%) on page_a, +1.1% on the
+  1.1 MB page_c.
 - What an action reports it changed is worked out with less work: each line
   of the two trees is read once (its element's ref, and the line without
   it, hashed once with the standard keyed hasher, as page text needs),

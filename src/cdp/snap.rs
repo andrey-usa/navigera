@@ -219,14 +219,20 @@ impl Snap {
     /// read from the page again, the rest kept. An error when an op names
     /// a node the snapshot doesn't hold, or the ops overlap; the caller
     /// then captures the page whole.
+    #[cfg(test)]
     pub fn patch(self, ops: Vec<Op>) -> Result<Snap, &'static str> {
+        self.patch_with(ops, true).map(|(snap, _)| snap)
+    }
+
+    /// [`Snap::patch`], and what it changed (see [`Dirt`]).
+    pub fn patch_dirt(self, ops: Vec<Op>) -> Result<(Snap, Dirt), &'static str> {
         self.patch_with(ops, true)
     }
 
     /// [`Snap::patch`]; `bulk`: a subtree no op reaches is copied as one
     /// run of nodes (each subtree is one run when the document is in
     /// preorder, as a capture and a patch are; else node by node).
-    fn patch_with(mut self, ops: Vec<Op>, bulk: bool) -> Result<Snap, &'static str> {
+    fn patch_with(mut self, ops: Vec<Op>, bulk: bool) -> Result<(Snap, Dirt), &'static str> {
         if self.docs.is_empty() {
             return Err("no document");
         }
@@ -312,6 +318,7 @@ impl Snap {
         };
         let mut replace: FxMap<usize, Vec<NewNode>> = FxMap::default();
         let mut children: FxMap<usize, Vec<Child>> = FxMap::default();
+        let mut dirt = Dirt::default();
         for op in ops {
             match op {
                 Op::Replace { backend, nodes } => {
@@ -329,6 +336,7 @@ impl Snap {
                 Op::Clickable { backend, on } => {
                     let i = *by_backend.get(&backend).ok_or("listener node not in the snapshot")?;
                     facts.clickable[i] = on;
+                    dirt.listened.push(backend);
                 }
             }
         }
@@ -365,21 +373,26 @@ impl Snap {
             i
         };
         enum Item {
-            Old(usize, i64),
+            /// An old node, its new parent, and whether that is another
+            /// parent than it had (a kept child moved there).
+            Old(usize, i64, bool),
             New(Vec<NewNode>, i64),
         }
         let mut emitted = vec![false; n];
         let (mut applied_replace, mut applied_children) = (0, 0);
-        let mut stack = vec![Item::Old(0, -1)];
+        let mut stack = vec![Item::Old(0, -1, false)];
         while let Some(item) = stack.pop() {
             match item {
-                Item::Old(i, parent) if preorder && i < n && !dirty[i] => {
+                Item::Old(i, parent, moved) if preorder && i < n && !dirty[i] => {
                     let end = kids.end(i);
                     if emitted[i..end].iter().any(|&e| e) {
                         return Err("a node twice");
                     }
                     emitted[i..end].fill(true);
                     let at = out.parent.len();
+                    if moved {
+                        dirt.moved.push(at);
+                    }
                     let offset = at as i64 - i as i64;
                     out.parent.push(parent);
                     out.parent.extend(old.parent[i + 1..end].iter().map(|&p| p + offset));
@@ -392,9 +405,12 @@ impl Snap {
                         facts.copy(k, (k as i64 + offset) as usize, &old.layout, &mut out);
                     }
                 }
-                Item::Old(i, parent) => {
+                Item::Old(i, parent, moved) => {
                     if i >= n || std::mem::replace(&mut emitted[i], true) {
                         return Err("a node twice");
+                    }
+                    if moved && !replace.contains_key(&i) {
+                        dirt.moved.push(out.parent.len());
                     }
                     if let Some(nodes) = replace.remove(&i) {
                         applied_replace += 1;
@@ -415,17 +431,19 @@ impl Snap {
                     match children.remove(&i) {
                         Some(list) => {
                             applied_children += 1;
+                            dirt.parents.push(at as usize);
                             // The element's own pseudo-elements stay first.
                             let mut items: Vec<Item> = kids
                                 .of_node(i)
                                 .iter()
                                 .filter(|&&k| facts.pseudo[k].is_some())
-                                .map(|&k| Item::Old(k, at))
+                                .map(|&k| Item::Old(k, at, false))
                                 .collect();
                             for child in list {
                                 items.push(match child {
                                     Child::Keep(b) => {
-                                        Item::Old(*by_backend.get(&b).ok_or("kept child not in the snapshot")?, at)
+                                        let k = *by_backend.get(&b).ok_or("kept child not in the snapshot")?;
+                                        Item::Old(k, at, old.parent[k] != i as i64)
                                     }
                                     Child::New(nodes) => Item::New(nodes, at),
                                 });
@@ -434,7 +452,7 @@ impl Snap {
                             let kept: FxSet<usize> = items
                                 .iter()
                                 .filter_map(|x| match x {
-                                    Item::Old(j, _) => Some(*j),
+                                    Item::Old(j, _, _) => Some(*j),
                                     Item::New(..) => None,
                                 })
                                 .collect();
@@ -449,11 +467,12 @@ impl Snap {
                             }
                             stack.extend(items.into_iter().rev());
                         }
-                        None => stack.extend(kids.of_node(i).iter().rev().map(|&k| Item::Old(k, at))),
+                        None => stack.extend(kids.of_node(i).iter().rev().map(|&k| Item::Old(k, at, false))),
                     }
                 }
                 Item::New(nodes, parent) => {
                     let base = out.parent.len();
+                    dirt.new.push((base, nodes.len()));
                     for (k, node) in nodes.into_iter().enumerate() {
                         let at = base + k;
                         let p = if node.parent == usize::MAX {
@@ -507,8 +526,24 @@ impl Snap {
             return Err("an op's node is not in the tree");
         }
         self.docs[0] = out;
-        Ok(self)
+        Ok((self, dirt))
     }
+}
+
+/// What a patch changed in the main document, by its new node indices:
+/// where the next print of the tree must look again (the rest it may
+/// reuse; see [`super::ax::render_source_reusing`]).
+#[derive(Debug, Default)]
+pub struct Dirt {
+    /// Runs of nodes read again (a replaced subtree, a new child's), each
+    /// its first index and how many: a subtree is one run in preorder.
+    pub new: Vec<(usize, usize)>,
+    /// Nodes whose children are now others.
+    pub parents: Vec<usize>,
+    /// Kept children now under another parent, each with its subtree.
+    pub moved: Vec<usize>,
+    /// Nodes a click listener was added to or taken off, by backend id.
+    pub listened: Vec<i64>,
 }
 
 /// A document's per-node facts besides its columns, by node index.
@@ -1551,7 +1586,7 @@ mod tests {
                 match (&bulk, &walk) {
                     (Ok(a), Ok(b)) => {
                         assert!(format!("{a:?}") == format!("{b:?}"), "{}: seed {seed} differs", f.display());
-                        assert!(is_preorder(&a.docs[0].parent), "{}: patched not in preorder", f.display());
+                        assert!(is_preorder(&a.0.docs[0].parent), "{}: patched not in preorder", f.display());
                         same += 1;
                     }
                     (Err(a), Err(b)) => {

@@ -22,7 +22,7 @@ use super::domax;
 use super::events::Shared;
 use super::fxhash::{FxMap, FxSet};
 use super::logs::Report;
-use super::snap::{Child, NewLayout, NewNode, Op, Snap, CAPTURE_STYLES, STYLES};
+use super::snap::{Child, Dirt, NewLayout, NewNode, Op, Snap, CAPTURE_STYLES, STYLES};
 
 /// Mouse presses the browser acknowledged, in this process. An op that
 /// pressed and then lost its tab closed the tab itself (a Close button):
@@ -4483,6 +4483,30 @@ struct Kept {
     /// The navigation generation it was read in (taken before the journal
     /// was armed): a read after a navigation patches nothing from it.
     generation: u64,
+    /// What the tree printed from it left for the next print to reuse
+    /// (none when it was read ahead, never printed).
+    print: Option<KeptPrint>,
+}
+
+/// A print's lines by node, what they read from elsewhere, and the
+/// clickable elements it marked: the next print of a patched snapshot
+/// reuses the lines of every node nothing changed in (see
+/// [`ax::render_source_reusing`]).
+struct KeptPrint {
+    spans: ax::Spans,
+    facts: domax::Facts,
+    clicks: ax::Clickables,
+}
+
+/// The elements whose clickable mark, hint or text differs between two
+/// reads, by backend id.
+fn clicks_changed(was: &ax::Clickables, now: &ax::Clickables) -> Vec<i64> {
+    let mut out: Vec<i64> = was.nodes.symmetric_difference(&now.nodes).map(|&b| b as i64).collect();
+    for (a, b) in [(&was.hints, &now.hints), (&was.texts, &now.texts)] {
+        out.extend(a.iter().filter(|(k, v)| b.get(k) != Some(v)).map(|(&k, _)| k as i64));
+        out.extend(b.keys().filter(|k| !a.contains_key(k)).map(|&k| k as i64));
+    }
+    out
 }
 
 /// A journal armed in the page: its id, how many documents it watches,
@@ -9342,7 +9366,7 @@ impl Page {
         if watched < snap.docs.len() as u64 || has_closed_shadow_root(&snap) {
             return "not watched whole";
         }
-        *self.kept.lock().unwrap() = Some(Kept { journal: id, snap, rested: true, generation });
+        *self.kept.lock().unwrap() = Some(Kept { journal: id, snap, rested: true, generation, print: None });
         self.pre_journal.store(id, std::sync::atomic::Ordering::Relaxed);
         ""
     }
@@ -9490,13 +9514,18 @@ impl Page {
         self.prime_settled();
         let primed = self.primed.lock().unwrap().take();
         // An action primed the journal, or its arming did: patched.
-        let prior = prior
+        let mut prior = prior
             .filter(|k| opts.journal && delta_reads() && (primed == Some(k.journal) || (primed.is_none() && k.rested)));
+        // The last print, to reuse what nothing changed in when the
+        // snapshot is patched.
+        let last_print = prior.as_mut().and_then(|k| k.print.take());
+        let mut dirt = None;
         if let Some(prior) = prior {
             let started = std::time::Instant::now();
             match self.read_delta(prior, timeout) {
-                Ok((snap, arming)) => {
+                Ok((snap, changed, arming)) => {
                     patched = Some(snap);
+                    dirt = Some(changed);
                     armed = arming;
                 }
                 Err((why, arming)) => {
@@ -9591,7 +9620,7 @@ impl Page {
         let (origin, page) = ax::origin_and_page(&url);
         let started = std::time::Instant::now();
         let header = format!("page {} {url}", serde_json::to_string(&title).unwrap_or_default());
-        let render_opts = ax::Options {
+        let mut render_opts = ax::Options {
             full_text: opts.full_text,
             all_refs: opts.all_refs,
             limit: opts.limit,
@@ -9601,19 +9630,40 @@ impl Page {
             clicks,
             lazy_budget: None,
         };
+        // A whole-page print from the snapshot reuses the last print's
+        // lines where nothing changed, and records its own for the next.
+        let mut print = None;
         let rendered = match (&built, &source) {
             (Some(b), _) => ax::render_nodes(&header, &b.nodes, &b.frames, &render_opts),
+            (None, Some(l)) if root_backend_id.is_none() && journal.is_some() => {
+                let facts = l.facts();
+                let plan = match (&last_print, &dirt) {
+                    (Some(last), Some(dirt)) => {
+                        l.plan(dirt, &last.facts, &facts, &clicks_changed(&last.clicks, &render_opts.clicks))
+                    }
+                    _ => None,
+                };
+                let old =
+                    last_print.as_ref().zip(plan.as_ref()).map(|(last, plan)| (&last.spans, plan as &dyn ax::Dirty));
+                let (rendered, spans) = ax::render_source_reusing(&header, l, &render_opts, old);
+                print = Some((spans, facts));
+                rendered
+            }
             (None, Some(l)) => ax::render_source(&header, l, &render_opts),
             (None, None) => unreachable!(),
         };
         crate::timing::record("ax_render", started);
         drop(source);
         drop(strings);
+        let print =
+            print.map(|(spans, facts)| KeptPrint { spans, facts, clicks: std::mem::take(&mut render_opts.clicks) });
         // Freeing a large tree or snapshot takes milliseconds: not on the
         // way to the answer.
-        std::thread::spawn(move || drop((built, render_opts)));
+        std::thread::spawn(move || drop((built, render_opts, last_print)));
         match journal {
-            Some((journal, rested)) => *self.kept.lock().unwrap() = Some(Kept { journal, snap, rested, generation }),
+            Some((journal, rested)) => {
+                *self.kept.lock().unwrap() = Some(Kept { journal, snap, rested, generation, print })
+            }
             None => drop(std::thread::spawn(move || drop(snap))),
         }
         self.remember_refs(&rendered.refs, &url, root_backend_id);
@@ -9671,7 +9721,11 @@ impl Page {
     /// back either way, for the whole capture to reuse). Why not when the
     /// journal can't say what changed, the change is too big to read
     /// faster than a capture, or the page moved under the reading.
-    fn read_delta(&self, prior: Kept, timeout: Duration) -> std::result::Result<(Snap, Arming), (String, Arming)> {
+    fn read_delta(
+        &self,
+        prior: Kept,
+        timeout: Duration,
+    ) -> std::result::Result<(Snap, Dirt, Arming), (String, Arming)> {
         if prior.snap.docs.is_empty() {
             return Err(("no document".into(), None));
         }
@@ -9873,7 +9927,7 @@ impl Page {
             }
         }
         let started = std::time::Instant::now();
-        let snap = prior.snap.patch(ops).map_err(|e| fail(e.into()))?;
+        let (snap, dirt) = prior.snap.patch_dirt(ops).map_err(|e| fail(e.into()))?;
         crate::timing::record("delta_patch", started);
         if !unsure.is_empty() {
             let kept: FxSet<i64> = snap.docs[0].backend.iter().copied().collect();
@@ -9882,7 +9936,7 @@ impl Page {
             }
         }
         crate::timing::log(&format!("[delta] read {} nodes", d.get("n").and_then(Value::as_u64).unwrap_or(0)));
-        Ok((snap, armed))
+        Ok((snap, dirt, armed))
     }
 
     /// `DOM.describeNode` of each root [`JOURNAL_DELTA`] left in
