@@ -28,7 +28,13 @@ All notable changes to this project are documented here. The format follows
   1.62M), and the `ax` before it, made after a script cleared two fields,
   18.18M -> 7.80M. A first read, with nothing to reuse, pays for keeping
   what it printed: 21.36M -> 21.69M (+1.5%) on page_a, +1.1% on the
-  1.1 MB page_c.
+  1.1 MB page_c. The benchmark's ops A/B on CI (run 49700606643, Chrome
+  158, 12 rounds, against the build before this and the change below):
+  snapshot-again 7.1 -> 5.2 ms (-1.88 [-2.06, -1.64], its A/A -0.09),
+  click-after-read 10.9 -> 9.5 ms (-1.47 [-1.78, -1.04]), form-batch
+  13.9 -> 12.7 ms (-1.39 [-1.79, -0.71]), snapshot 4.3 -> 3.4 ms (-0.93
+  [-1.06, -0.81]) and snapshot-first -0.31 ms [-0.77, -0.15]; every
+  other op no change resolved.
 - What an action reports it changed is worked out with less work: each line
   of the two trees is read once (its element's ref, and the line without
   it, hashed once with the standard keyed hasher, as page text needs),
