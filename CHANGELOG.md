@@ -8,6 +8,18 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- What an action reports it changed is worked out with less work: each line
+  of the two trees is read once (its element's ref, and the line without
+  it, hashed once with the standard keyed hasher, as page text needs),
+  where every step of the comparison made the line's key again with three
+  formatted searches. The report is the same: a test checks it against the
+  first way on 3,000 generated pairs of trees. One difference, a fix: the
+  ref comes out of the element's own tag, never out of page text that
+  reads like one, so a name holding its own ref's text no longer makes a
+  re-rendered element look changed. Measured with callgrind (the static
+  release build, Chrome 158, the benchmark's page_a, ax then a batch of
+  fill, fill, click, 20 reps): the comparison 5.86M -> 3.84M instructions,
+  the click's change report 24.56M -> 22.56M.
 - A click after a read no longer waits for one more turn of the page's
   event loop when its look at the page, made after the click's handlers
   and their microtasks had run, finds nothing they queued still to run:

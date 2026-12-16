@@ -8176,35 +8176,32 @@ fn chosen_line(line: &str, now: &str, was: &str) -> Option<String> {
 /// value just typed, while anything else the fill changed (a live count, a
 /// suggestion list) is shown. None when nothing differs; past
 /// [`CHANGE_LINES`] the rest is counted, not shown.
+///
+/// Each line is read once: its ref and its text without it (the element's
+/// own tag, never page text that reads like one), hashed once with the
+/// standard keyed hasher, since the text is the page's to choose.
 fn tree_change(before: &str, after: &str, typed: &[&str]) -> Option<String> {
     use std::collections::HashMap;
-    fn key(line: &str) -> String {
-        let line = line.trim_start();
-        let Some(r) = node_ref(line) else { return line.to_string() };
-        for form in [format!(" [{r}]"), format!(", {r}"), format!("{r}, ")] {
-            if line.contains(&form) {
-                return line.replacen(&form, "", 1);
-            }
-        }
-        line.to_string()
+    let hasher = std::collections::hash_map::RandomState::new();
+    let before: Vec<TreeLine> = before.lines().map(|l| TreeLine::of(l, &hasher)).collect();
+    let after: Vec<TreeLine> = after.lines().map(|l| TreeLine::of(l, &hasher)).collect();
+    let mut left: LineCounts = LineCounts::default();
+    for line in &before {
+        *left.entry(line.key()).or_default() += 1;
     }
-    let mut left: HashMap<String, usize> = HashMap::new();
-    for line in before.lines() {
-        *left.entry(key(line)).or_default() += 1;
-    }
-    let mut added = Vec::new();
-    for line in after.lines() {
-        match left.get_mut(&key(line)) {
+    let mut added: Vec<&TreeLine> = Vec::new();
+    for line in &after {
+        match left.get_mut(&line.key()) {
             Some(n) if *n > 0 => *n -= 1,
-            _ => added.push(line.trim_start()),
+            _ => added.push(line),
         }
     }
-    let mut removed = Vec::new();
-    for line in before.lines() {
-        if let Some(n) = left.get_mut(&key(line)) {
+    let mut removed: Vec<&TreeLine> = Vec::new();
+    for line in &before {
+        if let Some(n) = left.get_mut(&line.key()) {
             if *n > 0 {
                 *n -= 1;
-                removed.push(line.trim_start());
+                removed.push(line);
             }
         }
     }
@@ -8214,23 +8211,23 @@ fn tree_change(before: &str, after: &str, typed: &[&str]) -> Option<String> {
     // and lines new at the end of `after` while `before` was cut may have
     // been past it: both are left out (a change right at the cut with
     // them). The line that says the tree is cut is never a change.
-    fn drop_tail(list: &mut Vec<&str>, tree: &str) {
-        let mut left: HashMap<String, usize> = HashMap::new();
+    fn drop_tail(list: &mut Vec<&TreeLine>, tree: &[TreeLine]) {
+        let mut left: LineCounts = LineCounts::default();
         for line in list.iter() {
-            *left.entry(key(line)).or_default() += 1;
+            *left.entry(line.key()).or_default() += 1;
         }
-        let mut gone: HashMap<String, usize> = HashMap::new();
-        for line in tree.lines().rev().skip_while(|l| crate::cdp::ax::is_cut_line(l)) {
-            match left.get_mut(&key(line)) {
+        let mut gone: LineCounts = LineCounts::default();
+        for line in tree.iter().rev().skip_while(|l| crate::cdp::ax::is_cut_line(l.raw)) {
+            match left.get_mut(&line.key()) {
                 Some(n) if *n > 0 => {
                     *n -= 1;
-                    *gone.entry(key(line)).or_default() += 1;
+                    *gone.entry(line.key()).or_default() += 1;
                 }
                 _ => break,
             }
         }
         for i in (0..list.len()).rev() {
-            if let Some(n) = gone.get_mut(&key(list[i])) {
+            if let Some(n) = gone.get_mut(&list[i].key()) {
                 if *n > 0 {
                     *n -= 1;
                     list.remove(i);
@@ -8238,31 +8235,32 @@ fn tree_change(before: &str, after: &str, typed: &[&str]) -> Option<String> {
             }
         }
     }
-    let is_cut = |tree: &str| tree.lines().next_back().is_some_and(crate::cdp::ax::is_cut_line);
-    if is_cut(after) {
-        drop_tail(&mut removed, before);
+    let is_cut = |tree: &[TreeLine]| tree.last().is_some_and(|l| crate::cdp::ax::is_cut_line(l.raw));
+    if is_cut(&after) {
+        drop_tail(&mut removed, &before);
     }
-    if is_cut(before) {
-        drop_tail(&mut added, after);
+    if is_cut(&before) {
+        drop_tail(&mut added, &after);
     }
-    added.retain(|l| !crate::cdp::ax::is_cut_line(l));
-    removed.retain(|l| !crate::cdp::ax::is_cut_line(l));
-    let gone_refs: HashMap<&str, &str> = removed.iter().filter_map(|l| node_ref(l).map(|r| (r, *l))).collect();
-    let new_refs: HashMap<&str, ()> = added.iter().filter_map(|l| node_ref(l)).map(|r| (r, ())).collect();
+    added.retain(|l| !crate::cdp::ax::is_cut_line(l.line));
+    removed.retain(|l| !crate::cdp::ax::is_cut_line(l.line));
+    let gone_refs: HashMap<&str, &str> = removed.iter().filter_map(|l| l.node_ref().map(|r| (r, l.line))).collect();
+    let new_refs: HashMap<&str, ()> = added.iter().filter_map(|l| l.node_ref()).map(|r| (r, ())).collect();
     // A bare container (`listitem:`) or a list marker says nothing a reader
     // needs: the lines under it carry the text and the refs.
-    fn says_something(line: &str) -> bool {
-        let line = line.strip_prefix("- ").unwrap_or(line);
+    fn says_something(l: &TreeLine) -> bool {
+        let line = l.line.strip_prefix("- ").unwrap_or(l.line);
         if line.starts_with("ListMarker") {
             return false;
         }
-        node_ref(line).is_some() || line.contains('"') || !line.trim_end().ends_with(':')
+        l.node_ref().is_some() || line.contains('"') || !line.trim_end().ends_with(':')
     }
     added.retain(|l| says_something(l));
     removed.retain(|l| says_something(l));
     let mut lines = Vec::new();
-    for line in &added {
-        let was = node_ref(line).and_then(|r| gone_refs.get(r));
+    for l in &added {
+        let line = l.line;
+        let was = l.node_ref().and_then(|r| gone_refs.get(r));
         let changed = was.is_some();
         if let Some(was) = was {
             if typed.iter().any(|v| !v.is_empty() && line.contains(v) && !was.contains(v)) {
@@ -8272,11 +8270,11 @@ fn tree_change(before: &str, after: &str, typed: &[&str]) -> Option<String> {
         let mark = if changed { '~' } else { '+' };
         lines.push(format!("{mark} {}", line.strip_prefix("- ").unwrap_or(line)));
     }
-    for line in &removed {
-        if node_ref(line).is_some_and(|r| new_refs.contains_key(r)) {
+    for l in &removed {
+        if l.node_ref().is_some_and(|r| new_refs.contains_key(r)) {
             continue;
         }
-        lines.push(format!("- {}", line.strip_prefix("- ").unwrap_or(line)));
+        lines.push(format!("- {}", l.line.strip_prefix("- ").unwrap_or(l.line)));
     }
     if lines.is_empty() {
         return None;
@@ -8287,6 +8285,125 @@ fn tree_change(before: &str, after: &str, typed: &[&str]) -> Option<String> {
         lines.push(format!("... and {more} more changed lines (`ax` reads the page)"));
     }
     Some(lines.join("\n"))
+}
+
+/// One line of a text tree as [`tree_change`] matches it: as printed,
+/// without its indentation, its element's ref, and its key: the line
+/// without that ref, in two parts around it, and the key's hash.
+struct TreeLine<'a> {
+    raw: &'a str,
+    line: &'a str,
+    reference: Option<std::ops::Range<usize>>,
+    key: (&'a str, &'a str),
+    hash: u64,
+}
+
+impl<'a> TreeLine<'a> {
+    fn of(raw: &'a str, hasher: &impl std::hash::BuildHasher) -> TreeLine<'a> {
+        use std::hash::Hasher;
+        let line = raw.trim_start();
+        let tag = ref_tags(line);
+        // The ref's item comes out with the separator that joins it to the
+        // tag: ` [ref=N]` alone, `, ref=N` after a state, `ref=N, ` first.
+        let cut = tag.as_ref().and_then(|(open, close, r)| {
+            let alone = r.start == open + 1 && r.end == *close;
+            if alone {
+                (*open > 0 && line.as_bytes()[open - 1] == b' ').then(|| open - 1..close + 1)
+            } else if line[..r.start].ends_with(", ") {
+                Some(r.start - 2..r.end)
+            } else {
+                line[r.end..].starts_with(", ").then(|| r.start..r.end + 2)
+            }
+        });
+        let key = match &cut {
+            Some(c) => (&line[..c.start], &line[c.end..]),
+            None => (line, ""),
+        };
+        let mut h = hasher.build_hasher();
+        h.write(key.0.as_bytes());
+        h.write(key.1.as_bytes());
+        TreeLine { raw, line, reference: tag.map(|(_, _, r)| r), key, hash: h.finish() }
+    }
+
+    fn node_ref(&self) -> Option<&'a str> {
+        self.reference.clone().map(|r| &self.line[r])
+    }
+
+    fn key(&self) -> LineKey<'a> {
+        LineKey { hash: self.hash, parts: self.key }
+    }
+}
+
+/// A [`TreeLine`]'s key: equal when the text of its two parts is.
+#[derive(Clone, Copy)]
+struct LineKey<'a> {
+    hash: u64,
+    parts: (&'a str, &'a str),
+}
+
+impl PartialEq for LineKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && same_text(self.parts, other.parts)
+    }
+}
+
+impl Eq for LineKey<'_> {}
+
+impl std::hash::Hash for LineKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+/// Counts by [`LineKey`], whose hash is already the keyed one.
+type LineCounts<'a> = std::collections::HashMap<LineKey<'a>, usize, std::hash::BuildHasherDefault<HashedAlready>>;
+
+/// A hasher that passes on the one `u64` it is given (see [`LineKey`]).
+#[derive(Default)]
+struct HashedAlready(u64);
+
+impl std::hash::Hasher for HashedAlready {
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("a LineKey writes its hash as one u64")
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Whether `a.0 + a.1` and `b.0 + b.1` are the same text.
+fn same_text(a: (&str, &str), b: (&str, &str)) -> bool {
+    if a.0.len() + a.1.len() != b.0.len() + b.1.len() {
+        return false;
+    }
+    let (a, b) = ([a.0.as_bytes(), a.1.as_bytes()], [b.0.as_bytes(), b.1.as_bytes()]);
+    let (mut i, mut j, mut x, mut y) = (0, 0, a[0], b[0]);
+    loop {
+        // The lengths are equal: when one side runs out, so does the other.
+        while x.is_empty() {
+            i += 1;
+            if i == 2 {
+                return true;
+            }
+            x = a[i];
+        }
+        while y.is_empty() {
+            j += 1;
+            if j == 2 {
+                return true;
+            }
+            y = b[j];
+        }
+        let n = x.len().min(y.len());
+        if x[..n] != y[..n] {
+            return false;
+        }
+        x = &x[n..];
+        y = &y[n..];
+    }
 }
 
 /// `--compact`: what the op returned beyond the page state, plus the state
@@ -8789,6 +8906,224 @@ mod tests {
         let out = super::tree_change(before, &format!("{before}{many}"), &[]).unwrap();
         assert_eq!(out.lines().count(), super::CHANGE_LINES + 1);
         assert!(out.ends_with("... and 10 more changed lines (`ax` reads the page)"));
+    }
+
+    /// [`super::tree_change`] as it was written first (a key per line made
+    /// with `format!` and found again at each step): the reference the
+    /// single-pass one is checked against.
+    #[allow(clippy::all)]
+    mod reference {
+        use super::super::{node_ref, CHANGE_LINES};
+        pub(super) fn tree_change_reference(before: &str, after: &str, typed: &[&str]) -> Option<String> {
+            use std::collections::HashMap;
+            fn key(line: &str) -> String {
+                let line = line.trim_start();
+                let Some(r) = node_ref(line) else { return line.to_string() };
+                for form in [format!(" [{r}]"), format!(", {r}"), format!("{r}, ")] {
+                    if line.contains(&form) {
+                        return line.replacen(&form, "", 1);
+                    }
+                }
+                line.to_string()
+            }
+            let mut left: HashMap<String, usize> = HashMap::new();
+            for line in before.lines() {
+                *left.entry(key(line)).or_default() += 1;
+            }
+            let mut added = Vec::new();
+            for line in after.lines() {
+                match left.get_mut(&key(line)) {
+                    Some(n) if *n > 0 => *n -= 1,
+                    _ => added.push(line.trim_start()),
+                }
+            }
+            let mut removed = Vec::new();
+            for line in before.lines() {
+                if let Some(n) = left.get_mut(&key(line)) {
+                    if *n > 0 {
+                        *n -= 1;
+                        removed.push(line.trim_start());
+                    }
+                }
+            }
+            // A tree cut at its line limit: a change above the cut moves lines
+            // across it, and those are not changes. Lines gone from the end of
+            // `before` while `after` is cut too may only have moved past the cut,
+            // and lines new at the end of `after` while `before` was cut may have
+            // been past it: both are left out (a change right at the cut with
+            // them). The line that says the tree is cut is never a change.
+            fn drop_tail(list: &mut Vec<&str>, tree: &str) {
+                let mut left: HashMap<String, usize> = HashMap::new();
+                for line in list.iter() {
+                    *left.entry(key(line)).or_default() += 1;
+                }
+                let mut gone: HashMap<String, usize> = HashMap::new();
+                for line in tree.lines().rev().skip_while(|l| crate::cdp::ax::is_cut_line(l)) {
+                    match left.get_mut(&key(line)) {
+                        Some(n) if *n > 0 => {
+                            *n -= 1;
+                            *gone.entry(key(line)).or_default() += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                for i in (0..list.len()).rev() {
+                    if let Some(n) = gone.get_mut(&key(list[i])) {
+                        if *n > 0 {
+                            *n -= 1;
+                            list.remove(i);
+                        }
+                    }
+                }
+            }
+            let is_cut = |tree: &str| tree.lines().next_back().is_some_and(crate::cdp::ax::is_cut_line);
+            if is_cut(after) {
+                drop_tail(&mut removed, before);
+            }
+            if is_cut(before) {
+                drop_tail(&mut added, after);
+            }
+            added.retain(|l| !crate::cdp::ax::is_cut_line(l));
+            removed.retain(|l| !crate::cdp::ax::is_cut_line(l));
+            let gone_refs: HashMap<&str, &str> = removed.iter().filter_map(|l| node_ref(l).map(|r| (r, *l))).collect();
+            let new_refs: HashMap<&str, ()> = added.iter().filter_map(|l| node_ref(l)).map(|r| (r, ())).collect();
+            // A bare container (`listitem:`) or a list marker says nothing a reader
+            // needs: the lines under it carry the text and the refs.
+            fn says_something(line: &str) -> bool {
+                let line = line.strip_prefix("- ").unwrap_or(line);
+                if line.starts_with("ListMarker") {
+                    return false;
+                }
+                node_ref(line).is_some() || line.contains('"') || !line.trim_end().ends_with(':')
+            }
+            added.retain(|l| says_something(l));
+            removed.retain(|l| says_something(l));
+            let mut lines = Vec::new();
+            for line in &added {
+                let was = node_ref(line).and_then(|r| gone_refs.get(r));
+                let changed = was.is_some();
+                if let Some(was) = was {
+                    if typed.iter().any(|v| !v.is_empty() && line.contains(v) && !was.contains(v)) {
+                        continue;
+                    }
+                }
+                let mark = if changed { '~' } else { '+' };
+                lines.push(format!("{mark} {}", line.strip_prefix("- ").unwrap_or(line)));
+            }
+            for line in &removed {
+                if node_ref(line).is_some_and(|r| new_refs.contains_key(r)) {
+                    continue;
+                }
+                lines.push(format!("- {}", line.strip_prefix("- ").unwrap_or(line)));
+            }
+            if lines.is_empty() {
+                return None;
+            }
+            let more = lines.len().saturating_sub(CHANGE_LINES);
+            lines.truncate(CHANGE_LINES);
+            if more > 0 {
+                lines.push(format!("... and {more} more changed lines (`ax` reads the page)"));
+            }
+            Some(lines.join("\n"))
+        }
+    }
+
+    /// Trees made from lines a read prints (refs alone and after states,
+    /// texts, containers, markers, a cut line), then changed as a page
+    /// changes (lines gone, added, moved, re-rendered with new refs,
+    /// repeated): the single-pass diff says what the reference says.
+    #[test]
+    fn the_tree_diff_says_what_its_reference_says() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let cut = "… more lines (scope with `ax --selector <css>`, or raise `--limit`)";
+        let words = ["Go", "Name", "Ada", "Total", "row", "x", "Remove", "placed: ada x 2"];
+        let line = |next: &mut dyn FnMut(usize) -> usize| -> String {
+            let indent = "  ".repeat(next(4));
+            let w = words[next(words.len())];
+            let r = 1 + next(12);
+            match next(10) {
+                0 => format!("{indent}- button \"{w}\" [ref={r}]"),
+                1 => format!("{indent}- checkbox \"{w}\" [checked, ref={r}]"),
+                2 => format!("{indent}- textbox \"{w}\" [ref={r}]: {}", words[next(words.len())]),
+                3 => format!("{indent}- text: {w}"),
+                4 => format!("{indent}- listitem:"),
+                5 => format!("{indent}- ListMarker \"{r}.\""),
+                6 => format!("{indent}- heading \"{w}\" [level=2]"),
+                7 => format!("{indent}- link \"{w}\" [ref={r}] url=/{w}"),
+                8 => format!("{indent}- status [ref={r}]: {w}"),
+                _ => format!("{indent}- combobox \"{w}\" [ref={r}] value=\"{w}\""),
+            }
+        };
+        for case in 0..3000 {
+            let n = 1 + next(30);
+            let mut before: Vec<String> = (0..n).map(|_| line(&mut next)).collect();
+            if next(4) == 0 {
+                before.push(cut.to_string());
+            }
+            let mut after = before.clone();
+            for _ in 0..1 + next(5) {
+                let at = next(after.len() + 1);
+                match next(6) {
+                    0 if at < after.len() => drop(after.remove(at)),
+                    1 => after.insert(at, line(&mut next)),
+                    2 if at < after.len() => after[at] = after[at].replace("[ref=", "[ref=9"),
+                    3 if at < after.len() => {
+                        let l = after[at].clone();
+                        after.insert(next(after.len() + 1), l)
+                    }
+                    4 if at < after.len() => after[at] = line(&mut next),
+                    _ => {
+                        if after.last().map(String::as_str) == Some(cut) {
+                            after.pop();
+                        } else {
+                            after.push(cut.to_string());
+                        }
+                    }
+                }
+            }
+            let (b, a) = (before.join("\n"), after.join("\n"));
+            let typed: &[&str] = if next(3) == 0 { &["Ada"] } else { &[] };
+            assert_eq!(
+                super::tree_change(&b, &a, typed),
+                reference::tree_change_reference(&b, &a, typed),
+                "case {case}:\n--- before\n{b}\n--- after\n{a}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_is_keyed_by_its_own_ref_tag_not_by_text_that_reads_like_one() {
+        // The same element re-rendered with a ref of another length still
+        // keys alike, alone or after a state.
+        let h = std::collections::hash_map::RandomState::new();
+        let key = |l: &str| {
+            let t = super::TreeLine::of(l, &h);
+            (t.hash, format!("{}{}", t.key.0, t.key.1))
+        };
+        assert_eq!(key("  - button \"Go\" [ref=7]"), key("- button \"Go\" [ref=12345]"));
+        assert_eq!(key("- checkbox \"A\" [checked, ref=3]"), key("- checkbox \"A\" [checked, ref=40]"));
+        assert_eq!(key("- checkbox \"A\" [checked, ref=3]").1, "- checkbox \"A\" [checked]");
+        assert_eq!(key("- button \"Go\" [ref=7]").1, "- button \"Go\"");
+        // An element that lost its ref (no longer actionable) reads as it did.
+        assert_eq!(super::tree_change("- button \"Go\" [ref=7]", "- button \"Go\"", &[]), None);
+        assert_ne!(key("- button \"Go\" [ref=7]"), key("- button \"Go!\" [ref=7]"));
+        assert!(super::same_text(("ab", "c"), ("a", "bc")));
+        assert!(!super::same_text(("ab", "c"), ("a", "bd")));
+        // A name that holds its own ref's text: only the tag's item comes
+        // out (the first reading took the name's copy out).
+        let before = "- button \"see [ref=5]\" [ref=5]";
+        let after = "- button \"see [ref=5]\" [ref=6]";
+        assert_eq!(super::tree_change(before, after, &[]), None, "re-rendered as it was");
+        assert_eq!(
+            reference::tree_change_reference(before, after, &[]).as_deref(),
+            Some("+ button \"see [ref=5]\" [ref=6]\n- button \"see [ref=5]\" [ref=5]")
+        );
     }
 
     #[test]
