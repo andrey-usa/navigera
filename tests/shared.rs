@@ -472,7 +472,8 @@ fn a_cleared_origin_no_tab_shows_is_not_restored() {
         eventually("a storage snapshot of every tab after that", Duration::from_secs(20), || {
             let status = a.ok(&["status"]);
             let age = status["storage_snapshot_ms"].as_u64();
-            age.is_some_and(|ms| u128::from(ms) < done.elapsed().as_millis()) && status["storage_snapshot_missed_tabs"] == 0
+            age.is_some_and(|ms| u128::from(ms) < done.elapsed().as_millis())
+                && status["storage_snapshot_missed_tabs"] == 0
         });
     };
     snapshot_after(Instant::now());
