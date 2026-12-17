@@ -444,6 +444,7 @@ fn a_tab_the_storage_snapshot_cannot_read_keeps_its_last_localstorage() {
     a.ok(&["eval", "setTimeout(() => { const t = Date.now(); while (Date.now() - t < 15000); }, 500); 1"]);
     a.ok(&["tab-select", "1"]);
     snapshot_after(Instant::now());
+    assert_eq!(a.ok(&["status"])["storage_snapshot_missed_tabs"], 1);
     let pids = browser.wait_browsers(1, Duration::from_secs(5));
     kill(pids[0]);
     std::thread::sleep(Duration::from_millis(300));
@@ -485,10 +486,15 @@ fn a_storage_snapshot_that_missed_a_tab_is_tried_again() {
         "localStorage.setItem('who', 'b'); \
          setTimeout(() => { const t = Date.now(); while (Date.now() - t < 1500); }, 500); 1",
     ]);
-    let busy_until = Instant::now() + Duration::from_millis(2000);
+    let done = Instant::now();
     a.ok(&["tab-select", "1"]);
-    std::thread::sleep(busy_until.saturating_duration_since(Instant::now()));
-    snapshot_after(Instant::now());
+    // A snapshot taken while tab 0 was busy says it missed a tab; wait for
+    // one that read every tab (a try that came after the script ended).
+    eventually("a storage snapshot of every tab after that", Duration::from_secs(20), || {
+        let status = a.ok(&["status"]);
+        let age = status["storage_snapshot_ms"].as_u64();
+        age.is_some_and(|ms| u128::from(ms) < done.elapsed().as_millis()) && status["storage_snapshot_missed_tabs"] == 0
+    });
     let pids = browser.wait_browsers(1, Duration::from_secs(5));
     kill(pids[0]);
     std::thread::sleep(Duration::from_millis(300));

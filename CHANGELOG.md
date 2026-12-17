@@ -149,7 +149,8 @@ All notable changes to this project are documented here. The format follows
   did not answer, or an origin no tab shows any more, whose localStorage
   the browser still holds) keeps what the snapshot before held, up to 64
   such origins, and a snapshot that missed a tab is tried again while the
-  session is idle. The session log says which tabs it missed and why.
+  session is idle. `status` says how many tabs the last snapshot missed
+  (`storage_snapshot_missed_tabs`), and the session log which and why.
 - What an action reports it changed names the right element when several
   lines read the same (two "Delete" buttons). Removing one reported the
   ref of one still there, and a new one above them reported the ref of an

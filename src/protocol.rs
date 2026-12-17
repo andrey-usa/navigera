@@ -4148,6 +4148,9 @@ struct Crash {
     storage_at: Option<Instant>,
     /// When a snapshot was last tried, taken or not.
     storage_tried: Option<Instant>,
+    /// Tabs the last snapshot could not read (their origins keep what an
+    /// earlier snapshot held).
+    storage_missed: usize,
     recovered_at: Option<Instant>,
     /// An op ran since the last storage snapshot.
     storage_dirty: bool,
@@ -4170,6 +4173,7 @@ impl Default for Crash {
             storage: None,
             storage_at: None,
             storage_tried: None,
+            storage_missed: 0,
             recovered_at: None,
             storage_dirty: false,
             storage_failed: 0,
@@ -5218,6 +5222,7 @@ impl Driver {
                 }
                 self.crash.storage = Some(state);
                 self.crash.storage_at = Some(Instant::now());
+                self.crash.storage_missed = read.unread.len();
                 if read.unread.is_empty() {
                     self.crash.storage_dirty = false;
                 } else {
@@ -6803,6 +6808,7 @@ impl Driver {
                 // What a crash of the shared browser would restore from.
                 if let Some(at) = self.crash.storage_at.filter(|_| self.crash.storage.is_some()) {
                     state["storage_snapshot_ms"] = json!(at.elapsed().as_millis() as u64);
+                    state["storage_snapshot_missed_tabs"] = json!(self.crash.storage_missed);
                 }
                 // The user's other tabs, in their own browser (`tab-list`
                 // names them).
