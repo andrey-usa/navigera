@@ -3893,6 +3893,30 @@ const STORAGE_EVAL: Duration = Duration::from_millis(300);
 const STORAGE_TRIES: u32 = 3;
 /// A second crash this soon after a recovery ends the session.
 const CRASH_LOOP: Duration = Duration::from_secs(10);
+/// Origins a storage snapshot keeps from earlier ones, beyond those its
+/// tabs were read on: what one session's memory holds stays bounded.
+const STORAGE_KEPT_ORIGINS: usize = 64;
+
+/// Into a new storage snapshot, the localStorage of each origin of `old`
+/// that no tab was read on this time (`read`): a tab that did not answer,
+/// or an origin no tab shows any more, whose localStorage the browser still
+/// holds. An origin read now, even with nothing stored, is as read.
+fn keep_unread_origins(state: &mut Value, old: &Value, read: &[String]) {
+    let Some(old) = old.get("origins").and_then(Value::as_array) else { return };
+    let Some(origins) = state.get_mut("origins").and_then(Value::as_array_mut) else { return };
+    let mut kept = 0;
+    for o in old {
+        let Some(origin) = o.get("origin").and_then(Value::as_str) else { continue };
+        if kept == STORAGE_KEPT_ORIGINS {
+            break;
+        }
+        if read.iter().any(|r| r == origin) || origins.iter().any(|n| n["origin"] == origin) {
+            continue;
+        }
+        origins.push(o.clone());
+        kept += 1;
+    }
+}
 
 /// May an op whose run failed be run again? Only when not one of its
 /// requests left an unproven effect on the browser (the connection's
@@ -5182,11 +5206,32 @@ impl Driver {
         // A snapshot that failed (a tab slower than STORAGE_EVAL on a busy
         // machine) is tried again a few times while the session stays
         // idle; giving up at once left a crash with no storage to restore.
-        match self.session.storage_state_within(STORAGE_EVAL) {
-            Ok(state) => {
+        // A tab it could not read is one such failure: the origins no tab
+        // was read on keep their localStorage from the snapshot before
+        // (the browser keeps it too), where replacing the whole snapshot
+        // lost it (a macOS run restored 0 origins).
+        match self.session.storage_read_within(STORAGE_EVAL) {
+            Ok(read) => {
+                let mut state = read.state;
+                if let Some(old) = &self.crash.storage {
+                    keep_unread_origins(&mut state, old, &read.read);
+                }
                 self.crash.storage = Some(state);
                 self.crash.storage_at = Some(Instant::now());
-                self.crash.storage_dirty = false;
+                if read.unread.is_empty() {
+                    self.crash.storage_dirty = false;
+                } else {
+                    // To the session log: what a crash restored is
+                    // otherwise unexplained there.
+                    eprintln!(
+                        "[storage] snapshot read {} of {} tab(s); kept the last snapshot's localStorage of the origins not read: {}",
+                        self.session.page_count().saturating_sub(read.unread.len()),
+                        self.session.page_count(),
+                        read.unread.join("; ")
+                    );
+                    self.crash.storage_failed += 1;
+                    self.crash.storage_dirty = self.crash.storage_failed < STORAGE_TRIES;
+                }
             }
             Err(_) => {
                 self.crash.storage_failed += 1;
@@ -8775,6 +8820,28 @@ pub fn run_local(local: &Local, config: &SessionConfig, output: &mut dyn Write) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_storage_snapshot_keeps_the_origins_it_did_not_read() {
+        use serde_json::json;
+        let entry = |origin: &str, v: &str| json!({ "origin": origin, "localStorage": [{ "name": "k", "value": v }] });
+        let old = json!({ "cookies": [], "origins": [entry("https://a", "old"), entry("https://b", "old"), entry("https://c", "old")] });
+        // a read again (new value), b read with nothing stored, c not read.
+        let mut state = json!({ "cookies": [], "origins": [entry("https://a", "new")] });
+        super::keep_unread_origins(&mut state, &old, &["https://a".into(), "https://b".into()]);
+        assert_eq!(state["origins"], json!([entry("https://a", "new"), entry("https://c", "old")]));
+        // No earlier snapshot to keep from, or nothing in it: unchanged.
+        let mut state = json!({ "cookies": [], "origins": [] });
+        super::keep_unread_origins(&mut state, &json!({ "cookies": [] }), &[]);
+        assert_eq!(state["origins"], json!([]));
+        // Kept origins are bounded, the oldest dropped first.
+        let many: Vec<_> = (0..super::STORAGE_KEPT_ORIGINS + 5).map(|i| entry(&format!("https://{i}"), "v")).collect();
+        let mut state = json!({ "cookies": [], "origins": [] });
+        super::keep_unread_origins(&mut state, &json!({ "origins": many }), &[]);
+        let kept = state["origins"].as_array().unwrap();
+        assert_eq!(kept.len(), super::STORAGE_KEPT_ORIGINS);
+        assert_eq!(kept[0]["origin"], "https://0");
+    }
+
     #[test]
     fn a_placeholder_line_shows_the_page_between_states() {
         assert!(super::shows_transition("+ text: Loading t3\n- text: idle"));

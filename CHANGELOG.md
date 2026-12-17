@@ -141,6 +141,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A session on the shared browser keeps the localStorage of an origin its
+  storage snapshot could not read: a tab busy past the snapshot's 300 ms
+  wait on it was skipped, and the snapshot, taken without that origin,
+  replaced the last one, so a crash then restored nothing of it (a macOS
+  run restored 0 origins). Now each origin no tab was read on (a tab that
+  did not answer, or an origin no tab shows any more, whose localStorage
+  the browser still holds) keeps what the snapshot before held, up to 64
+  such origins, and a snapshot that missed a tab is tried again while the
+  session is idle. The session log says which tabs it missed and why.
 - What an action reports it changed names the right element when several
   lines read the same (two "Delete" buttons). Removing one reported the
   ref of one still there, and a new one above them reported the ref of an

@@ -1062,6 +1062,16 @@ pub struct PostedRead {
     target: String,
 }
 
+/// What [`BrowserSession::storage_read_within`] found.
+pub struct StorageRead {
+    /// `{cookies, origins}`, as [`BrowserSession::storage_state`] gives it.
+    pub state: serde_json::Value,
+    /// Every origin a tab was read on, those with nothing stored included.
+    pub read: Vec<String>,
+    /// The tabs that did not answer in time or failed, each with why.
+    pub unread: Vec<String>,
+}
+
 /// One browser + tab list, driven by the from-scratch CDP engine.
 pub struct BrowserSession {
     browser: std::sync::Arc<Browser>,
@@ -3024,6 +3034,14 @@ impl BrowserSession {
     /// [`BrowserSession::storage_state`] with `eval` as the longest it waits
     /// on any one tab (a tab stuck in a dialog or a loop is skipped).
     pub fn storage_state_within(&self, eval: Duration) -> Result<serde_json::Value> {
+        self.storage_read_within(eval).map(|r| r.state)
+    }
+
+    /// [`BrowserSession::storage_state_within`], saying also which origins
+    /// were read (those with an empty localStorage too) and how many tabs
+    /// could not be read, so a caller keeping an earlier snapshot can tell
+    /// what this one leaves out from what is gone.
+    pub fn storage_read_within(&self, eval: Duration) -> Result<StorageRead> {
         let cookies = self.cookies(true, None)?;
         let cookies: Vec<serde_json::Value> = cookies
             .as_array()
@@ -3043,18 +3061,29 @@ impl BrowserSession {
             })
             .collect();
         let mut origins: Vec<serde_json::Value> = Vec::new();
-        for page in &self.pages {
-            let Ok(here) = page.evaluate(
+        let (mut read, mut unread) = (Vec::new(), Vec::new());
+        for (i, page) in self.pages.iter().enumerate() {
+            let here = match page.evaluate(
                 "() => { try { return { origin: location.origin, \
                  localStorage: Object.entries(localStorage).map(([name, value]) => ({ name, value })) }; } \
                  catch (e) { return null; } }",
                 eval,
-            ) else {
-                continue;
+            ) {
+                Ok(here) => here,
+                Err(e) => {
+                    unread.push(format!("tab {i}: {e:#}"));
+                    continue;
+                }
             };
             let origin = here.get("origin").and_then(|o| o.as_str()).unwrap_or("null");
+            if origin == "null" {
+                continue;
+            }
+            if !read.iter().any(|o| o == origin) {
+                read.push(origin.to_string());
+            }
             let empty = here.get("localStorage").and_then(|l| l.as_array()).is_none_or(Vec::is_empty);
-            if origin == "null" || empty || origins.iter().any(|o| o["origin"] == origin) {
+            if empty || origins.iter().any(|o| o["origin"] == origin) {
                 continue;
             }
             origins.push(here);
@@ -3069,7 +3098,7 @@ impl BrowserSession {
                 .filter_map(|c| crate::passkey::to_portable(c).ok())
                 .collect::<Vec<_>>());
         }
-        Ok(state)
+        Ok(StorageRead { state, read, unread })
     }
 
     /// Put a [`BrowserSession::storage_state`] file back: its cookies now, and

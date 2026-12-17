@@ -418,6 +418,88 @@ fn a_killed_shared_browser_is_relaunched_and_sessions_carry_on() {
     assert_eq!(tabs["tabs"].as_array().map(Vec::len), Some(2), "{tabs}");
 }
 
+/// A storage snapshot that cannot read a tab (busy past the snapshot's wait)
+/// keeps that tab's origin's localStorage from the snapshot before, so a
+/// crash right then still restores it. The busy tab is on another site
+/// (`localhost`), in a renderer of its own, so the active tab answers.
+#[test]
+fn a_tab_the_storage_snapshot_cannot_read_keeps_its_last_localstorage() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let browser = Browser::new("unread", 5);
+    let a = browser.start("a", &[]);
+    let other = site.url.replace("127.0.0.1", "localhost");
+    a.ok(&["goto", &format!("{other}/download")]);
+    a.ok(&["eval", "localStorage.setItem('who', 'a'); 1"]);
+    a.ok(&["tab-new", &format!("{}/download", site.url)]);
+    let snapshot_after = |done: Instant| {
+        eventually("a storage snapshot after the last command", Duration::from_secs(20), || {
+            let age = a.ok(&["status"])["storage_snapshot_ms"].as_u64();
+            age.is_some_and(|ms| u128::from(ms) < done.elapsed().as_millis())
+        });
+    };
+    snapshot_after(Instant::now());
+    // Tab 0 runs a script for longer than every try of the next snapshot
+    // waits on it, starting once tab 1 is active again.
+    a.ok(&["tab-select", "0"]);
+    a.ok(&["eval", "setTimeout(() => { const t = Date.now(); while (Date.now() - t < 15000); }, 500); 1"]);
+    a.ok(&["tab-select", "1"]);
+    snapshot_after(Instant::now());
+    let pids = browser.wait_browsers(1, Duration::from_secs(5));
+    kill(pids[0]);
+    std::thread::sleep(Duration::from_millis(300));
+    let (success, r) = after_crash(&a, &["eval", "location.hostname"]);
+    assert!(success && r["ok"] == true, "{r}");
+    assert_eq!(r["recovered"]["reopened"], 2, "{r}");
+    assert_eq!(r["recovered"]["storage_origins"], 1, "{r}");
+    a.ok(&["tab-select", "0"]);
+    assert_eq!(a.ok(&["eval", "localStorage.getItem('who')"]), "a");
+}
+
+/// A snapshot that missed a busy tab is tried again while the session is
+/// idle, and reads what the tab wrote once it answers; an origin read with
+/// nothing stored is not given back what an earlier snapshot held.
+#[test]
+fn a_storage_snapshot_that_missed_a_tab_is_tried_again() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let browser = Browser::new("retry", 5);
+    let a = browser.start("a", &[]);
+    let other = site.url.replace("127.0.0.1", "localhost");
+    a.ok(&["goto", &format!("{other}/download")]);
+    a.ok(&["eval", "localStorage.setItem('who', 'a'); 1"]);
+    a.ok(&["tab-new", &format!("{}/download", site.url)]);
+    a.ok(&["eval", "localStorage.setItem('gone', 'yes'); 1"]);
+    let snapshot_after = |done: Instant| {
+        eventually("a storage snapshot after that", Duration::from_secs(20), || {
+            let age = a.ok(&["status"])["storage_snapshot_ms"].as_u64();
+            age.is_some_and(|ms| u128::from(ms) < done.elapsed().as_millis())
+        });
+    };
+    snapshot_after(Instant::now());
+    // Tab 1's origin now holds nothing; tab 0 writes a new value and is
+    // busy for 1.5 s from 0.5 s on: the first try (1 s after the last
+    // command) misses it, a later one reads it.
+    a.ok(&["eval", "localStorage.clear(); 1"]);
+    a.ok(&["tab-select", "0"]);
+    a.ok(&[
+        "eval",
+        "localStorage.setItem('who', 'b'); \
+         setTimeout(() => { const t = Date.now(); while (Date.now() - t < 1500); }, 500); 1",
+    ]);
+    let busy_until = Instant::now() + Duration::from_millis(2000);
+    a.ok(&["tab-select", "1"]);
+    std::thread::sleep(busy_until.saturating_duration_since(Instant::now()));
+    snapshot_after(Instant::now());
+    let pids = browser.wait_browsers(1, Duration::from_secs(5));
+    kill(pids[0]);
+    std::thread::sleep(Duration::from_millis(300));
+    let (success, r) = after_crash(&a, &["eval", "localStorage.getItem('gone')"]);
+    assert!(success && r["ok"] == true, "{r}");
+    assert_eq!(r["recovered"]["storage_origins"], 1, "{r}");
+    assert_eq!(r["result"], Value::Null, "{r}");
+    a.ok(&["tab-select", "0"]);
+    assert_eq!(a.ok(&["eval", "localStorage.getItem('who')"]), "b");
+}
+
 /// The tab a form POST loaded is reopened with GET, and the note says so.
 #[test]
 fn a_tab_loaded_by_a_post_is_reopened_with_get_and_named() {

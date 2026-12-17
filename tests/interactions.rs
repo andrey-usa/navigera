@@ -118,6 +118,21 @@ impl Session {
     }
 }
 
+/// What a failed `start` said: its stdout (navigera's JSON answer), its
+/// stderr and the last lines of the session's own log (beside its socket),
+/// so a failure CI cannot reproduce says why.
+fn start_failed(name: &str, out: &std::process::Output) -> String {
+    let log = std::fs::read_to_string(std::path::Path::new(name).with_extension("log")).unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+    format!(
+        "start failed ({}): stdout: {}\nstderr: {}\nsession log, last lines:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stderr).trim(),
+        lines[lines.len().saturating_sub(15)..].join("\n")
+    )
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = Command::new(tool_exe()).arg("--session").arg(&self.name).arg("quit").output();
@@ -1278,7 +1293,7 @@ fn a_reset_never_has_two_pages_and_a_headless_browser_loads_no_address_bar() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(start.status.success(), "{}", String::from_utf8_lossy(&start.stderr));
+    assert!(start.status.success(), "{}", start_failed(&name, &start));
     let s = Session { name, _downloads: None };
     s.ok(&["goto", &format!("{}/effects", site.url)]);
     let pages = |t: &[(String, String)]| t.iter().filter(|(kind, _)| kind == "page").count();
@@ -2326,7 +2341,7 @@ fn a_text_entry_that_changes_nothing_else_skips_reading_the_page_again() {
                 .stdin(Stdio::null())
                 .output()
                 .expect("run navigera");
-            assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stdout));
+            assert!(out.status.success(), "{}", start_failed(&name, &out));
             (name, *on)
         })
         .collect();
@@ -2508,7 +2523,7 @@ fn a_click_on_a_large_page_reads_only_what_it_changed() {
                 .stdin(Stdio::null())
                 .output()
                 .expect("run navigera");
-            assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stdout));
+            assert!(out.status.success(), "{}", start_failed(&name, &out));
             name
         })
         .collect();
@@ -2677,7 +2692,7 @@ fn a_read_leaves_walking_a_large_style_sheet_to_the_first_action() {
         .stdin(Stdio::null())
         .output()
         .expect("run navigera");
-    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(out.status.success(), "{}", start_failed(&name, &out));
     let run = |args: &[&str]| {
         let out = Command::new(tool_exe())
             .env_remove("NAVIGERA_OUTPUT")
@@ -2728,7 +2743,7 @@ fn a_read_walks_style_rules_up_to_twice_the_pages_elements() {
         .stdin(Stdio::null())
         .output()
         .expect("run navigera");
-    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(out.status.success(), "{}", start_failed(&name, &out));
     let run = |args: &[&str]| {
         let out = Command::new(tool_exe())
             .env_remove("NAVIGERA_OUTPUT")
@@ -2816,7 +2831,7 @@ fn the_first_read_after_a_paused_goto_was_read_ahead() {
         .stdin(Stdio::null())
         .output()
         .expect("run navigera");
-    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(out.status.success(), "{}", start_failed(&name, &out));
     let run = |args: &[&str]| {
         let out = Command::new(tool_exe())
             .env_remove("NAVIGERA_OUTPUT")
@@ -2883,7 +2898,7 @@ fn a_new_documents_first_read_patches_nothing_from_the_last_one() {
         .stdin(Stdio::null())
         .output()
         .expect("run navigera");
-    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(out.status.success(), "{}", start_failed(&name, &out));
     let run = |args: &[&str]| {
         let out = Command::new(tool_exe())
             .env_remove("NAVIGERA_OUTPUT")
