@@ -141,6 +141,27 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- What an action reports it changed names the right element when several
+  lines read the same (two "Delete" buttons). Removing one reported the
+  ref of one still there, and a new one above them reported the ref of an
+  old one, so an agent could act on a ref it had been told was gone. Now
+  a line matches the line that reads the same with the same ref first
+  (the same element); one re-rendered as it was (same text, another ref)
+  only in its own place, under the same unchanged element; and text, or
+  an element that lost or got its ref, wherever it moved. Lines that are
+  the same at the same place from either end of the two trees are not
+  read at all. A test checks it against a simple reference on 3,000
+  random pairs of trees, half of them with many lines that read the
+  same. Where the old and the new report differ on those pairs, with one
+  ref per element as a read prints them (386 pairs), the old report made
+  352 false claims (a ref gone that is still there, or new that was
+  there) and the new one none. It costs less, in instructions (callgrind;
+  not timed on CI): with the static release build, Chrome 158 and the
+  benchmark's page_a (20 reps), the click's tree comparison 3.82M ->
+  0.59M and its whole change report 12.27M -> 9.03M; in the release
+  library on glibc, two trees of different pages 5.45M -> 4.66M, and the
+  36,083-line tree of page_c changed at both ends 67.1M -> 52.9M.
+
 - CI tests Lightpanda's newest stable release other than 1.0.9, which
   reports a page's popups (`target=_blank`, `window.open`) nowhere over
   CDP: there navigera can't follow one into its one tab, and the docs say
