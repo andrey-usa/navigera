@@ -159,10 +159,26 @@ class Vib:
             self.req(op="snapshot")
 
     def close(self):
+        # Vibium's stop ends Firefox before a profiled one has written its
+        # profile: Firefox quits by itself on SIGTERM, so it gets that first.
+        r = subprocess.run(["pgrep", "-f", "firefox-bin"], capture_output=True, text=True)
+        for pid in r.stdout.split():
+            try:
+                cmd = open(f"/proc/{pid}/cmdline", "rb").read()
+            except OSError:
+                continue
+            if b"-contentproc" not in cmd:
+                subprocess.run(["kill", "-TERM", pid])
+        wait_firefox_gone()
         try:
-            self.req(op="close")
-        finally:
-            self.p.wait(timeout=300)
+            self.p.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.p.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
 
 
 def wait_firefox_gone(limit=300):

@@ -35,6 +35,11 @@ def threads_of(profile):
     return out
 
 
+def at(row, i):
+    """A row's field i; the profile leaves out a row's trailing nulls."""
+    return row[i] if i is not None and i < len(row) else None
+
+
 class Thread:
     def __init__(self, kind, pid, meta, t):
         self.kind, self.pid = kind, pid
@@ -48,30 +53,31 @@ class Thread:
         st = t["stringTable"]
         ft, fs = t["frameTable"]["data"], t["frameTable"]["schema"]
         kt, ks = t["stackTable"]["data"], t["stackTable"]["schema"]
-        self.frame_name = [st[f[fs["location"]]] for f in ft]
-        self.frame_cat = [f[fs["category"]] if fs.get("category") is not None else None for f in ft]
+        self.frame_name = [st[at(f, fs["location"])] for f in ft]
+        self.frame_cat = [at(f, fs.get("category")) for f in ft]
         impl = fs.get("implementation")
-        self.frame_impl = [(st[f[impl]] if isinstance(f[impl], int) else f[impl]) if impl is not None else None for f in ft]
-        self.stack_prefix = [s[ks["prefix"]] for s in kt]
-        self.stack_frame = [s[ks["frame"]] for s in kt]
+        self.frame_impl = [(st[v] if isinstance(v, int) else v) for v in (at(f, impl) for f in ft)]
+        self.stack_prefix = [at(s, ks["prefix"]) for s in kt]
+        self.stack_frame = [at(s, ks["frame"]) for s in kt]
         ss = t["samples"]["schema"]
         self.samples = []  # (abs ms, stack, cpu delta)
         cpu_i = ss.get("threadCPUDelta")
         acc = 0.0
         for row in t["samples"]["data"]:
-            stack = row[ss["stack"]]
+            stack = at(row, ss["stack"])
             if "time" in ss:
-                tm = row[ss["time"]]
+                tm = at(row, ss["time"])
             else:
-                acc += row[ss["timeDeltas"]]
+                acc += at(row, ss["timeDeltas"]) or 0
                 tm = acc
-            cpu = row[cpu_i] if cpu_i is not None and cpu_i < len(row) else None
+            cpu = at(row, cpu_i)
             self.samples.append((self.start + tm, stack, cpu))
         ms = t.get("markers") or {}
         mschema, self.markers = ms.get("schema") or {}, []
         for row in ms.get("data") or []:
-            name = st[row[mschema["name"]]] if isinstance(row[mschema["name"]], int) else row[mschema["name"]]
-            s0, s1 = row[mschema["startTime"]], row[mschema["endTime"]]
+            nm = at(row, mschema.get("name"))
+            name = st[nm] if isinstance(nm, int) else str(nm)
+            s0, s1 = at(row, mschema.get("startTime")), at(row, mschema.get("endTime"))
             if s0 is None:
                 continue
             self.markers.append((name, self.start + s0, self.start + (s1 if s1 is not None else s0)))
