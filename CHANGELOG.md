@@ -145,11 +145,11 @@ All notable changes to this project are documented here. The format follows
   storage snapshot could not read: a tab busy past the snapshot's 300 ms
   wait on it was skipped, and the snapshot, taken without that origin,
   replaced the last one, so a crash then restored nothing of it (a macOS
-  run restored 0 origins). Now each origin no tab was read on (a tab that
-  did not answer, or an origin no tab shows any more, whose localStorage
-  the browser still holds) keeps what the snapshot before held, up to 64
-  such origins, and a snapshot that missed a tab is tried again while the
-  session is idle. `status` says how many tabs the last snapshot missed
+  run restored 0 origins). Now a snapshot that misses a tab keeps, for each
+  origin it did not read, what the snapshot before held (up to 64 origins),
+  and is tried again while the session is idle; a snapshot that reads every
+  tab holds only what those tabs hold, so a page that cleared its storage
+  and left for another site (a log-out) stays cleared. `status` says how many tabs the last snapshot missed
   (`storage_snapshot_missed_tabs`), and the session log which and why.
 - What an action reports it changed names the right element when several
   lines read the same (two "Delete" buttons). Removing one reported the

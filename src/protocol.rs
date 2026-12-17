@@ -5211,14 +5211,18 @@ impl Driver {
         // machine) is tried again a few times while the session stays
         // idle; giving up at once left a crash with no storage to restore.
         // A tab it could not read is one such failure: the origins no tab
-        // was read on keep their localStorage from the snapshot before
-        // (the browser keeps it too), where replacing the whole snapshot
-        // lost it (a macOS run restored 0 origins).
+        // was read on keep their localStorage from the snapshot before,
+        // where replacing the whole snapshot lost it (a macOS run restored
+        // 0 origins). Only a snapshot that missed a tab keeps them: one that
+        // read every tab holds what they hold, so a page that cleared its
+        // storage and left for another site (a log-out) stays cleared.
         match self.session.storage_read_within(STORAGE_EVAL) {
             Ok(read) => {
                 let mut state = read.state;
-                if let Some(old) = &self.crash.storage {
-                    keep_unread_origins(&mut state, old, &read.read);
+                if !read.unread.is_empty() {
+                    if let Some(old) = &self.crash.storage {
+                        keep_unread_origins(&mut state, old, &read.read);
+                    }
                 }
                 self.crash.storage = Some(state);
                 self.crash.storage_at = Some(Instant::now());

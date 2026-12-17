@@ -456,6 +456,40 @@ fn a_tab_the_storage_snapshot_cannot_read_keeps_its_last_localstorage() {
     assert_eq!(a.ok(&["eval", "localStorage.getItem('who')"]), "a");
 }
 
+/// A snapshot that read every tab keeps no origin from the one before: a
+/// page that cleared its localStorage and left for another site (a log-out
+/// that sends you to a sign-in page elsewhere) has nothing given back after
+/// a crash.
+#[test]
+fn a_cleared_origin_no_tab_shows_is_not_restored() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let browser = Browser::new("cleared", 5);
+    let a = browser.start("a", &[]);
+    let other = site.url.replace("127.0.0.1", "localhost");
+    a.ok(&["goto", &format!("{}/download", site.url)]);
+    a.ok(&["eval", "localStorage.setItem('token', 't'); 1"]);
+    let snapshot_after = |done: Instant| {
+        eventually("a storage snapshot of every tab after that", Duration::from_secs(20), || {
+            let status = a.ok(&["status"]);
+            let age = status["storage_snapshot_ms"].as_u64();
+            age.is_some_and(|ms| u128::from(ms) < done.elapsed().as_millis()) && status["storage_snapshot_missed_tabs"] == 0
+        });
+    };
+    snapshot_after(Instant::now());
+    // Cleared and gone in one go: no snapshot between the two.
+    a.ok(&["eval", "localStorage.clear(); 1"]);
+    a.ok(&["goto", &format!("{other}/download")]);
+    snapshot_after(Instant::now());
+    let pids = browser.wait_browsers(1, Duration::from_secs(5));
+    kill(pids[0]);
+    std::thread::sleep(Duration::from_millis(300));
+    let (success, r) = after_crash(&a, &["eval", "location.hostname"]);
+    assert!(success && r["ok"] == true, "{r}");
+    assert_eq!(r["recovered"]["storage_origins"], 0, "{r}");
+    a.ok(&["goto", &format!("{}/download", site.url)]);
+    assert!(a.ok(&["eval", "localStorage.getItem('token')"]).is_null());
+}
+
 /// A snapshot that missed a busy tab is tried again while the session is
 /// idle, and reads what the tab wrote once it answers; an origin read with
 /// nothing stored is not given back what an earlier snapshot held.
