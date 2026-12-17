@@ -33,7 +33,8 @@ jobs:
           npm ls vibium
           grep -m1 'model name' /proc/cpuinfo
           # Both tools launch this file: it turns Firefox's profiler on
-          # while /tmp/ffprof/on exists, then runs the real binary.
+          # while /tmp/ffprof/on exists, then runs firefox-bin (what the
+          # `firefox` launcher itself execs: its own name plus -bin).
           d=$(dirname "$(readlink -f "$ff")")
           mv "$d/firefox" "$d/firefox.real"
           cat > "$d/firefox" <<'EOF'
@@ -45,9 +46,10 @@ jobs:
             export MOZ_PROFILER_STARTUP_FEATURES=js,cpu,ipcmessages MOZ_PROFILER_STARTUP_FILTERS=GeckoMain
             export MOZ_PROFILER_SHUTDOWN=/tmp/ffprof/prof/profile-$$.json
           fi
-          exec "$d/firefox.real" "$@"
+          exec "$d/firefox-bin" "$@"
           EOF
           chmod +x "$d/firefox"
+          test -x "$d/firefox-bin" && "$d/firefox" --version
           echo "FF=$d/firefox" >> "$GITHUB_ENV"
           mkdir -p /tmp/ffprof
       - name: Probe, control (no profiler)

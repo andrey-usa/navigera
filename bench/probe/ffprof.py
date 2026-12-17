@@ -170,7 +170,7 @@ def wait_firefox_gone(limit=300):
     profile as it quits): the next session starts on a quiet machine."""
     end = time.time() + limit
     while time.time() < end:
-        if subprocess.run(["pgrep", "-f", "firefox.real"], capture_output=True).returncode != 0:
+        if subprocess.run(["pgrep", "-f", "firefox-bin"], capture_output=True).returncode != 0:
             return
         time.sleep(0.5)
     print("::warning title=ffprof::a Firefox was still running 300 s after its session closed")
