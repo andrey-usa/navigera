@@ -2485,7 +2485,10 @@ impl Wire for Bidi {
             s.end();
         }
         if let Some(mut child) = self.child.take() {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            // Experiment only: a profiled Firefox writes its profile as it
+            // quits, which takes longer than the usual wait.
+            let wait = std::env::var("NV_EXP_CLOSE_WAIT_S").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
+            let deadline = Instant::now() + Duration::from_secs(wait);
             while Instant::now() < deadline {
                 if let Ok(Some(_)) = child.try_wait() {
                     break;
