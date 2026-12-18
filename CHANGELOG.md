@@ -8,6 +8,25 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Firefox, Safari and the WebDriver servers: a read of a page whose
+  content is the same, byte for byte, as the last whole-page read's (a
+  second read, or a reload of the same page) prints the last read again
+  instead of parsing and printing it anew. The benchmark's ops A/B on CI
+  (run 50198674494, Firefox 162.0, 12 rounds, against the build before):
+  snapshot-again 3.18 ms faster [-3.96, -1.50] (its A/A -0.36). The
+  benchmark's snapshot and snapshot-first reads reload the same page, so
+  they gain too (-2.43 and -3.62 ms), but a first read of a page that
+  differs from the last one is not faster: the page's own read is most
+  of it (about 12.5 of 17.8 ms on page_a).
+- Firefox, Safari and the WebDriver servers: the page's read asks each
+  node for its type and value once, and tells a clickable element from
+  the attribute names it reads anyway. The answer is the same: a test
+  reads a page of the cases it reads apart with it and with a plain
+  reference. At most about a millisecond: the ops A/B (run 50195818976,
+  Firefox 162.0, 12 rounds) has snapshot -0.72 ms [-0.87, -0.39] and
+  snapshot-first -1.05 [-1.62, -0.01], snapshot-again no change resolved,
+  and a 60-round paired probe of the same reads resolved no change.
+
 - A read of the page after a change prints again only what the change
   reached: the lines of every other element are copied from the last
   print. "Reached" counts what reads the change from outside the changed
