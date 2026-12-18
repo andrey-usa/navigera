@@ -36,7 +36,7 @@ jobs:
         run: |
           (cd bench/ladder/fixtures && python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &)
           sleep 1
-          python3 bench/probe/walkab.py target/x86_64-unknown-linux-musl/release/navigera http://127.0.0.1:8765 /opt/bench-firefox/firefox 24 walkab.jsonl edge.html page_a.html page_b.html
+          WALKAB_ARMS=ax-A,ax-D python3 bench/probe/walkab.py target/x86_64-unknown-linux-musl/release/navigera http://127.0.0.1:8765 /opt/bench-firefox/firefox 60 walkab.jsonl edge.html page_a.html
       - name: Summary
         if: always()
         run: python3 bench/probe/walkab.py --summarize walkab.jsonl

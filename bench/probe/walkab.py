@@ -68,6 +68,16 @@ def summarize(path):
     for fam, ns in notices.items():
         if ns:
             print(f"::notice title=walk A/B {fam}::" + " | ".join(ns))
+    inside = [r for r in calls if "in_call" in r]
+    if inside:
+        lines += ["", "| arm, call | wall | page call (walk + transfer) | parse | print | rest (CLI, socket, before) |", "|---|---|---|---|---|---|"]
+        for arm in sorted({r["arm"] for r in inside}):
+            for c in (1, 2):
+                rs = [r for r in inside if r["arm"] == arm and r["call"] == c]
+                w, pc, pa, pr = (med([r[k] for r in rs]) for k in ("ms", "in_call", "in_parse", "in_print"))
+                rest = med([r["ms"] - r["in_call"] - r["in_parse"] - r["in_print"] for r in rs])
+                lines.append(f"| {arm} #{c} | {w:.2f} | {pc:.2f} | {pa:.2f} | {pr:.2f} | {rest:.2f} |")
+                notices["ax"].append(f"{arm} #{c} inside: page call {pc:.2f}, parse {pa:.2f}, print {pr:.2f}, rest {rest:.2f}")
     table = "\n".join(lines)
     print(table)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -90,6 +100,9 @@ walk_file = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "walk-current.js
 env = {k: v for k, v in os.environ.items() if k != "NAVIGERA_OUTPUT"}
 env["NAVIGERA_SHARED_BROWSER"] = "0"
 env["NV_EXP_SNAPSHOT_FILE"] = walk_file
+# Where each `ax` spent its time inside navigera (a line per read).
+times_file = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "walk-times.jsonl")
+env["NV_EXP_AX_TIMES"] = times_file
 out = open(out_path, "w")
 
 
@@ -152,6 +165,8 @@ try:
     for _ in range(3):
         run("ax")
     arms = [f"ax-{k}" for k in variants.CANDIDATES] + [f"ev-{k}" for k in EV]
+    if os.environ.get("WALKAB_ARMS"):
+        arms = [a for a in arms if a in os.environ["WALKAB_ARMS"].split(",")]
     for rnd in range(rounds):
         order = arms[rnd % len(arms):] + arms[:rnd % len(arms)]
         if rnd % 2:
@@ -163,10 +178,15 @@ try:
             run("goto", page)
             for call in (1, 2):
                 time.sleep(REST)
+                inside = {}
                 if fam == "ax":
                     ms, o = run("ax")
+                    try:
+                        inside = {"in_" + k: v for k, v in json.loads(open(times_file).read().splitlines()[-1]).items()}
+                    except (OSError, IndexError, ValueError):
+                        pass
                 else:
                     ms, o = run("eval", EV_SRC[name])
-                emit(kind="call", arm=arm, round=rnd, call=call, ms=round(ms, 3), out=len(o))
+                emit(kind="call", arm=arm, round=rnd, call=call, ms=round(ms, 3), out=len(o), **inside)
 finally:
     subprocess.run([exe, "--session", session, "stop"], capture_output=True, env=env)

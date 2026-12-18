@@ -1081,7 +1081,9 @@ impl Driver {
             Some(s) => s,
             None => KEPT_SNAPSHOT.get_or_init(|| kept(SNAPSHOT)),
         };
+        let called = Instant::now();
         let answer = self.wire.call(snapshot, &json!([SNAPSHOT_MAX_NODES]).to_string(), self.timeout)?;
+        let answered = Instant::now();
         crate::timing::record("ax_wd_page", started);
         let text = ok_text(&answer).context("ax")?;
         // The page's own script made this: checked before it is indexed.
@@ -1091,6 +1093,7 @@ impl Driver {
             anyhow!("ax: the page's snapshot {why}; the page may have changed the built-ins its reader uses: try `text`, or --engine chrome")
         })?;
         crate::timing::record("ax_wd_snapshot", started);
+        let parsed = Instant::now();
         let root = match (scope, root) {
             (Some(t), None) => {
                 let v = self.on(
@@ -1108,6 +1111,22 @@ impl Driver {
         // print is an error here, not the end of the session.
         let printed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| print_snapshot(&snap, root, opts)))
             .map_err(|_| anyhow!(UNPRINTABLE))??;
+        // Experiment only: where a read's time goes, one line per read.
+        if let Ok(path) = std::env::var("NV_EXP_AX_TIMES") {
+            let ms = |a: Instant, b: Instant| b.duration_since(a).as_secs_f64() * 1000.0;
+            let now = Instant::now();
+            let line = format!(
+                "{{\"before\":{:.3},\"call\":{:.3},\"parse\":{:.3},\"print\":{:.3},\"answer\":{}}}\n",
+                ms(started, called),
+                ms(called, answered),
+                ms(answered, parsed),
+                ms(parsed, now),
+                answer.len()
+            );
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = std::io::Write::write_all(&mut f, line.as_bytes());
+            }
+        }
         // Freeing a large snapshot takes milliseconds: not on the way to
         // the answer.
         std::thread::spawn(move || drop(snap));
