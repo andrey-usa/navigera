@@ -89,7 +89,9 @@ before each rep), `screenshot` (at the tool's own default viewport),
 a 1280x720 viewport, untimed and undone after the rep: the losses rank this
 row, since the default viewports differ), and `form-batch` (fill two fields, click submit,
 read the status — one call for tools with a batch command, four calls
-otherwise). Tools: navigera (plus `navigera (baseline)` with `baseline_ref`),
+otherwise). Tools: navigera (plus `navigera (baseline)` with `baseline_ref`,
+and on Firefox `navigera Firefox (baseline)`; each A/B with its A/A and its
+own verdict table),
 agent-browser, playwright-cli, Playwright MCP, Chrome DevTools MCP, and
 browser-use's CLI (its exec model: one Python block per op against its own
 throwaway Chrome; its snapshot comes from the documented raw `cdp()` route,
