@@ -372,6 +372,8 @@ if ops:
     ops_label = {**label,
                  "navigera (baseline)": "`navigera` (baseline build)",
                  "navigera (A/A)": "`navigera` (this build again)",
+                 "navigera Firefox (baseline)": "`navigera` on Firefox (baseline build)",
+                 "navigera Firefox (A/A)": "`navigera` on Firefox (this build again)",
                  "browser-use": f"`browser-use` {ver('browser-use', '')} (exec model)".replace("  ", " ")}
     rest = doc.get("ops_rest")
     ops_lines = [
@@ -625,7 +627,10 @@ def rank_ms(op, cell):
 # default-viewport row captures each tool's own size, unequal pixel counts.
 # A Firefox tool on another build than navigera's is ranked against
 # navigera on that same build when the run has such an arm (nav_partner).
-nav_arms = [o for o in ops if o["name"].startswith("navigera")]
+# An A/B's baseline build and A/A arms are yardsticks, not navigera arms
+# to rank.
+nav_arms = [o for o in ops if o["name"].startswith("navigera")
+            and not o["name"].endswith(("(baseline)", "(A/A)"))]
 for nav_ops in nav_arms:
     engine = ops_engine(nav_ops)
     for op in ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
