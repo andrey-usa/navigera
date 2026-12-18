@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 jobs:
-  probe:
+  walkab:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -16,64 +16,32 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
         with:
           toolchain: stable
-      - name: Build
-        run: cargo build --release --locked --bin navigera
-      - name: Fixtures
-        run: python3 bench/ladder/gen_fixtures.py
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: 24
-      - name: Install Vibium and its Firefox; one Firefox for both tools
-        working-directory: bench/ladder
+      - name: Build (static musl, as the bench times it)
         run: |
-          npm install --no-audit --no-fund --legacy-peer-deps vibium@latest
-          npx vibium install --engine firefox
-          ff=$(npx vibium --engine firefox paths --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"].get("firefox", ""))')
-          "$ff" --version
-          npm ls vibium
+          sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked --bin navigera --target x86_64-unknown-linux-musl
+      - name: Fixtures
+        run: |
+          python3 bench/ladder/gen_fixtures.py
+          cp bench/probe/walk/edge.html bench/ladder/fixtures/
+      - name: Install Firefox stable (as bench.yml)
+        run: |
+          curl -fsSL --retry 4 --retry-all-errors 'https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64&lang=en-US' -o /tmp/firefox.tar.xz
+          sudo mkdir -p /opt/bench-firefox
+          sudo tar -xJf /tmp/firefox.tar.xz -C /opt/bench-firefox --strip-components=1
+          /opt/bench-firefox/firefox --version
           grep -m1 'model name' /proc/cpuinfo
-          # Both tools launch this file: it turns Firefox's profiler on
-          # while /tmp/ffprof/on exists, then runs firefox-bin (what the
-          # `firefox` launcher itself execs: its own name plus -bin).
-          d=$(dirname "$(readlink -f "$ff")")
-          mv "$d/firefox" "$d/firefox.real"
-          cat > "$d/firefox" <<'EOF'
-          #!/bin/sh
-          d=$(dirname "$(readlink -f "$0")")
-          if [ -f /tmp/ffprof/on ]; then
-            mkdir -p /tmp/ffprof/prof
-            export MOZ_PROFILER_STARTUP=1 MOZ_PROFILER_STARTUP_INTERVAL=0.25 MOZ_PROFILER_STARTUP_ENTRIES=8388608
-            export MOZ_PROFILER_STARTUP_FEATURES=js,cpu,ipcmessages MOZ_PROFILER_STARTUP_FILTERS=GeckoMain
-            export MOZ_PROFILER_SHUTDOWN=/tmp/ffprof/prof/profile-$$.json
-          fi
-          exec "$d/firefox-bin" "$@"
-          EOF
-          chmod +x "$d/firefox"
-          test -x "$d/firefox-bin" && "$d/firefox" --version
-          echo "FF=$d/firefox" >> "$GITHUB_ENV"
-          mkdir -p /tmp/ffprof
-      - name: Probe, control (no profiler)
+      - name: Walk variants, paired
         run: |
           (cd bench/ladder/fixtures && python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &)
           sleep 1
-          rm -f /tmp/ffprof/on
-          python3 bench/probe/ffprof.py target/release/navigera http://127.0.0.1:8765 8 "$FF" control control.jsonl
-      - name: Probe, profiled
-        run: |
-          touch /tmp/ffprof/on
-          python3 bench/probe/ffprof.py target/release/navigera http://127.0.0.1:8765 8 "$FF" prof prof.jsonl
-          rm -f /tmp/ffprof/on
-          ls -la /tmp/ffprof/prof
-      - name: Split
-        run: |
-          mkdir -p profiles && for f in /tmp/ffprof/prof/*.json; do gzip -6c "$f" > "profiles/$(basename "$f").gz"; done
-          python3 bench/probe/ffprof_read.py prof.jsonl /tmp/ffprof/prof/*.json > split.jsonl
+          python3 bench/probe/walkab.py target/x86_64-unknown-linux-musl/release/navigera http://127.0.0.1:8765 /opt/bench-firefox/firefox 24 walkab.jsonl edge.html page_a.html page_b.html
+      - name: Summary
+        if: always()
+        run: python3 bench/probe/walkab.py --summarize walkab.jsonl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
-          name: ffprof
-          path: |
-            control.jsonl
-            prof.jsonl
-            split.jsonl
-            profiles/
+          name: walkab
+          path: walkab.jsonl

@@ -1071,7 +1071,16 @@ impl Driver {
         // Ids are made by the snapshot itself; a scope found before the first
         // snapshot is named again below.
         static KEPT_SNAPSHOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        let snapshot = KEPT_SNAPSHOT.get_or_init(|| kept(SNAPSHOT));
+        // Experiment only: the walk read from a file at each call, so one
+        // session can A/B walk variants by rewriting the file.
+        let from_file = std::env::var("NV_EXP_SNAPSHOT_FILE")
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| kept(s.trim()));
+        let snapshot = match &from_file {
+            Some(s) => s,
+            None => KEPT_SNAPSHOT.get_or_init(|| kept(SNAPSHOT)),
+        };
         let answer = self.wire.call(snapshot, &json!([SNAPSHOT_MAX_NODES]).to_string(), self.timeout)?;
         crate::timing::record("ax_wd_page", started);
         let text = ok_text(&answer).context("ax")?;
