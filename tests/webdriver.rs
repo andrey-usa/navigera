@@ -1141,6 +1141,32 @@ fn walk_matches_its_reference(args: &[&str], engine: &str) {
     assert_eq!(walked, reference, "{engine}");
 }
 
+/// A read of a page nothing changed on prints what the last read did, and
+/// a change, or another view of the same page, is printed anew.
+fn reads_again(args: &[&str], engine: &str) {
+    let site = serve();
+    let ax = |id: u64| json!({ "id": id, "op": "ax", "format": "text" });
+    let a = session(
+        args,
+        &[
+            json!({ "id": 1, "op": "goto", "url": format!("{site}/more.html") }),
+            ax(2),
+            ax(3),
+            json!({ "id": 4, "op": "eval", "expression": "(document.body.insertAdjacentHTML('beforeend', '<button>Fresh one</button>'), 1)" }),
+            ax(5),
+            json!({ "id": 6, "op": "ax", "format": "text", "limit": 3 }),
+            ax(7),
+            json!({ "id": 9, "op": "quit" }),
+        ],
+    );
+    let text = |id| ok(&a, id).as_str().unwrap_or_default().to_string();
+    let (first, again, changed, short, back) = (text(2), text(3), text(5), text(6), text(7));
+    assert_eq!(again, first, "{engine}");
+    assert!(!first.contains("Fresh one") && changed.contains("Fresh one"), "{engine}: {first}\n---\n{changed}");
+    assert!(short.lines().count() < changed.lines().count(), "{engine}: --limit 3 printed {short}");
+    assert_eq!(back, changed, "{engine}");
+}
+
 /// A document that is not the page asked for says so where the engine can
 /// tell: Cloudflare's challenge page by its own script on every engine; an
 /// error status where the engine gives the page one (`responseStatus`:
@@ -1217,6 +1243,7 @@ fn firefox_over_bidi_reads_acts_and_navigates() {
     emulate_ops(&["--engine", "firefox", "--executable", &firefox], "firefox");
     lone_surrogates(&["--engine", "firefox", "--executable", &firefox], "firefox");
     walk_matches_its_reference(&["--engine", "firefox", "--executable", &firefox], "firefox");
+    reads_again(&["--engine", "firefox", "--executable", &firefox], "firefox");
     download_ops(&["--engine", "firefox", "--executable", &firefox], "firefox");
     network_ops(&["--engine", "firefox", "--executable", &firefox], "firefox", true);
     screencast_ops(&["--engine", "firefox", "--executable", &firefox], "firefox", None);
@@ -1465,6 +1492,8 @@ fn a_webdriver_server_is_driven_over_classic_webdriver_and_over_bidi() {
     lone_surrogates(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver");
     walk_matches_its_reference(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic");
     walk_matches_its_reference(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi");
+    reads_again(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic");
+    reads_again(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi");
     network_ops(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi", false);
     screencast_ops(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi", None);
     screencast_ops(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic", Some("add --bidi"));
