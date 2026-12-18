@@ -12,6 +12,9 @@
         return id;
     };
     const listening = window[Symbol.for('navigera.listen')];
+    // A text node's, a doctype's and a document's attribute list: one list,
+    // not one per row.
+    const NONE = [];
     const strings = [], index = new Map();
     const str = (s) => {
         if (s === null || s === undefined) return -1;
@@ -41,6 +44,9 @@
         documents.push(d);
         const N = d.nodes, L = d.layout;
         const tuples = new Map();
+        // The last tuple read and its index: neighbours mostly share one,
+        // and seven compares cost less than a key and a lookup.
+        let p0 = null, p1, p2, p3, p4, p5, p6, pk = -1;
         const view = doc.defaultView || window;
         const sx = view.scrollX || 0, sy = view.scrollY || 0;
         const frames = [];
@@ -55,16 +61,27 @@
             count++;
             const i = N.parentIndex.length;
             N.parentIndex.push(parent);
-            N.nodeType.push(n.nodeType);
+            // Each node's type and value read once (a text node's value is
+            // its data).
+            const type = n.nodeType, value = type === 1 ? '' : n.nodeValue;
+            N.nodeType.push(type);
             N.nodeName.push(str(n.nodeName));
-            N.nodeValue.push(str(n.nodeType === 1 ? '' : n.nodeValue));
+            N.nodeValue.push(str(value));
             N.backendNodeId.push(idOf(n));
-            const attrs = [];
+            const attrs = type === 1 ? [] : NONE;
             let rendered = false, tt = 'none';
-            if (n.nodeType === 1) {
-                const at = n.attributes;
-                for (let k = 0; k < at.length; k++) { const a = at[k]; attrs.push(str(a.name), str(a.value)); }
+            if (type === 1) {
                 const tag = n.tagName;
+                // Clickable by its attributes, told from the names the loop
+                // reads anyway: the same as hasAttribute with these
+                // lowercase names, which match a name in that case only.
+                let byAttr = false;
+                const at = n.attributes;
+                for (let k = 0; k < at.length; k++) {
+                    const a = at[k], name = a.name;
+                    attrs.push(str(name), str(a.value));
+                    if (name === 'onclick' || name === 'onmousedown' || (name === 'href' && tag === 'A')) byAttr = true;
+                }
                 if (tag === 'INPUT') {
                     N.inputValue.index.push(i); N.inputValue.value.push(str(n.value));
                     if (n.checked) N.inputChecked.index.push(i);
@@ -73,8 +90,7 @@
                 } else if (tag === 'OPTION') {
                     if (n.selected) N.optionSelected.index.push(i);
                 }
-                if ((listening && listening.has(n)) || n.hasAttribute('onclick') || n.hasAttribute('onmousedown')
-                    || (tag === 'A' && n.hasAttribute('href'))) N.isClickable.index.push(i);
+                if (byAttr || (listening && listening.has(n))) N.isClickable.index.push(i);
                 if (shown) {
                     const cs = view.getComputedStyle(n);
                     const display = cs.display;
@@ -87,14 +103,17 @@
                         // display, content, content-visibility.
                         const cursor = cs.cursor, pe = cs.pointerEvents, op = cs.opacity, vis = cs.visibility, content = cs.content, cv = cs.contentVisibility;
                         // (A serialized style value never holds U+0000.)
-                        const key = cursor + '\0' + pe + '\0' + op + '\0' + vis + '\0' + display + '\0' + content + '\0' + cv;
-                        let k = tuples.get(key);
-                        if (k === undefined) {
-                            k = L.styleTable.length;
-                            L.styleTable.push([str(cursor), str(pe), str(op), str(vis), str(display), str(content), str(cv)]);
-                            tuples.set(key, k);
+                        if (cursor !== p0 || pe !== p1 || op !== p2 || vis !== p3 || display !== p4 || content !== p5 || cv !== p6) {
+                            const key = cursor + '\0' + pe + '\0' + op + '\0' + vis + '\0' + display + '\0' + content + '\0' + cv;
+                            let k = tuples.get(key);
+                            if (k === undefined) {
+                                k = L.styleTable.length;
+                                L.styleTable.push([str(cursor), str(pe), str(op), str(vis), str(display), str(content), str(cv)]);
+                                tuples.set(key, k);
+                            }
+                            p0 = cursor, p1 = pe, p2 = op, p3 = vis, p4 = display, p5 = content, p6 = cv, pk = k;
                         }
-                        L.styleIndex.push(k);
+                        L.styleIndex.push(pk);
                         L.boxes.push(r.left + sx, r.top + sy, r.width, r.height);
                         L.text.push(-1);
                     }
@@ -106,9 +125,9 @@
                     try { cd = n.contentDocument; } catch (_) {}
                     if (cd && cd.documentElement) frames.push([i, cd]);
                 }
-            } else if (n.nodeType === 3) {
-                if (shown && n.data.trim()) {
-                    let t = n.data;
+            } else if (type === 3) {
+                if (shown && value.trim()) {
+                    let t = value;
                     if (ptt === 'uppercase') t = t.toUpperCase();
                     else if (ptt === 'lowercase') t = t.toLowerCase();
                     else if (ptt === 'capitalize') t = t.replace(/(^|\s)(\S)/g, (_, a, b) => a + b.toUpperCase());
@@ -116,7 +135,7 @@
                     L.styleIndex.push(-1);
                     L.text.push(str(t));
                 }
-            } else if (n.nodeType === 9) {
+            } else if (type === 9) {
                 rendered = shown;
             }
             N.attributes.push(attrs);
@@ -127,7 +146,7 @@
             // its shadow root's (no node for the root itself), each marked
             // with the root's type; a slot's are the nodes assigned to it,
             // else its own.
-            const root = n.nodeType === 1 ? n.shadowRoot : null;
+            const root = type === 1 ? n.shadowRoot : null;
             const slotted = !root && tree >= 0 && n.tagName === 'SLOT' ? n.assignedNodes() : null;
             if (root) {
                 const type = str(root.mode || 'open');

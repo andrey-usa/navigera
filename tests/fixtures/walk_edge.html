@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>walk edge cases</title>
+<style>
+  .up { text-transform: uppercase } .lo { text-transform: lowercase } .cap { text-transform: capitalize }
+  .hid { display: none } .con { display: contents } .ptr { cursor: pointer } .np { pointer-events: none }
+  .op { opacity: 0.5 } .vh { visibility: hidden } .cv { content-visibility: auto }
+</style></head>
+<body>
+<h1 class="up">Mixed <b>case</b> text</h1>
+<p class="lo">LOWER This</p><p class="cap">capitalize every word here</p>
+<div class="hid"><span>hidden text</span><a href="/x">hidden link</a></div>
+<div class="con"><span class="ptr">contents child</span></div>
+<span class="np op vh cv">styles</span>
+<p><span class="ptr">a</span><span>b</span><span class="ptr">c</span><span class="op">d</span><span>e</span></p>
+<a href="/a">link</a> <a>no href</a> <a href="">empty href</a>
+<button onclick="void 0">click attr</button> <div onmousedown="void 0">mousedown attr</div>
+<div onClick="void 0">parser lowercases</div>
+<div id="ns1">setAttributeNS capital</div><div id="ns2">namespaced duplicates</div><div id="ns3">capital plus lowercase</div>
+<svg viewBox="0 0 10 10" width="20" height="20"><a href="/svg" xlink:href="/x"><rect width="5" height="5"/></a><text>svg text</text></svg>
+<math><mi mathvariant="normal">x</mi></math>
+<input value="typed" checked type="checkbox"> <input value="v2"> <textarea>area text</textarea>
+<select><option>one</option><option selected>two</option></select>
+<p>   </p><p>&nbsp;</p><p>&#x2003;em space&#x2003;</p><p>&#xfeff;</p>
+<div id="host"><span slot="s">slotted</span><span>unslotted</span></div>
+<div id="closed"></div>
+<iframe srcdoc="<p class=x>frame <b>text</b></p><a href='/f'>frame link</a>"></iframe>
+<p data-a="1" data-b="2" data-c="3" aria-label="many attributes" title="t" class="a b c" id="many" role="note" tabindex="0">attrs</p>
+<script>
+  document.getElementById('ns1').setAttributeNS(null, 'onClick', 'void 0');
+  const n2 = document.getElementById('ns2');
+  n2.setAttributeNS('urn:a', 'p:x', 'first');
+  n2.setAttributeNS('urn:b', 'p:x', 'second');
+  n2.setAttributeNS('urn:c', 'y', 'third');
+  n2.setAttributeNS(null, 'y', 'fourth');
+  const n3 = document.getElementById('ns3');
+  n3.setAttributeNS(null, 'onclick', 'lower');
+  n3.setAttributeNS(null, 'onClick', 'upper');
+  const h = document.getElementById('host').attachShadow({ mode: 'open' });
+  h.innerHTML = '<p>shadow <slot name="s"></slot> <slot>fallback</slot></p><button>in shadow</button>';
+  const c = document.getElementById('closed').attachShadow({ mode: 'closed' });
+  c.innerHTML = '<span class="up">closed root</span>';
+  document.querySelector('svg a').setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:title', 'xt');
+</script>
+</body></html>

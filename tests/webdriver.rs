@@ -78,6 +78,12 @@ const FRAME: &str = r#"<!doctype html><html><head><title>Inner</title></head><bo
 /// Elements to act on by ref: in the page, in an open shadow root (with a
 /// light child in its slot), in a same-origin frame, and one the page
 /// removes.
+/// The cases the page's walk reads apart (see [`walk_matches_its_reference`]).
+const WALK_PAGE: &str = include_str!("fixtures/walk_edge.html");
+/// The page's walk, and the same answer read the plainest way.
+const WALK: &str = include_str!("../src/wd/snapshot.js");
+const WALK_REFERENCE: &str = include_str!("fixtures/snapshot_reference.js");
+
 const REFS: &str = r#"<!doctype html><html><head><title>Refs</title></head><body>
 <button id="alpha" onclick="this.textContent = 'alpha pressed'">Alpha</button>
 <div id="host"><span slot="s">Slotted words</span></div>
@@ -184,6 +190,7 @@ fn serve() -> String {
                         "/nav.html" => ("200 OK", NAV),
                         "/hash.html" => ("200 OK", HASH),
                         "/refs.html" => ("200 OK", REFS),
+                        "/walk.html" => ("200 OK", WALK_PAGE),
                         "/report.csv" => ("200 OK", CSV),
                         _ => ("404 Not Found", "not found"),
                     };
@@ -1110,6 +1117,30 @@ fn lone_surrogates(args: &[&str], engine: &str) {
     }
 }
 
+/// The page's walk answers as its reference does, on a page of the cases
+/// it reads apart: shadow roots and slots, a frame, SVG and MathML,
+/// attribute names with capitals and in namespaces, clickable attributes,
+/// text-transform, neighbours with other styles. The reference reads each
+/// value the plainest way; a faster walk keeps its answer.
+fn walk_matches_its_reference(args: &[&str], engine: &str) {
+    let site = serve();
+    let walk = |id: u64, source: &str| json!({ "id": id, "op": "eval", "expression": format!("JSON.stringify(({})(400000))", source.trim()) });
+    let a = session(
+        args,
+        &[
+            json!({ "id": 1, "op": "goto", "url": format!("{site}/walk.html") }),
+            walk(2, WALK_REFERENCE),
+            walk(3, WALK),
+            json!({ "id": 9, "op": "quit" }),
+        ],
+    );
+    let (reference, walked) = (ok(&a, 2).as_str().unwrap_or_default(), ok(&a, 3).as_str().unwrap_or_default());
+    for read in ["\"fourth\"", "\"upper\"", "\"slotted\"", "\"svg text\"", "frame "] {
+        assert!(reference.contains(read), "{engine}: the reference read no {read}: {reference}");
+    }
+    assert_eq!(walked, reference, "{engine}");
+}
+
 /// A document that is not the page asked for says so where the engine can
 /// tell: Cloudflare's challenge page by its own script on every engine; an
 /// error status where the engine gives the page one (`responseStatus`:
@@ -1185,6 +1216,7 @@ fn firefox_over_bidi_reads_acts_and_navigates() {
     more_ops(&["--engine", "firefox", "--executable", &firefox], "firefox", true);
     emulate_ops(&["--engine", "firefox", "--executable", &firefox], "firefox");
     lone_surrogates(&["--engine", "firefox", "--executable", &firefox], "firefox");
+    walk_matches_its_reference(&["--engine", "firefox", "--executable", &firefox], "firefox");
     download_ops(&["--engine", "firefox", "--executable", &firefox], "firefox");
     network_ops(&["--engine", "firefox", "--executable", &firefox], "firefox", true);
     screencast_ops(&["--engine", "firefox", "--executable", &firefox], "firefox", None);
@@ -1431,6 +1463,8 @@ fn a_webdriver_server_is_driven_over_classic_webdriver_and_over_bidi() {
     hash_links(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi");
     lone_surrogates(&["--webdriver", &url, "--capabilities", &caps], "webdriver");
     lone_surrogates(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver");
+    walk_matches_its_reference(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic");
+    walk_matches_its_reference(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi");
     network_ops(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi", false);
     screencast_ops(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi", None);
     screencast_ops(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic", Some("add --bidi"));
