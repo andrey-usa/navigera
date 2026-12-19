@@ -127,7 +127,8 @@ jobs:
               if [ "$v" = "baseline" ]; then envs=(); else read -ra envs <<< "$v"; fi
               env "${envs[@]}" NAVIGERA_CHROME_LOG=/tmp/chrome.log cargo test --locked $TEST > $log 2>&1
               rc=$?
-              grep -ho 'GAP .*' $log | sed "s/^/${v##*STRESS=} $i /" >> /tmp/gaps.txt
+              grep -ho "GAP .*" $log | sed "s/^/${v##*STRESS=} $i /" | tee -a /tmp/gaps.txt
+              echo "rep $i rc=$rc $(grep -m1 -o 'finished in [0-9.]*s' $log) $(date -u +%T)"
               if [ $rc -eq 0 ]; then pass=$((pass+1)); elif [ -z "$first" ]; then
                 first=$( { grep -m1 -E "panicked at|error:" $log; grep -m1 -E "Received signal|Check failed|FATAL" /tmp/chrome.log 2>/dev/null; } | tr '|\n' '/ ' | cut -c1-300)
                 # The whole failure (the scenario's page-state dump) as its own annotation.
