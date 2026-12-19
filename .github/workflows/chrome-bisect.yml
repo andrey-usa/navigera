@@ -116,12 +116,18 @@ jobs:
           for v in "${VARS[@]}"; do
             pass=0; first=""
             rm -f /tmp/nv-*.log "$tmp"/nv-*.log
+            # STRESS=k in a variant: k busy loops per CPU while it runs.
+            spin=()
+            k=$(printf '%s' "$v" | sed -n 's/.*STRESS=\([0-9]*\).*/\1/p')
+            if [ -n "$k" ]; then
+              for c in $(seq $((k * $(nproc)))); do (while :; do :; done) & spin+=($!); done
+            fi
             for i in $(seq $REPEAT); do
               log=/tmp/run.log; rm -f /tmp/chrome.log
               if [ "$v" = "baseline" ]; then envs=(); else read -ra envs <<< "$v"; fi
               env "${envs[@]}" NAVIGERA_CHROME_LOG=/tmp/chrome.log cargo test --locked $TEST > $log 2>&1
               rc=$?
-              grep -ho 'GAP .*' $log | sed "s/^/$i /" >> /tmp/gaps.txt
+              grep -ho 'GAP .*' $log | sed "s/^/${v##*STRESS=} $i /" >> /tmp/gaps.txt
               if [ $rc -eq 0 ]; then pass=$((pass+1)); elif [ -z "$first" ]; then
                 first=$( { grep -m1 -E "panicked at|error:" $log; grep -m1 -E "Received signal|Check failed|FATAL" /tmp/chrome.log 2>/dev/null; } | tr '|\n' '/ ' | cut -c1-300)
                 # The whole failure (the scenario's page-state dump) as its own annotation.
@@ -130,6 +136,7 @@ jobs:
               fi
             done
             resends=$(cat /tmp/nv-*.log "$tmp"/nv-*.log 2>/dev/null | grep -c -F -- "$COUNT")
+            for p in "${spin[@]}"; do kill "$p" 2>/dev/null; done
             echo "| \`$v\` | $pass/$REPEAT | $first | $resends |" >> $out
           done
           cat $out
