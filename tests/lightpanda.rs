@@ -358,3 +358,52 @@ fn an_error_page_or_a_bot_challenge_is_said() {
     let r = agent.ok_response(&["url"]);
     assert!(r.get("notes").is_none(), "said once: {r}");
 }
+
+/// Since 1.0.9 a Lightpanda popup is a page of its own, whose first
+/// request navigera can't check: one the session's `--allow-domains`
+/// refuses is closed at once and never loaded in the tab, and the response
+/// says its first request may have gone out whenever one did.
+#[test]
+fn a_popup_outside_the_allowlist_is_refused_and_said() {
+    let Some(bin) = lightpanda() else {
+        eprintln!("skipping: no lightpanda binary");
+        return;
+    };
+    let script = format!("{}/tests/fixtures/allow_site.py", env!("CARGO_MANIFEST_DIR"));
+    let Ok(mut child) = Command::new(python()).arg(&script).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()
+    else {
+        eprintln!("skipping: python3 not available for the fixture site");
+        return;
+    };
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let port = line.split_whitespace().nth(1).expect("LISTENING <port>").to_string();
+    let site = Site { child, base: format!("http://127.0.0.1:{port}") };
+    let hits = || {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        write!(s, "GET /hits HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n").unwrap();
+        let mut body = String::new();
+        s.read_to_string(&mut body).unwrap();
+        body[body.find("\r\n\r\n").unwrap() + 4..].trim().parse::<u32>().unwrap()
+    };
+    let session = std::env::temp_dir().join(format!("nv-lp-allow-{}.sock", std::process::id())).display().to_string();
+    let agent = Agent { session, bin };
+    agent.ok(&["start", "--idle-timeout-s", "300", "--allow-domains", "127.0.0.1"]);
+    for (text, sink) in [("Away by link", "/sink-link"), ("Away by script", "/sink-open")] {
+        agent.ok(&["goto", &format!("{}/popup", site.base)]);
+        let before = hits();
+        let r = agent.ok_response(&["click", "--text", text]);
+        let note = r["notes"][0].as_str().unwrap_or_default();
+        assert!(note.contains(sink) && note.contains("refused by --allow-domains: localhost"), "{r}");
+        assert_ne!(agent.ok(&["eval", "document.title"]), "Allowlist probe", "the refused page loaded: {r}");
+        // The popup's own first request, if it beat the close, is all that
+        // arrives, and then the response says it may have.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let sent = hits() - before;
+        let said = note.contains("may have sent the new tab's own first request");
+        println!("refused popup ({text}): {sent} request(s) reached the refused host; said: {said}");
+        assert!(sent <= 1, "{sent} requests reached the refused host: {r}");
+        assert!(said || sent == 0, "a request reached the refused host and the response did not say so: {r}");
+    }
+}

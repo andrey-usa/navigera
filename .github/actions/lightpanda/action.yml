@@ -25,13 +25,10 @@ runs:
         tag="$RELEASE"
         stable='^v?[0-9]+\.[0-9]+\.[0-9]+$'
         # Releases whose popups (target=_blank, window.open) navigera can't
-        # follow into its one tab. 1.0.9 made a popup a page with a target of
+        # follow into its one tab: 1.0.9 made a popup a page with a target of
         # its own and reported it nowhere over CDP (Lightpanda #5121, then
-        # #5151). 1.0.10 reports it as that target (Target.targetCreated with
-        # discovery on, an attach with auto-attach on), which navigera's
-        # one-tab Lightpanda session does not adopt yet. The newest other
-        # release is tested.
-        skip='^(1\.0\.9|1\.0\.10)$'
+        # #5151; 1.0.10 attaches it). The newest other release is tested.
+        skip='^(1\.0\.9)$'
         if [ -z "$tag" ]; then
           # The highest plain version among releases that are not drafts or
           # pre-releases, compared without a leading `v` (old tags have one,

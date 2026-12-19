@@ -6,6 +6,34 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- Lightpanda 1.0.9 and later: a page opened with `target=_blank` or
+  `window.open` is a page of its own, whose first request Lightpanda
+  sends before navigera can check it, so `--allow-domains` can't stop
+  that one (Lightpanda issue
+  [#5209](https://github.com/lightpanda-io/browser/issues/5209); CI run [50494098011](https://github.com/andrey-usa/navigera/actions/runs/50494098011):
+  on 1.0.10 the refused host got the popup's request, on 1.0.8 it got
+  none). On 1.0.10, which reports such a popup, navigera now closes it
+  as soon as it starts to navigate where the allowlist refuses: in run
+  [50495300424](https://github.com/andrey-usa/navigera/actions/runs/50495300424)
+  the close came first for 40 of 40 popups (20 by a link, 20 by a
+  script), but it is a race, so the response says the popup's first
+  request may have gone out. Such a popup is never loaded in the tab.
+  1.0.9 reports popups nowhere. The docs say to use Chrome or Lightpanda
+  1.0.8 where popups must stay inside the allowlist.
+
+### Fixed
+
+- Lightpanda 1.0.10: a page opened with `target=_blank` or `window.open`
+  is followed into the one tab again, and closed once followed (1.0.10
+  reports it only to a connection that attaches new pages as they open,
+  which navigera's Lightpanda session now does; its Lightpanda tests
+  pass on 1.0.8 and 1.0.10 in run
+  [50495300424](https://github.com/andrey-usa/navigera/actions/runs/50495300424)).
+  CI tests 1.0.10 again; 1.0.9, which reports such a page nowhere, stays
+  skipped.
+
 ## [0.20.0] - 2026-12-19
 
 ### Changed

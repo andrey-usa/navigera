@@ -647,9 +647,14 @@ MCP Registry, as `io.github.andrey-usa/navigera`.
   `goto` waits for load as on Chrome. Differences from Chrome:
   - one tab: a page opened with `target=_blank` or `window.open` is loaded in
     the current tab, and the response says so in `notes`; `tab-new` fails.
-    Lightpanda 1.0.9 reports such a page nowhere over CDP, and 1.0.10 as a
-    target of its own, which navigera does not adopt yet: on both it is not
-    followed, and the click answers with the page it was on. Use 1.0.8.
+    Lightpanda 1.0.9 reports such a page nowhere over CDP: there it is not
+    followed, and the click answers with the page it was on. From 1.0.10 it
+    is a page of its own, closed once followed, whose requests navigera
+    can't check: `--allow-domains` can't stop its first one. A popup the
+    allowlist refuses is closed at once, before that request if the close
+    wins the race, and never loaded in the tab; the response says the
+    request may have gone out. Where popups must stay inside the
+    allowlist, use Chrome or Lightpanda 1.0.8.
   - dialogs are answered from a response armed before they open: one per
     dialog, re-armed after each, so a script that opens two dialogs in a row
     gets the policy for the first and a dismissal for the second (`dialogs`
