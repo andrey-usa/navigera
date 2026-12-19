@@ -2315,10 +2315,11 @@ fn a_click_reports_the_request_its_handler_queued_any_way() {
 /// focus, a `:has()` rule. A check, a radio switch and a choice are their
 /// controls' own lines, rewritten; a state a script set after the read is
 /// reported with the next entry. Compared against a session that reads
-/// the page after every entry (`NAVIGERA_CHANGE_JOURNAL=0`), and timed
-/// against it. A plain `ax` after an entry the journal answered is
-/// patched (no `DOMSnapshot.captureSnapshot` in the session's CDP trace)
-/// and says what the other session's says.
+/// the page after every entry (`NAVIGERA_CHANGE_JOURNAL=0`), whose entries
+/// read the page where the journal's read nothing (counted in each
+/// session's CDP trace). A plain `ax` after an entry the journal answered
+/// is patched (no `DOMSnapshot.captureSnapshot` in the trace) and says
+/// what the other session's says.
 #[test]
 fn a_text_entry_that_changes_nothing_else_skips_reading_the_page_again() {
     let _alone = timed_alone();
@@ -2416,22 +2417,40 @@ fn a_text_entry_that_changes_nothing_else_skips_reading_the_page_again() {
         "{r:?}"
     );
     assert!(r[15].contains("closed changed"), "inside a closed shadow root: {r:?}");
-    let best = |name: &str| {
-        (0..3)
-            .map(|i| {
-                compact(name, &["goto", &page]);
-                compact(name, &["ax"]);
-                let t = std::time::Instant::now();
-                assert_eq!(compact(name, &["fill", "--selector", "#name", &format!("v{i}")]), "ok");
-                t.elapsed().as_secs_f64() * 1000.0
-            })
-            .fold(f64::MAX, f64::min)
-    };
-    let (journal, read) = (best(&sessions[0].0), best(&sessions[1].0));
-    assert!(
-        journal < read * 0.75,
-        "an entry with the journal took {journal:.0} ms, reading the page again {read:.0} ms"
-    );
+    // Whether an entry read the page again is counted in the session's CDP
+    // trace, not timed (a wall-clock ratio is decided by the runner's
+    // load): every tree read on Chrome asks for the page's node count
+    // first, a whole read captures the page, a patched one asks for its
+    // listeners. The session without the journal sends them for each
+    // entry, and an `ax` after the journal's entry (a patched read) sends
+    // them too, so the journal's entry that sends none read nothing.
+    const READS: [&str; 3] =
+        ["\"Memory.getDOMCounters\"", "\"DOMSnapshot.captureSnapshot\"", "\"DOMDebugger.getEventListeners\""];
+    let trace = |on: &str| std::fs::read_to_string(trace_of(on)).unwrap_or_default();
+    let reads_after =
+        |on: &str, from: usize| trace(on).lines().skip(from).filter(|l| READS.iter().any(|m| l.contains(m))).count();
+    for (name, on) in &sessions {
+        let mut best = f64::MAX;
+        for i in 0..3 {
+            compact(name, &["goto", &page]);
+            compact(name, &["ax"]);
+            let from = trace(on).lines().count();
+            let t = std::time::Instant::now();
+            assert_eq!(compact(name, &["fill", "--selector", "#name", &format!("v{i}")]), "ok");
+            best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+            let entry = reads_after(on, from);
+            let from = trace(on).lines().count();
+            compact(name, &["ax"]);
+            let look = reads_after(on, from);
+            assert!(look > 0, "journal {on}: the ax after an entry sent none of {READS:?}");
+            if *on == "1" {
+                assert_eq!(entry, 0, "an entry the journal answered read the page again ({entry} read commands)");
+            } else {
+                assert!(entry > 0, "an entry without the journal sent none of {READS:?}");
+            }
+        }
+        eprintln!("an entry with journal {on}: best of 3 {best:.0} ms");
+    }
     // A read after each entry the journal answered.
     let captures = |on: &str| {
         std::fs::read_to_string(trace_of(on))
