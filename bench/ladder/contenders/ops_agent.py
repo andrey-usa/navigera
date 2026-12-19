@@ -13,7 +13,11 @@ Ops (all on the ladder fixtures, page_a unless noted):
                 loaded page_a: untimed goto, the tool's own fill of #q and
                 click's reset before each rep, then the timed click
   read-text     eval the h1 text ("Search results")
-  snapshot      accessibility snapshot of page_a (default output)
+  snapshot      accessibility snapshot of page_a (default output), of a page
+                changed since the tool's last read: before each rep the
+                page's status line is written (untimed, as the page's own
+                click handlers write it) and the page rests, so no rep reads
+                the page the last read did (snapshot-again times that)
   snapshot-first
                 the same snapshot as the first read of a freshly loaded
                 page_a (untimed goto and rest before each rep); each rep
@@ -320,7 +324,7 @@ OPS = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
        "snapshot-again", "click-after-read", "click-large", "click-large-first")
 # The ops whose timed call follows a rest of their own (a reset's, a
 # resize's or a load's); the others get the rep's offset as their rest.
-OWN_REST_OPS = ("fill", "click", "click-submit", "screenshot-720", "form-batch",
+OWN_REST_OPS = ("fill", "click", "click-submit", "snapshot", "screenshot-720", "form-batch",
                 "click-first", "snapshot-first", "snapshot-again", "click-after-read",
                 "click-large", "click-large-first")
 # The ops on page_c; the session goes back to page_a (untimed) after each.
@@ -1228,6 +1232,13 @@ class Tool:
         return ms, 1, ""
 
     def op_snapshot(self, rep: int):
+        # A read of the page after it changed, as an agent reads after an
+        # action: the status line, which the page's own handlers write, is
+        # this rep's own (untimed, then the reset's rest). Without it every
+        # rep after the first read the page the one before had read, which
+        # a tool that keeps its last read prints again: snapshot-again's
+        # case, not this one.
+        self.setup(f"document.getElementById('status').textContent='read {self.rep_index}'")
         return self.snapshot_call("snapshot")
 
     def op_snapshot_first(self, rep: int):

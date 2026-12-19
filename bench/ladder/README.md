@@ -79,7 +79,9 @@ unless noted: `goto`, `fill`, `click` (Search, no navigation), `click-submit`
 roots, no navigation; the page is loaded and clicked once, untimed, before
 the reps), `click-large-first` (the same click as the first action on a
 freshly loaded `page_c`, untimed goto before each rep), `read-text`,
-`snapshot`, `snapshot-first` (the same read as the first of a freshly
+`snapshot` (of the page after its status line changed: written untimed
+before each rep, as the page's click handlers write it), `snapshot-first`
+(the same read as the first of a freshly
 loaded `page_a`, untimed goto before each rep, to `page_a.html?first=<rep>`:
 never the page the last read read, which a tool that keeps its last read
 would print again), `snapshot-again` (the second

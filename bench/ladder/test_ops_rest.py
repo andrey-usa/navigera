@@ -320,6 +320,33 @@ class SnapshotFirst(unittest.TestCase):
 
 
 
+class Snapshot(unittest.TestCase):
+    """snapshot: per rep the status line written (untimed) and a rest, then
+    the timed read: never the page the last read read."""
+    SNAP = SnapshotFirst.SNAP
+
+    def test_each_rep_reads_a_page_changed_since_the_last_read(self):
+        t = tool('nv')
+        order = []
+
+        def cli(argv, env, op, **kw):
+            order.append((op, ' '.join(argv[3:])))
+            return 1.0, self.SNAP if argv[3] == 'ax' else '1'
+        t.cli = cli
+        sleeps = []
+        with patch.object(ops_agent.time, 'sleep', sleeps.append):
+            cell = t.run_op('snapshot', 3, 0, 5)
+        self.assertTrue(cell['ok'], cell)
+        marks = [d for op, d in order if op == 'verify']
+        self.assertEqual(len(marks), 3)
+        for i, mark in enumerate(marks):
+            self.assertIn(f"textContent='read {5 + i}'", mark)
+        self.assertEqual([op for op, _ in order], ['verify', 'snapshot'] * 3)
+        # The reset's rest before each timed read, nothing more.
+        self.assertEqual(len(sleeps), 3)
+        self.assertTrue(all(ops_agent.SETUP_REST_S <= s < ops_agent.SETUP_REST_S + 1 / 60 for s in sleeps))
+
+
 class SnapshotAgain(unittest.TestCase):
     """snapshot-again: per rep a fresh page_a (untimed goto), the tool's own
     first snapshot untimed and a rest, then the snapshot op's own timed call
