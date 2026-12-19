@@ -14,7 +14,7 @@ All notable changes to this project are documented here. The format follows
   content is the same, byte for byte, as the last whole-page read's (a
   second read, or a reload of the same page) prints the last read again
   instead of parsing and printing it anew. The benchmark's ops A/B on CI
-  (run 50198674494, Firefox 162.0, 12 rounds, against the build before):
+  (run [50198674494](https://github.com/andrey-usa/navigera/actions/runs/50198674494), Firefox 162.0, 12 rounds, against the build before):
   snapshot-again 3.18 ms faster [-3.96, -1.50] (its A/A -0.36). The
   benchmark's snapshot and snapshot-first reads reload the same page, so
   they gain too (-2.43 and -3.62 ms), but a first read of a page that
@@ -24,7 +24,7 @@ All notable changes to this project are documented here. The format follows
   node for its type and value once, and tells a clickable element from
   the attribute names it reads anyway. The answer is the same: a test
   reads a page of the cases it reads apart with it and with a plain
-  reference. At most about a millisecond: the ops A/B (run 50195818976,
+  reference. At most about a millisecond: the ops A/B (run [50195818976](https://github.com/andrey-usa/navigera/actions/runs/50195818976),
   Firefox 162.0, 12 rounds) has snapshot -0.72 ms [-0.87, -0.39] and
   snapshot-first -1.05 [-1.62, -0.01], snapshot-again no change resolved,
   and a 60-round paired probe of the same reads resolved no change.
@@ -49,7 +49,7 @@ All notable changes to this project are documented here. The format follows
   1.62M), and the `ax` before it, made after a script cleared two fields,
   18.18M -> 7.80M. A first read, with nothing to reuse, pays for keeping
   what it printed: 21.36M -> 21.69M (+1.5%) on page_a, +1.1% on the
-  1.1 MB page_c. The benchmark's ops A/B on CI (run 49700606643, Chrome
+  1.1 MB page_c. The benchmark's ops A/B on CI (run [49700606643](https://github.com/andrey-usa/navigera/actions/runs/49700606643), Chrome
   158, 12 rounds, against the build before this and the change below):
   snapshot-again 7.1 -> 5.2 ms (-1.88 [-2.06, -1.64], its A/A -0.09),
   click-after-read 10.9 -> 9.5 ms (-1.47 [-1.78, -1.04]), form-batch
@@ -68,6 +68,7 @@ All notable changes to this project are documented here. The format follows
   release build, Chrome 158, the benchmark's page_a, ax then a batch of
   fill, fill, click, 20 reps): the comparison 5.86M -> 3.84M instructions,
   the click's change report 24.56M -> 22.56M.
+  Scripts and commits: [bench/profile](bench/profile/README.md#the-change-report-after-a-click).
 - A click after a read no longer waits for one more turn of the page's
   event loop when its look at the page, made after the click's handlers
   and their microtasks had run, finds nothing they queued still to run:
@@ -78,7 +79,7 @@ All notable changes to this project are documented here. The format follows
   into a form's fields, Chrome holds the turn's zero-delay timer until its
   next frame, so a click right after fills paid up to a frame (6-8 ms here)
   for a turn that found nothing. The benchmark's ops A/B on CI (run
-  49573905588, Chrome 158, 12 rounds, against the build before): form-batch
+  [49573905588](https://github.com/andrey-usa/navigera/actions/runs/49573905588), Chrome 158, 12 rounds, against the build before): form-batch
   24.8 -> 17.5 ms (-8.13 [-8.80, -6.97], its A/A -0.02) and click-after-read
   23.4 -> 14.2 ms (-9.68 [-10.13, -6.77]); every other op no change
   resolved but read-text (-0.18 ms) and screenshot (not judged: its A/A
@@ -95,10 +96,12 @@ All notable changes to this project are documented here. The format follows
   static release build, Chrome 153, the benchmark's page_a, 20 `ax`
   calls): the read 9.85M -> 7.72M instructions a call, the whole `ax`
   34.45M -> 32.41M.
+  Scripts and commits: [bench/profile](bench/profile/README.md#ax-on-a-chrome-page).
 - `ax` looks up the elements it marks clickable, and their hints and
   texts, with the fast hasher the tree's other node-id maps use, not
   SipHash: 32.41M -> 31.22M instructions a call (same measurement), the
   same tree printed.
+  Scripts and commits: [bench/profile](bench/profile/README.md#ax-on-a-chrome-page).
 - `ax` on a page read from Chrome's snapshot (and the WebDriver engines'
   print) makes each tree node by its index in the snapshot, not by a
   string id: no id, parent id or child list written for each node, roles
@@ -107,6 +110,7 @@ All notable changes to this project are documented here. The format follows
   page_b, page_c: whole, cut, in full, scoped, as JSON). Same measurement:
   the tree's printing 17.4M -> 12.7M instructions a call, the whole `ax`
   31.22M -> 26.11M.
+  Scripts and commits: [bench/profile](bench/profile/README.md#ax-on-a-chrome-page).
 - Chrome's page snapshot: each column of numbers (and each row of a
   layout's styles and boxes) is read in one loop over its bytes, not
   number by number through the general reader; anything the loop is not
@@ -115,6 +119,7 @@ All notable changes to this project are documented here. The format follows
   20,000 made-up columns. `ax` prints the same tree (page_a, page_b,
   page_c, eight ways). Same measurement: the snapshot's read 7.72M ->
   4.29M instructions a call, the whole `ax` 26.10M -> 22.67M.
+  Scripts and commits: [bench/profile](bench/profile/README.md#ax-on-a-chrome-page).
 - `ax` on a page of 800 DOM nodes or fewer is read from Chrome's page
   snapshot too, as a larger page already was, not from Chrome's own
   accessibility tree: the same text, refs aside, in 3.6 times less time (local
@@ -125,6 +130,7 @@ All notable changes to this project are documented here. The format follows
   before: a canvas with fallback content (Chrome shows it; it has no box)
   and Chrome's JSON viewer (its controls are not in the snapshot). A test
   checks both trees print the same on such pages.
+  Scripts and commits: [bench/profile](bench/profile/README.md#small-pages-read-from-the-snapshot).
 - `ax` again on a large page (past 2,500 nodes), as an agent reads it,
   reads only what changed again when the page has a form's submit or
   reset button: Chrome marks those clickable by their kind, not by a
@@ -133,7 +139,7 @@ All notable changes to this project are documented here. The format follows
   benchmark's page_a (one such button): `ax` again 12.1-12.8 -> 5.7 ms
   (local, the same build otherwise); on CI, the ops benchmark's
   `snapshot-again` (a freshly loaded page_a read a second time, before
-  any action; run 49202099061, n=30 each) 15.2 -> 6.5 ms median, 8.40 ms
+  any action; run [49202099061](https://github.com/andrey-usa/navigera/actions/runs/49202099061), n=30 each) 15.2 -> 6.5 ms median, 8.40 ms
   faster [7.99, 8.80]. A test reads a page with such
   buttons five times: no capture after the second read.
 - `fill` sends the arm of its settle proof without waiting for its
@@ -146,8 +152,8 @@ All notable changes to this project are documented here. The format follows
   median, faster in 33 of 40 pairs; the benchmark's four-step form batch
   18.84 -> 17.13 ms, faster in 27 of 40. On CI it is not resolvable: the
   ops benchmark's A/B (30 reps in 6 sessions a build) gave one fill
-  -0.4 ms (run 48216188975), and the same build against itself differed
-  by more, -0.8 ms in all 6 sessions (run 48348193534).
+  -0.4 ms (run [48216188975](https://github.com/andrey-usa/navigera/actions/runs/48216188975)), and the same build against itself differed
+  by more, -0.8 ms in all 6 sessions (run [48348193534](https://github.com/andrey-usa/navigera/actions/runs/48348193534)).
 - In a compact `batch`, a step whose change report a later action gives
   (a `fill` before a `click`) no longer waits for its own read of the URL,
   the title and what the page says: the later step's read supersedes it.
@@ -157,8 +163,8 @@ All notable changes to this project are documented here. The format follows
   the build before, the benchmark's four-step form batch through a
   session): 12.06 -> 11.00 ms by median, paired -1.44 ms, faster in 29 of
   40. On CI it is not resolvable: against the build before, the form batch
-  was faster in 4 and 3 of 6 sessions (runs 48218400185, 48348210492), and
-  the same build against itself differed by about 2 ms (run 48348193534).
+  was faster in 4 and 3 of 6 sessions (runs [48218400185](https://github.com/andrey-usa/navigera/actions/runs/48218400185), [48348210492](https://github.com/andrey-usa/navigera/actions/runs/48348210492)), and
+  the same build against itself differed by about 2 ms (run [48348193534](https://github.com/andrey-usa/navigera/actions/runs/48348193534)).
 
 ### Fixed
 
@@ -197,7 +203,7 @@ All notable changes to this project are documented here. The format follows
   reports a page's popups (`target=_blank`, `window.open`) nowhere over
   CDP, and 1.0.10, which reports one as a target of its own that
   navigera's one tab on Lightpanda does not adopt yet (CI run
-  50423810315: a click on a `target=_blank` link answered with the page
+  [50423810315](https://github.com/andrey-usa/navigera/actions/runs/50423810315): a click on a `target=_blank` link answered with the page
   it was on). On either navigera can't follow a popup, and the docs say
   so.
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
