@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-19
+
 ### Changed
 
 - Firefox, Safari and the WebDriver servers: a read of a page whose
