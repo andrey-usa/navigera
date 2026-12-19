@@ -80,7 +80,9 @@ roots, no navigation; the page is loaded and clicked once, untimed, before
 the reps), `click-large-first` (the same click as the first action on a
 freshly loaded `page_c`, untimed goto before each rep), `read-text`,
 `snapshot`, `snapshot-first` (the same read as the first of a freshly
-loaded `page_a`, untimed goto before each rep), `snapshot-again` (the second
+loaded `page_a`, untimed goto before each rep, to `page_a.html?first=<rep>`:
+never the page the last read read, which a tool that keeps its last read
+would print again), `snapshot-again` (the second
 read of a freshly loaded `page_a`, before any action: untimed goto and first
 read before each rep), `click-after-read` (`click-submit`'s click after the
 tool's own snapshot, an agent's read-then-act: reset and snapshot untimed

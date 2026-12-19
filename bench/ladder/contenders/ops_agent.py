@@ -16,7 +16,11 @@ Ops (all on the ladder fixtures, page_a unless noted):
   snapshot      accessibility snapshot of page_a (default output)
   snapshot-first
                 the same snapshot as the first read of a freshly loaded
-                page_a (untimed goto and rest before each rep)
+                page_a (untimed goto and rest before each rep); each rep
+                loads page_a.html?first=<rep>, so no rep reads the page the
+                last read did: a tool that keeps its last read (navigera's
+                WebDriver engines print it again when the page answers the
+                same) reads this one whole
   snapshot-again
                 the same snapshot as the second read of a freshly loaded
                 page_a, before any action: untimed goto, the tool's own
@@ -345,8 +349,10 @@ URL = "(() => location.href)()"
 FIRST_STATE = ("(() => [document.querySelectorAll('.card:not(.hidden)').length, "
                "window.__clickFirstSeen ? 0 : (window.__clickFirstSeen = 1)].join('|'))()")
 # snapshot-first's check: 1 when the document holds no mark from an earlier
-# rep (a new document), 0 when it does; marks it.
-SNAP_FIRST_STATE = "(() => window.__snapFirstSeen ? 0 : (window.__snapFirstSeen = 1))()"
+# rep (a new document), 0 when it does; marks it. Then the URL's query, the
+# rep's own.
+SNAP_FIRST_STATE = ("(() => (window.__snapFirstSeen ? 0 : (window.__snapFirstSeen = 1)) "
+                    "+ '|' + location.search)()")
 # snapshot-again's check, the same with its own mark.
 SNAP_AGAIN_STATE = "(() => window.__snapAgainSeen ? 0 : (window.__snapAgainSeen = 1))()"
 # page_c's state in one read: title, element count, open shadow roots,
@@ -446,6 +452,8 @@ class Tool:
         self.lost_page = ""
         # The current rep's rest offset (s); rest() adds it.
         self.jitter_s = 0.0
+        # The current rep's index in its cell, over the rounds (run_op).
+        self.rep_index = 0
         # The MCP tools' last snapshot text (snapshot_call), else None.
         self.last_snap = None
 
@@ -1225,14 +1233,19 @@ class Tool:
     def op_snapshot_first(self, rep: int):
         # The first snapshot of a freshly loaded page_a: an agent's goto
         # then snapshot. The goto and its rest are untimed; the snapshot is
-        # the snapshot op's call, checked the same way.
-        self.goto_setup(f"{self.base}/page_a.html")
+        # the snapshot op's call, checked the same way. Each rep's URL is
+        # its own, so the page read is never the one the last read read
+        # (the document's URL is part of what a read returns): a reload of
+        # the same URL would let a tool that keeps its last read print it
+        # again, a re-read that snapshot-again times.
+        query = f"?first={self.rep_index}"
+        self.goto_setup(f"{self.base}/page_a.html{query}")
         ms, calls, detail = self.snapshot_call("snapshot-first")
         # Untimed: the document read is a new one (no mark from an earlier
-        # rep), then the mark is set.
+        # rep) at this rep's URL, then the mark is set.
         new = str(self.eval_value(SNAP_FIRST_STATE))
-        if new != "1":
-            raise RuntimeError(f"snapshot-first verify: new document {new!r} != '1'")
+        if new != f"1|{query}":
+            raise RuntimeError(f"snapshot-first verify: new document at {query} {new!r} != '1|{query}'")
         return ms, calls, detail
 
     def op_snapshot_again(self, rep: int):
@@ -1588,6 +1601,7 @@ class Tool:
             self.shot_info = {}
             self.settle_info = ""
             self.jitter_s = offsets[rep]
+            self.rep_index = rep_offset + rep
             if op not in OWN_REST_OPS:
                 # No rest of its own before the timed call: the offset alone.
                 time.sleep(self.jitter_s)
