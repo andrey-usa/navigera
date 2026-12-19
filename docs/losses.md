@@ -19,3 +19,14 @@ ticks, so every native driver ties.
 - Read-text per call on Firefox: Vibium Firefox API 1.2 ms, navigera Firefox (Vibium build) 1.5 ms.
 - Snapshot per call on Firefox: Vibium Firefox API 9.2 ms, navigera Firefox (Vibium build) 13.0 ms.
 - Snapshot-first per call on Firefox: Vibium Firefox API 12.1 ms, navigera Firefox (Vibium build) 23.5 ms.
+
+Why a Firefox snapshot is slower: navigera's read of a Firefox page
+takes in more than Vibium's `a11yTree`, which lists elements only: text
+nodes, computed styles, boxes and every attribute, for the page's text,
+what is hidden and what can be clicked. With one Firefox binary for
+both (run [50119714535](https://github.com/andrey-usa/navigera/actions/runs/50119714535),
+page_a), a fresh read took navigera 19.1 ms and Vibium's API 13.3 ms:
+navigera's work in the page was about twice Vibium's (18.7 against 9.4
+ms, profiled), and its 146 KB answer cost about 3.4 ms more outside the
+page than an eval that returns a number. Since 0.20.0 a read of a page
+unchanged since the last whole-page read prints that read again.
