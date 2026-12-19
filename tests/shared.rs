@@ -678,12 +678,30 @@ fn second_crash_ends_the_session(name: &str, pause: Duration) {
     // about the loop. Crash again until one lands inside it.
     let mut late = Vec::new();
     let r = loop {
-        kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
+        let listed = Instant::now();
+        let pids = browser.wait_browsers(1, Duration::from_secs(5));
+        let listing = listed.elapsed();
+        kill(pids[0]);
         std::thread::sleep(pause);
         let sent = Instant::now();
         let (_, r) = after_crash(&a, &["eval", "1"]);
         // Bounds of the session's time from its relaunch to this crash.
         let (least, most) = (sent - answered, asked.elapsed());
+        eprintln!(
+            "GAP {name} round={} pids={} listing_ms={} least_ms={} most_ms={} answer={}",
+            late.len() + 1,
+            pids.len(),
+            listing.as_millis(),
+            least.as_millis(),
+            most.as_millis(),
+            if r["error"].as_str().is_some_and(|e| e.contains("crashed again")) {
+                "crashed-again"
+            } else if r["recovered"]["browser"] == "relaunched" {
+                "relaunched"
+            } else {
+                "other"
+            }
+        );
         if r["error"].as_str().is_some_and(|e| e.contains("crashed again")) {
             assert!(least < CRASH_LOOP, "a crash {least:?} after the relaunch is not a second one: {r}");
             break r;
