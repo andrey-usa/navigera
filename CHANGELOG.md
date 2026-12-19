@@ -16,10 +16,14 @@ All notable changes to this project are documented here. The format follows
   instead of parsing and printing it anew. The benchmark's ops A/B on CI
   (run [50198674494](https://github.com/andrey-usa/navigera/actions/runs/50198674494), Firefox 162.0, 12 rounds, against the build before):
   snapshot-again 3.18 ms faster [-3.96, -1.50] (its A/A -0.36). The
-  benchmark's snapshot and snapshot-first reads reload the same page, so
-  they gain too (-2.43 and -3.62 ms), but a first read of a page that
-  differs from the last one is not faster: the page's own read is most
-  of it (about 12.5 of 17.8 ms on page_a).
+  same run's snapshot (a read of the same unchanged page again) and
+  snapshot-first (a reload of the same page) gained too, -2.43 and -3.62
+  ms, but a read of a page that differs from the last one is not faster:
+  with a page of its own for each read, both are no change resolved (run
+  [50424852693](https://github.com/andrey-usa/navigera/actions/runs/50424852693):
+  snapshot-first -0.52 ms [-1.44, +0.21], snapshot -0.26 [-2.31, +0.31]).
+  The page's own read is most of such a read: 12.5 of 17.8 ms on page_a
+  (run [50195150150](https://github.com/andrey-usa/navigera/actions/runs/50195150150)).
 - Firefox, Safari and the WebDriver servers: the page's read asks each
   node for its type and value once, and tells a clickable element from
   the attribute names it reads anyway. The answer is the same: a test
