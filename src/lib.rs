@@ -13,6 +13,7 @@ pub mod clock;
 pub mod docstatus;
 pub mod domains;
 pub mod emulate;
+pub mod exp;
 pub mod grep;
 mod help_examples;
 #[cfg(feature = "http")]

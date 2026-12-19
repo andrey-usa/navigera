@@ -764,6 +764,11 @@ impl Bidi {
         let prefs = format!(
             "{PREFS}user_pref(\"browser.download.folderList\", 2);\nuser_pref(\"browser.download.dir\", {downloads});\n"
         );
+        // Experiment only: more preferences from the file NV_EXP_EXTRA_PREFS names.
+        let prefs = match std::env::var("NV_EXP_EXTRA_PREFS").ok().and_then(|p| std::fs::read_to_string(p).ok()) {
+            Some(extra) => format!("{prefs}{extra}\n"),
+            None => prefs,
+        };
         std::fs::write(profile.path().join("user.js"), prefs).context("writing Firefox's profile preferences")?;
         let mut cmd = std::process::Command::new(&exe);
         cmd.arg("--remote-debugging-port=0")
@@ -996,9 +1001,26 @@ impl Bidi {
     /// Listen to the events, record listeners in every new document, and
     /// pick the first tab.
     fn start(&mut self, timeout: Duration) -> Result<()> {
-        self.send("session.subscribe", json!({ "events": EVENTS }), timeout)?;
-        let _ = self.send("session.subscribe", json!({ "events": DOWNLOAD_EVENTS }), timeout);
-        let _ = self.send("session.subscribe", json!({ "events": COMMIT_EVENTS }), timeout);
+        // Experiment only: NV_EXP_DROP_EVENTS names events not subscribed
+        // (`all`: none).
+        let drop = std::env::var("NV_EXP_DROP_EVENTS").unwrap_or_default();
+        let keep = |events: &[&str]| -> Vec<String> {
+            events
+                .iter()
+                .filter(|e| drop != "all" && !drop.split(',').any(|d| d == **e))
+                .map(|e| e.to_string())
+                .collect()
+        };
+        for (events, must) in [(EVENTS, true), (DOWNLOAD_EVENTS, false), (COMMIT_EVENTS, false)] {
+            let events = keep(events);
+            if events.is_empty() {
+                continue;
+            }
+            let r = self.send("session.subscribe", json!({ "events": events }), timeout);
+            if must {
+                r?;
+            }
+        }
         if self.attached {
             // A browser without these events still works: a frame's
             // console lines are then not heard.
@@ -1015,7 +1037,10 @@ impl Bidi {
             self.listen_in(&self.context.clone(), timeout);
             return Ok(());
         }
-        self.send("script.addPreloadScript", json!({ "functionDeclaration": LISTEN }), timeout)?;
+        let preload = !crate::exp::knob("NV_EXP_NO_PRELOAD");
+        if preload {
+            self.send("script.addPreloadScript", json!({ "functionDeclaration": LISTEN }), timeout)?;
+        }
         let tree = self.send("browsingContext.getTree", json!({ "maxDepth": 0 }), timeout)?;
         self.context = tree["contexts"]
             .as_array()
@@ -1025,7 +1050,9 @@ impl Bidi {
             .to_string();
         // The tab open before the preload script: listeners are recorded
         // from its next document on, and in it from now.
-        let _ = self.call(LISTEN, "[]", timeout);
+        if preload {
+            let _ = self.call(LISTEN, "[]", timeout);
+        }
         Ok(())
     }
 
@@ -1236,6 +1263,14 @@ impl Bidi {
 
     fn on_event(&mut self, v: Value) {
         let params = &v["params"];
+        if let Some(short) = v["method"].as_str().and_then(|m| m.strip_prefix("browsingContext.")) {
+            crate::exp::mark(short);
+            if let Some(ts) = params["timestamp"].as_f64() {
+                crate::exp::value(&format!("{short}_ts"), ts);
+            }
+        } else if let Some(m) = v["method"].as_str() {
+            crate::exp::mark(m);
+        }
         match v["method"].as_str().unwrap_or("") {
             "log.entryAdded" if self.heard(params["source"]["context"].as_str()) => {
                 let level = match params["level"].as_str().unwrap_or("info") {
@@ -1823,6 +1858,8 @@ impl Wire for Bidi {
         self.nav = None;
         // Before the page runs: it may ask for its position as it loads.
         let _ = self.geo_grant(url, true, None);
+        crate::exp::mark("geo_done");
+        crate::exp::value("nav_send_epoch", crate::exp::epoch_ms());
         self.send("browsingContext.navigate", json!({ "context": self.context, "url": url, "wait": wait }), timeout)?;
         Ok(())
     }

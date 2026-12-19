@@ -16,7 +16,11 @@ pub(crate) fn program() -> &'static str {
     PROGRAM.get().map_or("navigera", String::as_str)
 }
 
+/// Experiment only: when this process's main began.
+pub(crate) static MAIN_AT: std::sync::OnceLock<(std::time::Instant, f64)> = std::sync::OnceLock::new();
+
 pub fn main(args: impl IntoIterator<Item = String>) -> ExitCode {
+    let _ = MAIN_AT.set((std::time::Instant::now(), crate::exp::epoch_ms()));
     let args: Vec<String> = args.into_iter().collect();
     if let Some(first) = args.first() {
         let name = std::path::Path::new(first).file_name().map_or(first.clone(), |f| f.to_string_lossy().into_owned());

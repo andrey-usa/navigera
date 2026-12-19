@@ -1,0 +1,63 @@
+name: experiment-75
+on:
+  push:
+    branches: [experiment-75]
+permissions:
+  contents: read
+concurrency:
+  group: experiment-75
+  cancel-in-progress: true
+jobs:
+  gotosplit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          toolchain: stable
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - name: Build (static musl, as the bench times it)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked --bin navigera --target x86_64-unknown-linux-musl
+      - name: Fixtures
+        run: python3 bench/ladder/gen_fixtures.py
+      - name: Install Firefox stable (as bench.yml)
+        run: |
+          curl -fsSL --retry 4 --retry-all-errors 'https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64&lang=en-US' -o /tmp/firefox.tar.xz
+          sudo mkdir -p /opt/bench-firefox
+          sudo tar -xJf /tmp/firefox.tar.xz -C /opt/bench-firefox --strip-components=1
+          /opt/bench-firefox/firefox --version
+          grep -m1 'model name' /proc/cpuinfo; nproc
+      - name: Puppeteer (as bench.yml) and its Firefox profile
+        working-directory: bench/ladder
+        run: |
+          npm install --no-audit --no-fund
+          npm install --no-audit --no-fund --legacy-peer-deps puppeteer-core@latest
+          node ../probe/ffprofile.mjs "$RUNNER_TEMP/pp-profile"
+          wc -l "$RUNNER_TEMP/pp-profile/user.js"
+      - name: Raw BiDi client
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q websockets
+      - name: Goto split
+        run: |
+          (cd bench/ladder/fixtures && python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          sleep 1
+          "$RUNNER_TEMP/venv/bin/python" bench/probe/gotosplit.py target/x86_64-unknown-linux-musl/release/navigera /opt/bench-firefox/firefox http://127.0.0.1:8765 30 gotosplit.jsonl "$RUNNER_TEMP/pp-profile"
+      - name: Summary
+        if: always()
+        run: python3 bench/probe/gotosplit.py --summarize gotosplit.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: gotosplit
+          path: gotosplit.jsonl

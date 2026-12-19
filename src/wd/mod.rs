@@ -1154,8 +1154,15 @@ impl Driver {
                 };
                 let timeout = timeout_ms.map_or(self.timeout, |ms| Duration::from_millis(ms.max(1.0) as u64));
                 let url = crate::protocol::normalize_url(url);
+                crate::exp::mark("dispatch");
                 self.wire.navigate(&url, wait, timeout).map_err(|e| e.context(format!("goto {url}")))?;
-                self.state()
+                crate::exp::mark("nav_done");
+                if crate::exp::knob("NV_EXP_NO_STATE") {
+                    return Ok(json!({ "url": url }));
+                }
+                let s = self.state();
+                crate::exp::mark("state_done");
+                s
             }
             Command::Open { .. } => self.state(),
             Command::Back {} => {

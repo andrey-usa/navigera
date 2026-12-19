@@ -460,6 +460,7 @@ fn serve_connection(
             ),
             Err(_) => (false, false, None),
         };
+        crate::exp::begin();
         let caller_note = caller.as_deref().and_then(|c| callers.before(c, driver));
         let idle_s = now_s().saturating_sub(last.load(Ordering::Relaxed));
         if !probe {
@@ -504,6 +505,13 @@ fn serve_connection(
         // otherwise connect before a time taken after the write (this
         // thread can lose the CPU between the two), and be told it waited.
         let done = Instant::now();
+        crate::exp::end(
+            serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| v["op"].as_str().map(str::to_string))
+                .as_deref()
+                .unwrap_or("?"),
+        );
         let written = responses.iter().try_for_each(|response| protocol::write_response(&mut writer, response, false));
         // A `sessions` probe is no one's command.
         if !probe {
@@ -656,6 +664,7 @@ pub fn batch(
 }
 
 pub fn client(config: &SessionConfig, name: &str, command: &Command, output: &mut dyn Write) -> ExitCode {
+    let entered = Instant::now();
     let path = match socket_path(name) {
         Ok(path) => path,
         Err(e) => return fail(output, config, e.to_string()),
@@ -698,6 +707,7 @@ pub fn client(config: &SessionConfig, name: &str, command: &Command, output: &mu
         request["compact"] = json!(true);
     }
     localize_request(&mut request, config);
+    let connected = Instant::now();
     let mut writer = &stream;
     // One write: on Windows (TCP) a split line would wait out Nagle.
     if writer.write_all(format!("{request}\n").as_bytes()).and_then(|_| writer.flush()).is_err() {
@@ -709,6 +719,7 @@ pub fn client(config: &SessionConfig, name: &str, command: &Command, output: &mu
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut line = String::new();
     let _ = BufReader::new(&stream).read_line(&mut line);
+    let answered = Instant::now();
     let response: Value = match serde_json::from_str(line.trim()) {
         Ok(value) => value,
         Err(_) => json!({
@@ -722,7 +733,16 @@ pub fn client(config: &SessionConfig, name: &str, command: &Command, output: &mu
         // right after `quit` gets a fresh session, not the dying one.
         wait_gone(&path);
     }
-    if protocol::print_cli_response(output, &response, config) {
+    let ok = protocol::print_cli_response(output, &response, config);
+    if let Some((main_at, main_epoch)) = crate::cli::MAIN_AT.get() {
+        crate::exp::client_line(
+            *main_at,
+            *main_epoch,
+            &[("entered", entered), ("connected", connected), ("answered", answered), ("printed", Instant::now())],
+            &request.to_string(),
+        );
+    }
+    if ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
