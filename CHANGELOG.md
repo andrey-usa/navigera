@@ -195,7 +195,10 @@ All notable changes to this project are documented here. The format follows
 
 - CI tests Lightpanda's newest stable release other than 1.0.9, which
   reports a page's popups (`target=_blank`, `window.open`) nowhere over
-  CDP: there navigera can't follow one into its one tab, and the docs say
+  CDP, and 1.0.10, which reports one as a target of its own that
+  navigera's one tab on Lightpanda does not adopt yet (CI run
+  50423810315: a click on a `target=_blank` link answered with the page
+  it was on). On either navigera can't follow a popup, and the docs say
   so.
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
 - On Linux and macOS, `start` no longer leaves its caller waiting for up
