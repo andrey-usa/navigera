@@ -31,7 +31,7 @@ on:
         required: false
         default: 'eval,cold,realworld,browse,agent,parallel,ops'
       ops_rounds:
-        description: 'ops stage: rounds of 5 reps per op (1-12; 6 gives n=30 for a noisy cell)'
+        description: 'ops stage: rounds of 5 reps per op (1-12; 6 gives n=30 for a noisy cell). An A/B at 12 rounds fits the job only with only=nv-serve,nv-baseline,navigera,navigera-baseline'
         required: false
         default: '2'
       mem_reps:
@@ -44,6 +44,10 @@ on:
         default: '50'
       baseline_ref:
         description: "A/B: also run navigera built from this ref (branch, tag or FULL commit SHA) as nv-baseline; same machine, same run"
+        required: false
+        default: ''
+      agent_browser:
+        description: "agent-browser version for the agent tools (X.Y.Z or latest); empty = the pin in AB_VERSION below (bench/ladder/README.md says why)"
         required: false
         default: ''
   schedule:
@@ -68,6 +72,11 @@ jobs:
       MEM_REPS: ${{ inputs.mem_reps || '5' }}
       OPS_ROUNDS: ${{ inputs.ops_rounds || '2' }}
       LADDER_PSS_MS: ${{ inputs.pss_ms || '50' }}
+      # agent-browser is pinned, not @latest: 0.45.1 waits for scrolling to
+      # settle after every input command, two frames and 32 ms at least
+      # with nothing scrolling, and has no switch to turn that off
+      # (bench/ladder/README.md, "Agent tools"). Revisit at each release.
+      AB_VERSION: ${{ inputs.agent_browser || '0.45.0' }}
       # build_contender.py's records; ladder.py measures a compiled
       # contender only from the binary its record describes.
       LADDER_BUILDS: ${{ github.workspace }}/bench/ladder/out/builds
@@ -83,6 +92,10 @@ jobs:
       - name: Check inputs
         # Before the builds: a bad value fails in seconds, not at the ladder.
         run: |
+          if ! [[ "$AB_VERSION" =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error title=agent_browser::agent_browser must be a version X.Y.Z or latest (empty = the pin); got '${AB_VERSION//[^0-9A-Za-z.+-]/?}'"
+            exit 1
+          fi
           case "$OPS_ROUNDS" in
             [1-9]|1[0-2]) ;;
             *) echo "::error title=ops_rounds::ops_rounds must be a whole number from 1 to 12 (rounds of 5 reps per op, default 2); got '${OPS_ROUNDS//[^0-9A-Za-z.+-]/?}'"
@@ -188,11 +201,16 @@ jobs:
 
       - name: Install agent tools (agent-browser, playwright-cli, Playwright MCP, Chrome DevTools MCP)
         # Optional: a failed install shows up under "Skipped".
-        # @latest: the weekly schedule measures against the newest releases.
+        # @latest: the weekly schedule measures against the newest releases;
+        # agent-browser at AB_VERSION (see the job's env).
         continue-on-error: true
         run: |
-          npm install -g agent-browser@latest @playwright/cli@latest @playwright/mcp@latest chrome-devtools-mcp@latest
+          npm install -g "agent-browser@$AB_VERSION" @playwright/cli@latest @playwright/mcp@latest chrome-devtools-mcp@latest
           npm ls -g --depth=0
+          newest=$(npm view agent-browser version 2>/dev/null || true)
+          if [ -n "$newest" ] && [ "$AB_VERSION" != latest ] && [ "$AB_VERSION" != "$newest" ]; then
+            echo "::notice title=agent-browser pin::measured $AB_VERSION, newest is $newest: check the pin (bench/ladder/README.md, Agent tools)"
+          fi
 
       - name: Install browser-use CLI (ops stage)
         # Optional: the ops stage drives it via its exec model (one Python
@@ -283,6 +301,7 @@ jobs:
           python3 bench/ladder/test_firefox_ops.py
           python3 bench/ladder/test_contender_builds.py
           python3 bench/ladder/test_ops_rest.py
+          python3 bench/ladder/test_ab_verdict.py
           node --check bench/ladder/contenders/firefox_library.mjs
 
       - name: Generate fixtures

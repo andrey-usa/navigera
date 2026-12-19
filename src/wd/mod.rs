@@ -747,7 +747,22 @@ pub struct Driver {
     /// the page asked for, until the op's outcome takes it.
     doc_seen: Option<f64>,
     doc_said: Option<(Value, String)>,
+    /// The last whole-page read, for a read whose page answer is the same
+    /// byte for byte: what it printed is a function of that answer and the
+    /// view alone, so it is printed again without being parsed or printed.
+    last_read: Option<LastRead>,
 }
+
+/// See [`Driver::last_read`].
+struct LastRead {
+    answer: String,
+    view: AxView,
+    printed: Value,
+}
+
+/// The largest page answer kept for [`Driver::last_read`] (page_a's is
+/// 146 KB; a page past this is read and printed each time).
+const LAST_READ_MAX: usize = 8 << 20;
 
 impl Driver {
     pub fn launch(config: &SessionConfig) -> Result<Self> {
@@ -801,6 +816,7 @@ impl Driver {
             viewport_own: None,
             doc_seen: None,
             doc_said: None,
+            last_read: None,
         })
     }
 
@@ -1074,6 +1090,10 @@ impl Driver {
         let snapshot = KEPT_SNAPSHOT.get_or_init(|| kept(SNAPSHOT));
         let answer = self.wire.call(snapshot, &json!([SNAPSHOT_MAX_NODES]).to_string(), self.timeout)?;
         crate::timing::record("ax_wd_page", started);
+        if let Some(last) = self.last_read.as_ref().filter(|l| scope.is_none() && l.view == *opts && l.answer == answer)
+        {
+            return Ok(last.printed.clone());
+        }
         let text = ok_text(&answer).context("ax")?;
         // The page's own script made this: checked before it is indexed.
         let snap = crate::cdp::snap::Snap::from_page_json(&text)
@@ -1102,14 +1122,21 @@ impl Driver {
         // Freeing a large snapshot takes milliseconds: not on the way to
         // the answer.
         std::thread::spawn(move || drop(snap));
-        let mut text = match printed {
-            Ok(list) => return Ok(list),
-            Err(text) => text,
+        let printed = match printed {
+            Ok(list) => list,
+            Err(mut text) => {
+                if text_says_truncated(&answer) {
+                    text.push_str(&format!("\n(the page has more than {SNAPSHOT_MAX_NODES} nodes: read in part)"));
+                }
+                Value::String(text)
+            }
         };
-        if text_says_truncated(&answer) {
-            text.push_str(&format!("\n(the page has more than {SNAPSHOT_MAX_NODES} nodes: read in part)"));
-        }
-        Ok(Value::String(text))
+        self.last_read = (scope.is_none() && answer.len() <= LAST_READ_MAX).then(|| LastRead {
+            answer,
+            view: opts.clone(),
+            printed: printed.clone(),
+        });
+        Ok(printed)
     }
 
     fn dispatch(&mut self, command: &Command) -> Result<Value> {
@@ -2009,6 +2036,7 @@ impl Driver {
 const UNPRINTABLE: &str = "ax: the page's snapshot could not be printed; the page may have changed the built-ins its reader uses: try `text`, or --engine chrome";
 
 /// What `ax` prints, for the WebDriver engines.
+#[derive(Clone, PartialEq)]
 struct AxView {
     full_text: bool,
     all_refs: bool,
@@ -2078,7 +2106,7 @@ fn print_snapshot(snap: &crate::cdp::snap::Snap, root: Option<u64>, opts: &AxVie
 fn flat_list(built: &crate::cdp::domax::Built, limit: usize) -> Value {
     let mut out = Vec::new();
     let nodes = built.nodes.iter().chain(built.frames.iter().flat_map(|f| f.nodes.iter()));
-    for n in nodes.filter(|n| !n.ignored && !LIST_SKIP.contains(&n.role.as_str())) {
+    for n in nodes.filter(|n| !n.ignored && !LIST_SKIP.contains(&&*n.role)) {
         let mut item = json!({ "ref": n.backend, "role": n.role, "name": n.name });
         if !n.value.is_empty() {
             item["value"] = json!(n.value);

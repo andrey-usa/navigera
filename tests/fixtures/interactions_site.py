@@ -320,6 +320,26 @@ q.oninput = () => setTimeout(() => {
 }, 0);
 </script>""")
 
+PAGES["/click-posts"] = ("click posts", "", """
+<div id=out>idle</div>
+<input id=first aria-label=First> <input id=second aria-label=Second>
+<button id=sync>Sync</button> <button id=micro>Micro</button> <button id=timer>Timer</button>
+<button id=message>Message</button> <button id=task>Task</button> <button id=plain>Plain</button>
+<script>
+// Each button changes the page at once (so the click sees its effect
+// without waiting for one) and starts a request queued its own way; the
+// request's answer is what the click's report must show.
+const out = document.getElementById('out');
+const go = (kind) => fetch('/slow-echo?ms=150').then(() => { out.textContent = 'done ' + kind; });
+const on = (id, f) => { document.getElementById(id).onclick = () => { out.textContent = 'asked ' + id; f(); }; };
+on('sync', () => go('sync'));
+on('micro', () => queueMicrotask(() => go('micro')));
+on('timer', () => setTimeout(() => go('timer'), 0));
+on('message', () => { const ch = new MessageChannel(); ch.port1.onmessage = () => go('message'); ch.port2.postMessage(0); });
+on('task', () => scheduler.postTask(() => go('task')));
+on('plain', () => {});
+</script>""")
+
 PAGES["/two-fetch"] = ("two fetch", "", """
 <ul id=list><li>Loading...</li></ul>
 <script>
@@ -362,6 +382,29 @@ go.onclick = () => {
     setTimeout(() => fetch('/slow-echo?ms=150').then((r) => r.text()).then(() => { out.textContent = 'chain complete'; }), 80);
   });
 };
+</script>""")
+
+PAGES["/fill-chain-timer"] = ("fill chain timer", "", """
+<input id=q aria-label=Query><div id=out>idle</div>
+<script>
+// Typing starts a fetch and, from the same handler, a second one 100 ms
+// later (the longest timer the settle proof counts). The read after the
+// fill must show what the second one rendered.
+q.oninput = () => {
+  fetch('/slow-echo?ms=30').then((r) => r.text()).then(() => { out.textContent = 'phase one'; });
+  setTimeout(() => fetch('/slow-echo?ms=30').then((r) => r.text()).then(() => { out.textContent = 'chain complete'; }), 100);
+};
+</script>""")
+
+PAGES["/batch-says"] = ("batch says", "", """
+<h1>Sign up</h1>
+<input id=q aria-label=Name><button id=go>Save</button>
+<p role=status id=st>empty</p>
+<script>
+// Typing and saving each change what the page says: a history entry
+// says what it said after its own step.
+q.oninput = () => { st.textContent = 'typed ' + q.value; };
+go.onclick = () => { st.textContent = 'saved'; };
 </script>""")
 
 PAGES["/big-table"] = ("big table", "", """

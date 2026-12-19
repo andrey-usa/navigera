@@ -22,7 +22,7 @@ use super::domax;
 use super::events::Shared;
 use super::fxhash::{FxMap, FxSet};
 use super::logs::Report;
-use super::snap::{Child, NewLayout, NewNode, Op, Snap, CAPTURE_STYLES, STYLES};
+use super::snap::{Child, Dirt, NewLayout, NewNode, Op, Snap, CAPTURE_STYLES, STYLES};
 
 /// Mouse presses the browser acknowledged, in this process. An op that
 /// pressed and then lost its tab closed the tab itself (a Close button):
@@ -1246,6 +1246,12 @@ const CLICK_PREP: &str = crate::page_js!(concat!(
 /// action there sends [`SETTLE_REARM`] instead: a page compiles a script
 /// sent by `Runtime.evaluate` each time it gets one, and this one costs it
 /// about 0.1 ms to compile against 4 us to run.
+///
+/// It also counts (`c.q`) the work the page posts from then on by other
+/// means than a timer (a frame callback, an idle callback, a posted
+/// message, a scheduler task), and keeps the last action's timer set
+/// (`c.pp`): [`TURN_QUIET`] reads both to tell whether anything the action
+/// queued is still to run.
 const SETTLE_ARM: &str = crate::page_js!(
     r#"(() => {
     let c = window.__nvMut;
@@ -1260,7 +1266,7 @@ const SETTLE_ARM: &str = crate::page_js!(
     if (c.unT) c.unT();
     const T = c.T || (c.T = { st: window.setTimeout, ct: window.clearTimeout, si: window.setInterval, ci: window.clearInterval });
     const p = new Set();
-    c.p = p; c.e = null; c.lim = 100;
+    c.pp = c.p; c.p = p; c.e = null; c.lim = 100; c.q = 0;
     const done = (id) => { if (p.delete(id) && !p.size && c.p === p && c.e) { const e = c.e; c.e = null; e(); } };
     const short = (f, d) => typeof f === 'function' && (Number(d) || 0) <= c.lim && !(window.__nvClock && window.__nvClock.paused());
     const st = { setTimeout(f, d, ...a) {
@@ -1277,11 +1283,17 @@ const SETTLE_ARM: &str = crate::page_js!(
     const ci = { clearInterval(id) { T.ci.call(window, id); done(id); } }.clearInterval;
     const ours = { setTimeout: st, setInterval: si, clearTimeout: ct, clearInterval: ci };
     for (const k in ours) window[k] = ours[k];
+    const posts = [[window, 'requestAnimationFrame'], [window, 'requestIdleCallback'], [window, 'postMessage'],
+        [window.MessagePort && MessagePort.prototype, 'postMessage'], [window.Scheduler && Scheduler.prototype, 'postTask']]
+        .filter(([o, k]) => o && typeof o[k] === 'function')
+        .map(([o, k]) => { const f = o[k]; return [o, k, f, { [k](...a) { c.q++; return f.apply(this, a); } }[k]]; });
+    for (const [o, k, , w] of posts) o[k] = w;
     const g = (c.g || 0) + 1; c.g = g;
     c.unT = () => {
         c.unT = null;
         const orig = { setTimeout: T.st, setInterval: T.si, clearTimeout: T.ct, clearInterval: T.ci };
         for (const k in ours) if (window[k] === ours[k]) window[k] = orig[k];
+        for (const [o, k, f, w] of posts) if (o[k] === w) o[k] = f;
     };
     T.st.call(window, () => { if (c.g === g && c.unT) c.unT(); }, 10000);
     return 0;
@@ -1301,8 +1313,9 @@ pub fn tail_js(also: &str) -> String {
 }
 
 /// A read made for [`Page::want_tail`]: the connection's command and event
-/// counts from before it was written, and what it read.
-type TailRead = ([u64; 2], Value);
+/// counts from before it was written, what it read, and what
+/// [`TURN_QUIET`] said with it.
+type TailRead = ([u64; 2], Value, bool);
 
 /// What decides whether [`Page::fresh_layout`] lays the page out again:
 /// the document (a random id kept in it), its DOM changes so far (a
@@ -1320,6 +1333,14 @@ const LAYOUT_TOKEN: &str = "(() => { const tok = (w) => { try { let c = w.__nvLa
 /// [`SETTLE_ARM`] again in a document that has it: the kept function, or
 /// -1 when the document has none (a new one, or the counter stopped).
 const SETTLE_REARM: &str = "(() => { const c = window.__nvMut; return c && c.arm ? c.arm() : -1; })()";
+
+/// True when nothing the action since [`SETTLE_ARM`] queued is still to
+/// run: no short timer of its own or of the action before it, and no work
+/// posted another way (see `c.q`). Read with the action's last look at the
+/// page (see [`Page::turn_start`]); false wherever the arm's hooks are not
+/// in place.
+const TURN_QUIET: &str =
+    "(() => { const c = window.__nvMut; return !!(c && c.unT && c.p && !c.p.size && !(c.pp && c.pp.size) && !c.q); })()";
 
 /// The settle proof's minimum span after the last response (see
 /// [`Page::action_settle_wait`]): half the window.
@@ -4357,6 +4378,9 @@ pub struct Page {
     /// with the connection's counts from before it was written.
     tail_also: Arc<std::sync::Mutex<Option<&'static str>>>,
     tail_read: Arc<std::sync::Mutex<Option<TailRead>>>,
+    /// The last [`Page::take_tail`] found its read current and nothing the
+    /// action queued still to run ([`TURN_QUIET`]).
+    tail_quiet: Arc<std::sync::atomic::AtomicBool>,
     /// Whether this tab has a device metrics override (`set viewport`, `set
     /// device`, or one sent with `cdp`): Chrome then emulates for every
     /// capture, so none is asked twice at once (see [`Page::screenshot_clip`]).
@@ -4379,6 +4403,9 @@ pub struct Page {
     listeners_started: Arc<std::sync::Mutex<Option<Started>>>,
     /// An event loop turn asked for ahead (see [`Page::turn_start`]).
     turn_started: Arc<std::sync::Mutex<Option<Started>>>,
+    /// The turn [`Page::turn_start`] was asked for is not needed: the
+    /// action's last look found nothing it queued still to run.
+    turn_skipped: Arc<std::sync::atomic::AtomicBool>,
     /// Where navigera's own functions are kept in the top document (see
     /// [`Page::call_fn`]).
     functions: Arc<std::sync::Mutex<KeptFns>>,
@@ -4456,6 +4483,30 @@ struct Kept {
     /// The navigation generation it was read in (taken before the journal
     /// was armed): a read after a navigation patches nothing from it.
     generation: u64,
+    /// What the tree printed from it left for the next print to reuse
+    /// (none when it was read ahead, never printed).
+    print: Option<KeptPrint>,
+}
+
+/// A print's lines by node, what they read from elsewhere, and the
+/// clickable elements it marked: the next print of a patched snapshot
+/// reuses the lines of every node nothing changed in (see
+/// [`ax::render_source_reusing`]).
+struct KeptPrint {
+    spans: ax::Spans,
+    facts: domax::Facts,
+    clicks: ax::Clickables,
+}
+
+/// The elements whose clickable mark, hint or text differs between two
+/// reads, by backend id.
+fn clicks_changed(was: &ax::Clickables, now: &ax::Clickables) -> Vec<i64> {
+    let mut out: Vec<i64> = was.nodes.symmetric_difference(&now.nodes).map(|&b| b as i64).collect();
+    for (a, b) in [(&was.hints, &now.hints), (&was.texts, &now.texts)] {
+        out.extend(a.iter().filter(|(k, v)| b.get(k) != Some(v)).map(|(&k, _)| k as i64));
+        out.extend(b.keys().filter(|k| !a.contains_key(k)).map(|&k| k as i64));
+    }
+    out
 }
 
 /// A journal armed in the page: its id, how many documents it watches,
@@ -4587,6 +4638,7 @@ impl Page {
             prime_started: Default::default(),
             listeners_started: Default::default(),
             turn_started: Default::default(),
+            turn_skipped: Default::default(),
             functions: Default::default(),
             seen_refs: Default::default(),
             journal: Default::default(),
@@ -4597,6 +4649,7 @@ impl Page {
             posted_arm: Default::default(),
             tail_also: Default::default(),
             tail_read: Default::default(),
+            tail_quiet: Default::default(),
             metrics: Default::default(),
             layout_token: Default::default(),
             text_fn: Default::default(),
@@ -4784,6 +4837,9 @@ impl Page {
     /// answer on the same connection. False when no script could run (the
     /// page is gone or busy past `max`).
     pub fn event_loop_turn(&self, max: Duration) -> bool {
+        if self.turn_skipped.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
         let started = self.turn_started.lock().unwrap().take();
         let answer = match started {
             Some(started) => self.finish(started),
@@ -4796,7 +4852,24 @@ impl Page {
     /// read it when the turn is wanted: what is read in between (the
     /// action's state) shares its round trip. [`Self::turn_drop`] forgets
     /// one nobody read.
-    pub fn turn_start(&self, max: Duration) {
+    ///
+    /// With `may_skip`, no turn is asked for when the action's last look
+    /// at the page, read after its handlers and their microtasks had run,
+    /// found nothing it queued still to run ([`TURN_QUIET`], taken by
+    /// [`Self::take_tail`]): a request they started was sent before that
+    /// look's answer, and nothing is left to start one. The turn is not
+    /// free there: after a trusted click on a form whose fields were typed
+    /// into, Chrome holds zero-delay timers until its next frame, up to a
+    /// frame (16.7 ms) for a turn that would find nothing.
+    pub fn turn_start(&self, max: Duration, may_skip: bool) {
+        use std::sync::atomic::Ordering;
+        let quiet = self.tail_quiet.swap(false, Ordering::Relaxed);
+        if may_skip && quiet {
+            *self.turn_started.lock().unwrap() = None;
+            self.turn_skipped.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.turn_skipped.store(false, Ordering::Relaxed);
         let started = self.start("Runtime.evaluate", turn_params(max), max + Duration::from_secs(1));
         *self.turn_started.lock().unwrap() = Some(started);
     }
@@ -4804,6 +4877,7 @@ impl Page {
     /// Forget a turn asked for ahead and never read (see [`Self::turn_start`]).
     pub fn turn_drop(&self) {
         *self.turn_started.lock().unwrap() = None;
+        self.turn_skipped.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Arm the change journal in the top document (see [`JOURNAL_ARM`]):
@@ -5213,6 +5287,7 @@ impl Page {
     pub fn want_tail(&self, also: &'static str) {
         *self.tail_also.lock().unwrap() = Some(also);
         *self.tail_read.lock().unwrap() = None;
+        self.tail_quiet.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// What the last look read for [`Page::want_tail`], if the connection
@@ -5220,10 +5295,18 @@ impl Page {
     /// and no event of any tab (a navigation, a request, a dialog, a log
     /// line: anything the page did since). Otherwise None, and the caller
     /// reads the page as it would have.
+    ///
+    /// Also keeps, for [`Page::turn_start`], whether that read found
+    /// nothing the action queued still to run; false when there is no
+    /// current read.
     pub fn take_tail(&self) -> Option<Value> {
+        use std::sync::atomic::Ordering;
         self.tail_also.lock().unwrap().take();
-        let (before, read) = self.tail_read.lock().unwrap().take()?;
-        (self.client.commands_sent() == before[0] + 1 && self.client.events_sent() == before[1]).then_some(read)
+        self.tail_quiet.store(false, Ordering::Relaxed);
+        let (before, read, quiet) = self.tail_read.lock().unwrap().take()?;
+        let current = self.client.commands_sent() == before[0] + 1 && self.client.events_sent() == before[1];
+        self.tail_quiet.store(current && quiet, Ordering::Relaxed);
+        current.then_some(read)
     }
 
     /// The expression [`Page::want_tail`] adds to a look, if one is wanted.
@@ -5760,6 +5843,28 @@ impl Page {
         let res = self.call_fn(function, args, true, timeout)?;
         if let Some(details) = res.get("exceptionDetails") {
             bail!("{}", exception_message(details));
+        }
+        Ok(res.get("result").and_then(|r| r.get("value")).cloned().unwrap_or(Value::Null))
+    }
+
+    /// [`Self::evaluate`] of a read whose answer is wanted later: written
+    /// now, without waiting. The renderer runs it before any `Runtime`
+    /// command written after it, so it sees the page as it is now; its
+    /// answer is in once such a command has been answered (see
+    /// [`Self::posted_value`]).
+    pub fn post_read(&self, expression: &str) -> super::client::Posted {
+        self.client.post_kept(
+            "Runtime.evaluate",
+            json!({ "expression": call_if_function(expression), "returnByValue": true, "awaitPromise": true }),
+            Some(&self.session_id),
+        )
+    }
+
+    /// What a read [`Self::post_read`] wrote gave, waiting up to `timeout`.
+    pub fn posted_value(&self, posted: super::client::Posted, timeout: Duration) -> Result<Value> {
+        let res = self.block_on(posted.answer(timeout))?;
+        if let Some(details) = res.get("exceptionDetails") {
+            return Err(script_error(details));
         }
         Ok(res.get("result").and_then(|r| r.get("value")).cloned().unwrap_or(Value::Null))
     }
@@ -7107,7 +7212,7 @@ impl Page {
             // one may be the action's last read; see `want_tail`).
             let tail = self.tail_expression();
             let (also, tail_part) = match &tail {
-                Some(t) => (if also.is_empty() { ", null".to_string() } else { also }, format!(", {t}")),
+                Some(t) => (if also.is_empty() { ", null".to_string() } else { also }, format!(", {t}, {TURN_QUIET}")),
                 None => (also, String::new()),
             };
             let expression = format!(
@@ -7124,7 +7229,8 @@ impl Page {
                 .map(|r| {
                     let v = r.pointer("/result/value");
                     if let Some(read) = v.and_then(|v| v.get(5)).filter(|t| tail.is_some() && t.is_array()) {
-                        *self.tail_read.lock().unwrap() = Some((before, read.clone()));
+                        let quiet = v.and_then(|v| v.get(6)).and_then(Value::as_bool) == Some(true);
+                        *self.tail_read.lock().unwrap() = Some((before, read.clone(), quiet));
                     }
                     if first {
                         heard = v.and_then(|v| v.get(3)).and_then(Value::as_u64);
@@ -8538,6 +8644,50 @@ fn clickable_by_rule(snap: &Snap, d: usize, i: usize) -> Option<bool> {
             }
             None
         }
+        // A submit or reset button with a form (Chrome's
+        // `HTMLButtonElement::WillRespondToMouseClickEvents`): its form
+        // the one its `form` attribute names, else the form it is in.
+        "BUTTON" => {
+            if has(i, "disabled") {
+                return Some(false);
+            }
+            if attr(i, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("button")) {
+                return Some(false);
+            }
+            let form = match attr(i, "form") {
+                Some(id) => (0..doc.parent.len())
+                    .find(|&k| doc.ty[k] == 1 && attr(k, "id") == Some(id))
+                    .is_some_and(|k| snap.at(doc.name[k]) == "FORM"),
+                None => {
+                    let mut at = doc.parent[i];
+                    let mut found = false;
+                    for _ in 0..256 {
+                        if at < 0 {
+                            break;
+                        }
+                        if snap.at(doc.name[at as usize]) == "FORM" {
+                            found = true;
+                            break;
+                        }
+                        at = doc.parent[at as usize];
+                    }
+                    found
+                }
+            };
+            // A disabled fieldset around it: this can't tell (its legend's
+            // first one stays enabled).
+            let mut at = doc.parent[i];
+            for _ in 0..256 {
+                if at < 0 {
+                    break;
+                }
+                if snap.at(doc.name[at as usize]) == "FIELDSET" && has(at as usize, "disabled") {
+                    return None;
+                }
+                at = doc.parent[at as usize];
+            }
+            Some(form)
+        }
         "SUMMARY" => {
             let p = doc.parent[i];
             if p < 0 || snap.at(doc.name[p as usize]) != "DETAILS" {
@@ -9216,7 +9366,7 @@ impl Page {
         if watched < snap.docs.len() as u64 || has_closed_shadow_root(&snap) {
             return "not watched whole";
         }
-        *self.kept.lock().unwrap() = Some(Kept { journal: id, snap, rested: true, generation });
+        *self.kept.lock().unwrap() = Some(Kept { journal: id, snap, rested: true, generation, print: None });
         self.pre_journal.store(id, std::sync::atomic::Ordering::Relaxed);
         ""
     }
@@ -9288,7 +9438,7 @@ impl Page {
         // the same page load (for checking one against the other).
         if tree_opts && forced.as_deref().map(str::trim) == Some("both") {
             let chrome = self.ax_tree_full(timeout, opts, None)?;
-            let dom = self.ax_tree_dom(timeout, opts, None)?;
+            let dom = self.ax_tree_dom(timeout, opts, None, false)?;
             return Ok(Value::String(format!(
                 "{}\n=== DOM snapshot tree ===\n{}",
                 chrome.as_str().unwrap_or(""),
@@ -9299,12 +9449,15 @@ impl Page {
             && match forced.as_deref().map(str::trim) {
                 Some("dom") => true,
                 Some(_) => false,
-                None => nodes.is_some_and(|n| n > DOM_TREE_NODES),
+                None => nodes.is_some(),
             };
         if from_dom {
             // A journal pays where reading again costs more than keeping it.
             let journal = opts.journal && nodes.is_some_and(|n| n > JOURNAL_NODES);
-            match self.ax_tree_dom(timeout, &AxOptions { journal, ..opts.clone() }, prior) {
+            // A small page reads Chrome's tree where the snapshot's would
+            // print otherwise (see DOM_TREE_NODES).
+            let small = forced.is_none() && nodes.is_some_and(|n| n <= DOM_TREE_NODES);
+            match self.ax_tree_dom(timeout, &AxOptions { journal, ..opts.clone() }, prior, small) {
                 Ok(text) => return Ok(text),
                 Err(e) => crate::timing::log(&format!("[ax] DOM snapshot tree failed, reading Chrome's: {e:#}")),
             }
@@ -9343,7 +9496,9 @@ impl Page {
 
     /// The text tree built from the DOM snapshot (see `domax`): one
     /// snapshot serves the tree and the clickable elements.
-    fn ax_tree_dom(&self, timeout: Duration, opts: &AxOptions, prior: Option<Kept>) -> Result<Value> {
+    /// `small`: the page is small enough that Chrome's tree is read instead
+    /// where the snapshot's would print otherwise (see DOM_TREE_NODES).
+    fn ax_tree_dom(&self, timeout: Duration, opts: &AxOptions, prior: Option<Kept>, small: bool) -> Result<Value> {
         // Taken before anything is armed: a navigation from here on leaves
         // what this read keeps older than the next read's document.
         let generation = self.nav_generation();
@@ -9359,13 +9514,18 @@ impl Page {
         self.prime_settled();
         let primed = self.primed.lock().unwrap().take();
         // An action primed the journal, or its arming did: patched.
-        let prior = prior
+        let mut prior = prior
             .filter(|k| opts.journal && delta_reads() && (primed == Some(k.journal) || (primed.is_none() && k.rested)));
+        // The last print, to reuse what nothing changed in when the
+        // snapshot is patched.
+        let last_print = prior.as_mut().and_then(|k| k.print.take());
+        let mut dirt = None;
         if let Some(prior) = prior {
             let started = std::time::Instant::now();
             match self.read_delta(prior, timeout) {
-                Ok((snap, arming)) => {
+                Ok((snap, changed, arming)) => {
                     patched = Some(snap);
+                    dirt = Some(changed);
                     armed = arming;
                 }
                 Err((why, arming)) => {
@@ -9410,6 +9570,9 @@ impl Page {
                 snap
             }
         };
+        if let Some(why) = small.then(|| snap.reads_unlike_chrome()).flatten() {
+            anyhow::bail!("{why}: Chrome's tree prints it");
+        }
         // It speaks for the read only if it watched every document the
         // snapshot holds (a frame of another origin in the page's process
         // can't be watched from the page).
@@ -9457,7 +9620,7 @@ impl Page {
         let (origin, page) = ax::origin_and_page(&url);
         let started = std::time::Instant::now();
         let header = format!("page {} {url}", serde_json::to_string(&title).unwrap_or_default());
-        let render_opts = ax::Options {
+        let mut render_opts = ax::Options {
             full_text: opts.full_text,
             all_refs: opts.all_refs,
             limit: opts.limit,
@@ -9467,19 +9630,40 @@ impl Page {
             clicks,
             lazy_budget: None,
         };
+        // A whole-page print from the snapshot reuses the last print's
+        // lines where nothing changed, and records its own for the next.
+        let mut print = None;
         let rendered = match (&built, &source) {
             (Some(b), _) => ax::render_nodes(&header, &b.nodes, &b.frames, &render_opts),
+            (None, Some(l)) if root_backend_id.is_none() && journal.is_some() => {
+                let facts = l.facts();
+                let plan = match (&last_print, &dirt) {
+                    (Some(last), Some(dirt)) => {
+                        l.plan(dirt, &last.facts, &facts, &clicks_changed(&last.clicks, &render_opts.clicks))
+                    }
+                    _ => None,
+                };
+                let old =
+                    last_print.as_ref().zip(plan.as_ref()).map(|(last, plan)| (&last.spans, plan as &dyn ax::Dirty));
+                let (rendered, spans) = ax::render_source_reusing(&header, l, &render_opts, old);
+                print = Some((spans, facts));
+                rendered
+            }
             (None, Some(l)) => ax::render_source(&header, l, &render_opts),
             (None, None) => unreachable!(),
         };
         crate::timing::record("ax_render", started);
         drop(source);
         drop(strings);
+        let print =
+            print.map(|(spans, facts)| KeptPrint { spans, facts, clicks: std::mem::take(&mut render_opts.clicks) });
         // Freeing a large tree or snapshot takes milliseconds: not on the
         // way to the answer.
-        std::thread::spawn(move || drop((built, render_opts)));
+        std::thread::spawn(move || drop((built, render_opts, last_print)));
         match journal {
-            Some((journal, rested)) => *self.kept.lock().unwrap() = Some(Kept { journal, snap, rested, generation }),
+            Some((journal, rested)) => {
+                *self.kept.lock().unwrap() = Some(Kept { journal, snap, rested, generation, print })
+            }
             None => drop(std::thread::spawn(move || drop(snap))),
         }
         self.remember_refs(&rendered.refs, &url, root_backend_id);
@@ -9537,7 +9721,11 @@ impl Page {
     /// back either way, for the whole capture to reuse). Why not when the
     /// journal can't say what changed, the change is too big to read
     /// faster than a capture, or the page moved under the reading.
-    fn read_delta(&self, prior: Kept, timeout: Duration) -> std::result::Result<(Snap, Arming), (String, Arming)> {
+    fn read_delta(
+        &self,
+        prior: Kept,
+        timeout: Duration,
+    ) -> std::result::Result<(Snap, Dirt, Arming), (String, Arming)> {
         if prior.snap.docs.is_empty() {
             return Err(("no document".into(), None));
         }
@@ -9739,7 +9927,7 @@ impl Page {
             }
         }
         let started = std::time::Instant::now();
-        let snap = prior.snap.patch(ops).map_err(|e| fail(e.into()))?;
+        let (snap, dirt) = prior.snap.patch_dirt(ops).map_err(|e| fail(e.into()))?;
         crate::timing::record("delta_patch", started);
         if !unsure.is_empty() {
             let kept: FxSet<i64> = snap.docs[0].backend.iter().copied().collect();
@@ -9748,7 +9936,7 @@ impl Page {
             }
         }
         crate::timing::log(&format!("[delta] read {} nodes", d.get("n").and_then(Value::as_u64).unwrap_or(0)));
-        Ok((snap, armed))
+        Ok((snap, dirt, armed))
     }
 
     /// `DOM.describeNode` of each root [`JOURNAL_DELTA`] left in
@@ -10129,8 +10317,13 @@ const LAZY_CALLS_PER_NODE: f64 = 0.25;
 /// 0.19 s for the snapshot; a 1,500-element page 166-201 ms against 29-40.
 /// The snapshot tree is the same text on 43 of the 45 fixture pages (not:
 /// Chrome's JSON viewer, whose controls the snapshot doesn't hold, and a
-/// canvas role since mapped). Small pages, where the difference is a few
-/// ms, keep Chrome's tree.
+/// canvas role since mapped). A page of this many nodes or fewer is read
+/// from the snapshot too, unless the snapshot holds what it prints
+/// otherwise (`Snap::reads_unlike_chrome`): then from Chrome's tree, as
+/// before. The snapshot is the faster read there as well: a 400-node
+/// article 6.0 ms an `ax` against 25.1 (Chrome's answer turned into JSON
+/// values cost more than the snapshot's whole tree), a 6-element page 1.7
+/// against 2.6.
 const DOM_TREE_NODES: u64 = 800;
 
 /// Past this many DOM nodes a tree read arms the change journal (see

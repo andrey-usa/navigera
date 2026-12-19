@@ -298,5 +298,209 @@ class SnapshotFirst(unittest.TestCase):
         self.assertTrue(all(ops_agent.OPS.index(op) > i for op in ops_agent.LARGE_OPS))
 
 
+
+class SnapshotAgain(unittest.TestCase):
+    """snapshot-again: per rep a fresh page_a (untimed goto), the tool's own
+    first snapshot untimed and a rest, then the snapshot op's own timed call
+    and checks."""
+    SNAP = SnapshotFirst.SNAP
+
+    def nv(self, keep_document=False):
+        t = tool('nv')
+        page = {'seen': False}
+
+        def cli(argv, env, op, **kw):
+            if argv[3] == 'goto' and not keep_document:
+                page['seen'] = False
+            t.log('timed' if op in ops_agent.OPS else op, op, 1.0, True, ' '.join(argv[3:]))
+            return 1.0, self.SNAP if argv[3] == 'ax' else ''
+
+        def eval_value(expr):
+            self.assertEqual(expr, ops_agent.SNAP_AGAIN_STATE)
+            new = 0 if page['seen'] else 1
+            page['seen'] = True
+            return new
+        t.cli, t.eval_value = cli, eval_value
+        return t
+
+    def test_goto_and_first_snapshot_untimed_then_the_second_timed(self):
+        t = self.nv()
+        with patch.object(ops_agent.time, 'sleep'):
+            cell = t.run_op('snapshot-again', 3)
+        self.assertTrue(cell['ok'], cell)
+        self.assertEqual(cell['detail'], f'{len(self.SNAP.encode())} bytes')
+        self.assertEqual([(c['kind'], c['detail']) for c in t.calls],
+                         [('setup', 'goto http://fixture/page_a.html'), ('setup', 'ax'),
+                          ('timed', 'ax')] * 3)
+
+    def test_a_rest_between_the_two_reads(self):
+        t = self.nv()
+        order = []
+        cli = t.cli
+        t.cli = lambda argv, env, op, **kw: (order.append(argv[3]), cli(argv, env, op, **kw))[1]
+        with patch.object(ops_agent.time, 'sleep', side_effect=lambda s: order.append('rest')):
+            t.op_snapshot_again(0)
+        self.assertEqual(order, ['goto', 'rest', 'ax', 'rest', 'ax'])
+
+    def test_a_document_seen_before_fails_the_rep(self):
+        t = self.nv(keep_document=True)
+        with patch.object(ops_agent.time, 'sleep'):
+            cell = t.run_op('snapshot-again', 2)
+        self.assertFalse(cell['ok'])
+        self.assertEqual(len(cell['runs_ms']), 1)
+        self.assertIn('new document', cell['errors'][0])
+
+    def test_a_failed_first_read_fails_the_rep(self):
+        t = self.nv()
+        cli = t.cli
+        def bad_first(argv, env, op, **kw):
+            ms, out = cli(argv, env, op, **kw)
+            return ms, ('- generic\n' if op == 'setup' and argv[3] == 'ax' else out)
+        t.cli = bad_first
+        with patch.object(ops_agent.time, 'sleep'):
+            cell = t.run_op('snapshot-again', 2)
+        self.assertFalse(cell['ok'])
+        self.assertEqual(cell['runs_ms'], [])
+        self.assertEqual(len(cell['errors']), 2)
+
+    def test_library_without_a_snapshot_api_is_not_run(self):
+        for code in ('ppff', 'wdioff'):
+            cell = tool(code).run_op('snapshot-again', 10)
+            self.assertIsNone(cell['median_ms'])
+            self.assertIn('snapshot API', cell['not_run'])
+
+    def test_library_first_snapshot_setup_second_timed(self):
+        t = tool('pwff-node')
+        with patch.object(t, 'library_call', return_value=(2.0, self.SNAP)) as call, \
+                patch.object(t, 'eval_value', return_value=1), \
+                patch.object(ops_agent.time, 'sleep'):
+            self.assertEqual(t.op_snapshot_again(0), (2.0, 1, f'{len(self.SNAP.encode())} bytes'))
+        self.assertEqual([(c.args, c.kwargs) for c in call.call_args_list],
+                         [(('goto',), {'url': 'http://fixture/page_a.html', 'phase': 'setup'}),
+                          (('snapshot',), {'phase': 'setup'}),
+                          (('snapshot',), {})])
+
+    def test_after_snapshot_first_before_the_page_c_ops(self):
+        self.assertIn('snapshot-again', ops_agent.OWN_REST_OPS)
+        self.assertEqual(ladder.OPS, ops_agent.OPS)
+        i = ops_agent.OPS.index('snapshot-again')
+        self.assertEqual(ops_agent.OPS[i - 1], 'snapshot-first')
+        self.assertTrue(all(ops_agent.OPS.index(op) > i for op in ops_agent.LARGE_OPS))
+
+
+class ClickAfterRead(unittest.TestCase):
+    """click-after-read: per rep click-submit's reset, the tool's own
+    snapshot (untimed, checked) and a rest, then click-submit's timed click
+    on #place and its checks."""
+    SNAP = SnapshotFirst.SNAP
+
+    def nv(self, placed=1):
+        t = tool('nv')
+        t.base = 'http://fixture'
+
+        def cli(argv, env, op, **kw):
+            t.log('timed' if op in ops_agent.OPS else op, op, 1.0, True, ' '.join(argv[3:]))
+            return 1.0, self.SNAP if argv[3] == 'ax' else ''
+
+        def eval_value(expr):
+            t.log('verify', 'verify', 0.0, True, 'eval')
+            return {ops_agent.PLACED: placed, ops_agent.STATUS: 'placed: ada x2',
+                    ops_agent.URL: 'http://fixture/page_a.html'}.get(expr, 1)
+        t.cli, t.eval_value = cli, eval_value
+        return t
+
+    def test_reset_then_read_untimed_then_the_click_timed(self):
+        t = self.nv()
+        with patch.object(ops_agent.time, 'sleep'):
+            cell = t.run_op('click-after-read', 3)
+        self.assertTrue(cell['ok'], cell)
+        self.assertEqual([(c['kind'], c['detail']) for c in t.calls],
+                         [('verify', 'eval'), ('setup', 'ax'), ('timed', 'click --selector #place'),
+                          ('verify', 'eval'), ('verify', 'eval'), ('verify', 'eval')] * 3)
+
+    def test_click_submit_is_the_same_click_without_the_read(self):
+        t = self.nv()
+        with patch.object(ops_agent.time, 'sleep'):
+            cell = t.run_op('click-submit', 2)
+        self.assertTrue(cell['ok'], cell)
+        self.assertEqual([(c['kind'], c['detail']) for c in t.calls],
+                         [('verify', 'eval'), ('timed', 'click --selector #place'),
+                          ('verify', 'eval'), ('verify', 'eval'), ('verify', 'eval')] * 2)
+
+    def test_a_rest_after_the_reset_and_after_the_read(self):
+        t = self.nv()
+        order = []
+        cli, ev = t.cli, t.eval_value
+        t.cli = lambda argv, env, op, **kw: (order.append(argv[3]), cli(argv, env, op, **kw))[1]
+        t.eval_value = lambda expr: (order.append('eval'), ev(expr))[1]
+        with patch.object(ops_agent.time, 'sleep', side_effect=lambda s: order.append('rest')):
+            t.op_click_after_read(0)
+        self.assertEqual(order, ['eval', 'rest', 'ax', 'rest', 'click', 'eval', 'eval', 'eval'])
+
+    def test_a_failed_read_fails_the_rep_before_the_click(self):
+        t = self.nv()
+        cli = t.cli
+
+        def bad_read(argv, env, op, **kw):
+            ms, out = cli(argv, env, op, **kw)
+            return ms, ('- generic\n' if argv[3] == 'ax' else out)
+        t.cli = bad_read
+        with patch.object(ops_agent.time, 'sleep'):
+            cell = t.run_op('click-after-read', 2)
+        self.assertFalse(cell['ok'])
+        self.assertEqual(cell['runs_ms'], [])
+        self.assertNotIn('timed', [c['kind'] for c in t.calls])
+
+    def test_no_order_placed_fails_the_rep(self):
+        t = self.nv(placed=0)
+        with patch.object(ops_agent.time, 'sleep'):
+            cell = t.run_op('click-after-read', 1)
+        self.assertFalse(cell['ok'])
+        self.assertIn('click-after-read verify: __placed 0', cell['errors'][0])
+
+    def test_mcp_clicks_by_the_uid_of_the_snapshot_read(self):
+        t = tool('cdmcp')
+        t.base = 'http://fixture'
+        snap = ('uid=1_0 RootWebArea\n  uid=1_1 heading "Search results"\n'
+                '  uid=1_2 button "Search"\n  uid=1_9 button "Place order"\n' + '  uid=1_3 generic\n' * 10)
+        sent = []
+
+        def mcp_call(name, args, op='verify'):
+            sent.append((name, args, op))
+            return 1.0, snap if name == 'take_snapshot' else ''
+        t.mcp = SimpleNamespace(schemas={})
+        with patch.object(t, '_mcp_call', side_effect=mcp_call), \
+                patch.object(t, 'setup'), patch.object(t, 'check_placed'), \
+                patch.object(ops_agent.time, 'sleep'):
+            self.assertEqual(t.op_click_after_read(0), (1.0, 1, ''))
+        # One read, not a second snapshot to resolve the click's uid.
+        self.assertEqual(sent, [('take_snapshot', {}, 'setup'),
+                                ('click', {'uid': '1_9'}, 'click-after-read')])
+
+    def test_library_read_setup_click_timed(self):
+        t = tool('pwff-node')
+        with patch.object(t, 'library_call', return_value=(2.0, self.SNAP)) as call, \
+                patch.object(t, 'setup'), patch.object(t, 'check_placed'), \
+                patch.object(ops_agent.time, 'sleep'):
+            self.assertEqual(t.op_click_after_read(0), (2.0, 1, ''))
+        self.assertEqual([(c.args, c.kwargs) for c in call.call_args_list],
+                         [(('snapshot',), {'phase': 'setup'}),
+                          (('click',), {'selector': '#place'})])
+
+    def test_library_without_a_snapshot_api_is_not_run(self):
+        for code in ('ppff', 'wdioff'):
+            cell = tool(code).run_op('click-after-read', 10)
+            self.assertIsNone(cell['median_ms'])
+            self.assertIn('snapshot API', cell['not_run'])
+            self.assertIn('no read before the click', cell['not_run'])
+
+    def test_after_snapshot_again_before_the_page_c_ops(self):
+        self.assertIn('click-after-read', ops_agent.OWN_REST_OPS)
+        self.assertEqual(ladder.OPS, ops_agent.OPS)
+        i = ops_agent.OPS.index('click-after-read')
+        self.assertEqual(ops_agent.OPS[i - 1], 'snapshot-again')
+        self.assertTrue(all(ops_agent.OPS.index(op) > i for op in ops_agent.LARGE_OPS))
+
+
 if __name__ == '__main__':
     unittest.main()

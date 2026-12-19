@@ -17,12 +17,14 @@
 //! trace in the DOM), and closed shadow roots (not in the snapshot). Small
 //! pages keep Chrome's tree; this is for the ones where it is slow.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
-use super::ax::{Frame, Node};
-use super::snap::{Snap, SnapDoc};
+use super::ax::{Frame, Made, Node};
+use super::fxhash::{FxMap, FxSet};
+use super::snap::{Dirt, Snap, SnapDoc};
 
 /// The tree of a snapshot's main document, and of each same-process frame.
 pub struct Built {
@@ -218,6 +220,13 @@ struct Doc<'a> {
     /// `<label>`s of a checkbox or radio: Chrome leaves them (and their
     /// text) out, the control carries the name.
     check_labels: NodeSet,
+    /// Every `<label>`, `<table>`, element named or described by others
+    /// (`aria-labelledby`, `aria-describedby`) and required radio: what a
+    /// node's line reads from outside its own subtree (see [`Lazy::plan`]).
+    labels: Vec<usize>,
+    tables: Vec<usize>,
+    referrers: Vec<usize>,
+    required_radios: Vec<usize>,
     url: &'a str,
     base: &'a str,
     title: &'a str,
@@ -302,14 +311,27 @@ impl<'a> Doc<'a> {
             }
         }
         let mut by_id = HashMap::new();
+        let (mut referrers, mut required_radios) = (Vec::new(), Vec::new());
         for (i, a) in attrs.iter().enumerate() {
             if let Some((_, id)) = a.iter().find(|(k, _)| *k == "id") {
                 by_id.entry(*id).or_insert(i);
             }
+            let named = |n: &str| a.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
+            if named("aria-labelledby") || named("aria-describedby") {
+                referrers.push(i);
+            }
+            if tag[i] == "INPUT" && named("required") {
+                let ty = a.iter().find(|(k, _)| k.eq_ignore_ascii_case("type")).map_or("", |(_, v)| v.trim());
+                if ty.eq_ignore_ascii_case("radio") {
+                    required_radios.push(i);
+                }
+            }
         }
         let mut labels_for: NodeMap<Vec<usize>> = NodeMap::new(count);
+        let mut labels = Vec::new();
         for (i, a) in attrs.iter().enumerate() {
             if tag[i] == "LABEL" {
+                labels.push(i);
                 if let Some(target) = a.iter().find(|(k, _)| *k == "for").and_then(|(_, f)| by_id.get(f)) {
                     labels_for.get_or_default(*target).push(i);
                 }
@@ -343,11 +365,18 @@ impl<'a> Doc<'a> {
             parent,
             layout_tables: NodeSet::new(count),
             check_labels: NodeSet::new(count),
+            labels,
+            tables: Vec::new(),
+            referrers,
+            required_radios,
         };
         for i in 0..count {
             match doc.tag[i] {
-                "TABLE" if !doc.data_table(i) => {
-                    doc.layout_tables.insert(i);
+                "TABLE" => {
+                    doc.tables.push(i);
+                    if !doc.data_table(i) {
+                        doc.layout_tables.insert(i);
+                    }
                 }
                 "LABEL" if doc.labels_check(i) => {
                     doc.check_labels.insert(i);
@@ -622,7 +651,7 @@ impl<'a> Doc<'a> {
         None
     }
 
-    fn role(&self, i: usize) -> String {
+    fn role(&self, i: usize) -> Cow<'static, str> {
         if let Some(role) = self.attr(i, "role") {
             if let Some(first) = role.split_whitespace().next() {
                 let r = first.to_ascii_lowercase();
@@ -631,7 +660,7 @@ impl<'a> Doc<'a> {
                     // Presentation is ignored on what can be focused.
                     "none" | "presentation" if !self.focusable(i) => return "none".into(),
                     "none" | "presentation" => {}
-                    _ if r.chars().all(|c| c.is_ascii_lowercase() || c == '-') => return r,
+                    _ if r.chars().all(|c| c.is_ascii_lowercase() || c == '-') => return r.into(),
                     _ => {}
                 }
             }
@@ -775,7 +804,7 @@ impl<'a> Doc<'a> {
             _ if self.attr(i, "draggable").is_some_and(|d| d.trim() == "true") => "group",
             _ => "generic",
         }
-        .to_string()
+        .into()
     }
 
     /// Something to act on inside (a link, a control, a focusable box).
@@ -862,6 +891,15 @@ impl<'a> Doc<'a> {
             .filter(|t| !t.is_empty())
             .collect();
         squash(&parts.join(" "))
+    }
+
+    /// The elements `i`'s `aria-labelledby` and `aria-describedby` name.
+    fn idrefs(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        ["aria-labelledby", "aria-describedby"]
+            .into_iter()
+            .filter_map(move |a| self.attr(i, a))
+            .flat_map(|ids| ids.split_whitespace())
+            .filter_map(|id| self.by_id.get(id).copied())
     }
 
     fn name(&self, i: usize, role: &str) -> String {
@@ -1151,9 +1189,9 @@ impl<'a> Doc<'a> {
         out
     }
 
-    fn properties(&self, i: usize, role: &str) -> Vec<(String, Option<Value>)> {
+    fn properties(&self, i: usize, role: &str) -> Vec<(Cow<'static, str>, Option<Value>)> {
         let mut props = Vec::new();
-        let mut push = |name: &str, value: Value| props.push((name.to_string(), Some(value)));
+        let mut push = |name: &'static str, value: Value| props.push((Cow::Borrowed(name), Some(value)));
         if self.focusable(i) {
             push("focusable", json!(true));
         }
@@ -1262,36 +1300,36 @@ impl<'a> Doc<'a> {
     /// The tree node of DOM node `i` (one [`Doc::shown`] keeps), without
     /// its children, and the text of the child it gets: generated
     /// content's text, or a form field's (below).
-    fn node(&self, d: usize, i: usize) -> (Node, Option<String>) {
-        let mut node = Node { id: node_id(d, i), ..Node::default() };
+    fn node(&self, i: usize) -> (Node, Option<String>) {
+        let mut node = Node::default();
         // A text child the node gets: generated content's text, or a
         // form field's (below).
         let mut generated: Option<String> = None;
         match self.ty[i] {
             9 => {
-                node.role = "RootWebArea".to_string();
+                node.role = Cow::Borrowed("RootWebArea");
                 node.name = self.title.to_string();
                 node.props = vec![
-                    ("focusable".to_string(), Some(Value::Bool(true))),
-                    ("url".to_string(), Some(Value::String(self.url.to_string()))),
+                    (Cow::Borrowed("focusable"), Some(Value::Bool(true))),
+                    (Cow::Borrowed("url"), Some(Value::String(self.url.to_string()))),
                 ];
             }
             3 => {
-                node.role = "StaticText".to_string();
+                node.role = Cow::Borrowed("StaticText");
                 node.name = squash(self.text_of_node(i));
             }
             _ if self.is_marker(i) => {
-                node.role = "ListMarker".to_string();
+                node.role = Cow::Borrowed("ListMarker");
                 node.name = squash(self.text_of_node(i));
             }
             // Generated content: Chrome's ignored box around its text.
             _ if self.pseudo.contains(&i) => {
-                node.role = "none".to_string();
+                node.role = Cow::Borrowed("none");
                 generated = Some(squash(&self.generated_text(i)));
             }
             // `visibility: hidden`: not there for a user, though a
             // child that sets it visible is.
-            _ if self.invisible(i) => node.role = "generic".to_string(),
+            _ if self.invisible(i) => node.role = Cow::Borrowed("generic"),
             _ => {
                 let role = self.role(i);
                 // What a form field's text child would be: its name
@@ -1329,7 +1367,7 @@ impl<'a> Doc<'a> {
                 // value) is a text node inside it in Chrome's tree, as
                 // names compare with.
                 if self.tag[i] == "INPUT" {
-                    generated = match role.as_str() {
+                    generated = match &*role {
                         "button" if self.input_type(i) != "image" && !node.name.is_empty() => Some(node.name.clone()),
                         "textbox" | "searchbox" | "spinbutton" | "combobox" => value_given,
                         _ => None,
@@ -1375,7 +1413,8 @@ impl<'a> Doc<'a> {
             if !self.shown(i) {
                 continue;
             }
-            let (mut node, generated) = self.node(d, i);
+            let (mut node, generated) = self.node(i);
+            node.id = node_id(d, i);
             if let Some(p) = parent {
                 node.parent = Some(out[p].id.clone());
                 out[p].children.push(node.id.clone());
@@ -1421,18 +1460,12 @@ fn push_number(out: &mut String, mut n: usize) {
     out.extend(digits[at..].iter().map(|&b| b as char));
 }
 
-/// The document and index a [`node_id`] names (`None` for a text child's).
-fn parse_id(id: &str) -> Option<(usize, usize)> {
-    let (d, i) = id.strip_prefix('d')?.split_once('n')?;
-    Some((d.parse().ok()?, i.parse().ok()?))
-}
-
 /// The text node a form field or generated content holds in Chrome's
 /// tree, named `node`'s first child.
 fn text_child(node: &mut Node, text: String) -> Node {
     let id = format!("{}t", node.id);
     node.children.push(id.clone());
-    Node { id, parent: Some(node.id.clone()), role: "StaticText".to_string(), name: text, ..Node::default() }
+    Node { id, parent: Some(node.id.clone()), role: Cow::Borrowed("StaticText"), name: text, ..Node::default() }
 }
 
 /// The tree of a snapshot, built as the printer reaches it (see
@@ -1474,13 +1507,210 @@ impl<'a> Lazy<'a> {
     }
 
     /// Shown node `i` of document `d` and the text child it holds.
-    fn push(&self, d: usize, i: usize, parent: Option<&str>, out: &mut Vec<Node>) {
-        let (mut node, generated) = self.docs[d].node(d, i);
-        node.parent = parent.map(str::to_string);
-        let text = generated.map(|t| text_child(&mut node, t));
-        out.push(node);
-        out.extend(text);
+    fn made(&self, d: usize, i: usize) -> Made {
+        let (node, generated) = self.docs[d].node(i);
+        Made { key: made_key(d, i), node, text: generated }
     }
+}
+
+/// What the main document's lines read from outside each node's own
+/// subtree, by backend id, and each document's address and title: kept
+/// with a print, to tell the next one what changed there (see
+/// [`Lazy::plan`]).
+#[derive(Default, PartialEq, Debug)]
+pub struct Facts {
+    docs: Vec<(String, String, String)>,
+    /// Control -> the `<label for>`s naming it.
+    labels_for: FxMap<i64, Vec<i64>>,
+    check_labels: FxSet<i64>,
+    layout_tables: FxSet<i64>,
+    /// Element -> the elements its `aria-labelledby`/`aria-describedby` name.
+    referrers: FxMap<i64, Vec<i64>>,
+}
+
+/// Which nodes of the main document a print after a patch makes again
+/// (see [`super::ax::Dirty`]); frames are never patched.
+pub struct Plan {
+    must: Vec<bool>,
+}
+
+impl super::ax::Dirty for Plan {
+    fn must(&self, key: u64) -> bool {
+        let (d, i) = ((key >> 32) as usize, (key & u64::from(u32::MAX)) as usize);
+        d == 0 && self.must.get(i).copied().unwrap_or(true)
+    }
+}
+
+impl Lazy<'_> {
+    /// This tree's [`Facts`].
+    pub fn facts(&self) -> Facts {
+        let docs = self.docs.iter().map(|d| (d.url.to_string(), d.base.to_string(), d.title.to_string())).collect();
+        let Some(doc) = self.docs.first() else { return Facts { docs, ..Facts::default() } };
+        let b = |i: usize| doc.backend[i];
+        let mut labels_for: FxMap<i64, Vec<i64>> = FxMap::default();
+        for &l in &doc.labels {
+            if let Some(&t) = doc.attr(l, "for").and_then(|f| doc.by_id.get(f)) {
+                labels_for.entry(b(t)).or_default().push(b(l));
+            }
+        }
+        Facts {
+            docs,
+            labels_for,
+            check_labels: doc.labels.iter().filter(|l| doc.check_labels.contains(l)).map(|&l| b(l)).collect(),
+            layout_tables: doc.tables.iter().filter(|t| doc.layout_tables.contains(t)).map(|&t| b(t)).collect(),
+            referrers: doc.referrers.iter().map(|&r| (b(r), doc.idrefs(r).map(b).collect())).collect(),
+        }
+    }
+
+    /// What a print of this tree must make again, given what the patch
+    /// that made its snapshot changed (`dirt`), the last print's facts
+    /// (`was`, this tree's `now`) and the elements whose clickable mark,
+    /// hint or text changed (`clicks`, by backend id): every changed node
+    /// and its ancestors are walked, the rest may be reused, and the
+    /// subtrees below are made whole where a node reads what changed from
+    /// outside it: a label's text names its control, an element names or
+    /// describes another, a table's rows make it a data table, a row's
+    /// cells make a header cell a row header, a fieldset's first legend
+    /// keeps its controls enabled, a radio group's checked one clears its
+    /// required radios, a host's light nodes fill its slots, a moved node
+    /// sits under other ancestors. `None` when nothing can be reused (a
+    /// scoped tree, another document).
+    pub fn plan(&self, dirt: &Dirt, was: &Facts, now: &Facts, clicks: &[i64]) -> Option<Plan> {
+        if self.scope.is_some() || was.docs != now.docs {
+            return None;
+        }
+        let doc = self.docs.first()?;
+        let n = doc.ty.len();
+        let (mut must, mut whole) = (vec![false; n], vec![false; n]);
+        let parent = &doc.parent;
+        let mark = |must: &mut Vec<bool>, i: usize| {
+            let mut at = i as i64;
+            while at >= 0 && (at as usize) < n && !must[at as usize] {
+                must[at as usize] = true;
+                at = parent[at as usize];
+            }
+        };
+        for &(first, count) in &dirt.new {
+            if first + count > n {
+                return None;
+            }
+            for i in first..first + count {
+                mark(&mut must, i);
+            }
+        }
+        for &p in dirt.parents.iter().chain(&dirt.moved) {
+            if p >= n {
+                return None;
+            }
+            mark(&mut must, p);
+        }
+        // A node whose children changed (some replaced, some added or
+        // gone): in a row a header cell reads its siblings (a data cell
+        // beside it makes it a row header), in a fieldset a control reads
+        // which child is the first legend.
+        let kids_changed =
+            dirt.new.iter().filter_map(|&(first, _)| parent.get(first).and_then(|&p| usize::try_from(p).ok()));
+        for p in kids_changed.chain(dirt.parents.iter().copied()) {
+            whole[p] |= matches!(doc.tag[p], "TR" | "FIELDSET");
+        }
+        for &m in &dirt.moved {
+            whole[m] = true;
+        }
+        // Elsewhere, by backend id: true for a subtree made whole.
+        let mut wanted: FxMap<i64, bool> = FxMap::default();
+        for &b in dirt.listened.iter().chain(clicks) {
+            wanted.entry(b).or_insert(false);
+        }
+        for t in was.labels_for.keys().chain(now.labels_for.keys()) {
+            if was.labels_for.get(t) != now.labels_for.get(t) {
+                wanted.entry(*t).or_insert(false);
+            }
+        }
+        for r in was.referrers.keys().chain(now.referrers.keys()) {
+            if was.referrers.get(r) != now.referrers.get(r) {
+                wanted.entry(*r).or_insert(false);
+            }
+        }
+        // A label that now names a checkbox or radio, or no longer does:
+        // its own text shows or not (what is shown inside an element
+        // decides only the element and its ancestors).
+        for b in was.check_labels.symmetric_difference(&now.check_labels) {
+            wanted.entry(*b).or_insert(false);
+        }
+        // A table now of the other kind: its rows and cells take the
+        // other roles (which print at other depths, so the depth check
+        // would refuse them too; this does not count on it).
+        for b in was.layout_tables.symmetric_difference(&now.layout_tables) {
+            wanted.insert(*b, true);
+        }
+        if !wanted.is_empty() {
+            for (i, b) in doc.backend.iter().enumerate().take(n) {
+                if let Some(&w) = wanted.get(b) {
+                    mark(&mut must, i);
+                    whole[i] |= w;
+                }
+            }
+        }
+        for &r in &doc.required_radios {
+            mark(&mut must, r);
+        }
+        // A label with a change inside names its control anew; an element
+        // named or described by one with a change inside reads anew. Each
+        // marks more ancestors, which may hold another label.
+        loop {
+            let mut more = false;
+            for &l in &doc.labels {
+                if must[l] && !whole[l] {
+                    whole[l] = true;
+                    more = true;
+                }
+                if must[l] {
+                    if let Some(&t) = doc.attr(l, "for").and_then(|f| doc.by_id.get(f)) {
+                        if !must[t] {
+                            mark(&mut must, t);
+                            more = true;
+                        }
+                    }
+                }
+            }
+            for &r in &doc.referrers {
+                if !must[r] && doc.idrefs(r).any(|k| must[k]) {
+                    mark(&mut must, r);
+                    more = true;
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        // A shadow host's light nodes show in its slots, which are not
+        // their ancestors: a host with a change inside is made whole.
+        for i in 0..n {
+            if must[i] && doc.children[i].iter().any(|k| doc.shadow.contains(k)) {
+                whole[i] = true;
+            }
+        }
+        // Everything in a subtree made whole is made again, by the DOM's
+        // children: the tree may leave the node itself out (a label, a
+        // generic wrapper) and hang what it holds on its parent.
+        let mut stack: Vec<usize> = (0..n).filter(|&i| whole[i]).collect();
+        while let Some(i) = stack.pop() {
+            must[i] = true;
+            for &k in &doc.children[i] {
+                if !whole[k] {
+                    whole[k] = true;
+                    stack.push(k);
+                }
+            }
+        }
+        Some(Plan { must })
+    }
+}
+
+/// A node's [`Made::key`]: its document and its index there (a
+/// snapshot holds far fewer than 2^32 nodes or documents).
+fn made_key(d: usize, i: usize) -> u64 {
+    ((d as u64) << 32) | i as u64
 }
 
 /// A snapshot's strings, borrowed, as the tree reads them.
@@ -1489,48 +1719,35 @@ pub fn strings(snap: &Snap) -> Vec<&str> {
 }
 
 impl super::ax::Source for Lazy<'_> {
-    fn root(&self) -> Vec<Node> {
-        let mut out = Vec::new();
+    fn root(&self) -> Option<Made> {
         match self.scope {
+            // A scoped source starts at the scope element; the frame's own
+            // document hangs under it as usual (its `children`). A hidden
+            // scope (it, or an ancestor, not exposed) prints nothing, as
+            // the eager scoped build did.
             Some((d, i)) => {
-                // A scoped source starts at the scope element; the frame's
-                // own document hangs under it as usual (its `children`). A
-                // hidden scope (it, or an ancestor, not exposed) prints
-                // nothing, as the eager scoped build did.
-                if let Some(doc) = self.docs.get(d) {
-                    if doc.exposed_with_ancestors(i) && doc.shown(i) {
-                        self.push(d, i, None, &mut out);
-                    }
-                }
+                let doc = self.docs.get(d)?;
+                (doc.exposed_with_ancestors(i) && doc.shown(i)).then(|| self.made(d, i))
             }
             None => {
                 let main = &self.docs[0];
-                if let Some(root) = main.root(None).filter(|&r| main.shown(r)) {
-                    self.push(0, root, None, &mut out);
-                }
+                main.root(None).filter(|&r| main.shown(r)).map(|root| self.made(0, root))
             }
         }
-        out
     }
 
-    fn children(&self, id: &str) -> (Vec<Node>, Vec<Node>) {
-        let (mut kids, mut frame) = (Vec::new(), Vec::new());
-        let Some((d, i)) = parse_id(id) else { return (kids, frame) };
-        let Some(doc) = self.docs.get(d) else { return (kids, frame) };
+    fn children(&self, key: u64, kids: &mut Vec<Made>) -> Option<Made> {
+        let (d, i) = ((key >> 32) as usize, (key & u64::from(u32::MAX)) as usize);
+        let doc = self.docs.get(d)?;
         for k in doc.tree_kids(i) {
             if doc.shown(k) {
-                self.push(d, k, Some(id), &mut kids);
+                kids.push(self.made(d, k));
             }
         }
         // A frame's document hangs under its owner, a tree of its own.
-        if let Some((_, fd)) = doc.frame_of(i).filter(|&(_, fd)| fd != d) {
-            if let Some(f) = self.docs.get(fd) {
-                if let Some(root) = f.root(None).filter(|&r| f.shown(r)) {
-                    self.push(fd, root, None, &mut frame);
-                }
-            }
-        }
-        (kids, frame)
+        let (_, fd) = doc.frame_of(i).filter(|&(_, fd)| fd != d)?;
+        let f = self.docs.get(fd)?;
+        f.root(None).filter(|&r| f.shown(r)).map(|root| self.made(fd, root))
     }
 }
 
@@ -1575,6 +1792,7 @@ fn squash(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::snap::{Child, NewLayout, NewNode, Op};
     use super::*;
 
     #[test]
@@ -1582,7 +1800,6 @@ mod tests {
         for (d, i) in [(0, 0), (0, 9), (0, 10), (3, 12_345), (17, 999_999), (usize::MAX, usize::MAX), (100, 1_000_000)]
         {
             assert_eq!(node_id(d, i), format!("d{d}n{i}"));
-            assert_eq!(parse_id(&node_id(d, i)), Some((d, i)));
         }
     }
 
@@ -1591,6 +1808,12 @@ mod tests {
 
     /// A snapshot of one document from node specs.
     fn snap(nodes: &[Spec]) -> Snap {
+        snap_docs(&[nodes], None)
+    }
+
+    /// A snapshot of `docs`, the first the page; `frame` = (node, document):
+    /// that node of the first holds that document.
+    fn snap_docs(docs: &[&[Spec]], frame: Option<(usize, usize)>) -> Snap {
         let mut strings: Vec<String> = Vec::new();
         let mut idx = |s: &str| -> i64 {
             match strings.iter().position(|x| x == s) {
@@ -1601,52 +1824,63 @@ mod tests {
                 }
             }
         };
-        let mut parent = vec![-1];
-        let mut ty = vec![9];
-        let mut name = vec![idx("#document")];
-        let mut value = vec![-1];
-        let mut backend = vec![1];
-        let mut attributes = vec![json!([])];
-        let mut layout_nodes = vec![];
-        let mut styles = vec![];
-        let mut texts = vec![];
-        let (vis, disp) = (idx("visible"), idx("block"));
-        for (k, (tag, p, attrs, text, laid)) in nodes.iter().enumerate() {
-            let i = k + 1;
-            parent.push(*p);
-            let is_text = *tag == "#text";
-            ty.push(if is_text { 3 } else { 1 });
-            name.push(idx(tag));
-            value.push(text.map(&mut idx).unwrap_or(-1));
-            backend.push(i as i64 + 1);
-            let a: Vec<i64> = attrs.iter().flat_map(|(n, v)| [idx(n), idx(v)]).collect();
-            attributes.push(json!(a));
-            if *laid {
-                layout_nodes.push(i as i64);
-                styles.push(json!([-1, -1, -1, vis, disp]));
-                texts.push(text.map(&mut idx).unwrap_or(-1));
-            }
-        }
         let (url, title) = (idx("http://x.test/a/b"), idx("T"));
-        let value = json!({
-            "strings": strings,
-            "documents": [{
+        let mut documents = Vec::new();
+        for (d, nodes) in docs.iter().enumerate() {
+            let mut parent = vec![-1];
+            let mut ty = vec![9];
+            let mut name = vec![idx("#document")];
+            let mut value = vec![-1];
+            let mut backend = vec![1000 * d as i64 + 1];
+            let mut attributes = vec![json!([])];
+            let mut layout_nodes = vec![];
+            let mut styles = vec![];
+            let mut texts = vec![];
+            let (vis, disp) = (idx("visible"), idx("block"));
+            for (k, (tag, p, attrs, text, laid)) in nodes.iter().enumerate() {
+                let i = k + 1;
+                parent.push(*p);
+                let is_text = *tag == "#text";
+                ty.push(if is_text { 3 } else { 1 });
+                name.push(idx(tag));
+                value.push(text.map(&mut idx).unwrap_or(-1));
+                backend.push(1000 * d as i64 + i as i64 + 1);
+                let a: Vec<i64> = attrs.iter().flat_map(|(n, v)| [idx(n), idx(v)]).collect();
+                attributes.push(json!(a));
+                if *laid {
+                    layout_nodes.push(i as i64);
+                    styles.push(json!([-1, -1, -1, vis, disp]));
+                    texts.push(text.map(&mut idx).unwrap_or(-1));
+                }
+            }
+            let held = frame.filter(|_| d == 0).map(|(n, doc)| json!({"index": [n], "value": [doc]}));
+            documents.push(json!({
                 "documentURL": url,
                 "baseURL": -1,
                 "title": title,
                 "nodes": {
                     "parentIndex": parent, "nodeType": ty, "nodeName": name, "nodeValue": value,
                     "backendNodeId": backend, "attributes": attributes,
+                    "contentDocumentIndex": held.unwrap_or(json!({"index": [], "value": []})),
                 },
                 "layout": { "nodeIndex": layout_nodes, "styles": styles, "text": texts },
-            }],
-        });
+            }));
+        }
+        let value = json!({ "strings": strings, "documents": documents });
         Snap::from_value(&value).unwrap()
     }
 
+    /// The tree as printed, made whole and made as the walk goes (the
+    /// two must agree).
     fn render(nodes: &[Spec]) -> String {
-        let built = build(&snap(nodes)).unwrap();
-        super::super::ax::render_nodes("", &built.nodes, &built.frames, &super::super::ax::Options::default()).text
+        let snapshot = snap(nodes);
+        let built = build(&snapshot).unwrap();
+        let opts = super::super::ax::Options::default();
+        let whole = super::super::ax::render_nodes("", &built.nodes, &built.frames, &opts).text;
+        let strings = strings(&snapshot);
+        let lazy = Lazy::new(&snapshot, &strings).unwrap();
+        assert_eq!(super::super::ax::render_source("", &lazy, &opts).text, whole, "made as the walk goes");
+        whole
     }
 
     #[test]
@@ -1678,6 +1912,29 @@ mod tests {
     /// whole tree (a `<label for>` outside the scope still names a field);
     /// a hidden element, or one inside a hidden ancestor, gives no nodes;
     /// an element not in the snapshot gives none at all.
+    /// What the walk makes as it goes holds a field's text child and a
+    /// frame's document as the whole build does: a name the text below
+    /// repeats is left out, and the frame prints as a document.
+    #[test]
+    fn text_children_and_frames_made_as_the_walk_goes() {
+        let page: &[Spec] = &[
+            ("DIV", 0, &[("role", "group"), ("aria-label", "Send")], None, true),
+            ("INPUT", 1, &[("type", "submit"), ("value", "Send")], None, true),
+            ("IFRAME", 0, &[], None, true),
+        ];
+        let inner: &[Spec] = &[("BUTTON", 0, &[], None, true), ("#text", 1, &[], Some("Inside"), true)];
+        let snapshot = snap_docs(&[page, inner], Some((3, 1)));
+        let built = build(&snapshot).unwrap();
+        let opts = super::super::ax::Options::default();
+        let whole = super::super::ax::render_nodes("", &built.nodes, &built.frames, &opts).text;
+        let strings = strings(&snapshot);
+        let lazy = Lazy::new(&snapshot, &strings).unwrap();
+        assert_eq!(super::super::ax::render_source("", &lazy, &opts).text, whole);
+        assert!(whole.contains("- group:\n  - button \"Send\""), "{whole}");
+        assert!(whole.contains("- document \"T\""), "{whole}");
+        assert!(whole.contains("button \"Inside\""), "{whole}");
+    }
+
     #[test]
     fn a_scoped_build_holds_the_scope_only() {
         let specs: &[Spec] = &[
@@ -1712,9 +1969,9 @@ mod tests {
         let lazy_out = super::super::ax::render_source("", &lazy, &opts).text;
         assert_eq!(lazy_out, out, "lazy scoped == eager scoped");
         let hidden = Lazy::scoped(&snapshot, &strings, 9).unwrap();
-        assert!(super::super::ax::Source::root(&hidden).is_empty(), "a hidden scope is empty");
+        assert!(super::super::ax::Source::root(&hidden).is_none(), "a hidden scope is empty");
         let hidden = Lazy::scoped(&snapshot, &strings, 11).unwrap();
-        assert!(super::super::ax::Source::root(&hidden).is_empty(), "inside an aria-hidden ancestor");
+        assert!(super::super::ax::Source::root(&hidden).is_none(), "inside an aria-hidden ancestor");
         assert!(Lazy::scoped(&snapshot, &strings, 999).is_none(), "not in the snapshot");
     }
 
@@ -1730,5 +1987,603 @@ mod tests {
         assert_eq!(doc.resolve("?q=1"), "http://x.test/a/b?q=1");
         assert_eq!(doc.resolve("//cdn.test/p"), "http://cdn.test/p");
         assert_eq!(doc.resolve("mailto:a@b.c"), "mailto:a@b.c");
+    }
+
+    /// An element or a text of a generated page; `backend`: the node it
+    /// is, read again (a new node has none).
+    #[derive(Clone)]
+    struct G {
+        tag: String,
+        attrs: Vec<(String, String)>,
+        text: Option<String>,
+        laid: bool,
+        backend: Option<i64>,
+        kids: Vec<G>,
+        /// In a shadow tree: a host's children in one are its shadow tree,
+        /// the rest its light nodes, which the tree's slots show.
+        shadow: bool,
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn n(&mut self, m: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % m.max(1)
+        }
+
+        fn one_in(&mut self, m: usize) -> bool {
+            self.n(m) == 0
+        }
+
+        fn id(&mut self) -> String {
+            format!("i{}", self.n(6))
+        }
+
+        fn words(&mut self) -> String {
+            const W: [&str; 8] = ["Save", "Email", "Next page", "Total", "Name", "Close", "alpha", "beta"];
+            if self.one_in(14) {
+                return "long ".repeat(70); // past TEXT_MAX: cut short
+            }
+            let mut s = W[self.n(W.len())].to_string();
+            if self.one_in(3) {
+                s = format!("{s} {}", W[self.n(W.len())]);
+            }
+            s
+        }
+    }
+
+    fn el(tag: &str, attrs: Vec<(&str, String)>, kids: Vec<G>) -> G {
+        let attrs = attrs.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        G { tag: tag.into(), attrs, text: None, laid: true, backend: None, kids, shadow: false }
+    }
+
+    fn tx(text: String) -> G {
+        G {
+            tag: "#text".into(),
+            attrs: vec![],
+            text: Some(text),
+            laid: true,
+            backend: None,
+            kids: vec![],
+            shadow: false,
+        }
+    }
+
+    fn input_attrs(r: &mut Rng) -> Vec<(&'static str, String)> {
+        let mut a = vec![("type", ["text", "checkbox", "radio"][r.n(3)].to_string())];
+        a.push(("name", format!("g{}", r.n(2))));
+        if r.one_in(2) {
+            a.push(("id", r.id()));
+        }
+        if r.one_in(3) {
+            a.push(("required", String::new()));
+        }
+        if r.one_in(3) {
+            a.push(("checked", String::new()));
+        }
+        a
+    }
+
+    /// One random piece of a page: labels and what they name, elements
+    /// named or described by others, tables, fieldsets, radio groups, lists,
+    /// details, selects, links a listener makes.
+    fn gen(r: &mut Rng, depth: usize) -> G {
+        let mut g = match if depth == 0 { 1 } else { r.n(15) } {
+            0 => el("DIV", vec![], (0..1 + r.n(4)).map(|_| gen(r, depth - 1)).collect()),
+            1 => tx(r.words()),
+            2 => el("LABEL", vec![("for", r.id())], vec![tx(r.words())]),
+            3 => el("INPUT", input_attrs(r), vec![]),
+            4 => el("LABEL", vec![], vec![tx(r.words()), el("INPUT", input_attrs(r), vec![])]),
+            5 => el("SPAN", vec![("id", r.id())], vec![tx(r.words())]),
+            6 => {
+                let a = if r.one_in(2) { "aria-labelledby" } else { "aria-describedby" };
+                el("BUTTON", vec![(a, format!("{} {}", r.id(), r.id()))], vec![tx(r.words())])
+            }
+            7 => {
+                let rows = if r.one_in(8) { 21 } else { 1 + r.n(3) };
+                let cols = 1 + r.n(3);
+                let mut kids: Vec<G> = (0..rows)
+                    .map(|_| {
+                        let cells = (0..cols)
+                            .map(|_| {
+                                let mut a = vec![];
+                                if r.one_in(6) {
+                                    a.push(("scope", "row".to_string()));
+                                }
+                                el(if r.one_in(4) { "TH" } else { "TD" }, a, vec![tx(r.words())])
+                            })
+                            .collect();
+                        el("TR", vec![], cells)
+                    })
+                    .collect();
+                if r.one_in(2) {
+                    kids = vec![el("TBODY", vec![], kids)];
+                }
+                if r.one_in(5) {
+                    kids.insert(0, el("CAPTION", vec![], vec![tx(r.words())]));
+                }
+                let a = if r.one_in(6) { vec![("role", "grid".to_string())] } else { vec![] };
+                el("TABLE", a, kids)
+            }
+            8 => {
+                let mut kids = vec![];
+                for _ in 0..1 + r.n(4) {
+                    kids.push(match r.n(5) {
+                        0 => el("LEGEND", vec![], vec![tx(r.words()), el("INPUT", input_attrs(r), vec![])]),
+                        1 => el("BUTTON", vec![], vec![tx(r.words())]),
+                        2 => el("DIV", vec![], vec![el("INPUT", input_attrs(r), vec![])]),
+                        _ => el("INPUT", input_attrs(r), vec![]),
+                    });
+                }
+                let a = if r.one_in(2) { vec![("disabled", String::new())] } else { vec![] };
+                el("FIELDSET", a, kids)
+            }
+            9 => {
+                let items = (0..1 + r.n(3))
+                    .map(|_| {
+                        el("LI", vec![], vec![el("A", vec![("href", format!("/x{}", r.n(4)))], vec![tx(r.words())])])
+                    })
+                    .collect();
+                el(if r.one_in(2) { "UL" } else { "OL" }, vec![], items)
+            }
+            10 => el(["H2", "P"][r.n(2)], vec![], vec![tx(r.words())]),
+            11 => el(
+                "DETAILS",
+                vec![],
+                vec![el("SUMMARY", vec![], vec![tx(r.words())]), el("P", vec![], vec![tx(r.words())])],
+            ),
+            12 => el("SELECT", vec![], (0..1 + r.n(3)).map(|_| el("OPTION", vec![], vec![tx(r.words())])).collect()),
+            13 => el("A", vec![], vec![tx(r.words())]),
+            14 if r.one_in(2) => {
+                // A shadow host: its shadow tree's slots show the light
+                // children assigned to them.
+                let mut inner = vec![el("SLOT", vec![], vec![tx("fallback".into())])];
+                inner.insert(r.n(2), el("SLOT", vec![("name", "s1".into())], vec![]));
+                inner.insert(r.n(3), el("BUTTON", vec![], vec![tx(r.words())]));
+                if r.one_in(2) {
+                    // Slots in an element the tree shows, which is no
+                    // ancestor of the nodes they show.
+                    inner = vec![el("NAV", vec![("aria-label", "Parts".into())], inner)];
+                }
+                inner.iter_mut().for_each(in_shadow);
+                let light = (0..r.n(3))
+                    .map(|_| match r.n(3) {
+                        0 => el("SPAN", vec![("slot", "s1".into())], vec![tx(r.words())]),
+                        1 => tx(r.words()),
+                        _ => gen(r, depth - 1),
+                    })
+                    .collect::<Vec<_>>();
+                inner.extend(light);
+                el("DIV", vec![], inner)
+            }
+            _ => el("DIV", vec![("id", r.id())], vec![gen(r, depth - 1)]),
+        };
+        if g.tag != "#text" && r.one_in(15) {
+            hide(&mut g);
+        }
+        g
+    }
+
+    fn in_shadow(g: &mut G) {
+        g.shadow = true;
+        g.kids.iter_mut().for_each(in_shadow);
+    }
+
+    /// Not laid out, as under `display: none`.
+    fn hide(g: &mut G) {
+        g.laid = false;
+        g.kids.iter_mut().for_each(hide);
+    }
+
+    /// The page as a snapshot, its checked inputs checked and its shadow
+    /// trees marked.
+    fn page_snap(body: &G) -> Snap {
+        type Owned = (String, i64, Vec<(String, String)>, Option<String>, bool);
+        fn flat(g: &G, parent: i64, out: &mut Vec<Owned>, shadow: &mut Vec<usize>) {
+            out.push((g.tag.clone(), parent, g.attrs.clone(), g.text.clone(), g.laid));
+            let me = out.len() as i64;
+            if g.shadow {
+                shadow.push(me as usize);
+            }
+            g.kids.iter().for_each(|k| flat(k, me, out, shadow));
+        }
+        let (mut owned, mut shadow) = (vec![], vec![]);
+        flat(body, 0, &mut owned, &mut shadow);
+        let attrs: Vec<Vec<(&str, &str)>> =
+            owned.iter().map(|o| o.2.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()).collect();
+        let specs: Vec<Spec> =
+            owned.iter().zip(&attrs).map(|(o, a)| (o.0.as_str(), o.1, a.as_slice(), o.3.as_deref(), o.4)).collect();
+        let mut s = snap(&specs);
+        s.docs[0].input_checked = owned
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.2.iter().any(|(k, _)| k == "checked"))
+            .map(|(k, _)| k + 1)
+            .collect();
+        s.strings.push("open".into());
+        let open = (s.strings.len() - 1) as i64;
+        s.docs[0].shadow_root_type = shadow.iter().map(|&i| (i, open)).collect();
+        s
+    }
+
+    /// Node `i`'s subtree in `s`, as the page it was made from.
+    fn read_g(s: &Snap, kids: &[Vec<usize>], i: usize) -> G {
+        let d = &s.docs[0];
+        let at = |x: i64| if x < 0 { String::new() } else { s.strings[x as usize].clone() };
+        G {
+            tag: at(d.name[i]),
+            attrs: d.attrs[i].chunks(2).map(|p| (at(p[0]), at(p[1]))).collect(),
+            text: (d.ty[i] == 3).then(|| at(d.value[i])),
+            laid: d.layout.iter().any(|l| l.node == i),
+            backend: Some(d.backend[i]),
+            kids: kids[i].iter().map(|&k| read_g(s, kids, k)).collect(),
+            shadow: d.shadow_root_type.iter().any(|&(k, _)| k == i),
+        }
+    }
+
+    /// `g` as a patch op's nodes (new nodes get backends from `next`).
+    fn new_nodes(g: &G, next: &mut i64) -> Vec<NewNode> {
+        fn walk(g: &G, parent: usize, next: &mut i64, out: &mut Vec<NewNode>) {
+            let backend = g.backend.unwrap_or_else(|| {
+                *next += 1;
+                *next
+            });
+            let layout = g.laid.then(|| NewLayout {
+                text: g.text.clone(),
+                styles: [String::new(), String::new(), String::new(), "visible".into(), "block".into(), String::new()],
+                bounds: [0.0, 0.0, 10.0, 10.0],
+            });
+            out.push(NewNode {
+                parent,
+                ty: if g.text.is_some() { 3 } else { 1 },
+                name: g.tag.clone(),
+                value: g.text.clone(),
+                backend,
+                attrs: g.attrs.clone(),
+                checked: g.attrs.iter().any(|(k, _)| k == "checked"),
+                layout,
+                ..Default::default()
+            });
+            let me = out.len() - 1;
+            g.kids.iter().for_each(|k| walk(k, me, next, out));
+        }
+        let mut out = vec![];
+        walk(g, usize::MAX, next, &mut out);
+        out
+    }
+
+    /// Random changes to `s`, as the journal reports them.
+    fn changes(r: &mut Rng, s: &Snap, next: &mut i64) -> Vec<Op> {
+        let d = &s.docs[0];
+        let n = d.parent.len();
+        let mut kids = vec![vec![]; n];
+        for i in 1..n {
+            kids[d.parent[i] as usize].push(i);
+        }
+        let inside = |mut a: usize, b: usize| loop {
+            if a == b {
+                return true;
+            }
+            if d.parent[a] < 0 {
+                return false;
+            }
+            a = d.parent[a] as usize;
+        };
+        let mut ops = vec![];
+        for _ in 0..1 + r.n(3) {
+            let i = 2 + r.n(n.saturating_sub(2)); // not the document or the body
+            if i >= n {
+                break;
+            }
+            let b = d.backend[i];
+            match r.n(7) {
+                0 | 1 if d.ty[i] == 3 => ops.push(Op::Replace { backend: b, nodes: new_nodes(&tx(r.words()), next) }),
+                0 | 1 => {
+                    let mut g = read_g(s, &kids, i);
+                    match r.n(4) {
+                        0 => g.attrs.retain(|_| !r.one_in(2)),
+                        1 => {
+                            const SET: [&str; 9] = [
+                                "id",
+                                "for",
+                                "disabled",
+                                "required",
+                                "checked",
+                                "aria-labelledby",
+                                "scope",
+                                "role",
+                                "href",
+                            ];
+                            let k = SET[r.n(SET.len())];
+                            let v = match k {
+                                "id" | "for" | "aria-labelledby" => r.id(),
+                                "scope" => "row".into(),
+                                "role" => "grid".into(),
+                                "href" => "/y".into(),
+                                _ => String::new(),
+                            };
+                            g.attrs.retain(|(a, _)| a != k);
+                            g.attrs.push((k.into(), v));
+                        }
+                        2 => g.kids = (0..r.n(3)).map(|_| gen(r, 2)).collect(),
+                        _ => g.laid = !g.laid,
+                    }
+                    ops.push(Op::Replace { backend: b, nodes: new_nodes(&g, next) });
+                }
+                2..=4 if d.ty[i] == 1 => {
+                    let mut list: Vec<Child> = kids[i].iter().map(|&k| Child::Keep(d.backend[k])).collect();
+                    if r.one_in(3) {
+                        list.reverse();
+                    }
+                    if !list.is_empty() && r.one_in(2) {
+                        list.remove(r.n(list.len()));
+                    }
+                    if r.one_in(2) {
+                        let at = r.n(list.len() + 1);
+                        list.insert(at, Child::New(new_nodes(&gen(r, 2), next)));
+                    }
+                    // A node moved here from elsewhere: its old parent's
+                    // children change too.
+                    let j = 2 + r.n(n.saturating_sub(2));
+                    if r.one_in(3) && j < n && !inside(i, j) && d.parent[j] as usize != i {
+                        let from = d.parent[j] as usize;
+                        list.insert(r.n(list.len() + 1), Child::Keep(d.backend[j]));
+                        let left = kids[from].iter().filter(|&&k| k != j).map(|&k| Child::Keep(d.backend[k])).collect();
+                        ops.push(Op::Children { backend: d.backend[from], children: left });
+                    }
+                    ops.push(Op::Children { backend: b, children: list });
+                }
+                _ => ops.push(Op::Clickable { backend: b, on: r.one_in(2) }),
+            }
+        }
+        ops
+    }
+
+    /// The page printed, then after `ops` printed again reusing the first
+    /// print, and from scratch: (first, reused, fresh).
+    fn reprint(body: &G, ops: impl FnOnce(&Snap) -> Vec<Op>) -> (String, String, String) {
+        use super::super::ax::{render_source, render_source_reusing, Options};
+        let opts = Options::default();
+        let before = page_snap(body);
+        let strings0 = strings(&before);
+        let lazy0 = Lazy::new(&before, &strings0).unwrap();
+        let (first, spans) = render_source_reusing("", &lazy0, &opts, None);
+        let (after, dirt) = before.clone().patch_dirt(ops(&before)).unwrap();
+        let strings1 = strings(&after);
+        let lazy1 = Lazy::new(&after, &strings1).unwrap();
+        let plan = lazy1.plan(&dirt, &lazy0.facts(), &lazy1.facts(), &[]).unwrap();
+        let reused = render_source_reusing("", &lazy1, &opts, Some((&spans, &plan))).0;
+        (first.text, reused.text, render_source("", &lazy1, &opts).text)
+    }
+
+    /// The backend id of the `nth` element with this tag.
+    fn backend_of(s: &Snap, tag: &str, nth: usize) -> i64 {
+        let d = &s.docs[0];
+        let at = (0..d.name.len()).filter(|&i| s.strings[d.name[i] as usize] == tag).nth(nth).unwrap();
+        d.backend[at]
+    }
+
+    /// What reads a change from outside the changed element is printed
+    /// again: a header cell whether a data cell sits beside it, a control
+    /// in a legend whether it is the first legend, a control in a moved
+    /// node the fieldset it is now in, a slot the host's light node it
+    /// shows.
+    #[test]
+    fn a_print_reusing_the_last_one_prints_again_what_reads_the_change() {
+        let text = |t: &str| tx(t.into());
+        let row = el(
+            "BODY",
+            vec![],
+            vec![el(
+                "TABLE",
+                vec![],
+                vec![el("TR", vec![], vec![el("TH", vec![], vec![text("h")]), el("TD", vec![], vec![text("d")])])],
+            )],
+        );
+        let fieldset = el(
+            "BODY",
+            vec![],
+            vec![el(
+                "FIELDSET",
+                vec![("disabled", String::new())],
+                vec![
+                    el("LEGEND", vec![], vec![text("A"), el("INPUT", vec![("type", "text".into())], vec![])]),
+                    // The same words: the fieldset's name (its first
+                    // legend's) stays, and with it what the walk covers.
+                    el("LEGEND", vec![], vec![text("A"), el("INPUT", vec![("type", "checkbox".into())], vec![])]),
+                ],
+            )],
+        );
+        let as_div = |s: &Snap, tag: &str| {
+            let b = backend_of(s, tag, 0);
+            let mut g = el("DIV", vec![], vec![text("x")]);
+            g.backend = Some(b);
+            Op::Replace { backend: b, nodes: new_nodes(&g, &mut 1_000_000) }
+        };
+        // Two fieldsets alike but one disabled: a control moved from the
+        // other into it sits as deep, under the same (no) name.
+        let group = |disabled: bool, kids: Vec<G>| {
+            let a = if disabled { vec![("disabled", String::new())] } else { vec![] };
+            el("FIELDSET", a, vec![el("DIV", vec![], kids)])
+        };
+        let moved = el(
+            "BODY",
+            vec![],
+            vec![
+                group(true, vec![]),
+                group(false, vec![el("SPAN", vec![], vec![el("INPUT", vec![("type", "text".into())], vec![])])]),
+            ],
+        );
+        let mut nav = el("NAV", vec![("aria-label", "Parts".into())], vec![el("SLOT", vec![], vec![])]);
+        in_shadow(&mut nav);
+        let slot = el("BODY", vec![], vec![el("DIV", vec![], vec![nav, el("SPAN", vec![], vec![text("x")])])]);
+        type Ops<'a> = Box<dyn Fn(&Snap) -> Vec<Op> + 'a>;
+        let cases: [(&G, &str, Ops<'_>); 6] = [
+            (
+                &row,
+                "the data cell taken out",
+                Box::new(|s| {
+                    vec![Op::Children {
+                        backend: backend_of(s, "TR", 0),
+                        children: vec![Child::Keep(backend_of(s, "TH", 0))],
+                    }]
+                }),
+            ),
+            (&row, "the data cell made something else", Box::new(|s| vec![as_div(s, "TD")])),
+            (
+                &fieldset,
+                "the first legend taken out",
+                Box::new(|s| {
+                    let keep = Child::Keep(backend_of(s, "LEGEND", 1));
+                    vec![Op::Children { backend: backend_of(s, "FIELDSET", 0), children: vec![keep] }]
+                }),
+            ),
+            (&fieldset, "the first legend made something else", Box::new(|s| vec![as_div(s, "LEGEND")])),
+            (
+                &moved,
+                "a control moved, in its wrapper, into a disabled fieldset",
+                Box::new(|s| {
+                    let (to, from, span) = (backend_of(s, "DIV", 0), backend_of(s, "DIV", 1), backend_of(s, "SPAN", 0));
+                    // (The journal never moves a node to another parent;
+                    // the patch takes it when the old parent, after the
+                    // new one, is read again.)
+                    let mut emptied = el("DIV", vec![], vec![]);
+                    emptied.backend = Some(from);
+                    vec![
+                        Op::Children { backend: to, children: vec![Child::Keep(span)] },
+                        Op::Replace { backend: from, nodes: new_nodes(&emptied, &mut 1_000_000) },
+                    ]
+                }),
+            ),
+            (
+                &slot,
+                "the light node a slot shows",
+                Box::new(|s| {
+                    let d = &s.docs[0];
+                    let at = (0..d.ty.len()).find(|&i| d.ty[i] == 3 && s.strings[d.value[i] as usize] == "x").unwrap();
+                    vec![Op::Replace { backend: d.backend[at], nodes: new_nodes(&text("y"), &mut 1_000_000) }]
+                }),
+            ),
+        ];
+        for (page, what, ops) in cases {
+            let (first, reused, fresh) = reprint(page, ops);
+            assert_ne!(first, fresh, "{what}: the change shows");
+            assert_eq!(reused, fresh, "{what}");
+        }
+    }
+
+    /// A print that copies a node's lines keeps what the nodes inside it
+    /// made too, so the print after it can copy those again.
+    #[test]
+    fn a_print_reusing_the_last_one_leaves_as_much_for_the_next() {
+        use super::super::ax::{render_source_reusing, Options};
+        let opts = Options::default();
+        let mut r = Rng(7);
+        let body = el("BODY", vec![], (0..40).map(|_| gen(&mut r, 3)).collect());
+        let before = page_snap(&body);
+        let strings0 = strings(&before);
+        let lazy0 = Lazy::new(&before, &strings0).unwrap();
+        let (_, first) = render_source_reusing("", &lazy0, &opts, None);
+        let (after, dirt) = before.clone().patch_dirt(vec![]).unwrap();
+        let strings1 = strings(&after);
+        let lazy1 = Lazy::new(&after, &strings1).unwrap();
+        let plan = lazy1.plan(&dirt, &lazy0.facts(), &lazy1.facts(), &[]).unwrap();
+        assert!(plan.must.iter().filter(|m| !**m).count() > 20, "most of the page is copied");
+        let (_, second) = render_source_reusing("", &lazy1, &opts, Some((&first, &plan)));
+        assert!(first.recorded()[0] > 20, "{:?}", first.recorded());
+        assert_eq!(second.recorded(), first.recorded());
+    }
+
+    /// Random pages changed at random, a few times over: each print that
+    /// reuses the last one's lines (where the plan lets it) is the print
+    /// made from scratch, in every build (a debug build also checks inside
+    /// `render_source_reusing`).
+    #[test]
+    fn a_print_reusing_the_last_one_is_the_print_made_from_scratch() {
+        use super::super::ax::{render_source, render_source_reusing, Clickables, Options, Rendered, Spans};
+        let same = |a: &Rendered, b: &Rendered| {
+            (&a.text, a.lines, a.truncated, a.cuts, a.cut_chars, &a.refs)
+                == (&b.text, b.lines, b.truncated, b.cuts, b.cut_chars, &b.refs)
+        };
+        let clicks_of = |r: &mut Rng, s: &Snap| {
+            let d = &s.docs[0];
+            let mut c = Clickables::default();
+            for _ in 0..r.n(3) {
+                let i = 1 + r.n(d.parent.len() - 1);
+                if d.ty[i] == 1 {
+                    c.nodes.insert(d.backend[i] as u64);
+                    if r.one_in(2) {
+                        c.hints.insert(d.backend[i] as u64, format!("#h{}", r.n(3)));
+                    }
+                }
+            }
+            c
+        };
+        let changed = |was: &Clickables, now: &Clickables| -> Vec<i64> {
+            let mut out: Vec<i64> = was.nodes.symmetric_difference(&now.nodes).map(|&b| b as i64).collect();
+            for (a, b) in [(&was.hints, &now.hints), (&was.texts, &now.texts)] {
+                out.extend(a.iter().filter(|(k, v)| b.get(k) != Some(v)).map(|(&k, _)| k as i64));
+                out.extend(b.keys().filter(|k| !a.contains_key(k)).map(|&k| k as i64));
+            }
+            out
+        };
+        let (mut prints, mut reusing, mut refused) = (0, 0, 0);
+        for seed in 0..1500u64 {
+            let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let body = el("BODY", vec![], (0..2 + r.n(6)).map(|_| gen(&mut r, 3)).collect());
+            let mut snapshot = page_snap(&body);
+            let mut opts = Options {
+                all_refs: r.one_in(4),
+                limit: [0, 0, 12, 30][r.n(4)],
+                full_text: r.one_in(5),
+                clicks: clicks_of(&mut r, &snapshot),
+                ..Options::default()
+            };
+            let (mut facts, mut spans): (Facts, Spans) = {
+                let strings = strings(&snapshot);
+                let lazy = Lazy::new(&snapshot, &strings).unwrap();
+                (lazy.facts(), render_source_reusing("", &lazy, &opts, None).1)
+            };
+            let mut next = 1_000_000;
+            for round in 0..4 {
+                let ops = changes(&mut r, &snapshot, &mut next);
+                let Ok((patched, dirt)) = snapshot.clone().patch_dirt(ops) else {
+                    refused += 1;
+                    continue;
+                };
+                let clicks = if r.one_in(3) { clicks_of(&mut r, &patched) } else { opts.clicks.clone() };
+                let moved = changed(&opts.clicks, &clicks);
+                opts.clicks = clicks;
+                // Asked differently: what was printed for another ask is
+                // not reused.
+                if r.one_in(10) {
+                    match r.n(3) {
+                        0 => opts.limit = [0, 12, 30][r.n(3)],
+                        1 => opts.all_refs = !opts.all_refs,
+                        _ => opts.full_text = !opts.full_text,
+                    }
+                }
+                let strings = strings(&patched);
+                let lazy = Lazy::new(&patched, &strings).unwrap();
+                let now = lazy.facts();
+                let plan = lazy.plan(&dirt, &facts, &now, &moved).expect("one document, unscoped");
+                reusing += usize::from(plan.must.iter().any(|m| !m));
+                let (reused, again) = render_source_reusing("", &lazy, &opts, Some((&spans, &plan)));
+                let fresh = render_source("", &lazy, &opts);
+                prints += 1;
+                assert!(
+                    same(&reused, &fresh),
+                    "seed {seed} round {round}:\n--- reused\n{}\n--- fresh\n{}",
+                    reused.text,
+                    fresh.text
+                );
+                drop(lazy);
+                drop(strings);
+                (facts, spans) = (now, again);
+                snapshot = patched;
+            }
+        }
+        assert!(prints > 4000 && reusing * 10 > prints * 9, "{prints} prints, {reusing} reusing, {refused} refused");
     }
 }

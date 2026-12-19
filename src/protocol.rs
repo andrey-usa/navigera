@@ -3378,6 +3378,15 @@ fn write_file(path: &std::path::Path, bytes: &[u8], private: bool) -> std::io::R
     file.write_all(bytes)
 }
 
+/// A state read [`Driver::state_json`] wrote without waiting.
+struct PostedState {
+    read: crate::browser::PostedRead,
+    /// The history entry it fills in: its serial (see `history_taken`).
+    entry: Option<u64>,
+    /// Written by the op running: its answer may not be in yet.
+    current: bool,
+}
+
 /// A live browser plus the policy defaults the model gets for free.
 ///
 /// Construct once per session; every [`Command`] runs against the same warm
@@ -3386,6 +3395,13 @@ pub struct Driver {
     session: BrowserSession,
     /// What `history` returns (the newest [`HISTORY_MAX`]).
     history: Vec<Value>,
+    /// Entries `history` has taken so far, dropped ones included: an
+    /// entry's serial, for a posted read that fills it in later.
+    history_taken: u64,
+    /// State reads of batch steps whose report a later step gives (see
+    /// `state_json`), written without waiting: each with the serial of the
+    /// history entry it fills in and whether the op running wrote it.
+    posted: std::cell::RefCell<Vec<PostedState>>,
     /// What a shared browser's crash is recovered from.
     crash: Crash,
     /// The page state the last op reported (`--compact` says only what
@@ -3877,6 +3893,30 @@ const STORAGE_EVAL: Duration = Duration::from_millis(300);
 const STORAGE_TRIES: u32 = 3;
 /// A second crash this soon after a recovery ends the session.
 const CRASH_LOOP: Duration = Duration::from_secs(10);
+/// Origins a storage snapshot keeps from earlier ones, beyond those its
+/// tabs were read on: what one session's memory holds stays bounded.
+const STORAGE_KEPT_ORIGINS: usize = 64;
+
+/// Into a new storage snapshot, the localStorage of each origin of `old`
+/// that no tab was read on this time (`read`): a tab that did not answer,
+/// or an origin no tab shows any more, whose localStorage the browser still
+/// holds. An origin read now, even with nothing stored, is as read.
+fn keep_unread_origins(state: &mut Value, old: &Value, read: &[String]) {
+    let Some(old) = old.get("origins").and_then(Value::as_array) else { return };
+    let Some(origins) = state.get_mut("origins").and_then(Value::as_array_mut) else { return };
+    let mut kept = 0;
+    for o in old {
+        let Some(origin) = o.get("origin").and_then(Value::as_str) else { continue };
+        if kept == STORAGE_KEPT_ORIGINS {
+            break;
+        }
+        if read.iter().any(|r| r == origin) || origins.iter().any(|n| n["origin"] == origin) {
+            continue;
+        }
+        origins.push(o.clone());
+        kept += 1;
+    }
+}
 
 /// May an op whose run failed be run again? Only when not one of its
 /// requests left an unproven effect on the browser (the connection's
@@ -4108,6 +4148,9 @@ struct Crash {
     storage_at: Option<Instant>,
     /// When a snapshot was last tried, taken or not.
     storage_tried: Option<Instant>,
+    /// Tabs the last snapshot could not read (their origins keep what an
+    /// earlier snapshot held).
+    storage_missed: usize,
     recovered_at: Option<Instant>,
     /// An op ran since the last storage snapshot.
     storage_dirty: bool,
@@ -4130,6 +4173,7 @@ impl Default for Crash {
             storage: None,
             storage_at: None,
             storage_tried: None,
+            storage_missed: 0,
             recovered_at: None,
             storage_dirty: false,
             storage_failed: 0,
@@ -4204,6 +4248,8 @@ impl Driver {
             return Ok(Self {
                 session,
                 history: Vec::new(),
+                history_taken: 0,
+                posted: Default::default(),
                 crash: Crash::default(),
                 reported: None,
                 look: None,
@@ -4230,6 +4276,8 @@ impl Driver {
             return Ok(Self {
                 session,
                 history: Vec::new(),
+                history_taken: 0,
+                posted: Default::default(),
                 crash: Crash::default(),
                 reported: None,
                 look: None,
@@ -4263,6 +4311,8 @@ impl Driver {
         Ok(Self {
             session,
             history: Vec::new(),
+            history_taken: 0,
+            posted: Default::default(),
             crash: Crash::default(),
             reported: None,
             look: None,
@@ -4298,6 +4348,8 @@ impl Driver {
         Ok(Self {
             session,
             history: Vec::new(),
+            history_taken: 0,
+            posted: Default::default(),
             crash,
             reported: None,
             look: None,
@@ -4348,6 +4400,8 @@ impl Driver {
         Ok(Self {
             session: self.session.fork()?,
             history: Vec::new(),
+            history_taken: 0,
+            posted: Default::default(),
             crash,
             reported: None,
             look: None,
@@ -4406,11 +4460,27 @@ impl Driver {
         if self.turn_wanted.take() {
             self.session.turn_start(ACTION_TRAFFIC_GRACE);
         }
+        // A batch step whose change report a later action gives: that
+        // action's state read supersedes this one (the batch prints the last
+        // state), so it is not waited for. The read is written all the same,
+        // for what the history entry says after this step, and its answer
+        // taken once a later command's is in (see `take_posted`). Until then
+        // the step says the URL and title the last report did: unchanged, in
+        // its compact report; a change shows in the later step's.
+        let last = self.reported.as_ref().filter(|r| r["tab"] == json!(self.session.active_page()));
         let (url, title, doc) = if let Some((url, title, said, doc)) = tail {
             if self.said.borrow().is_some() {
                 *self.said.borrow_mut() = Some(said);
             }
             (url, title, doc)
+        } else if let (Some(last), true) = (last, self.defer.is_some()) {
+            // Only a history entry wants it.
+            if self.said.borrow().is_some() {
+                let read = self.session.post_url_title_and(PAGE_SAYS);
+                self.posted.borrow_mut().push(PostedState { read, entry: None, current: true });
+            }
+            let get = |k: &str| last[k].as_str().unwrap_or_default().to_string();
+            (get("url"), get("title"), None)
         } else if self.said.borrow().is_some() {
             let (url, title, said, doc) = self.session.url_title_and(PAGE_SAYS);
             *self.said.borrow_mut() = Some(said);
@@ -4718,6 +4788,9 @@ impl Driver {
         self.compact = compact;
         self.report_state_inner(command, result, compact);
         self.defer = None;
+        // State reads earlier steps posted: in by now, behind this op's own
+        // commands. This op's wait for the next.
+        self.take_posted(false);
         // After an action, put the page's timer functions back (see
         // [`crate::cdp::Page::settle_unhook`]) unless a settle proof still
         // needs them: once the action's requests have started, the read
@@ -4737,12 +4810,33 @@ impl Driver {
         self.defer = Some(id);
     }
 
+    /// Take the answers of the state reads `state_json` posted (all of them,
+    /// or only those an earlier op wrote) into the history entries they
+    /// were for; the rest wait, no longer counted as the running op's.
+    fn take_posted(&mut self, all: bool) {
+        let posted = std::mem::take(self.posted.get_mut());
+        let (take, mut keep): (Vec<_>, Vec<_>) = posted.into_iter().partition(|p| all || !p.current);
+        for p in take {
+            let read = self.session.posted_url_title(p.read);
+            let first = self.history_taken - self.history.len() as u64;
+            let (Some((url, _, said, _)), Some(serial)) = (read, p.entry) else { continue };
+            let Some(e) = serial.checked_sub(first).and_then(|i| self.history.get_mut(i as usize)) else { continue };
+            e["url"] = json!(url);
+            if let Some(page) = said {
+                e["page"] = page;
+            }
+        }
+        keep.iter_mut().for_each(|p| p.current = false);
+        *self.posted.get_mut() = keep;
+    }
+
     /// The report a batch step left to a later one that never made it (it
     /// failed, or the batch stopped before it): the step's id and what it
     /// says now, the change since the last look included. None when no
     /// report is owed or nothing the look showed changed.
     pub(crate) fn owed_report(&mut self) -> Option<(Value, Value)> {
         self.defer = None;
+        self.take_posted(true);
         let (id, command, short) = self.owed.clone()?;
         self.session.turn_drop();
         let report = self.page_change(&command, &short);
@@ -5116,11 +5210,37 @@ impl Driver {
         // A snapshot that failed (a tab slower than STORAGE_EVAL on a busy
         // machine) is tried again a few times while the session stays
         // idle; giving up at once left a crash with no storage to restore.
-        match self.session.storage_state_within(STORAGE_EVAL) {
-            Ok(state) => {
+        // A tab it could not read is one such failure: the origins no tab
+        // was read on keep their localStorage from the snapshot before,
+        // where replacing the whole snapshot lost it (a macOS run restored
+        // 0 origins). Only a snapshot that missed a tab keeps them: one that
+        // read every tab holds what they hold, so a page that cleared its
+        // storage and left for another site (a log-out) stays cleared.
+        match self.session.storage_read_within(STORAGE_EVAL) {
+            Ok(read) => {
+                let mut state = read.state;
+                if !read.unread.is_empty() {
+                    if let Some(old) = &self.crash.storage {
+                        keep_unread_origins(&mut state, old, &read.read);
+                    }
+                }
                 self.crash.storage = Some(state);
                 self.crash.storage_at = Some(Instant::now());
-                self.crash.storage_dirty = false;
+                self.crash.storage_missed = read.unread.len();
+                if read.unread.is_empty() {
+                    self.crash.storage_dirty = false;
+                } else {
+                    // To the session log: what a crash restored is
+                    // otherwise unexplained there.
+                    eprintln!(
+                        "[storage] snapshot read {} of {} tab(s); kept the last snapshot's localStorage of the origins not read: {}",
+                        self.session.page_count().saturating_sub(read.unread.len()),
+                        self.session.page_count(),
+                        read.unread.join("; ")
+                    );
+                    self.crash.storage_failed += 1;
+                    self.crash.storage_dirty = self.crash.storage_failed < STORAGE_TRIES;
+                }
             }
             Err(_) => {
                 self.crash.storage_failed += 1;
@@ -5406,8 +5526,9 @@ impl Driver {
         self.was_read = self.read_answer.is_some();
         if self.was_read {
             // A read: no arm.
-        } else if matches!(command, Command::Eval { .. }) {
-            // A `Runtime` command itself: its arm needs no round trip.
+        } else if matches!(command, Command::Eval { .. } | Command::Fill { keys: false, .. }) {
+            // `Runtime` commands themselves (a fill sets the value in the
+            // page, no `Input` command): the arm needs no round trip.
             self.session.mark_action_pipelined();
         } else if matches!(command, Command::Click { .. }) {
             // Its look at the element is `Runtime` commands, run after the
@@ -5520,10 +5641,13 @@ impl Driver {
                 e["no_effect"] = json!(true);
             }
             // What the page says after it: its heading, and messages it
-            // announces (what a test would check next).
-            match self.said.borrow_mut().take().flatten() {
-                Some(page) => e["page"] = page,
-                None => {
+            // announces (what a test would check next). A state read posted
+            // for it brings that, and the URL, once it is in.
+            let posted = self.posted.get_mut().iter_mut().rev().find(|p| p.current && p.entry.is_none());
+            match (self.said.borrow_mut().take().flatten(), posted) {
+                (Some(page), _) => e["page"] = page,
+                (None, Some(p)) => p.entry = Some(self.history_taken),
+                (None, None) => {
                     if let Ok(page) = self.session.evaluate_with_timeout::<Value>(PAGE_SAYS, Some(1000.0)) {
                         e["page"] = page;
                     }
@@ -5533,6 +5657,7 @@ impl Driver {
                 self.history.remove(0);
             }
             self.history.push(e);
+            self.history_taken += 1;
         }
         let mut notes = if result.is_ok() { self.session.follow_popups(op_timeout_ms(command)) } else { Vec::new() };
         notes.extend(refound.filter(|_| result.is_ok()));
@@ -6666,6 +6791,7 @@ impl Driver {
                 s.locate(&t, *timeout_ms).map_err(|e| e.context(format!("locate {}", t.label())))
             }
             Command::History { clear } => {
+                self.take_posted(true);
                 let all = Value::Array(if *clear { std::mem::take(&mut self.history) } else { self.history.clone() });
                 Ok(json!({ "history": all }))
             }
@@ -6686,6 +6812,7 @@ impl Driver {
                 // What a crash of the shared browser would restore from.
                 if let Some(at) = self.crash.storage_at.filter(|_| self.crash.storage.is_some()) {
                     state["storage_snapshot_ms"] = json!(at.elapsed().as_millis() as u64);
+                    state["storage_snapshot_missed_tabs"] = json!(self.crash.storage_missed);
                 }
                 // The user's other tabs, in their own browser (`tab-list`
                 // names them).
@@ -8104,93 +8231,181 @@ fn chosen_line(line: &str, now: &str, was: &str) -> Option<String> {
 /// value just typed, while anything else the fill changed (a live count, a
 /// suggestion list) is shown. None when nothing differs; past
 /// [`CHANGE_LINES`] the rest is counted, not shown.
+///
+/// Which of several lines that read the same came or went (two "Delete"
+/// buttons): lines that are the same at the same place from either end of
+/// both trees did not change. Between them, a line is the same element as
+/// the first line that reads the same with the same ref; then, in order,
+/// one re-rendered as it was (same text, another ref) in the same place,
+/// that is under the same pair of same-element lines; then, wherever it
+/// moved, a line that reads the same where not both have a ref (text, an
+/// element that lost or got its ref). The rest came or went, so the report
+/// names their own refs.
+///
+/// Only the lines between the unchanged ends are read: once each, its ref
+/// and its text without it (the element's own tag, never page text that
+/// reads like one), hashed once with the standard keyed hasher, since the
+/// text is the page's to choose.
 fn tree_change(before: &str, after: &str, typed: &[&str]) -> Option<String> {
     use std::collections::HashMap;
-    fn key(line: &str) -> String {
-        let line = line.trim_start();
-        let Some(r) = node_ref(line) else { return line.to_string() };
-        for form in [format!(" [{r}]"), format!(", {r}"), format!("{r}, ")] {
-            if line.contains(&form) {
-                return line.replacen(&form, "", 1);
+    const NONE: u32 = u32::MAX;
+    let before = lines_of(before);
+    let after = lines_of(after);
+    let start = before.iter().zip(&after).take_while(|(b, a)| b == a).count();
+    let end = before[start..].iter().rev().zip(after[start..].iter().rev()).take_while(|(b, a)| b == a).count();
+    let hasher = std::collections::hash_map::RandomState::new();
+    let b: Vec<TreeLine> = before[start..before.len() - end].iter().map(|l| TreeLine::of(l, &hasher)).collect();
+    let a: Vec<TreeLine> = after[start..after.len() - end].iter().map(|l| TreeLine::of(l, &hasher)).collect();
+    if b.is_empty() && a.is_empty() {
+        return None;
+    }
+    // Each key's id, so the steps below hash no line again.
+    fn ids_of<'a>(lines: &[TreeLine<'a>], ids: &mut LineIds<'a>) -> Vec<u32> {
+        let mut of = Vec::with_capacity(lines.len());
+        for l in lines {
+            let next = ids.len() as u32;
+            of.push(*ids.entry(l.key()).or_insert(next));
+        }
+        of
+    }
+    let mut ids: LineIds = LineIds::with_capacity_and_hasher(b.len() + a.len(), Default::default());
+    let b_key = ids_of(&b, &mut ids);
+    let a_key = ids_of(&a, &mut ids);
+    // The same element: the after side's lines by key and ref, each list
+    // in order (`then` links a line to the next one with its key and ref).
+    let mut first: HashMap<(u32, &str), u32> = HashMap::new();
+    let mut then = vec![NONE; a.len()];
+    for j in (0..a.len()).rev() {
+        if let Some(r) = a[j].node_ref() {
+            then[j] = first.insert((a_key[j], r), j as u32).unwrap_or(NONE);
+        }
+    }
+    let (mut b_mate, mut a_mate) = (vec![NONE; b.len()], vec![NONE; a.len()]);
+    // A line's place: the same-element pair above it on its own side (by
+    // that pair's before line), NONE above the first.
+    let mut b_at = vec![NONE; b.len()];
+    let mut at = NONE;
+    for i in 0..b.len() {
+        b_at[i] = at;
+        let Some(r) = b[i].node_ref() else { continue };
+        if let Some(head) = first.get_mut(&(b_key[i], r)) {
+            if *head != NONE {
+                let j = *head as usize;
+                *head = then[j];
+                (b_mate[i], a_mate[j]) = (j as u32, i as u32);
+                at = i as u32;
             }
         }
-        line.to_string()
     }
-    let mut left: HashMap<String, usize> = HashMap::new();
-    for line in before.lines() {
-        *left.entry(key(line)).or_default() += 1;
-    }
-    let mut added = Vec::new();
-    for line in after.lines() {
-        match left.get_mut(&key(line)) {
-            Some(n) if *n > 0 => *n -= 1,
-            _ => added.push(line.trim_start()),
+    let mut a_at = vec![NONE; a.len()];
+    let mut at = NONE;
+    for j in 0..a.len() {
+        a_at[j] = at;
+        if a_mate[j] != NONE {
+            at = a_mate[j];
         }
     }
-    let mut removed = Vec::new();
-    for line in before.lines() {
-        if let Some(n) = left.get_mut(&key(line)) {
-            if *n > 0 {
-                *n -= 1;
-                removed.push(line.trim_start());
+    // An element re-rendered as it was (same text, another ref): the after
+    // side's other lines with a ref by key and place, each list in order.
+    let mut first: HashMap<(u32, u32), u32> = HashMap::new();
+    for j in (0..a.len()).rev() {
+        if a_mate[j] == NONE && a[j].reference.is_some() {
+            then[j] = first.insert((a_key[j], a_at[j]), j as u32).unwrap_or(NONE);
+        }
+    }
+    for i in 0..b.len() {
+        if b_mate[i] != NONE || b[i].reference.is_none() {
+            continue;
+        }
+        if let Some(head) = first.get_mut(&(b_key[i], b_at[i])) {
+            if *head != NONE {
+                let j = *head as usize;
+                *head = then[j];
+                (b_mate[i], a_mate[j]) = (j as u32, i as u32);
             }
         }
     }
+    // Then, wherever it moved, a line that reads the same where not both
+    // have a ref (text, an element that lost or got its ref): the after
+    // side's other lines by key, all and those without a ref, each list in
+    // order; a line one list gave away is passed over in the other.
+    let (mut all, mut bare) = (vec![NONE; ids.len()], vec![NONE; ids.len()]);
+    let (mut then_all, mut then_bare) = (vec![NONE; a.len()], vec![NONE; a.len()]);
+    for j in (0..a.len()).rev() {
+        if a_mate[j] == NONE {
+            let k = a_key[j] as usize;
+            (then_all[j], all[k]) = (all[k], j as u32);
+            if a[j].reference.is_none() {
+                (then_bare[j], bare[k]) = (bare[k], j as u32);
+            }
+        }
+    }
+    for i in 0..b.len() {
+        if b_mate[i] != NONE {
+            continue;
+        }
+        let k = b_key[i] as usize;
+        let (head, then) = match b[i].reference {
+            None => (&mut all[k], &then_all),
+            Some(_) => (&mut bare[k], &then_bare),
+        };
+        while *head != NONE && a_mate[*head as usize] != NONE {
+            *head = then[*head as usize];
+        }
+        if *head != NONE {
+            let j = *head as usize;
+            *head = then[j];
+            (b_mate[i], a_mate[j]) = (j as u32, i as u32);
+        }
+    }
+    // The line that says the tree is cut is never a change.
+    let mut removed: Vec<usize> =
+        (0..b.len()).filter(|&i| b_mate[i] == NONE && !crate::cdp::ax::is_cut_line(b[i].line)).collect();
+    let mut added: Vec<usize> =
+        (0..a.len()).filter(|&j| a_mate[j] == NONE && !crate::cdp::ax::is_cut_line(a[j].line)).collect();
     // A tree cut at its line limit: a change above the cut moves lines
     // across it, and those are not changes. Lines gone from the end of
     // `before` while `after` is cut too may only have moved past the cut,
     // and lines new at the end of `after` while `before` was cut may have
     // been past it: both are left out (a change right at the cut with
-    // them). The line that says the tree is cut is never a change.
-    fn drop_tail(list: &mut Vec<&str>, tree: &str) {
-        let mut left: HashMap<String, usize> = HashMap::new();
-        for line in list.iter() {
-            *left.entry(key(line)).or_default() += 1;
-        }
-        let mut gone: HashMap<String, usize> = HashMap::new();
-        for line in tree.lines().rev().skip_while(|l| crate::cdp::ax::is_cut_line(l)) {
-            match left.get_mut(&key(line)) {
-                Some(n) if *n > 0 => {
-                    *n -= 1;
-                    *gone.entry(key(line)).or_default() += 1;
-                }
+    // them). The walk from the end passes over the cut line.
+    fn drop_tail(list: &mut Vec<usize>, tree: &[&str], start: usize) {
+        for (t, line) in tree.iter().enumerate().rev() {
+            if crate::cdp::ax::is_cut_line(line) {
+                continue;
+            }
+            match list.last() {
+                Some(&i) if i + start == t => drop(list.pop()),
                 _ => break,
             }
         }
-        for i in (0..list.len()).rev() {
-            if let Some(n) = gone.get_mut(&key(list[i])) {
-                if *n > 0 {
-                    *n -= 1;
-                    list.remove(i);
-                }
-            }
-        }
     }
-    let is_cut = |tree: &str| tree.lines().next_back().is_some_and(crate::cdp::ax::is_cut_line);
-    if is_cut(after) {
-        drop_tail(&mut removed, before);
+    let is_cut = |tree: &[&str]| tree.last().is_some_and(|l| crate::cdp::ax::is_cut_line(l));
+    if is_cut(&after) {
+        drop_tail(&mut removed, &before, start);
     }
-    if is_cut(before) {
-        drop_tail(&mut added, after);
+    if is_cut(&before) {
+        drop_tail(&mut added, &after, start);
     }
-    added.retain(|l| !crate::cdp::ax::is_cut_line(l));
-    removed.retain(|l| !crate::cdp::ax::is_cut_line(l));
-    let gone_refs: HashMap<&str, &str> = removed.iter().filter_map(|l| node_ref(l).map(|r| (r, *l))).collect();
-    let new_refs: HashMap<&str, ()> = added.iter().filter_map(|l| node_ref(l)).map(|r| (r, ())).collect();
+    let mut added: Vec<&TreeLine> = added.into_iter().map(|j| &a[j]).collect();
+    let mut removed: Vec<&TreeLine> = removed.into_iter().map(|i| &b[i]).collect();
+    let gone_refs: HashMap<&str, &str> = removed.iter().filter_map(|l| l.node_ref().map(|r| (r, l.line))).collect();
+    let new_refs: HashMap<&str, ()> = added.iter().filter_map(|l| l.node_ref()).map(|r| (r, ())).collect();
     // A bare container (`listitem:`) or a list marker says nothing a reader
     // needs: the lines under it carry the text and the refs.
-    fn says_something(line: &str) -> bool {
-        let line = line.strip_prefix("- ").unwrap_or(line);
+    fn says_something(l: &TreeLine) -> bool {
+        let line = l.line.strip_prefix("- ").unwrap_or(l.line);
         if line.starts_with("ListMarker") {
             return false;
         }
-        node_ref(line).is_some() || line.contains('"') || !line.trim_end().ends_with(':')
+        l.node_ref().is_some() || line.contains('"') || !line.trim_end().ends_with(':')
     }
     added.retain(|l| says_something(l));
     removed.retain(|l| says_something(l));
     let mut lines = Vec::new();
-    for line in &added {
-        let was = node_ref(line).and_then(|r| gone_refs.get(r));
+    for l in &added {
+        let line = l.line;
+        let was = l.node_ref().and_then(|r| gone_refs.get(r));
         let changed = was.is_some();
         if let Some(was) = was {
             if typed.iter().any(|v| !v.is_empty() && line.contains(v) && !was.contains(v)) {
@@ -8200,11 +8415,11 @@ fn tree_change(before: &str, after: &str, typed: &[&str]) -> Option<String> {
         let mark = if changed { '~' } else { '+' };
         lines.push(format!("{mark} {}", line.strip_prefix("- ").unwrap_or(line)));
     }
-    for line in &removed {
-        if node_ref(line).is_some_and(|r| new_refs.contains_key(r)) {
+    for l in &removed {
+        if l.node_ref().is_some_and(|r| new_refs.contains_key(r)) {
             continue;
         }
-        lines.push(format!("- {}", line.strip_prefix("- ").unwrap_or(line)));
+        lines.push(format!("- {}", l.line.strip_prefix("- ").unwrap_or(l.line)));
     }
     if lines.is_empty() {
         return None;
@@ -8215,6 +8430,140 @@ fn tree_change(before: &str, after: &str, typed: &[&str]) -> Option<String> {
         lines.push(format!("... and {more} more changed lines (`ax` reads the page)"));
     }
     Some(lines.join("\n"))
+}
+
+/// `text`'s lines as [`str::lines`] gives them, found by the vectorized
+/// search in one pass (a tree is a thousand lines or more).
+fn lines_of(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut from = 0;
+    for at in memchr::memchr_iter(b'\n', text.as_bytes()) {
+        let line = &text[from..at];
+        lines.push(line.strip_suffix('\r').unwrap_or(line));
+        from = at + 1;
+    }
+    if from < text.len() {
+        lines.push(&text[from..]);
+    }
+    lines
+}
+
+/// One line of a text tree as [`tree_change`] matches it: without its
+/// indentation, its element's ref, and its key: the line without that ref,
+/// in two parts around it, and the key's hash.
+struct TreeLine<'a> {
+    line: &'a str,
+    reference: Option<std::ops::Range<usize>>,
+    key: (&'a str, &'a str),
+    hash: u64,
+}
+
+impl<'a> TreeLine<'a> {
+    fn of(raw: &'a str, hasher: &impl std::hash::BuildHasher) -> TreeLine<'a> {
+        use std::hash::Hasher;
+        let line = raw.trim_start();
+        let tag = ref_tags(line);
+        // The ref's item comes out with the separator that joins it to the
+        // tag: ` [ref=N]` alone, `, ref=N` after a state, `ref=N, ` first.
+        let cut = tag.as_ref().and_then(|(open, close, r)| {
+            let alone = r.start == open + 1 && r.end == *close;
+            if alone {
+                (*open > 0 && line.as_bytes()[open - 1] == b' ').then(|| open - 1..close + 1)
+            } else if line[..r.start].ends_with(", ") {
+                Some(r.start - 2..r.end)
+            } else {
+                line[r.end..].starts_with(", ").then(|| r.start..r.end + 2)
+            }
+        });
+        let key = match &cut {
+            Some(c) => (&line[..c.start], &line[c.end..]),
+            None => (line, ""),
+        };
+        let mut h = hasher.build_hasher();
+        h.write(key.0.as_bytes());
+        h.write(key.1.as_bytes());
+        TreeLine { line, reference: tag.map(|(_, _, r)| r), key, hash: h.finish() }
+    }
+
+    fn node_ref(&self) -> Option<&'a str> {
+        self.reference.clone().map(|r| &self.line[r])
+    }
+
+    fn key(&self) -> LineKey<'a> {
+        LineKey { hash: self.hash, parts: self.key }
+    }
+}
+
+/// A [`TreeLine`]'s key: equal when the text of its two parts is.
+#[derive(Clone, Copy)]
+struct LineKey<'a> {
+    hash: u64,
+    parts: (&'a str, &'a str),
+}
+
+impl PartialEq for LineKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && same_text(self.parts, other.parts)
+    }
+}
+
+impl Eq for LineKey<'_> {}
+
+impl std::hash::Hash for LineKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+/// Ids by [`LineKey`], whose hash is already the keyed one.
+type LineIds<'a> = std::collections::HashMap<LineKey<'a>, u32, std::hash::BuildHasherDefault<HashedAlready>>;
+
+/// A hasher that passes on the one `u64` it is given (see [`LineKey`]).
+#[derive(Default)]
+struct HashedAlready(u64);
+
+impl std::hash::Hasher for HashedAlready {
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("a LineKey writes its hash as one u64")
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Whether `a.0 + a.1` and `b.0 + b.1` are the same text.
+fn same_text(a: (&str, &str), b: (&str, &str)) -> bool {
+    if a.0.len() + a.1.len() != b.0.len() + b.1.len() {
+        return false;
+    }
+    let (a, b) = ([a.0.as_bytes(), a.1.as_bytes()], [b.0.as_bytes(), b.1.as_bytes()]);
+    let (mut i, mut j, mut x, mut y) = (0, 0, a[0], b[0]);
+    loop {
+        // The lengths are equal: when one side runs out, so does the other.
+        while x.is_empty() {
+            i += 1;
+            if i == 2 {
+                return true;
+            }
+            x = a[i];
+        }
+        while y.is_empty() {
+            j += 1;
+            if j == 2 {
+                return true;
+            }
+            y = b[j];
+        }
+        let n = x.len().min(y.len());
+        if x[..n] != y[..n] {
+            return false;
+        }
+        x = &x[n..];
+        y = &y[n..];
+    }
 }
 
 /// `--compact`: what the op returned beyond the page state, plus the state
@@ -8382,13 +8731,14 @@ fn run_batch(source: Option<&str>, keep_going: bool, config: &SessionConfig, out
     for (i, step) in steps.iter().enumerate() {
         let t = Instant::now();
         let id = json!(i + 1);
+        // Before the op, as a session's batch asks: its state read sees it.
+        if defers.get(i) == Some(&true) {
+            driver.defer_report(id.clone());
+        }
         let mut response = match driver.run_op(&step.command) {
             Ok(outcome) => outcome_response(id.clone(), outcome, t),
             Err(e) => err_response(id.clone(), format!("{e:#}"), t),
         };
-        if defers.get(i) == Some(&true) {
-            driver.defer_report(id);
-        }
         driver.report_state(&step.command, &mut response.result, config.compact);
         let response = serde_json::to_value(&response).unwrap_or(Value::Null);
         let failed = response["ok"] != true;
@@ -8480,6 +8830,28 @@ pub fn run_local(local: &Local, config: &SessionConfig, output: &mut dyn Write) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_storage_snapshot_keeps_the_origins_it_did_not_read() {
+        use serde_json::json;
+        let entry = |origin: &str, v: &str| json!({ "origin": origin, "localStorage": [{ "name": "k", "value": v }] });
+        let old = json!({ "cookies": [], "origins": [entry("https://a", "old"), entry("https://b", "old"), entry("https://c", "old")] });
+        // a read again (new value), b read with nothing stored, c not read.
+        let mut state = json!({ "cookies": [], "origins": [entry("https://a", "new")] });
+        super::keep_unread_origins(&mut state, &old, &["https://a".into(), "https://b".into()]);
+        assert_eq!(state["origins"], json!([entry("https://a", "new"), entry("https://c", "old")]));
+        // No earlier snapshot to keep from, or nothing in it: unchanged.
+        let mut state = json!({ "cookies": [], "origins": [] });
+        super::keep_unread_origins(&mut state, &json!({ "cookies": [] }), &[]);
+        assert_eq!(state["origins"], json!([]));
+        // Kept origins are bounded, the oldest dropped first.
+        let many: Vec<_> = (0..super::STORAGE_KEPT_ORIGINS + 5).map(|i| entry(&format!("https://{i}"), "v")).collect();
+        let mut state = json!({ "cookies": [], "origins": [] });
+        super::keep_unread_origins(&mut state, &json!({ "origins": many }), &[]);
+        let kept = state["origins"].as_array().unwrap();
+        assert_eq!(kept.len(), super::STORAGE_KEPT_ORIGINS);
+        assert_eq!(kept[0]["origin"], "https://0");
+    }
+
     #[test]
     fn a_placeholder_line_shows_the_page_between_states() {
         assert!(super::shows_transition("+ text: Loading t3\n- text: idle"));
@@ -8716,6 +9088,367 @@ mod tests {
         let out = super::tree_change(before, &format!("{before}{many}"), &[]).unwrap();
         assert_eq!(out.lines().count(), super::CHANGE_LINES + 1);
         assert!(out.ends_with("... and 10 more changed lines (`ax` reads the page)"));
+    }
+
+    /// [`super::tree_change`] said the simple way, the reference it is
+    /// checked against: a key per line made with `format!` (the first
+    /// reading of a ref), each match found by a search from the top.
+    #[allow(clippy::all)]
+    mod reference {
+        use super::super::{node_ref, CHANGE_LINES};
+        pub(super) fn tree_change_reference(before: &str, after: &str, typed: &[&str]) -> Option<String> {
+            use crate::cdp::ax::is_cut_line;
+            use std::collections::HashMap;
+            fn key(line: &str) -> String {
+                let line = line.trim_start();
+                let Some(r) = node_ref(line) else { return line.to_string() };
+                for form in [format!(" [{r}]"), format!(", {r}"), format!("{r}, ")] {
+                    if line.contains(&form) {
+                        return line.replacen(&form, "", 1);
+                    }
+                }
+                line.to_string()
+            }
+            let before: Vec<&str> = before.lines().collect();
+            let after: Vec<&str> = after.lines().collect();
+            let (nb, na) = (before.len(), after.len());
+            let mut b_mate: Vec<Option<usize>> = vec![None; nb];
+            let mut a_mate: Vec<Option<usize>> = vec![None; na];
+            // Lines the same at the same place from either end did not change.
+            let mut start = 0;
+            while start < nb && start < na && before[start] == after[start] {
+                (b_mate[start], a_mate[start]) = (Some(start), Some(start));
+                start += 1;
+            }
+            let mut end = 0;
+            while end < nb - start && end < na - start && before[nb - 1 - end] == after[na - 1 - end] {
+                (b_mate[nb - 1 - end], a_mate[na - 1 - end]) = (Some(na - 1 - end), Some(nb - 1 - end));
+                end += 1;
+            }
+            // The same element: the first line that reads the same with the same ref.
+            let mut b_pair = vec![false; nb];
+            let mut a_pair = vec![false; na];
+            for i in 0..nb {
+                let Some(r) = node_ref(before[i]) else { continue };
+                if b_mate[i].is_some() {
+                    continue;
+                }
+                let found = (0..na)
+                    .find(|&j| a_mate[j].is_none() && node_ref(after[j]) == Some(r) && key(after[j]) == key(before[i]));
+                if let Some(j) = found {
+                    (b_mate[i], a_mate[j]) = (Some(j), Some(i));
+                    (b_pair[i], a_pair[j]) = (true, true);
+                }
+            }
+            // A line's place: the before line of the nearest same-element pair above it.
+            let b_at: Vec<Option<usize>> = (0..nb).map(|i| (0..i).rev().find(|&k| b_pair[k])).collect();
+            let a_at: Vec<Option<usize>> =
+                (0..na).map(|j| (0..j).rev().find(|&k| a_pair[k]).map(|k| a_mate[k].unwrap())).collect();
+            // Then, in order, an element re-rendered as it was in the same place.
+            for i in 0..nb {
+                if b_mate[i].is_some() || node_ref(before[i]).is_none() {
+                    continue;
+                }
+                let found = (0..na).find(|&j| {
+                    a_mate[j].is_none()
+                        && node_ref(after[j]).is_some()
+                        && key(after[j]) == key(before[i])
+                        && a_at[j] == b_at[i]
+                });
+                if let Some(j) = found {
+                    (b_mate[i], a_mate[j]) = (Some(j), Some(i));
+                }
+            }
+            // Then, in order, wherever it moved, a line that reads the same
+            // where not both have a ref.
+            for i in 0..nb {
+                if b_mate[i].is_some() {
+                    continue;
+                }
+                let found = (0..na).find(|&j| {
+                    a_mate[j].is_none()
+                        && !(node_ref(after[j]).is_some() && node_ref(before[i]).is_some())
+                        && key(after[j]) == key(before[i])
+                });
+                if let Some(j) = found {
+                    (b_mate[i], a_mate[j]) = (Some(j), Some(i));
+                }
+            }
+            let mut removed: Vec<usize> =
+                (0..nb).filter(|&i| b_mate[i].is_none() && !is_cut_line(before[i].trim_start())).collect();
+            let mut added: Vec<usize> =
+                (0..na).filter(|&j| a_mate[j].is_none() && !is_cut_line(after[j].trim_start())).collect();
+            // Lines that may only have moved across the cut: the run of
+            // them at the tree's end, passing over the cut line.
+            fn drop_tail(list: &mut Vec<usize>, tree: &[&str]) {
+                let mut t = tree.len();
+                while t > 0 {
+                    t -= 1;
+                    if is_cut_line(tree[t]) {
+                        continue;
+                    }
+                    if !list.contains(&t) {
+                        break;
+                    }
+                    list.retain(|&k| k != t);
+                }
+            }
+            let is_cut = |tree: &[&str]| tree.last().is_some_and(|l| is_cut_line(l));
+            if is_cut(&after) {
+                drop_tail(&mut removed, &before);
+            }
+            if is_cut(&before) {
+                drop_tail(&mut added, &after);
+            }
+            let mut added: Vec<&str> = added.into_iter().map(|j| after[j].trim_start()).collect();
+            let mut removed: Vec<&str> = removed.into_iter().map(|i| before[i].trim_start()).collect();
+            let gone_refs: HashMap<&str, &str> = removed.iter().filter_map(|l| node_ref(l).map(|r| (r, *l))).collect();
+            let new_refs: HashMap<&str, ()> = added.iter().filter_map(|l| node_ref(l)).map(|r| (r, ())).collect();
+            // A bare container (`listitem:`) or a list marker says nothing a reader
+            // needs: the lines under it carry the text and the refs.
+            fn says_something(line: &str) -> bool {
+                let line = line.strip_prefix("- ").unwrap_or(line);
+                if line.starts_with("ListMarker") {
+                    return false;
+                }
+                node_ref(line).is_some() || line.contains('"') || !line.trim_end().ends_with(':')
+            }
+            added.retain(|l| says_something(l));
+            removed.retain(|l| says_something(l));
+            let mut lines = Vec::new();
+            for line in &added {
+                let was = node_ref(line).and_then(|r| gone_refs.get(r));
+                let changed = was.is_some();
+                if let Some(was) = was {
+                    if typed.iter().any(|v| !v.is_empty() && line.contains(v) && !was.contains(v)) {
+                        continue;
+                    }
+                }
+                let mark = if changed { '~' } else { '+' };
+                lines.push(format!("{mark} {}", line.strip_prefix("- ").unwrap_or(line)));
+            }
+            for line in &removed {
+                if node_ref(line).is_some_and(|r| new_refs.contains_key(r)) {
+                    continue;
+                }
+                lines.push(format!("- {}", line.strip_prefix("- ").unwrap_or(line)));
+            }
+            if lines.is_empty() {
+                return None;
+            }
+            let more = lines.len().saturating_sub(CHANGE_LINES);
+            lines.truncate(CHANGE_LINES);
+            if more > 0 {
+                lines.push(format!("... and {more} more changed lines (`ax` reads the page)"));
+            }
+            Some(lines.join("\n"))
+        }
+    }
+
+    /// Trees made from lines a read prints (refs alone and after states,
+    /// texts, containers, markers, a cut line), then changed as a page
+    /// changes (lines gone, added, moved, re-rendered with new refs,
+    /// repeated, a copy with a ref of its own, a ref lost): the diff says what the
+    /// reference says. Half the trees read with few words and kinds, so
+    /// many lines read the same; half carry a ref per element, as a read
+    /// prints them.
+    #[test]
+    fn the_tree_diff_says_what_its_reference_says() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let cut = "… more lines (scope with `ax --selector <css>`, or raise `--limit`)";
+        let words = ["Go", "Name", "Ada", "Total", "row", "x", "Remove", "placed: ada x 2"];
+        let line = |next: &mut dyn FnMut(usize) -> usize, few: bool| -> String {
+            let indent = "  ".repeat(next(4));
+            let w = words[next(if few { 2 } else { words.len() })];
+            let r = 1 + next(12);
+            match if few { [0, 3, 7, 10][next(4)] } else { next(11) } {
+                0 => format!("{indent}- button \"{w}\" [ref={r}]"),
+                1 => format!("{indent}- checkbox \"{w}\" [checked, ref={r}]"),
+                2 => format!("{indent}- textbox \"{w}\" [ref={r}]: {}", words[next(words.len())]),
+                3 => format!("{indent}- text: {w}"),
+                4 => format!("{indent}- listitem:"),
+                5 => format!("{indent}- ListMarker \"{r}.\""),
+                6 => format!("{indent}- heading \"{w}\" [level=2]"),
+                7 => format!("{indent}- link \"{w}\" [ref={r}] url=/{w}"),
+                8 => format!("{indent}- status [ref={r}]: {w}"),
+                9 => format!("{indent}- combobox \"{w}\" [ref={r}] value=\"{w}\""),
+                _ => format!("{indent}- button \"{w}\""),
+            }
+        };
+        // A line's ref, if it has one, set to `n`.
+        fn renumber(l: &mut String, n: usize) {
+            if let Some(p) = l.find("ref=") {
+                let d = l[p + 4..].bytes().take_while(u8::is_ascii_digit).count();
+                l.replace_range(p + 4..p + 4 + d, &n.to_string());
+            }
+        }
+        for case in 0..3000 {
+            let (few, unique) = (next(2) == 0, next(2) == 0);
+            let mut fresh = 100;
+            let mut new_line = |mut l: String| {
+                if unique {
+                    fresh += 1;
+                    renumber(&mut l, fresh);
+                }
+                l
+            };
+            let n = 1 + next(30);
+            let mut before: Vec<String> = Vec::new();
+            for _ in 0..n {
+                let l = line(&mut next, few);
+                before.push(new_line(l));
+            }
+            if next(4) == 0 {
+                before.push(cut.to_string());
+            }
+            let mut after = before.clone();
+            for _ in 0..1 + next(5) {
+                let at = next(after.len() + 1);
+                match next(8) {
+                    0 if at < after.len() => drop(after.remove(at)),
+                    1 => {
+                        let l = line(&mut next, few);
+                        let l = new_line(l);
+                        after.insert(at, l)
+                    }
+                    2 if at < after.len() => after[at] = after[at].replace("[ref=", "[ref=9"),
+                    3 if at < after.len() => {
+                        let l = after[at].clone();
+                        after.insert(next(after.len() + 1), l)
+                    }
+                    4 if at < after.len() => {
+                        let l = line(&mut next, few);
+                        after[at] = new_line(l)
+                    }
+                    5 if at < after.len() => {
+                        let mut l = after[at].clone();
+                        renumber(&mut l, 50 + next(50));
+                        let l = new_line(l);
+                        after.insert(next(after.len() + 1), l)
+                    }
+                    6 if at < after.len() => {
+                        // No longer actionable: the line without its ref.
+                        if let Some(p) = after[at].find(" [ref=") {
+                            let end = p + after[at][p..].find(']').unwrap() + 1;
+                            after[at].replace_range(p..end, "");
+                        }
+                    }
+                    _ => {
+                        if after.last().map(String::as_str) == Some(cut) {
+                            after.pop();
+                        } else {
+                            after.push(cut.to_string());
+                        }
+                    }
+                }
+            }
+            let (b, a) = (before.join("\n"), after.join("\n"));
+            let typed: &[&str] = if next(3) == 0 { &["Ada"] } else { &[] };
+            assert_eq!(
+                super::tree_change(&b, &a, typed),
+                reference::tree_change_reference(&b, &a, typed),
+                "case {case}:\n--- before\n{b}\n--- after\n{a}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_is_keyed_by_its_own_ref_tag_not_by_text_that_reads_like_one() {
+        // The same element re-rendered with a ref of another length still
+        // keys alike, alone or after a state.
+        let h = std::collections::hash_map::RandomState::new();
+        let key = |l: &str| {
+            let t = super::TreeLine::of(l, &h);
+            (t.hash, format!("{}{}", t.key.0, t.key.1))
+        };
+        assert_eq!(key("  - button \"Go\" [ref=7]"), key("- button \"Go\" [ref=12345]"));
+        assert_eq!(key("- checkbox \"A\" [checked, ref=3]"), key("- checkbox \"A\" [checked, ref=40]"));
+        assert_eq!(key("- checkbox \"A\" [checked, ref=3]").1, "- checkbox \"A\" [checked]");
+        assert_eq!(key("- button \"Go\" [ref=7]").1, "- button \"Go\"");
+        // An element that lost its ref (no longer actionable) reads as it did.
+        assert_eq!(super::tree_change("- button \"Go\" [ref=7]", "- button \"Go\"", &[]), None);
+        assert_ne!(key("- button \"Go\" [ref=7]"), key("- button \"Go!\" [ref=7]"));
+        assert!(super::same_text(("ab", "c"), ("a", "bc")));
+        assert!(!super::same_text(("ab", "c"), ("a", "bd")));
+        // A name that holds its own ref's text: only the tag's item comes
+        // out (the first reading took the name's copy out).
+        let before = "- button \"see [ref=5]\" [ref=5]";
+        let after = "- button \"see [ref=5]\" [ref=6]";
+        assert_eq!(super::tree_change(before, after, &[]), None, "re-rendered as it was");
+        assert_eq!(
+            reference::tree_change_reference(before, after, &[]).as_deref(),
+            Some("+ button \"see [ref=5]\" [ref=6]\n- button \"see [ref=5]\" [ref=5]")
+        );
+    }
+
+    #[test]
+    fn a_tree_splits_into_the_lines_str_lines_gives() {
+        for text in
+            ["", "\n", "\n\n", "a", "a\n", "a\nb", "a\r\nb\r\n", "a\rb\n\r", "\r\n", "a\n\nb", "é\nü\r\n\r", "x\r"]
+        {
+            assert_eq!(super::lines_of(text), text.lines().collect::<Vec<_>>(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_reads_like_another_is_reported_by_its_own_ref() {
+        let tree = |refs: &[usize], tail: &str| {
+            let mut lines: Vec<String> = refs.iter().map(|r| format!("- button \"Delete\" [ref={r}]")).collect();
+            lines.extend(tail.lines().map(str::to_string));
+            lines.join("\n")
+        };
+        let both = |before: &str, after: &str| {
+            let out = super::tree_change(before, after, &[]);
+            assert_eq!(out, reference::tree_change_reference(before, after, &[]), "{before}\n---\n{after}");
+            out
+        };
+        let cut = "… more lines (scope with `ax --selector <css>`, or raise `--limit`)";
+        // The one that went, and the one that came above both.
+        let before = tree(&[3, 7], "- text: x");
+        assert_eq!(both(&before, &tree(&[3], "- text: x")).as_deref(), Some("- button \"Delete\" [ref=7]"));
+        assert_eq!(both(&before, &tree(&[9, 3, 7], "- text: x")).as_deref(), Some("+ button \"Delete\" [ref=9]"));
+        // Text without a ref that only moved is not a change either.
+        let heading = "- heading \"Rows\" [level=2]";
+        assert_eq!(
+            both(
+                &format!("{heading}\n{before}"),
+                &tree(&[3], &format!("{heading}\n- button \"Delete\" [ref=7]\n- text: x"))
+            ),
+            None
+        );
+        // Re-rendered in its place, or all of them: not a change.
+        assert_eq!(both(&before, &tree(&[3, 12], "- text: x")), None);
+        assert_eq!(both(&before, &tree(&[12, 13], "- text: x")), None);
+        // One gone and one new in another place are both said.
+        assert_eq!(
+            both(&tree(&[1, 2, 3], ""), &tree(&[1, 3, 4], "")).as_deref(),
+            Some("+ button \"Delete\" [ref=4]\n- button \"Delete\" [ref=2]")
+        );
+        // Changes far apart: the lines between them are read too.
+        assert_eq!(
+            both(
+                &format!("- status: 0\n{}", tree(&[1, 2, 3], "- text: x")),
+                &format!("- status: 1\n{}", tree(&[1, 3], "- text: x"))
+            )
+            .as_deref(),
+            Some("+ status: 1\n- status: 0\n- button \"Delete\" [ref=2]")
+        );
+        // Across the cut: the one that came in from past it is not new, the
+        // one pushed past it is not gone.
+        assert_eq!(
+            both(&tree(&[1, 2, 3], cut), &tree(&[1, 3, 4], cut)).as_deref(),
+            Some("- button \"Delete\" [ref=2]")
+        );
+        assert_eq!(
+            both(&tree(&[1, 2, 3], cut), &tree(&[9, 1, 2], cut)).as_deref(),
+            Some("+ button \"Delete\" [ref=9]")
+        );
     }
 
     #[test]

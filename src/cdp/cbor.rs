@@ -62,6 +62,147 @@ pub fn from_slice<'de, T: de::Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, E
     Ok(v)
 }
 
+/// The name of a newtype that asks this reader for an item's own bytes
+/// (`visit_borrowed_bytes`) in place of its value: a long column of
+/// numbers is then read by [`Nums`] in one loop, not item by item through
+/// serde. Every other reader (JSON) sees a plain newtype and reads the
+/// value as before.
+pub const RAW: &str = "$navigera::cbor::raw";
+
+/// A cursor over the numbers of a column's bytes (an item [`RAW`] handed
+/// over), for the forms Chrome writes them in: an indefinite or counted
+/// array, a one-byte or longer integer, a float64. Anything else answers
+/// None, and the caller reads the same bytes with [`from_slice`]: what is
+/// read here reads as that does, or not at all.
+pub struct Nums<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+/// An array [`Nums`] is in: the items left (None: up to the break byte),
+/// and where its envelope ends, if it has one.
+pub struct Array {
+    left: Option<u64>,
+    end: Option<usize>,
+}
+
+impl<'a> Nums<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Nums { bytes, at: 0 }
+    }
+
+    /// Whether every byte was read.
+    pub fn done(&self) -> bool {
+        self.at == self.bytes.len()
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        let b = *self.bytes.get(self.at)?;
+        self.at += 1;
+        Some(b)
+    }
+
+    fn be<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let b = self.bytes.get(self.at..self.at.checked_add(N)?)?.try_into().ok()?;
+        self.at += N;
+        Some(b)
+    }
+
+    /// An integer's argument after its first byte `b` (1, 2, 4 or 8 bytes
+    /// for 24..=27).
+    fn arg(&mut self, b: u8) -> Option<u64> {
+        Some(match b & 31 {
+            n @ 0..=23 => n as u64,
+            24 => self.byte()? as u64,
+            25 => u16::from_be_bytes(self.be()?) as u64,
+            26 => u32::from_be_bytes(self.be()?) as u64,
+            27 => u64::from_be_bytes(self.be()?),
+            _ => return None,
+        })
+    }
+
+    /// An array's start, bare or in an envelope (as Chrome writes a
+    /// snapshot's columns and rows).
+    pub fn array(&mut self) -> Option<Array> {
+        let mut end = None;
+        if self.bytes[self.at..].starts_with(&ENVELOPE) {
+            self.at += ENVELOPE.len();
+            let len = u32::from_be_bytes(self.be()?) as usize;
+            end = Some(self.at.checked_add(len).filter(|e| *e <= self.bytes.len())?);
+        }
+        let left = match self.byte()? {
+            0x9f => None,
+            b if b >> 5 == 4 => Some(self.arg(b)?),
+            _ => return None,
+        };
+        Some(Array { left, end })
+    }
+
+    /// Whether `array` has another item (past its break byte when it
+    /// ends, and its envelope's length checked).
+    pub fn more(&mut self, array: &mut Array) -> Option<bool> {
+        let more = match &mut array.left {
+            Some(0) => false,
+            Some(n) => {
+                *n -= 1;
+                true
+            }
+            None if *self.bytes.get(self.at)? == 0xff => {
+                self.at += 1;
+                array.left = Some(0);
+                false
+            }
+            None => true,
+        };
+        if !more && array.end.is_some_and(|e| e != self.at) {
+            return None;
+        }
+        Some(more)
+    }
+
+    /// The number of items `array` can hold: never more than the bytes
+    /// left (an item takes one at least).
+    pub fn room(&self, array: &Array) -> usize {
+        let rest = self.bytes.len() - self.at;
+        array.left.map_or(0, |n| usize::try_from(n).map_or(rest, |n| n.min(rest)))
+    }
+
+    /// An integer as an `i64` field reads it: an integer that fits, or a
+    /// float64 that is integral and in range (not -0.0).
+    pub fn i64(&mut self) -> Option<i64> {
+        let b = self.byte()?;
+        match b {
+            0..=0x17 => Some(b as i64),
+            0x20..=0x37 => Some(-1 - (b - 0x20) as i64),
+            0x18..=0x1b => i64::try_from(self.arg(b)?).ok(),
+            0x38..=0x3b => i64::try_from(self.arg(b)?).ok().map(|n| -1 - n),
+            0xfb => {
+                let f = f64::from_be_bytes(self.be()?);
+                let integral = f.is_finite() && f.fract() == 0.0 && !(f == 0.0 && f.is_sign_negative());
+                (integral && (i64::MIN as f64..-(i64::MIN as f64)).contains(&f)).then_some(f as i64)
+            }
+            _ => None,
+        }
+    }
+
+    /// A number as an `f64` field reads it: any integer, or a finite
+    /// float64.
+    pub fn f64(&mut self) -> Option<f64> {
+        let b = self.byte()?;
+        match b {
+            0..=0x17 => Some(b as f64),
+            0x20..=0x37 => Some((-1 - (b - 0x20) as i64) as f64),
+            0x18..=0x1b => Some(self.arg(b)? as f64),
+            0x38..=0x3b => {
+                let n = self.arg(b)?;
+                Some(i64::try_from(n).map_or(-1.0 - n as f64, |n| (-1 - n) as f64))
+            }
+            0xfb => Some(f64::from_be_bytes(self.be()?)).filter(|f| f.is_finite()),
+            _ => None,
+        }
+    }
+}
+
 /// The top-level `id` of a message (a command's or an answer's), read
 /// without the rest.
 pub fn id_of(bytes: &[u8]) -> Option<u64> {
@@ -347,6 +488,18 @@ impl<'de> Deserializer<'de> {
 
     /// Past one item, an envelope by its length.
     fn skip(&mut self) -> Result<(), Error> {
+        // A one-byte integer and a float64, most of a snapshot's items.
+        match self.bytes.get(self.at) {
+            Some(0..=0x17 | 0x20..=0x37) => {
+                self.at += 1;
+                return Ok(());
+            }
+            Some(0xfb) if self.bytes.len() - self.at > 8 => {
+                self.at += 9;
+                return Ok(());
+            }
+            _ => {}
+        }
         if self.bytes[self.at..].starts_with(&ENVELOPE) {
             let len = self.envelope_header()?;
             self.take(len)?;
@@ -490,9 +643,56 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         visitor.visit_unit()
     }
 
+    // The snapshot's columns are long arrays of numbers: the common
+    // one-byte integer and the plain double are read here, the rest as
+    // `deserialize_any` reads it (with the same visits).
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.bytes.get(self.at) {
+            Some(&b) if b < 24 => {
+                self.at += 1;
+                visitor.visit_u64(u64::from(b))
+            }
+            Some(&b) if (0x20..0x38).contains(&b) => {
+                self.at += 1;
+                visitor.visit_i64(-1 - i64::from(b - 0x20))
+            }
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_i64(visitor)
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.bytes.get(self.at) {
+            Some(&b) if b < 24 => {
+                self.at += 1;
+                visitor.visit_u64(u64::from(b))
+            }
+            Some(0xfb) if self.bytes.len() - self.at > 8 => {
+                let bits: [u8; 8] = self.bytes[self.at + 1..self.at + 9].try_into().unwrap();
+                self.at += 9;
+                visit_double(f64::from_be_bytes(bits), visitor)
+            }
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    /// [`RAW`]: the next item's bytes, past it; any other newtype as
+    /// `deserialize_any` reads it.
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, name: &'static str, visitor: V) -> Result<V::Value, Error> {
+        if name != RAW {
+            return self.deserialize_any(visitor);
+        }
+        let start = self.at;
+        self.skip()?;
+        visitor.visit_borrowed_bytes(&self.bytes[start..self.at])
+    }
+
     forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf unit unit_struct newtype_struct seq tuple
+        bool i8 i16 i32 i128 u8 u16 u32 u128 f32 char str string
+        bytes byte_buf unit unit_struct seq tuple
         tuple_struct map struct enum identifier
     }
 }
@@ -522,8 +722,22 @@ impl<'de> Items<'_, 'de> {
     }
 }
 
+impl Items<'_, '_> {
+    /// The count an array or map gives, never more than the bytes left
+    /// (an item takes one at least): a Vec made to it is never larger
+    /// than the input.
+    fn hint(&self) -> Option<usize> {
+        let left = self.d.bytes.len() - self.d.at;
+        self.left.map(|n| usize::try_from(n).map_or(left, |n| n.min(left)))
+    }
+}
+
 impl<'de> SeqAccess<'de> for Items<'_, 'de> {
     type Error = Error;
+
+    fn size_hint(&self) -> Option<usize> {
+        self.hint()
+    }
 
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Error> {
         if !self.more()? {
@@ -535,6 +749,10 @@ impl<'de> SeqAccess<'de> for Items<'_, 'de> {
 
 impl<'de> MapAccess<'de> for Items<'_, 'de> {
     type Error = Error;
+
+    fn size_hint(&self) -> Option<usize> {
+        self.hint()
+    }
 
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Error> {
         if !self.more()? {
@@ -590,6 +808,48 @@ mod tests {
         assert_eq!(read(f64::INFINITY), Value::Null);
         let single = [0xfa, 0x3f, 0xc0, 0x00, 0x00];
         assert_eq!(to_value(&single).unwrap().as_f64(), Some(1.5));
+    }
+
+    #[test]
+    fn typed_number_reads_match_the_value_read() {
+        // Every head width, both signs, doubles integral or not, and the
+        // halves: as i64, u64 and f64 the fast reads give what the generic
+        // read (through a Value) gives, or fail where it fails.
+        let mut items: Vec<Vec<u8>> = Vec::new();
+        for n in [0u64, 1, 23, 24, 255, 256, 65535, 65536, 0xffff_ffff, 0x1_0000_0000, u64::MAX] {
+            let mut b = Vec::new();
+            head(0, n, &mut b);
+            items.push(b.clone());
+            b[0] |= 0x20;
+            items.push(b);
+        }
+        for f in [0.0, -0.0, 1.0, -1.0, 1.5, -2.25, 1e21, 3e300, f64::NAN, f64::INFINITY, 9007199254740993.0] {
+            items.push([&[0xfb][..], &f.to_be_bytes()].concat());
+        }
+        items.push(vec![0xfa, 0x3f, 0xc0, 0x00, 0x00]);
+        items.push(vec![0xf6]);
+        items.push(vec![0x61, b'7']);
+        items.push(vec![0xfb, 0, 0]);
+        for item in &items {
+            let mut array = vec![0x81];
+            array.extend(item);
+            let reference = to_value(&array).ok();
+            let i: Option<Vec<i64>> = from_slice(&array).ok();
+            let u: Option<Vec<u64>> = from_slice(&array).ok();
+            let f: Option<Vec<f64>> = from_slice(&array).ok();
+            let want_i: Option<Vec<i64>> = reference.clone().and_then(|v| serde_json::from_value(v).ok());
+            let want_u: Option<Vec<u64>> = reference.clone().and_then(|v| serde_json::from_value(v).ok());
+            let want_f: Option<Vec<f64>> = reference.clone().and_then(|v| serde_json::from_value(v).ok());
+            assert_eq!(i, want_i, "i64 of {item:02x?}");
+            assert_eq!(u, want_u, "u64 of {item:02x?}");
+            assert_eq!(
+                f.map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()),
+                want_f.map(|v| v.iter().map(|x| x.to_bits()).collect()),
+                "f64 of {item:02x?}"
+            );
+        }
+        // A count larger than the input makes no larger Vec: it fails short.
+        assert!(from_slice::<Vec<i64>>(&[0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1]).is_err());
     }
 
     #[test]

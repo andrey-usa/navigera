@@ -1320,3 +1320,83 @@ fn the_clock_starts_paused_runs_forward_and_carries_into_new_documents() {
     let year = a.ok(&["eval", "new Date().getUTCFullYear()"]).as_u64().unwrap();
     assert!(year >= 2026, "real time again: {year}");
 }
+
+/// A small page's tree reads as Chrome's own tree does, refs aside: from
+/// the DOM snapshot where that prints the same, from Chrome's tree where
+/// it would not (a canvas's fallback content, Chrome's JSON viewer).
+#[test]
+fn a_small_page_reads_as_chromes_tree_does() {
+    if navigera::browser::resolve_executable_for(None, true).is_none() {
+        return;
+    }
+    let pages = [
+        "data:text/html,<title>a</title><h1>Hi</h1><p>Hello <a href=%23x>there</a></p><button>Go</button><input placeholder=name>",
+        "data:text/html,<title>c</title><canvas width=50 height=50>fallback <button>Draw</button></canvas><canvas role=img aria-label=chart></canvas>",
+        "data:application/json,{\"name\":\"navigera\",\"items\":[1,2,3]}",
+    ];
+    let a = Agent::new("small-tree", "chrome", None);
+    let chrome = Agent::with_env("small-tree-chrome", "chrome", None, &[("NAVIGERA_AX_SOURCE", "chrome")]);
+    let refs = |t: &str| {
+        let mut out = String::new();
+        for (k, part) in t.split("[ref=").enumerate() {
+            out.push_str(if k == 0 { part } else { part.split_once(']').map_or(part, |(_, rest)| rest) });
+        }
+        out
+    };
+    for page in pages {
+        a.ok(&["goto", page]);
+        chrome.ok(&["goto", page]);
+        let (mine, theirs) = (a.text(&["ax"]), chrome.text(&["ax"]));
+        assert_eq!(refs(&mine), refs(&theirs), "{page}");
+    }
+    // Both kept what only Chrome's tree holds.
+    a.ok(&["goto", pages[1]]);
+    assert!(a.text(&["ax"]).contains("fallback"));
+    a.ok(&["goto", pages[2]]);
+    assert!(a.text(&["ax"]).contains("Pretty-print"));
+}
+
+/// An `ax` again on a large page nothing changed is patched, not captured
+/// whole, where the page has buttons Chrome counts clickable by their kind
+/// (a form's submit and reset buttons, one outside naming its form), not
+/// by a listener: the snapshot's mark on them is no listener taken off.
+/// Read as an agent reads (compact output), where the journal is kept.
+#[test]
+fn an_unchanged_page_with_form_buttons_is_read_again_patched() {
+    if navigera::browser::resolve_executable_for(None, true).is_none() {
+        return;
+    }
+    let trace = std::env::temp_dir().join(format!("nv-cmd-buttons-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&trace);
+    let a = Agent::with_env("buttons", "chrome", None, &[("NAVIGERA_CDP_TRACE", trace.to_str().unwrap())]);
+    let page = "data:text/html,<form id=f><input id=q><button>Go</button><button type=submit>Send</button>\
+                <button type=reset>Clear</button><button type=button>Plain</button></form>\
+                <button type=submit form=f>Outside</button><div id=list></div>\
+                <script>for(let i=0;i<3000;i++){const p=document.createElement('p');p.textContent='row '+i;list.append(p)}</script>";
+    a.ok(&["goto", page]);
+    let captures = || {
+        std::fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("\"DOMSnapshot.captureSnapshot\""))
+            .count()
+    };
+    // As an agent reads it (compact output: the change journal kept).
+    let ax = || {
+        let out = a.command().env_remove("NAVIGERA_OUTPUT").arg("ax").stdin(Stdio::null()).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    // The first read captures the page and arms the journal; the next
+    // may capture again (the journal had not rested); from then on, reads
+    // are patched.
+    let first = ax();
+    assert!(first.contains("row ") && first.contains("Outside"), "{first}");
+    assert_eq!(ax(), first);
+    let settled = captures();
+    for _ in 0..3 {
+        assert_eq!(ax(), first);
+    }
+    assert_eq!(captures(), settled, "an unchanged page read again captured whole:\n{}", a.log_tail());
+    drop(a);
+    let _ = std::fs::remove_file(&trace);
+}

@@ -193,6 +193,8 @@ def build_failed_rows(names, cols: int) -> list[str]:
 # single-tab engine and runs the session's second page in the same tab.
 EXPERIMENTAL = {"nv-lightpanda"}
 NOTES: dict[str, list[str]] = {}
+# The ops A/B verdicts of this run, per engine (ab_verdict), for the table.
+AB_VERDICTS: dict[str, list[dict]] = {}
 
 # Process name the sampler should attribute to each contender's browser
 # (Edge/Brave run under their own binary names, not Chrome's).
@@ -204,7 +206,7 @@ OPTIONAL_SCENARIOS = ("eval", "cold", "realworld", "browse", "agent", "parallel"
 # Matched-operation per-call stage: one call per op, warm session.
 OPS = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
        "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
-       "click-large", "click-large-first")
+       "snapshot-again", "click-after-read", "click-large", "click-large-first")
 # The default-viewport screenshot captures each tool's own viewport (different
 # pixel counts), so the losses compare screenshot-720 (one viewport) instead.
 OPS_NOT_RANKED = ("screenshot",)
@@ -1055,11 +1057,146 @@ def bench_parallel(tools: dict[str, str], env: dict, chrome_tag: str) -> dict:
     return results
 
 
+AA_LABEL = "navigera (A/A)"
+FF_BASELINE_LABEL = "navigera Firefox (baseline)"
+FF_AA_LABEL = "navigera Firefox (A/A)"
+# Each ops A/B: engine, this build's arm, the baseline build's arm and the
+# A/A arm (this build named as the baseline is). The Firefox one is judged
+# apart from the Chrome one: another engine, another browser's noise.
+AB_ARMS = (("Chrome", "navigera", "navigera (baseline)", AA_LABEL),
+           ("Firefox", "navigera Firefox", FF_BASELINE_LABEL, FF_AA_LABEL))
+# The baseline and A/A arms are yardsticks for an A/B, not rivals: no loss
+# or ranking is counted against them.
+AB_YARDSTICKS = {arm for _, _, base, aa in AB_ARMS for arm in (base, aa)}
+AB_RESAMPLES = 4000
+
+
+def median_ci(xs: list[float], seed: int) -> tuple[float, float, float]:
+    """The median of `xs` and its 95% percentile-bootstrap interval
+    (a fixed seed: the same data give the same interval)."""
+    import random
+    rng = random.Random(seed)
+    meds = sorted(statistics.median(rng.choices(xs, k=len(xs))) for _ in range(AB_RESAMPLES))
+    return statistics.median(xs), meds[int(0.025 * AB_RESAMPLES)], meds[int(0.975 * AB_RESAMPLES) - 1]
+
+
+def round_diffs(head: dict, other: dict) -> list[float]:
+    """Per round, this build's median minus the other arm's (rounds where
+    both have one)."""
+    return [a - b for a, b in zip(head.get("round_ms") or [], other.get("round_ms") or [])
+            if a is not None and b is not None]
+
+
+def ab_verdict(ops_results: dict, head: str = "navigera",
+               base: str = "navigera (baseline)", aa: str = AA_LABEL) -> list[dict]:
+    """Per op: this build (arm `head`) against the baseline (`base`),
+    judged by the A/A (`aa`); AB_ARMS names each engine's three arms.
+
+    The unit is the round (a session per arm per round): d = this build's
+    round median - the other arm's. The A/B and the A/A (this build
+    against itself, run as the baseline is) each get the median d and its
+    95% bootstrap interval. An A/A whose interval leaves out 0 means the
+    run favours one slot (the same build reads differently as the
+    baseline does): nothing is called. Otherwise a change is called when
+    the A/B interval leaves out 0 and the A/B median is past the A/A's
+    widest bound: what the same build differs from itself by in this run
+    is the noise floor."""
+    arms = [ops_results.get(label) for label in (head, base, aa)]
+    if not all(arms):
+        return []
+    out = []
+    for i, op in enumerate(OPS):
+        cells = [r["cells"].get(op) or {} for r in arms]
+        ab, same = round_diffs(cells[0], cells[1]), round_diffs(cells[0], cells[2])
+        if len(ab) < 3 or len(same) < 3:
+            out.append({"op": op, "verdict": f"not judged ({min(len(ab), len(same))} paired rounds)"})
+            continue
+        d, lo, hi = median_ci(ab, seed=2 * i)
+        a, alo, ahi = median_ci(same, seed=2 * i + 1)
+        floor = max(abs(alo), abs(ahi))
+        if alo > 0 or ahi < 0:
+            verdict = "not judged: the A/A differs from itself (a slot bias)"
+        elif hi < 0 and d < -floor:
+            verdict = "faster"
+        elif lo > 0 and d > floor:
+            verdict = "slower"
+        else:
+            verdict = "no change resolved"
+        out.append({"op": op, "rounds": len(ab), "ab_ms": [round(d, 2), round(lo, 2), round(hi, 2)],
+                    "aa_ms": [round(a, 2), round(alo, 2), round(ahi, 2)], "verdict": verdict})
+    return out
+
+
+def ab_verdict_lines(verdicts_by_engine: dict) -> list[str]:
+    """The table's A/B section: one table per engine (Chrome and Firefox
+    apart), each op's verdict with the A/B and A/A medians and intervals."""
+    lines = []
+    for engine, head, base, aa in AB_ARMS:
+        verdicts = verdicts_by_engine.get(engine)
+        if not verdicts:
+            continue
+        lines.append(f"### ops A/B on {engine}: `{head}` - `{base}`, judged by `{aa}`")
+        lines.append("")
+        lines.append("Per round, this build's median minus the other arm's; the median of "
+                     "those and its 95% bootstrap interval, ms. A change is called only when "
+                     "the A/B interval leaves out 0 and its median is past the A/A's widest bound.")
+        lines.append("")
+        lines.append("| op | verdict | A/B ms [95%] | A/A ms [95%] | rounds |")
+        lines.append("|---|---|---|---|---|")
+        for v in verdicts:
+            if "ab_ms" in v:
+                d, lo, hi = v["ab_ms"]
+                a, alo, ahi = v["aa_ms"]
+                lines.append(f"| `{v['op']}` | {v['verdict']} | {d:+.2f} [{lo:+.2f}, {hi:+.2f}] | "
+                             f"{a:+.2f} [{alo:+.2f}, {ahi:+.2f}] | {v['rounds']} |")
+            else:
+                lines.append(f"| `{v['op']}` | {v['verdict']} | — | — | — |")
+        lines.append("")
+    return lines
+
+
+def ops_loss_lines(ops_results: dict, ops_cols: list[str]) -> list[str]:
+    """Per navigera arm, the ops where another tool's complete cell beat its
+    own (the table's losses). An A/B's baseline build and A/A are
+    yardsticks, never rivals."""
+    lines = []
+    for baseline in ("navigera", "navigera Firefox", NV_VIBIUM_FIREFOX):
+        if baseline not in ops_results:
+            continue
+        losses = []
+        for op in OPS:
+            if op in OPS_NOT_RANKED:
+                continue
+            own = ops_results[baseline]["cells"][op]
+            if not own.get("complete"):
+                continue
+            for other in ops_cols:
+                # navigera on another Firefox build is not a rival, nor
+                # an A/B's baseline build or A/A.
+                if other == baseline or other in AB_YARDSTICKS or (
+                        NV_VIBIUM_FIREFOX in (other, baseline) and other.startswith("navigera")):
+                    continue
+                cell = ops_results[other]["cells"][op]
+                stat = "mean " if op in OPS_MEAN_RANKED else ""
+                if cell.get("complete") and ops_rank_ms(op, cell) < ops_rank_ms(op, own):
+                    losses.append(f"{op}: {other} {stat}{ops_rank_ms(op, cell):.1f} ms "
+                                  f"vs {ops_rank_ms(op, own):.1f} ms")
+        lines.append(f"Losses for `{baseline}` (complete cells only; "
+                     "screenshot at one viewport, `screenshot-720`):")
+        lines.extend(f"- {loss}" for loss in losses)
+        if not losses:
+            lines.append("- None measured.")
+    return lines
+
+
 def merge_ops_cell(merged: dict, cell: dict) -> None:
     """Add one round's transcript cell for an op to the tool's merged cell."""
     if cell.get("not_run"):
         merged["not_run"] = cell["not_run"]
     merged["runs_ms"].extend(cell.get("runs_ms") or [])
+    # The round's own median: the A/B verdict's unit (see ab_verdict).
+    runs = cell.get("runs_ms") or []
+    merged.setdefault("round_ms", []).append(round(statistics.median(runs), 3) if runs else None)
     merged["calls"] = cell.get("calls", 1)
     merged["errors"].extend(cell.get("errors") or [])
     # What the screenshot ops captured: PNG size and dpr; and
@@ -1122,11 +1259,12 @@ OPS_CLI_TOOLS = (
 
 def ops_slug(label: str) -> str:
     """An ops arm's tag: its transcript name and its name in --only."""
-    return label.lower().replace(" ", "-").replace("(", "").replace(")", "")
+    return (label.lower().replace(" ", "-").replace("(", "")
+            .replace(")", "").replace("/", "-"))
 
 
 OPS_ARM_SLUGS = {ops_slug(label) for label in (
-    "navigera", "navigera (baseline)", "navigera Firefox", NV_VIBIUM_FIREFOX,
+    *(arm for arms in AB_ARMS for arm in arms[1:]), NV_VIBIUM_FIREFOX,
     *(t[0] for t in OPS_CLI_TOOLS), *(t[0] for t in OPS_FIREFOX_LIBS))}
 
 
@@ -1160,6 +1298,10 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
         if "nv-baseline" in contenders:
             tools["navigera (baseline)"] = ["--tool", "nv", "--navigera",
                                             NAVIGERA_BINARY["nv-baseline"]]
+            # The yardstick: this build again, named as the baseline is
+            # (--navigera), so the A/B is judged against what the same
+            # build differs from itself in this run (ab_verdict).
+            tools[AA_LABEL] = ["--tool", "nv", "--navigera", NAVIGERA_BINARY["nv-serve"]]
     for label, tool, env_var, binary, hint in OPS_CLI_TOOLS:
         found = os.environ.get(env_var) or shutil.which(binary)
         if found:
@@ -1170,6 +1312,13 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
     if os.environ.get("NAVIGERA_FIREFOX"):
         if "nv-serve" in contenders:
             tools["navigera Firefox"] = ["--tool", "nv", "--engine", "firefox"]
+            if "nv-baseline" in contenders:
+                # The same A/B as Chrome's, on Firefox: the baseline build
+                # and the A/A (this build named as the baseline is).
+                tools[FF_BASELINE_LABEL] = ["--tool", "nv", "--engine", "firefox", "--navigera",
+                                            NAVIGERA_BINARY["nv-baseline"]]
+                tools[FF_AA_LABEL] = ["--tool", "nv", "--engine", "firefox", "--navigera",
+                                      NAVIGERA_BINARY["nv-serve"]]
             vibium_ff = os.environ.get("VIBIUM_FIREFOX", "")
             if vibium_ff and Path(vibium_ff).exists():
                 tools[NV_VIBIUM_FIREFOX] = ["--tool", "nv", "--engine", "firefox",
@@ -1182,6 +1331,10 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
     else:
         SKIPPED["Firefox operations"] = "NAVIGERA_FIREFOX is not set"
     if ops_only:
+        # The A/A goes with the baseline: it is that A/B's yardstick.
+        for _, _, base, aa in AB_ARMS:
+            if ops_slug(base) in ops_only:
+                ops_only = ops_only | {ops_slug(aa)}
         for label in list(tools):
             if ops_slug(label) not in ops_only:
                 tools.pop(label)
@@ -1886,6 +2039,23 @@ def main() -> int:
     if "ops" in scenarios:
         ops_results, _ = bench_ops(contenders, env, out_dir, chrome_tag, expected, ops_only,
                                    args.ops_rounds)
+        for engine, head, base, aa in AB_ARMS:
+            verdicts = ab_verdict(ops_results, head, base, aa)
+            if not verdicts:
+                continue
+            AB_VERDICTS[engine] = verdicts
+            name = "ab-verdict.json" if engine == "Chrome" else f"ab-verdict-{engine.lower()}.json"
+            (out_dir / name).write_text(json.dumps(verdicts, indent=1), encoding="utf-8")
+            title = "A/B" if engine == "Chrome" else f"A/B {engine}"
+            for v in verdicts:
+                if "ab_ms" in v:
+                    d, lo, hi = v["ab_ms"]
+                    a, alo, ahi = v["aa_ms"]
+                    print(f"::notice title={title} {v['op']}::{v['verdict']}: this build - baseline "
+                          f"{d:+.2f} ms [{lo:+.2f}, {hi:+.2f}]; A/A {a:+.2f} [{alo:+.2f}, {ahi:+.2f}]; "
+                          f"{v['rounds']} rounds", flush=True)
+                else:
+                    print(f"::notice title={title} {v['op']}::{v['verdict']}", flush=True)
 
     summary = {
         "contenders": list(contenders),
@@ -2059,7 +2229,7 @@ def main() -> int:
     if ops_results:
         # Fixed column order: navigera first, then the baseline A/B build,
         # then the other agent tools.
-        ops_order = ["navigera", "navigera (baseline)", "agent-browser",
+        ops_order = ["navigera", "navigera (baseline)", AA_LABEL, "agent-browser",
                      "playwright-cli", "Playwright MCP", "Chrome DevTools MCP",
                      "browser-use"]
         ops_cols = [n for n in ops_order if n in ops_results]
@@ -2083,7 +2253,11 @@ def main() -> int:
                      "grows with the page shows; "
                      "`read-text` reads the heading; `snapshot` is each tool's default "
                      "accessibility output, and `snapshot-first` the same read as the "
-                     "first on a freshly loaded listing (goto untimed); `screenshot` writes a PNG at the tool's "
+                     "first on a freshly loaded listing (goto untimed), `snapshot-again` the "
+                     "second read of it before any action (goto and first read untimed); "
+                     "`click-after-read` is click-submit's click after the tool's own "
+                     "snapshot (untimed), an agent's read-then-act; "
+                     "`screenshot` writes a PNG at the tool's "
                      "own default viewport (its size in the cell); `screenshot-720` "
                      "is the same capture after the tool's own resize command set "
                      "1280x720 (untimed, undone after); `form-batch` "
@@ -2153,32 +2327,9 @@ def main() -> int:
                     lines.append(f"- `{label}` `{op}` failed: "
                                  + "; ".join(dict.fromkeys(cell["errors"])))
         lines.append("")
-        for baseline in ("navigera", "navigera Firefox", NV_VIBIUM_FIREFOX):
-            if baseline not in ops_results:
-                continue
-            losses = []
-            for op in OPS:
-                if op in OPS_NOT_RANKED:
-                    continue
-                own = ops_results[baseline]["cells"][op]
-                if not own.get("complete"):
-                    continue
-                for other in ops_cols:
-                    # navigera on another Firefox build is not a rival.
-                    if other == baseline or (NV_VIBIUM_FIREFOX in (other, baseline)
-                                             and other.startswith("navigera")):
-                        continue
-                    cell = ops_results[other]["cells"][op]
-                    stat = "mean " if op in OPS_MEAN_RANKED else ""
-                    if cell.get("complete") and ops_rank_ms(op, cell) < ops_rank_ms(op, own):
-                        losses.append(f"{op}: {other} {stat}{ops_rank_ms(op, cell):.1f} ms "
-                                      f"vs {ops_rank_ms(op, own):.1f} ms")
-            lines.append(f"Losses for `{baseline}` (complete cells only; "
-                         "screenshot at one viewport, `screenshot-720`):")
-            lines.extend(f"- {loss}" for loss in losses)
-            if not losses:
-                lines.append("- None measured.")
+        lines.extend(ops_loss_lines(ops_results, ops_cols))
         lines.append("")
+        lines.extend(ab_verdict_lines(AB_VERDICTS))
         lines.append("Snapshot outputs differ in form (each tool's default tree), so "
                      "that row compares call latency, not equivalent work. The "
                      "browser-use snapshot comes from its documented raw `cdp()` "

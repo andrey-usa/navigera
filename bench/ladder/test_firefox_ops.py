@@ -111,6 +111,51 @@ class FirefoxOps(unittest.TestCase):
                                         'Vibium Firefox API', 'Puppeteer Firefox BiDi API'})
         self.assertEqual({c[c.index('--tag') + 1] for c in seen}, only)
 
+    def test_the_baseline_build_gets_a_firefox_ab_and_only_brings_its_aa(self):
+        seen = []
+
+        def fake_run(cmd, env, timeout, tag):
+            seen.append(cmd)
+            dest = Path(cmd[cmd.index('--out') + 1])
+            slug = cmd[cmd.index('--tag') + 1]
+            (dest / f'ops-{slug}.json').write_text(json.dumps({'ops': {}}))
+            return 0, 0, 0, b'{}'
+
+        def tag(slug):
+            return next(c for c in seen if c[c.index('--tag') + 1] == slug)
+        env = {'NAVIGERA_FIREFOX': '/bin/firefox', 'VIBIUM_FIREFOX': ''}
+        binaries = {'nv-serve': '/build/head', 'nv-baseline': '/build/base'}
+        with tempfile.TemporaryDirectory() as d, patch.dict('os.environ', env), \
+                patch.dict(ladder.NAVIGERA_BINARY, binaries), patch('shutil.which', return_value=None), \
+                patch.object(ladder, 'run_once', side_effect=fake_run), \
+                patch.object(ladder, 'kill_stray_chrome'), patch.object(ladder, 'kill_agent_daemons'):
+            contenders = {'nv-serve': [], 'nv-baseline': []}
+            results, _ = ladder.bench_ops(contenders, {}, Path(d), 'test', {})
+            for label in ('navigera', 'navigera (baseline)', ladder.AA_LABEL, 'navigera Firefox',
+                          ladder.FF_BASELINE_LABEL, ladder.FF_AA_LABEL):
+                self.assertIn(label, results)
+            base, same = tag('navigera-firefox-baseline'), tag('navigera-firefox-a-a')
+            for cmd, exe in ((base, '/build/base'), (same, '/build/head')):
+                self.assertEqual(cmd[cmd.index('--engine') + 1], 'firefox')
+                self.assertEqual(cmd[cmd.index('--navigera') + 1], exe)
+            self.assertNotIn('--navigera', tag('navigera-firefox'))
+            # The Chrome A/B's arms stay Chrome's.
+            for slug, exe in (('navigera-baseline', '/build/base'), ('navigera-a-a', '/build/head')):
+                self.assertNotIn('--engine', tag(slug))
+                self.assertEqual(tag(slug)[tag(slug).index('--navigera') + 1], exe)
+            seen.clear()
+            only = {'navigera-firefox', 'navigera-firefox-baseline'}
+            results, _ = ladder.bench_ops(contenders, {}, Path(d), 'test', {}, only)
+            self.assertEqual(set(results), {'navigera Firefox', ladder.FF_BASELINE_LABEL,
+                                            ladder.FF_AA_LABEL})
+            self.assertEqual({c[c.index('--tag') + 1] for c in seen},
+                             only | {'navigera-firefox-a-a'})
+            # Without a baseline build there is no Firefox A/B.
+            seen.clear()
+            results, _ = ladder.bench_ops({'nv-serve': []}, {}, Path(d), 'test', {})
+            self.assertIn('navigera Firefox', results)
+            self.assertFalse({ladder.FF_BASELINE_LABEL, ladder.FF_AA_LABEL} & set(results))
+
     def test_no_vibium_firefox_is_skipped_with_the_reason(self):
         with tempfile.TemporaryDirectory() as d, patch.dict('os.environ', {'NAVIGERA_FIREFOX': '/bin/firefox', 'VIBIUM_FIREFOX': ''}), patch('shutil.which', return_value=None), patch.object(ladder, 'run_once', side_effect=RuntimeError('no')), patch.object(ladder, 'kill_stray_chrome'), patch.object(ladder, 'kill_agent_daemons'):
             results, _ = ladder.bench_ops({'nv-serve': {}}, {}, Path(d), 'test', {})

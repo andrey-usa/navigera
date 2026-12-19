@@ -360,7 +360,7 @@ if agent:
     ]
 ops = doc.get("ops") or []
 if ops:
-    ops_order = ["navigera", "navigera (baseline)", "agent-browser",
+    ops_order = ["navigera", "navigera (baseline)", "navigera (A/A)", "agent-browser",
                  "playwright-cli", "Playwright MCP", "Chrome DevTools MCP",
                  "browser-use"]
     ops_cols = [o for o in ops if o["name"] in ops_order]
@@ -368,9 +368,12 @@ if ops:
     ops_cols += [o for o in ops if o["name"] not in ops_order]
     op_names = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
                 "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
-                "click-large", "click-large-first")
+                "snapshot-again", "click-after-read", "click-large", "click-large-first")
     ops_label = {**label,
                  "navigera (baseline)": "`navigera` (baseline build)",
+                 "navigera (A/A)": "`navigera` (this build again)",
+                 "navigera Firefox (baseline)": "`navigera` on Firefox (baseline build)",
+                 "navigera Firefox (A/A)": "`navigera` on Firefox (this build again)",
                  "browser-use": f"`browser-use` {ver('browser-use', '')} (exec model)".replace("  ", " ")}
     rest = doc.get("ops_rest")
     ops_lines = [
@@ -390,7 +393,10 @@ if ops:
         "freshly loaded page: a cost that grows with the page shows there;",
         "`read-text` reads the heading; `snapshot` is each tool's default",
         "accessibility output, and `snapshot-first` the same read as the first on a",
-        "freshly loaded listing (goto untimed); `screenshot` writes a PNG at the tool's own default",
+        "freshly loaded listing (goto untimed), `snapshot-again` the second read of it",
+        "before any action (goto and first read untimed); `click-after-read` is",
+        "click-submit's click after the tool's own snapshot (untimed), an agent's",
+        "read-then-act; `screenshot` writes a PNG at the tool's own default",
         "viewport (the PNG's size in the cell); `screenshot-720` is the same capture after",
         "the tool's own resize command set a 1280x720 viewport (untimed, undone after), so",
         "every tool captures the same pixels; `form-batch` fills two fields,",
@@ -465,6 +471,13 @@ if ops:
         "documented raw `cdp()` route; it has no built-in snapshot command. Per-call time",
         "includes process start (CLI) or JSON-RPC (MCP) and the daemon hop. An `incomplete",
         "(n/N)` cell has only n of the 10 expected reps; its median is partial evidence.",
+        "",
+        "On Firefox navigera's `snapshot` trails Vibium's (12.9 against 9.2 ms; first on a",
+        "page 23.6 against 12.1). navigera reads the page with a script in the page, and",
+        "Firefox warms that script anew in each document: its first read of a page costs",
+        "6-8 ms more there, while Vibium's own reader pays about 3 (CI run 48404796789).",
+        "Defining navigera's reader as the page loads did not shorten it (run 48570589999).",
+        "The rest of the gap is navigera's own work on the tree, outside the page.",
         "",
     ]
     if ops_path:
@@ -614,12 +627,15 @@ def rank_ms(op, cell):
 # default-viewport row captures each tool's own size, unequal pixel counts.
 # A Firefox tool on another build than navigera's is ranked against
 # navigera on that same build when the run has such an arm (nav_partner).
-nav_arms = [o for o in ops if o["name"].startswith("navigera")]
+# An A/B's baseline build and A/A arms are yardsticks, not navigera arms
+# to rank.
+nav_arms = [o for o in ops if o["name"].startswith("navigera")
+            and not o["name"].endswith(("(baseline)", "(A/A)"))]
 for nav_ops in nav_arms:
     engine = ops_engine(nav_ops)
     for op in ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
                "screenshot-720", "form-batch", "click-first", "snapshot-first",
-               "click-large", "click-large-first"):
+               "snapshot-again", "click-after-read", "click-large", "click-large-first"):
         mine = (nav_ops.get("cells") or {}).get(op) or {}
         mine_ms, mine_calls = rank_ms(op, mine), mine.get("calls")
         if mine_ms is None or mine.get("incomplete"):

@@ -343,7 +343,9 @@ pub fn launch_chrome_pipe(
 
     extern "C" {
         fn dup2(old: i32, new: i32) -> i32;
-        fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+        // Variadic, as in C: on Apple arm64 a variadic argument is passed
+        // on the stack, where fcntl reads it, not in a register.
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     }
     // Linux and macOS value; the temporaries close at exec, only the
     // dup2'd 3 and 4 (which never carry O_CLOEXEC) reach Chrome.

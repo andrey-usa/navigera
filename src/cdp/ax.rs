@@ -23,8 +23,9 @@
 //! only printed on nodes an agent can act on, so a 500-card listing stays a
 //! fraction of the raw tree's size.
 
+use std::borrow::Cow;
+
 use super::fxhash::{FxMap, FxSet};
-use std::collections::HashMap;
 
 use serde_json::Value;
 
@@ -141,11 +142,11 @@ pub const LAZY_PROBE: usize = 24;
 /// with no name or text, so `[ref=7]` and `[ref=8]` aren't two blanks.
 #[derive(Clone, Debug, Default)]
 pub struct Clickables {
-    pub nodes: std::collections::HashSet<u64>,
-    pub hints: HashMap<u64, String>,
+    pub nodes: FxSet<u64>,
+    pub hints: FxMap<u64, String>,
     /// The page's own text of a marked element, for one the tree shows
     /// without any (a label Chrome leaves out with its hidden control).
-    pub texts: HashMap<u64, String>,
+    pub texts: FxMap<u64, String>,
 }
 
 /// One frame's AX nodes, spliced under the AX node of its owner element
@@ -167,13 +168,14 @@ pub struct Node {
     pub children: Vec<String>,
     pub backend: Option<u64>,
     pub ignored: bool,
-    pub role: String,
+    /// Most roles are the engine's fixed names, so borrowed.
+    pub role: Cow<'static, str>,
     /// The name, value and description as text ("" when there is none).
     pub name: String,
     pub value: String,
     pub description: String,
     /// Properties in order: each name with its `value.value`.
-    pub props: Vec<(String, Option<Value>)>,
+    pub props: Vec<(Cow<'static, str>, Option<Value>)>,
 }
 
 impl Node {
@@ -190,7 +192,7 @@ impl Node {
                 props
                     .iter()
                     .filter_map(|p| {
-                        let name = p.get("name")?.as_str()?.to_string();
+                        let name = Cow::Owned(p.get("name")?.as_str()?.to_string());
                         Some((name, p.get("value").and_then(|v| v.get("value")).cloned()))
                     })
                     .collect()
@@ -202,7 +204,9 @@ impl Node {
             children: child_ids(v),
             backend: v.get("backendDOMNodeId").and_then(Value::as_u64),
             ignored: v.get("ignored").and_then(Value::as_bool).unwrap_or(false),
-            role: v.get("role").and_then(|r| r.get("value")).and_then(Value::as_str).unwrap_or("").to_string(),
+            role: Cow::Owned(
+                v.get("role").and_then(|r| r.get("value")).and_then(Value::as_str).unwrap_or("").to_string(),
+            ),
             name: text("name"),
             value: text("value"),
             description: text("description"),
@@ -239,13 +243,33 @@ pub struct Rendered {
     pub refs: Vec<(u64, String, String)>,
 }
 
-fn text_of(node: &Node, key: &str) -> String {
-    squash(match key {
+fn text_of<'n>(node: &'n Node, key: &str) -> Cow<'n, str> {
+    squashed(match key {
         "name" => &node.name,
         "value" => &node.value,
         "description" => &node.description,
         _ => "",
     })
+}
+
+/// [`squash`], borrowed when there is nothing to collapse (a tree made from
+/// a snapshot squashes its texts already).
+fn squashed(s: &str) -> Cow<'_, str> {
+    let mut after_space = true;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            if after_space || c != ' ' {
+                return Cow::Owned(squash(s));
+            }
+            after_space = true;
+        } else {
+            after_space = false;
+        }
+    }
+    if after_space && !s.is_empty() {
+        return Cow::Owned(squash(s));
+    }
+    Cow::Borrowed(s)
 }
 
 /// Collapse runs of whitespace (AX names keep the page's newlines/indent).
@@ -391,7 +415,9 @@ struct Tree<'a> {
     /// borrowed; only fetched ones are owned.
     nodes: Vec<std::borrow::Cow<'a, Node>>,
     by_id: FxMap<String, usize>,
-    by_backend: FxMap<u64, usize>,
+    /// Each node's [`Made::key`] and whether its text child follows it,
+    /// for the nodes a [`Source`] made (by index; none without one).
+    made: Vec<(u64, bool)>,
     frame_roots: FxMap<u64, Vec<usize>>,
     frame_root_ids: FxSet<usize>,
     opts: &'a Options,
@@ -422,7 +448,19 @@ struct Tree<'a> {
     /// Each node's children, once looked up, while nothing is fetched (the
     /// walk asks for the same node's children many times).
     kids: Vec<Option<std::rc::Rc<[usize]>>>,
+    /// The list a source fills with a node's children, kept for the next.
+    made_buf: Vec<Made>,
+    /// The last print's pass to reuse lines from, and what changed since
+    /// (see [`render_source_reusing`]).
+    reuse: Option<(&'a Pass, &'a dyn Dirty)>,
+    /// The nodes this pass walked, for the next print to reuse, when it
+    /// records (with the hasher their ancestors' names are kept by).
+    record: Option<(Vec<Block>, &'a std::collections::hash_map::RandomState)>,
 }
+
+/// The [`Tree::made`] key of a node no source is asked about (a text
+/// child, or a node of a tree given whole).
+const NO_KEY: u64 = u64::MAX;
 
 /// A node's effective children, made as the walk asks (see
 /// [`Tree::kids_of`]): `seen` holds the ones made so far, in order;
@@ -483,11 +521,29 @@ impl<'a> Tree<'a> {
             return i;
         }
         let i = self.nodes.len();
-        if let Some(b) = backend_id(&node) {
-            self.by_backend.entry(b).or_insert(i);
-        }
         self.by_id.insert(id, i);
         self.nodes.push(node);
+        i
+    }
+
+    /// A node the source made, and its text child after it. A source makes
+    /// each node once (it is asked for a node's children once), so nothing
+    /// is looked up by id.
+    fn insert_made(&mut self, made: Made) -> usize {
+        let i = self.nodes.len();
+        if self.made.len() < i {
+            self.made.resize(i, (NO_KEY, false));
+        }
+        self.made.push((made.key, made.text.is_some()));
+        self.nodes.push(std::borrow::Cow::Owned(made.node));
+        if let Some(name) = made.text {
+            self.made.push((NO_KEY, false));
+            self.nodes.push(std::borrow::Cow::Owned(Node {
+                role: Cow::Borrowed("StaticText"),
+                name,
+                ..Node::default()
+            }));
+        }
         i
     }
 
@@ -513,23 +569,25 @@ impl<'a> Tree<'a> {
     /// `idx`'s children from the source: the text child it came with,
     /// then the ones the source makes now, then a frame's root.
     fn expand(&mut self, source: &'a dyn Source, idx: usize) -> Vec<usize> {
-        let id = self.nodes[idx].id.clone();
-        let mut out: Vec<usize> = self.nodes[idx].children.iter().filter_map(|c| self.by_id.get(c).copied()).collect();
-        let (kids, frame) = source.children(&id);
-        for n in kids {
-            let direct = n.parent.as_deref() == Some(id.as_str());
-            let at = self.insert(std::borrow::Cow::Owned(n));
-            if direct {
-                out.push(at);
-            }
+        let (key, text) = self.made.get(idx).copied().unwrap_or((NO_KEY, false));
+        let mut out = Vec::new();
+        if text {
+            out.push(idx + 1);
         }
-        for n in frame {
-            let root = n.parent.is_none();
-            let at = self.insert(std::borrow::Cow::Owned(n));
-            if root {
-                self.frame_root_ids.insert(at);
-                out.push(at);
-            }
+        if key == NO_KEY {
+            return out;
+        }
+        let mut made = std::mem::take(&mut self.made_buf);
+        let frame = source.children(key, &mut made);
+        out.reserve(made.len() + usize::from(frame.is_some()));
+        for m in made.drain(..) {
+            out.push(self.insert_made(m));
+        }
+        self.made_buf = made;
+        if let Some(m) = frame {
+            let at = self.insert_made(m);
+            self.frame_root_ids.insert(at);
+            out.push(at);
         }
         out
     }
@@ -634,7 +692,7 @@ impl<'a> Tree<'a> {
     /// name a table, list or `<b>` with all of its text: that is content,
     /// not a label, and as a name it would hide the very text it repeats.
     fn name(&mut self, idx: usize) -> String {
-        let name = text_of(&self.nodes[idx], "name");
+        let name = text_of(&self.nodes[idx], "name").into_owned();
         let role = Self::role(&self.nodes[idx]);
         if name.is_empty() || NAME_FROM_CONTENT.contains(&role) || INTERACTIVE.contains(&role) {
             return name;
@@ -880,7 +938,98 @@ impl<'a> Tree<'a> {
         url.to_string()
     }
 
-    fn walk(&mut self, idx: usize, depth: usize, covered: &str) {
+    /// [`Tree::walk_node`], or the lines the last print made for the node
+    /// when nothing it reads changed since and it sits as deep, under the
+    /// same name (see [`render_source_reusing`]); recorded for the next
+    /// print when this one records.
+    fn walk(&mut self, idx: usize, depth: usize, covered: Cover<'_>) {
+        if self.stopped {
+            return;
+        }
+        let key = self.made.get(idx).map_or(NO_KEY, |m| m.0);
+        let backend = backend_id(&self.nodes[idx]).filter(|_| Self::role(&self.nodes[idx]) != "StaticText");
+        let (Some(backend), false, true) = (backend, key == NO_KEY, self.reuse.is_some() || self.record.is_some())
+        else {
+            return self.walk_node(idx, depth, covered);
+        };
+        let cover = covered.hash;
+        if let Some((pass, dirty)) = self.reuse {
+            if !dirty.must(key) && self.copy_block(pass, backend, depth, cover) {
+                return;
+            }
+        }
+        let (start, refs, cuts, cut_chars) = (self.lines.len(), self.refs.len(), self.cuts.get(), self.cut_chars.get());
+        let first = self.record.as_ref().map_or(0, |(r, _)| r.len());
+        self.walk_node(idx, depth, covered);
+        if self.stopped {
+            return;
+        }
+        let end = self.lines.len();
+        if let Some((rec, _)) = self.record.as_mut() {
+            // A node that printed nothing: a parent that then prints
+            // nothing either takes its own line back, so where it stood
+            // is not kept.
+            let (start, end) = if end > start { (start, end) } else { (0, 0) };
+            rec.push(Block {
+                backend,
+                start: start as u32,
+                end: end as u32,
+                first: first as u32,
+                depth: depth as u32,
+                cover,
+                refs: (refs as u32, self.refs.len() as u32),
+                cuts: self.cuts.get() - cuts,
+                cut_chars: self.cut_chars.get() - cut_chars,
+            });
+        }
+    }
+
+    /// The keyed hash an ancestor's name is recorded by (0 when nothing
+    /// records; names are the page's text, so never a fast unkeyed hash),
+    /// made once per name (see [`Cover`]).
+    fn cover_hash(&self, covered: &str) -> u64 {
+        use std::hash::BuildHasher;
+        self.record.as_ref().map_or(0, |(_, hasher)| hasher.hash_one(covered))
+    }
+
+    /// The lines `pass` made for the node with `backend`, appended as they
+    /// were (and the refs, cuts and nodes they hold, for the next print),
+    /// if it made them as deep, under the same name, and they fit under
+    /// the limit (past it, the walk itself decides where to cut).
+    fn copy_block(&mut self, pass: &Pass, backend: u64, depth: usize, cover: u64) -> bool {
+        let Some(&at) = pass.by_backend.get(&backend) else { return false };
+        let Some(b) = pass.blocks.get(at as usize).copied() else { return false };
+        if b.depth as usize != depth || b.cover != cover {
+            return false;
+        }
+        let (start, end) = (b.start as usize, b.end as usize);
+        if self.opts.limit > 0 && self.lines.len() + (end - start) > self.opts.limit {
+            return false;
+        }
+        let (line_base, ref_base) = (self.lines.len(), self.refs.len());
+        self.lines.extend_from_slice(&pass.lines[start..end]);
+        self.refs.extend_from_slice(&pass.refs[b.refs.0 as usize..b.refs.1 as usize]);
+        self.cuts.set(self.cuts.get() + b.cuts);
+        self.cut_chars.set(self.cut_chars.get() + b.cut_chars);
+        if let Some((rec, _)) = self.record.as_mut() {
+            let block_base = rec.len();
+            let line = |x: u32| (line_base + (x - b.start) as usize) as u32;
+            let r = |x: u32| (ref_base + (x - b.refs.0) as usize) as u32;
+            for n in &pass.blocks[b.first as usize..=at as usize] {
+                let (s, e) = if n.end > n.start { (line(n.start), line(n.end)) } else { (0, 0) };
+                rec.push(Block {
+                    start: s,
+                    end: e,
+                    first: (block_base + (n.first - b.first) as usize) as u32,
+                    refs: (r(n.refs.0), r(n.refs.1)),
+                    ..*n
+                });
+            }
+        }
+        true
+    }
+
+    fn walk_node(&mut self, idx: usize, depth: usize, covered: Cover<'_>) {
         if self.stopped {
             return;
         }
@@ -901,7 +1050,7 @@ impl<'a> Tree<'a> {
         let name = self.name(idx);
 
         if role == "StaticText" {
-            if name.is_empty() || (!covered.is_empty() && covered.contains(&name)) {
+            if name.is_empty() || (!covered.text.is_empty() && covered.text.contains(&name)) {
                 return;
             }
             let read_by = backend_id(&self.nodes[idx]);
@@ -965,7 +1114,11 @@ impl<'a> Tree<'a> {
         }
         // A checkbox's or radio's state is [checked]; its value attribute
         // ("on" unless set, which Lightpanda reports) reads like a state.
-        let value = if CHECKABLE.contains(&role.as_str()) { String::new() } else { text_of(&self.nodes[idx], "value") };
+        let value = if CHECKABLE.contains(&role.as_str()) {
+            String::new()
+        } else {
+            text_of(&self.nodes[idx], "value").into_owned()
+        };
         if !value.is_empty() && value != name {
             line.push_str(&format!(" value={}", self.quote_clip(&value, NAME_MAX)));
         }
@@ -990,7 +1143,7 @@ impl<'a> Tree<'a> {
 
         let mut kids = self.kids_of(idx);
         // Unnamed node holding only text: inline it (`- paragraph: …`).
-        let child_cover = if name.is_empty() { covered.to_string() } else { name.clone() };
+        let child_cover = if name.is_empty() { covered } else { Cover { text: &name, hash: self.cover_hash(&name) } };
         let mut only_text = true;
         while only_text && self.pull(&mut kids).is_some() {
             only_text = kids.seen.last().is_some_and(|&k| Self::role(&self.nodes[k]) == "StaticText");
@@ -999,8 +1152,8 @@ impl<'a> Tree<'a> {
             let text: Vec<String> = kids
                 .seen
                 .iter()
-                .map(|k| text_of(&self.nodes[*k], "name"))
-                .filter(|t| !t.is_empty() && !child_cover.contains(t.as_str()) && *t != value)
+                .map(|k| text_of(&self.nodes[*k], "name").into_owned())
+                .filter(|t| !t.is_empty() && !child_cover.text.contains(t.as_str()) && *t != value)
                 .collect();
             if !text.is_empty() {
                 line.push_str(&format!(": {}", self.clip(&text.join(" "), TEXT_MAX, backend_id(&self.nodes[idx]))));
@@ -1060,7 +1213,7 @@ impl<'a> Tree<'a> {
             self.boundary.push((at, idx));
             return;
         }
-        self.walk_kids(kids, depth + 1, &child_cover);
+        self.walk_kids(kids, depth + 1, child_cover);
         if self.lines.len() > at + 1 {
             self.lines[at].push(':');
         } else if name.is_empty() && !has_ref && value.is_empty() && !INTERACTIVE.contains(&role.as_str()) {
@@ -1072,7 +1225,7 @@ impl<'a> Tree<'a> {
     /// it names (`<label>Email <input>`): it is already the control's name.
     /// "Next to" is within [`LABEL_REACH`] siblings either way, so the walk
     /// reads that far ahead of what it prints and no further.
-    fn walk_kids(&mut self, mut kids: Kids, depth: usize, cover: &str) {
+    fn walk_kids(&mut self, mut kids: Kids, depth: usize, cover: Cover<'_>) {
         // The siblings' names, by position. A text reads ahead for its
         // control; nothing else does.
         let mut names = Names::default();
@@ -1089,7 +1242,7 @@ impl<'a> Tree<'a> {
                 };
                 if !labels {
                     let name = self.name(child);
-                    if !name.trim().is_empty() && (cover.is_empty() || !cover.contains(&name)) {
+                    if !name.trim().is_empty() && (cover.text.is_empty() || !cover.text.contains(&name)) {
                         run.push((name, backend_id(&self.nodes[child])));
                     }
                 }
@@ -1119,7 +1272,7 @@ impl<'a> Tree<'a> {
                 if matches!(Self::role(&self.nodes[k]), "combobox" | "listbox") {
                     collect_options(self, k, &mut options);
                 }
-                bare(&without_options(text_of(&self.nodes[k], "name"), &options))
+                bare(&without_options(text_of(&self.nodes[k], "name").into_owned(), &options))
             });
             let name = name.filter(|n| !n.is_empty());
             names.named += name.is_some() as usize;
@@ -1215,7 +1368,7 @@ const CHECKABLE: &[&str] = &["checkbox", "radio", "switch", "menuitemcheckbox", 
 fn collect_options(tree: &mut Tree<'_>, idx: usize, out: &mut Vec<String>) {
     for &child in tree.children(idx).iter() {
         if Tree::role(&tree.nodes[child]) == "option" {
-            let mut label = text_of(&tree.nodes[child], "name");
+            let mut label = text_of(&tree.nodes[child], "name").into_owned();
             if truthy(tree.nodes[child].prop("selected")) {
                 label.push_str(" (selected)");
             }
@@ -1243,11 +1396,12 @@ fn read_nodes(nodes: &[Value], frames: &[Frame]) -> (Vec<Node>, Vec<Frame<Node>>
 
 /// [`render`] of [`Node`]s.
 pub fn render_nodes(header: &str, nodes: &[Node], frames: &[Frame<Node>], opts: &Options) -> Rendered {
-    let rendered = render_inner(header, nodes, frames, opts, None, None).0;
+    let rendered = render_inner(header, nodes, frames, opts, None, None, None).0;
     // What the cuts saved is small: the whole text costs less than the
     // agent's next call to read it.
     if !opts.full_text && rendered.cuts > 0 && rendered.text.len() + rendered.cut_chars <= FULL_TEXT_BUDGET {
-        return render_inner(header, nodes, frames, &Options { full_text: true, ..opts.clone() }, None, None).0;
+        let full = Options { full_text: true, ..opts.clone() };
+        return render_inner(header, nodes, frames, &full, None, None, None).0;
     }
     rendered
 }
@@ -1256,24 +1410,133 @@ pub fn render_nodes(header: &str, nodes: &[Node], frames: &[Frame<Node>], opts: 
 /// whole (one built from a DOM snapshot): the walk stops a line past the
 /// limit, so a large page costs the lines printed, not its size.
 pub trait Source {
-    /// The root, then the text child it holds, if any (the node's
-    /// `children` name it).
-    fn root(&self) -> Vec<Node>;
-    /// The children of the node `id`, in order, each followed by the text
-    /// child it holds; then, for a frame's owner, the frame's root (with
-    /// no parent) and its text child. The nodes' own children come when
-    /// asked for.
-    fn children(&self, id: &str) -> (Vec<Node>, Vec<Node>);
+    /// The root, if there is one to print.
+    fn root(&self) -> Option<Made>;
+    /// The children of the node made with `key`, in order, into `kids`;
+    /// then, for a frame's owner, the frame's root. The nodes' own
+    /// children come when asked for.
+    fn children(&self, key: u64, kids: &mut Vec<Made>) -> Option<Made>;
+}
+
+/// A node a [`Source`] makes: the key it knows the node by, the node
+/// (its ids, parent and children left empty: the tree keeps them by
+/// index), and the text of the text child it holds in Chrome's tree (a
+/// form field's value, generated content's text), which has no children.
+pub struct Made {
+    pub key: u64,
+    pub node: Node,
+    pub text: Option<String>,
 }
 
 /// [`render_nodes`] of the tree `source` makes: the same text, made
 /// only as far as the walk goes.
 pub fn render_source(header: &str, source: &dyn Source, opts: &Options) -> Rendered {
-    let rendered = render_inner(header, &[], &[], opts, None, Some(source)).0;
+    let rendered = render_inner(header, &[], &[], opts, None, Some(source), None).0;
     if !opts.full_text && rendered.cuts > 0 && rendered.text.len() + rendered.cut_chars <= FULL_TEXT_BUDGET {
-        return render_inner(header, &[], &[], &Options { full_text: true, ..opts.clone() }, None, Some(source)).0;
+        let full = Options { full_text: true, ..opts.clone() };
+        return render_inner(header, &[], &[], &full, None, Some(source), None).0;
     }
     rendered
+}
+
+/// Which nodes a print after a change must make again (see
+/// [`render_source_reusing`]), by [`Made::key`].
+pub trait Dirty {
+    /// The node changed, holds one that did, or reads something that did
+    /// (a label's text, a table's kind): its line is made again and its
+    /// children are looked at.
+    fn must(&self, key: u64) -> bool;
+}
+
+/// What a print of a page leaves for the next print of it to reuse: each
+/// pass's lines, and for each node it walked (by backend id) the lines it
+/// made, how deep and under which ancestor's name.
+pub struct Spans {
+    /// By [`Options::full_text`]: a print can take a second pass in full.
+    passes: [Option<Pass>; 2],
+    hasher: std::collections::hash_map::RandomState,
+    /// The options the lines were made with, but `full_text`.
+    with: (bool, usize, String, String),
+}
+
+impl Spans {
+    /// How many nodes each pass recorded.
+    #[cfg(test)]
+    pub fn recorded(&self) -> [usize; 2] {
+        [0, 1].map(|k| self.passes[k].as_ref().map_or(0, |p| p.blocks.len()))
+    }
+}
+
+/// One pass of a print (see [`Spans`]).
+pub struct Pass {
+    lines: Vec<String>,
+    /// In the order the walk finished them: a node's own come right after
+    /// the ones inside it (from [`Block::first`]).
+    blocks: Vec<Block>,
+    /// Index in `blocks` by backend id; `u32::MAX` for one walked twice.
+    by_backend: FxMap<u64, u32>,
+    refs: Vec<(u64, String, String)>,
+}
+
+/// The lines one node's walk made (see [`Pass`]).
+#[derive(Clone, Copy)]
+struct Block {
+    backend: u64,
+    /// The lines, `start..end` of the pass's; `0..0` for none.
+    start: u32,
+    end: u32,
+    /// The first block made inside this one (blocks are in walk order).
+    first: u32,
+    depth: u32,
+    /// The keyed hash of the ancestor's name the walk was given.
+    cover: u64,
+    refs: (u32, u32),
+    cuts: usize,
+    cut_chars: usize,
+}
+
+/// [`render_source`], reusing the lines the last print (`old`) made for
+/// every node `old`'s [`Dirty`] says nothing changed in, when it sits as
+/// deep and under the same ancestor's name, and recording what this print
+/// made for the next one: a change costs the nodes it touched, not the
+/// page. The same text as [`render_source`]: a debug build makes every
+/// print given a last one again from scratch and stops if they differ.
+pub fn render_source_reusing(
+    header: &str,
+    source: &dyn Source,
+    opts: &Options,
+    old: Option<(&Spans, &dyn Dirty)>,
+) -> (Rendered, Spans) {
+    let with = (opts.all_refs, opts.limit, opts.origin.clone(), opts.page.clone());
+    let old = old.filter(|(spans, _)| spans.with == with && opts.root_backend_id.is_none());
+    let hasher = old.map_or_else(std::collections::hash_map::RandomState::new, |(s, _)| s.hasher.clone());
+    let print = |full: bool| {
+        let last = old.and_then(|(s, dirty)| s.passes[usize::from(full)].as_ref().map(|p| (p, dirty)));
+        opts.root_backend_id.is_none().then_some(Print { hasher: &hasher, last })
+    };
+    let mut passes = [None, None];
+    let (mut rendered, _, pass) = render_inner(header, &[], &[], opts, None, Some(source), print(opts.full_text));
+    passes[usize::from(opts.full_text)] = pass;
+    if !opts.full_text && rendered.cuts > 0 && rendered.text.len() + rendered.cut_chars <= FULL_TEXT_BUDGET {
+        let full = Options { full_text: true, ..opts.clone() };
+        let (again, _, pass) = render_inner(header, &[], &[], &full, None, Some(source), print(true));
+        rendered = again;
+        passes[1] = pass;
+    }
+    if cfg!(debug_assertions) && old.is_some() {
+        let fresh = render_source(header, source, opts);
+        let same = |a: &Rendered, b: &Rendered| {
+            (&a.text, a.lines, a.truncated, a.cuts, a.cut_chars, &a.refs)
+                == (&b.text, b.lines, b.truncated, b.cuts, b.cut_chars, &b.refs)
+        };
+        assert!(
+            same(&rendered, &fresh),
+            "a print reusing the last one's lines differs from one made from scratch:\n--- reused\n{}\n--- fresh\n{}",
+            rendered.text,
+            fresh.text
+        );
+    }
+    (rendered, Spans { passes, hasher, with })
 }
 
 /// A snapshot that would be at most this many bytes with every text in
@@ -1290,7 +1553,26 @@ pub const FULL_TEXT_BUDGET: usize = 32_000;
 /// cut (the full walk would have decided it from those children).
 pub fn render_lazy(header: &str, seed: &[Value], frames: &[Frame], opts: &Options, fetch: AxFetch) -> (Rendered, bool) {
     let (seed, frames) = read_nodes(seed, frames);
-    render_inner(header, &seed, &frames, opts, Some(fetch), None)
+    let (rendered, failed, _) = render_inner(header, &seed, &frames, opts, Some(fetch), None, None);
+    (rendered, failed)
+}
+
+/// The name of a node's nearest named ancestor, which texts under it that
+/// repeat it are left out by, with its [`Tree::cover_hash`]: a print
+/// reuses a node's lines only under the same name.
+#[derive(Clone, Copy)]
+struct Cover<'s> {
+    text: &'s str,
+    hash: u64,
+}
+
+/// A walk that records the nodes it walks for the next print (their
+/// ancestors' names kept by `hasher`), reusing the last print's lines where
+/// `last` lets it.
+#[derive(Clone, Copy)]
+struct Print<'a> {
+    hasher: &'a std::collections::hash_map::RandomState,
+    last: Option<(&'a Pass, &'a dyn Dirty)>,
 }
 
 fn render_inner<'a>(
@@ -1300,11 +1582,12 @@ fn render_inner<'a>(
     opts: &'a Options,
     fetch: Option<AxFetch>,
     source: Option<&'a dyn Source>,
-) -> (Rendered, bool) {
+    print: Option<Print<'a>>,
+) -> (Rendered, bool, Option<Pass>) {
     let mut tree = Tree {
         nodes: Vec::new(),
         by_id: FxMap::default(),
-        by_backend: FxMap::default(),
+        made: Vec::new(),
         frame_roots: FxMap::default(),
         frame_root_ids: FxSet::default(),
         opts,
@@ -1321,13 +1604,14 @@ fn render_inner<'a>(
         cut_chars: std::cell::Cell::new(0),
         refs: Vec::new(),
         kids: Vec::new(),
+        made_buf: Vec::new(),
+        reuse: print.and_then(|p| p.last),
+        record: print.map(|p| (Vec::new(), p.hasher)),
     };
     for n in nodes.iter().chain(frames.iter().flat_map(|f| f.nodes.iter())) {
         tree.insert(std::borrow::Cow::Borrowed(n));
     }
-    for n in source.map(|s| s.root()).unwrap_or_default() {
-        tree.insert(std::borrow::Cow::Owned(n));
-    }
+    let source_root = source.and_then(|s| s.root()).map(|m| tree.insert_made(m));
     for f in frames {
         if let Some(root) = f.nodes.iter().find(|n| n.parent.is_none()) {
             if let Some(&root_idx) = tree.by_id.get(&root.id) {
@@ -1339,16 +1623,19 @@ fn render_inner<'a>(
     if !header.is_empty() {
         tree.lines.push(header.to_string());
     }
-    let start: Option<usize> = match opts.root_backend_id {
-        Some(backend) => tree.by_backend.get(&backend).copied(),
-        None => tree.nodes.iter().position(|n| n.parent.is_none()),
+    let start: Option<usize> = match (opts.root_backend_id, source_root) {
+        (Some(backend), None) => tree.nodes.iter().position(|n| n.backend == Some(backend)),
+        (Some(backend), Some(root)) => (tree.nodes[root].backend == Some(backend)).then_some(root),
+        (None, Some(root)) => Some(root),
+        (None, None) => tree.nodes.iter().position(|n| n.parent.is_none()),
     };
     if let Some(root) = start {
+        let top = Cover { text: "", hash: tree.cover_hash("") };
         if tree.is_transparent(root) {
             let kids = tree.kids_of(root);
-            tree.walk_kids(kids, 0, "");
+            tree.walk_kids(kids, 0, top);
         } else {
-            tree.walk(root, 0, "");
+            tree.walk(root, 0, top);
         }
     }
     // The limit cut inside a node's children: its line stays, and it gets
@@ -1368,6 +1655,7 @@ fn render_inner<'a>(
     let (cuts, cut_chars) = (tree.cuts.get(), tree.cut_chars.get());
     let refs = std::mem::take(&mut tree.refs);
     let total = tree.lines.len();
+    let recorded = tree.record.take().map(|(blocks, _)| blocks);
     let mut lines = tree.lines;
     let mut truncated = 0;
     if opts.limit > 0 && total > opts.limit {
@@ -1381,11 +1669,29 @@ fn render_inner<'a>(
     }
     // Cut text said once, at the top, with how to read it all: an agent
     // that reads on without following the cut marks misses what they hide.
-    if cuts > 0 {
-        let at = usize::from(!header.is_empty()).min(lines.len());
-        lines.insert(at, cut_summary(cuts, cut_chars));
-    }
-    (Rendered { lines: lines.len(), text: lines.join("\n"), truncated, cuts, cut_chars, refs }, fetch_failed)
+    let summary = (cuts > 0).then(|| (usize::from(!header.is_empty()).min(lines.len()), cut_summary(cuts, cut_chars)));
+    let text = match &summary {
+        Some((at, summary)) => {
+            let mut parts: Vec<&str> = lines[..*at].iter().map(String::as_str).collect();
+            parts.push(summary);
+            parts.extend(lines[*at..].iter().map(String::as_str));
+            parts.join("\n")
+        }
+        None => lines.join("\n"),
+    };
+    let count = lines.len() + usize::from(summary.is_some());
+    // The walk is kept for the next print to reuse. Where the limit cut
+    // it, the nodes it was inside recorded nothing; each node it finished
+    // ended before the cut, and its lines are whole.
+    let pass = recorded.filter(|_| !lazy).map(|blocks| {
+        let mut by_backend: FxMap<u64, u32> = FxMap::default();
+        by_backend.reserve(blocks.len());
+        for (i, b) in blocks.iter().enumerate() {
+            by_backend.entry(b.backend).and_modify(|at| *at = u32::MAX).or_insert(i as u32);
+        }
+        Pass { lines, blocks, by_backend, refs: refs.clone() }
+    });
+    (Rendered { lines: count, text, truncated, cuts, cut_chars, refs }, fetch_failed, pass)
 }
 
 /// The line that says a snapshot cut text, and how to read it in full.
@@ -1474,6 +1780,32 @@ mod tests {
             n["parentId"] = json!(p);
         }
         n
+    }
+
+    #[test]
+    fn a_text_is_squashed_the_same_borrowed_or_copied() {
+        for t in [
+            "",
+            " ",
+            "a",
+            "a b",
+            " a",
+            "a ",
+            "a  b",
+            "a\tb",
+            "a\nb",
+            "a\u{a0}b",
+            "a \u{2003}b",
+            "\u{3000}",
+            "ab cd ef",
+            "é ü",
+            "x\r\n",
+            "  ",
+        ] {
+            let got = squashed(t);
+            assert_eq!(got, squash(t), "{t:?}");
+            assert_eq!(matches!(got, Cow::Borrowed(_)), squash(t) == t, "{t:?} borrowed only when unchanged");
+        }
     }
 
     #[test]
@@ -1847,8 +2179,8 @@ mod tests {
 
     /// A lazy fetch over a map from parent id to child objects.
     fn lazy_fetch(all: Vec<Value>) -> (AxFetch, std::rc::Rc<std::cell::Cell<usize>>) {
-        let by_parent: HashMap<String, Vec<Value>> = {
-            let mut m: HashMap<String, Vec<Value>> = HashMap::new();
+        let by_parent: std::collections::HashMap<String, Vec<Value>> = {
+            let mut m: std::collections::HashMap<String, Vec<Value>> = std::collections::HashMap::new();
             for n in &all {
                 if let Some(p) = n.get("parentId").and_then(Value::as_str) {
                     m.entry(p.to_string()).or_default().push(n.clone());
@@ -1935,12 +2267,22 @@ mod tests {
     }
 
     impl Source for Counted {
-        fn root(&self) -> Vec<Node> {
-            self.nodes.iter().filter(|n| n.parent.is_none()).cloned().collect()
+        fn root(&self) -> Option<Made> {
+            self.nodes.iter().position(|n| n.parent.is_none()).map(|i| self.made(i))
         }
-        fn children(&self, id: &str) -> (Vec<Node>, Vec<Node>) {
+        fn children(&self, key: u64, kids: &mut Vec<Made>) -> Option<Made> {
             self.asked.set(self.asked.get() + 1);
-            (self.nodes.iter().filter(|n| n.parent.as_deref() == Some(id)).cloned().collect(), Vec::new())
+            let id = &self.nodes[key as usize].id;
+            kids.extend(
+                (0..self.nodes.len()).filter(|&i| self.nodes[i].parent.as_ref() == Some(id)).map(|i| self.made(i)),
+            );
+            None
+        }
+    }
+
+    impl Counted {
+        fn made(&self, i: usize) -> Made {
+            Made { key: i as u64, node: self.nodes[i].clone(), text: None }
         }
     }
 

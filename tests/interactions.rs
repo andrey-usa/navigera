@@ -118,6 +118,21 @@ impl Session {
     }
 }
 
+/// What a failed `start` said: its stdout (navigera's JSON answer), its
+/// stderr and the last lines of the session's own log (beside its socket),
+/// so a failure CI cannot reproduce says why.
+fn start_failed(name: &str, out: &std::process::Output) -> String {
+    let log = std::fs::read_to_string(std::path::Path::new(name).with_extension("log")).unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+    format!(
+        "start failed ({}): stdout: {}\nstderr: {}\nsession log, last lines:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stderr).trim(),
+        lines[lines.len().saturating_sub(15)..].join("\n")
+    )
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = Command::new(tool_exe()).arg("--session").arg(&self.name).arg("quit").output();
@@ -1278,7 +1293,7 @@ fn a_reset_never_has_two_pages_and_a_headless_browser_loads_no_address_bar() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(start.status.success(), "{}", String::from_utf8_lossy(&start.stderr));
+    assert!(start.status.success(), "{}", start_failed(&name, &start));
     let s = Session { name, _downloads: None };
     s.ok(&["goto", &format!("{}/effects", site.url)]);
     let pages = |t: &[(String, String)]| t.iter().filter(|(kind, _)| kind == "page").count();
@@ -2114,6 +2129,69 @@ fn an_action_reports_the_end_of_a_fetch_chained_by_a_timer() {
     assert_chain_reports_its_end("/action-chain-timer");
 }
 
+/// A fill whose input handler starts a fetch and sets a 100 ms timer for a
+/// second one: the read after the fill shows the second one's render,
+/// whether the settle proof counted that timer (its arm, written ahead of
+/// the fill without waiting, ran first) or fell back to the plain window.
+#[test]
+fn a_read_after_a_fill_waits_for_a_timer_its_handler_set() {
+    let _alone = timed_alone();
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("fill-chain-timer", &[]);
+    let compact = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .arg("--session")
+            .arg(&s.name)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    for word in ["ab", "cd", "ef"] {
+        s.ok(&["goto", &format!("{}/fill-chain-timer", site.url)]);
+        compact(&["ax"]);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        s.ok(&["fill", "--selector", "#q", word]);
+        let out = compact(&["ax"]);
+        assert!(out.contains("chain complete"), "{word}: {out}");
+    }
+}
+
+/// In a compact batch a fill before a click leaves its report to the click
+/// and does not wait for its own state read; its history entry still says
+/// what the page said after the fill, not after the click.
+#[test]
+fn a_deferred_batch_step_keeps_its_own_history_entry() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("batch-says", &[]);
+    let flow = std::env::temp_dir().join(format!("nv-batch-says-{}.txt", std::process::id()));
+    std::fs::write(&flow, "fill --selector #q ada\nclick --selector #go\n").unwrap();
+    for round in 0..2 {
+        s.ok(&["goto", &format!("{}/batch-says", site.url)]);
+        s.ok(&["history", "--clear"]);
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .arg("--session")
+            .arg(&s.name)
+            .arg("batch")
+            .arg(&flow)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        assert!(out.status.success(), "{round}: {}", String::from_utf8_lossy(&out.stderr));
+        let h = s.ok(&["history"]);
+        let h = h["history"].as_array().unwrap();
+        assert_eq!(h.len(), 2, "{round}: {h:?}");
+        let says = |e: &Value| e["page"].to_string();
+        assert!(says(&h[0]).contains("typed ada") && !says(&h[0]).contains("saved"), "{round}: {h:?}");
+        assert!(h[0]["url"].as_str().unwrap().ends_with("/batch-says"), "{round}: {h:?}");
+        assert!(says(&h[1]).contains("saved"), "{round}: {h:?}");
+    }
+    let _ = std::fs::remove_file(&flow);
+}
+
 /// What an action changed is read after the requests it started, also one
 /// a timer starts a turn later with nothing shown first (typing that asks
 /// for suggestions): the report has the answer, not the page as it was. The
@@ -2176,6 +2254,59 @@ fn an_action_reports_what_a_request_it_started_a_turn_later_changed() {
     assert!(reported < plain + 40.0, "saying what a fill changed took {reported:.0} ms against {plain:.0} ms");
 }
 
+/// A click's report shows the answer to a request its handler started,
+/// however the handler queued it: at once, in a microtask, a zero-delay
+/// timer, a posted message or a scheduler task. The event-loop turn that
+/// lets such a request show before the page is read again is skipped when
+/// the click's last look found nothing queued still to run; a request
+/// queued any of these ways keeps it. Each handler changes the page at
+/// once too, so the click's own wait for an effect is over before the
+/// request starts. Run alone and as the last step of a
+/// batch that types into the page's fields first: after that, Chrome holds
+/// a zero-delay timer until its next frame, so the timer is still to run
+/// when the click looks at the page, and a skipped turn would report the
+/// page before the request.
+#[test]
+fn a_click_reports_the_request_its_handler_queued_any_way() {
+    let _alone = timed_alone();
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("click-posts", &[]);
+    let flow = std::env::temp_dir().join(format!("nv-click-posts-{}.txt", std::process::id()));
+    let compact = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .arg("--session")
+            .arg(&s.name)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    for typed in [false, true] {
+        for kind in ["sync", "micro", "timer", "message", "task", "plain"] {
+            for round in 0..2 {
+                s.ok(&["goto", &format!("{}/click-posts", site.url)]);
+                compact(&["ax"]);
+                // Longer than the quiet window: the read after the click
+                // does not wait for a request it has not seen start.
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                let out = if typed {
+                    let steps =
+                        format!("fill --selector #first ada\nfill --selector #second 2\nclick --selector #{kind}\n");
+                    std::fs::write(&flow, steps).unwrap();
+                    compact(&["batch", flow.to_str().unwrap()])
+                } else {
+                    compact(&["click", "--selector", &format!("#{kind}")])
+                };
+                let want = if kind == "plain" { "asked plain".to_string() } else { format!("done {kind}") };
+                assert!(out.contains(&want), "typed {typed}, {kind}, round {round}: {out}");
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&flow);
+}
+
 /// On a large page, text entered into a field that changes nothing else
 /// is reported without reading the page again: the journal armed with the
 /// last read proves it. The report is what a read after the entry says,
@@ -2210,7 +2341,7 @@ fn a_text_entry_that_changes_nothing_else_skips_reading_the_page_again() {
                 .stdin(Stdio::null())
                 .output()
                 .expect("run navigera");
-            assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stdout));
+            assert!(out.status.success(), "{}", start_failed(&name, &out));
             (name, *on)
         })
         .collect();
@@ -2392,7 +2523,7 @@ fn a_click_on_a_large_page_reads_only_what_it_changed() {
                 .stdin(Stdio::null())
                 .output()
                 .expect("run navigera");
-            assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stdout));
+            assert!(out.status.success(), "{}", start_failed(&name, &out));
             name
         })
         .collect();
@@ -2561,7 +2692,7 @@ fn a_read_leaves_walking_a_large_style_sheet_to_the_first_action() {
         .stdin(Stdio::null())
         .output()
         .expect("run navigera");
-    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(out.status.success(), "{}", start_failed(&name, &out));
     let run = |args: &[&str]| {
         let out = Command::new(tool_exe())
             .env_remove("NAVIGERA_OUTPUT")
@@ -2612,7 +2743,7 @@ fn a_read_walks_style_rules_up_to_twice_the_pages_elements() {
         .stdin(Stdio::null())
         .output()
         .expect("run navigera");
-    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(out.status.success(), "{}", start_failed(&name, &out));
     let run = |args: &[&str]| {
         let out = Command::new(tool_exe())
             .env_remove("NAVIGERA_OUTPUT")
@@ -2700,7 +2831,7 @@ fn the_first_read_after_a_paused_goto_was_read_ahead() {
         .stdin(Stdio::null())
         .output()
         .expect("run navigera");
-    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(out.status.success(), "{}", start_failed(&name, &out));
     let run = |args: &[&str]| {
         let out = Command::new(tool_exe())
             .env_remove("NAVIGERA_OUTPUT")
@@ -2767,7 +2898,7 @@ fn a_new_documents_first_read_patches_nothing_from_the_last_one() {
         .stdin(Stdio::null())
         .output()
         .expect("run navigera");
-    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(out.status.success(), "{}", start_failed(&name, &out));
     let run = |args: &[&str]| {
         let out = Command::new(tool_exe())
             .env_remove("NAVIGERA_OUTPUT")
