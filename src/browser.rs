@@ -2495,6 +2495,16 @@ impl BrowserSession {
         let urls: Vec<String> =
             shared.take_popups().into_iter().filter(|u| !u.is_empty() && u != "about:blank").collect();
         let Some(url) = urls.last() else { return Vec::new() };
+        // Lightpanda 1.0.10+: the popups are pages of their own, which
+        // nothing reads once the tab has left the page that opened them:
+        // closed before the tab loads the page, so they stop loading and
+        // running, and give back their place among the engine's pages.
+        let targets = std::mem::take(&mut *shared.popup_targets.lock().unwrap());
+        for target in &targets {
+            if let Err(e) = self.browser.close_target(target) {
+                crate::timing::log(&format!("[browser] closing popup target {target}: {e:#}"));
+            }
+        }
         let note = match self.goto_wait(url, "load", timeout_ms) {
             Ok(()) => {
                 format!("the page opened {url} in a new tab; the lightpanda engine has one tab, so it was loaded here")

@@ -546,6 +546,28 @@ impl Browser {
             );
             page.enable().await?;
             events::arm_dialog(&self.client, &self.shared, &session_id).await;
+            // Since 1.0.9 a popup is a page with a target of its own, which
+            // 1.0.10 reports to a connection that auto-attaches: attached
+            // as it opens, its navigation's events come on its own session,
+            // where the watcher reads the url to follow (`note_popup`).
+            // Sent once the tab is attached: before there is a browser
+            // context, Lightpanda answers it with a placeholder target. An
+            // older engine (1.0.8: popups are frames of the tab) only sets
+            // the flag.
+            if let Err(e) = self
+                .client
+                .send(
+                    "Target.setAutoAttach",
+                    json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+                    None,
+                    CMD_TIMEOUT,
+                )
+                .await
+            {
+                crate::timing::log(&format!(
+                    "[browser] Target.setAutoAttach: {e:#}; popups open as targets are not followed"
+                ));
+            }
             Ok(page)
         })
     }

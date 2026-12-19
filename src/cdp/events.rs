@@ -252,9 +252,12 @@ pub struct Shared {
     pub engine: std::sync::OnceLock<&'static str>,
     /// session id -> the dialog response armed there (Lightpanda).
     pub armed: Mutex<HashMap<String, DialogPolicy>>,
-    /// Top-level frames a page opened that are not targets (Lightpanda's
+    /// Top-level frames a page opened that are not tabs (Lightpanda's
     /// `target=_blank` / `window.open`), in order: (frame id, url).
     pub popups: Mutex<Vec<(String, String)>>,
+    /// Lightpanda 1.0.10+: the targets of the popups attached as they
+    /// opened, until they go (closed when one is followed in the tab).
+    pub popup_targets: Mutex<Vec<String>>,
     /// Frames announced by `Page.frameAttached` (iframes): not popups.
     pub child_frames: Mutex<std::collections::HashSet<String>>,
     /// Events the watcher has handled (see [`Shared::caught_up`]).
@@ -1466,14 +1469,29 @@ fn page_dialog(payload: &Value) -> Option<Value> {
     Some(json!({ "type": kind, "message": message, "accepted": accepted }))
 }
 
-/// Lightpanda opens `target=_blank` / `window.open` pages as top-level
-/// frames inside the opener's session, not as targets. Such a frame starts
-/// navigating (before the response of the click that opened it) without
-/// ever being attached as a child frame, which is what tells it apart from
-/// an iframe.
+/// Lightpanda 1.0.8 opens `target=_blank` / `window.open` pages as
+/// top-level frames inside the opener's session, not as targets. Such a
+/// frame starts navigating (before the response of the click that opened
+/// it) without ever being attached as a child frame, which is what tells
+/// it apart from an iframe. 1.0.10 makes such a page a target of its own
+/// and attaches it as it opens (the session auto-attaches): its main
+/// frame's navigation comes on the popup's own session, which is no tab's,
+/// so it reads the same way.
 fn note_popup(shared: &Shared, method: &str, params: &Value, session: &str) {
     let frame = || params.get("frameId").or_else(|| params.pointer("/frame/id")).and_then(Value::as_str);
     match method {
+        "Target.attachedToTarget" => {
+            let info = params.get("targetInfo").unwrap_or(&Value::Null);
+            let opener = info.get("openerId").and_then(Value::as_str).unwrap_or("");
+            if let (Some(id), false) = (info.get("targetId").and_then(Value::as_str), opener.is_empty()) {
+                shared.popup_targets.lock().unwrap().push(id.to_string());
+            }
+        }
+        "Target.targetDestroyed" | "Target.detachedFromTarget" => {
+            if let Some(id) = params.get("targetId").and_then(Value::as_str) {
+                shared.popup_targets.lock().unwrap().retain(|t| t != id);
+            }
+        }
         "Page.frameAttached" => {
             if let Some(id) = frame() {
                 shared.child_frames.lock().unwrap().insert(id.to_string());
