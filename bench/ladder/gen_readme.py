@@ -715,6 +715,37 @@ if page_path:
                  "ms, profiled), and its 146 KB answer cost about 3.4 ms more outside the",
                  "page than an eval that returns a number. Since 0.20.0 a read of a page",
                  "unchanged since the last whole-page read prints that read again.", ""]
+    if any(x.split(":")[0].split(" ")[0] == "goto" and " on Firefox" in x.split(":")[0] for x in losses):
+        # Measured apart from the bench (gototimeline probes, 15 gotos per
+        # fresh session), so the runs are named here; the later goto is
+        # this run's own cell.
+        gh = "https://github.com/andrey-usa/navigera/actions/runs/"
+        lose += ["Why a Firefox goto right after launch is slower: navigera's goto answer",
+                 "says what the page is once it has loaded (its url, title and document",
+                 "status, read in one script call, then the tab list), and Firefox",
+                 "answers that read slowly in its first seconds: 8.6 ms on the first",
+                 f"gotos of a session, 1.5 ms later (run [50551609620]({gh}50551609620)).",
+                 "How far behind those first gotos are depends on the runner's CPU:",
+                 "15.1 ms behind Puppeteer's (median of the paired differences) on a",
+                 f"Xeon 6975P-C (run [50548776917]({gh}50548776917)),",
+                 f"not resolved on an AMD EPYC 7763 (run [50550778343]({gh}50550778343)).",
+                 "From a session's 11th goto on, navigera's were 20 to 28 ms faster",
+                 "than Puppeteer's in each of those runs."]
+        plain = next((n for n in nav_arms if n["name"] == "navigera Firefox"), None)
+        mine = ((plain or {}).get("cells") or {}).get("goto-later") or {}
+        later = []
+        for o in ops:
+            cell = (o.get("cells") or {}).get("goto-later") or {}
+            if (plain and not o["name"].startswith("navigera") and ops_engine(o) == "Firefox"
+                    and nav_partner(o, nav_arms) is plain and cell.get("median_ms") is not None
+                    and not cell.get("incomplete") and cell.get("calls") == mine.get("calls")):
+                later.append((cell["median_ms"], o))
+        if mine.get("median_ms") is not None and not mine.get("incomplete") and later:
+            v, o = min(later, key=lambda t: t[0])
+            lose[-1] += (f" In this run, later in each round (`goto-later`), navigera Firefox"
+                         f" took {mine['median_ms']:.1f} ms and the fastest other Firefox tool,"
+                         f" {tool(o)}, {v:.1f} ms.")
+        lose.append("")
     if losses_path:
         open(losses_path, "w").write("\n".join(lose))
     else:

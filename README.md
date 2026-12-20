@@ -108,22 +108,22 @@ navigera makes against the protocol each browser serves. Details:
 
 One scripted session (goto, evals, fill and click, a screenshot, a second
 tab) driven by each tool against the same headless Chrome, in one CI run
-([bench run 46640916395](https://github.com/andrey-usa/navigera/actions/runs/46640916395), 2026-12-01, GitHub's `ubuntu-24.04, image 20261122.23.1`); each
+([bench run 50639590029](https://github.com/andrey-usa/navigera/actions/runs/50639590029), 2026-12-20, GitHub's `ubuntu-24.04, image 20261129.29.1`); each
 driver's extracted data is checked identical:
 
 | driver | session | cold start | warm eval | its own memory |
 |---|---|---|---|---|
-| navigera (chrome-headless-shell) | 0.22 s | 0.06 s | 0.20 ms | 8 MB |
-| go-rod 0.116.2 (Go, chrome-headless-shell) | 0.31 s | 0.08 s | 0.13 ms | 12 MB |
-| navigera (Chrome) | 0.35 s | 0.18 s | 0.29 ms | 8 MB |
-| go-rod 0.116.2 (Go) | 0.47 s | 0.20 s | 0.18 ms | 12 MB |
-| puppeteer-core 25.19.0 (Node) | 0.59 s | 0.36 s | 0.43 ms | 81 MB |
-| playwright-core 1.65.1 (Bun 1.4.5) | 0.75 s | 0.47 s | 0.71 ms | 113 MB |
-| playwright-core 1.65.1 (Node) | 0.84 s | 0.53 s | 0.83 ms | 142 MB |
+| navigera (chrome-headless-shell) | 0.22 s | 0.06 s | 0.17 ms | 8 MB |
+| go-rod 0.116.2 (Go, chrome-headless-shell) | 0.31 s | 0.07 s | 0.16 ms | 12 MB |
+| navigera (Chrome) | 0.36 s | 0.17 s | 0.18 ms | 8 MB |
+| go-rod 0.116.2 (Go) | 0.49 s | 0.19 s | 0.18 ms | 19 MB |
+| puppeteer-core 26.3.0 (Node) | 0.57 s | 0.35 s | 0.43 ms | 81 MB |
+| playwright-core 1.66.1 (Bun 1.5.0) | 0.74 s | 0.43 s | 0.67 ms | 99 MB |
+| playwright-core 1.66.1 (Node) | 0.80 s | 0.51 s | 0.76 ms | 140 MB |
 
-Through an agent's tool calls, one step takes 19 ms with navigera, 65 ms with agent-browser 0.45.0, 185 ms with Chrome DevTools MCP 1.14.0, 360 ms with Playwright MCP 0.0.86, 620 ms with playwright-cli 0.1.25 (same run).
+Through an agent's tool calls, one step takes 17 ms with navigera, 63 ms with agent-browser 0.45.0, 204 ms with Chrome DevTools MCP 1.17.0, 355 ms with Playwright MCP 0.0.88, 627 ms with playwright-cli 0.1.27 (same run).
 
-Where another tool did better in this run (by more than 2%): warm eval: go-rod 0.116.2 (Go) 0.18 ms, navigera 0.29 ms; warm eval on chrome-headless-shell: go-rod 0.116.2 (Go, chrome-headless-shell) 0.13 ms, navigera 0.20 ms; goto per call on Firefox: WebdriverIO Firefox BiDi API 27.1 ms, navigera Firefox 38.4 ms; read-text per call on Firefox: Playwright Firefox Bun API 0.9 ms, navigera Firefox 1.4 ms; read-text per call on Firefox: Vibium Firefox API 1.2 ms, navigera Firefox (Vibium build) 1.5 ms; snapshot per call on Firefox: Vibium Firefox API 9.2 ms, navigera Firefox (Vibium build) 13.0 ms; snapshot-first per call on Firefox: Vibium Firefox API 12.1 ms, navigera Firefox (Vibium build) 23.5 ms.
+Where another tool did better in this run (by more than 2%): warm eval on chrome-headless-shell: go-rod 0.116.2 (Go, chrome-headless-shell) 0.16 ms, navigera 0.17 ms through `serve` from another process (its own round trip 0.13 ms); screenshot-720 per call (mean): Chrome DevTools MCP 1.17.0 19.3 ms (48 KB PNG), navigera 21.5 ms (49 KB PNG); click-after-read per call: agent-browser 0.45.0 6.5 ms, navigera 8.9 ms; goto (first after launch) per call on Firefox: Playwright Firefox Node API 31.7 ms, navigera Firefox 42.7 ms; read-text per call on Firefox: Puppeteer Firefox BiDi API 1.0 ms, navigera Firefox 1.4 ms; screenshot-720 per call on Firefox (mean): Puppeteer Firefox BiDi API 12.4 ms (48 KB PNG), navigera Firefox 13.0 ms (47 KB PNG); goto (first after launch) per call on Firefox: Vibium Firefox API 28.6 ms, navigera Firefox (Vibium build) 49.2 ms; read-text per call on Firefox: Vibium Firefox API 1.1 ms, navigera Firefox (Vibium build) 1.4 ms; snapshot per call on Firefox: Vibium Firefox API 11.0 ms, navigera Firefox (Vibium build) 12.6 ms; snapshot-first per call on Firefox: Vibium Firefox API 11.8 ms, navigera Firefox (Vibium build) 18.8 ms; snapshot-again per call on Firefox: Vibium Firefox API 9.8 ms, navigera Firefox (Vibium build) 12.5 ms.
 
 Every table, the method and how to rerun it: [Benchmarks](https://andrey-usa.github.io/navigera/benchmarks/results.html).
 
