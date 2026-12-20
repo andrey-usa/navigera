@@ -206,7 +206,19 @@ OPTIONAL_SCENARIOS = ("eval", "cold", "realworld", "browse", "agent", "parallel"
 # Matched-operation per-call stage: one call per op, warm session.
 OPS = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
        "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
-       "snapshot-again", "click-after-read", "click-large", "click-large-first")
+       "snapshot-again", "click-after-read", "click-large", "click-large-first",
+       "goto-later")
+# Two cells of one call at two places in the round, named so a reader
+# tells them apart: goto is the round's first op after the launch,
+# goto-later the same goto as the round's last op.
+OP_LABELS = {"goto": "first after launch", "goto-later": "later in the session"}
+
+
+def op_name(op: str) -> str:
+    """An op as the tables name it: `op`, and its OP_LABELS note if any."""
+    return f"`{op}` ({OP_LABELS[op]})" if op in OP_LABELS else f"`{op}`"
+
+
 # The default-viewport screenshot captures each tool's own viewport (different
 # pixel counts), so the losses compare screenshot-720 (one viewport) instead.
 OPS_NOT_RANKED = ("screenshot",)
@@ -1147,10 +1159,10 @@ def ab_verdict_lines(verdicts_by_engine: dict) -> list[str]:
             if "ab_ms" in v:
                 d, lo, hi = v["ab_ms"]
                 a, alo, ahi = v["aa_ms"]
-                lines.append(f"| `{v['op']}` | {v['verdict']} | {d:+.2f} [{lo:+.2f}, {hi:+.2f}] | "
+                lines.append(f"| {op_name(v['op'])} | {v['verdict']} | {d:+.2f} [{lo:+.2f}, {hi:+.2f}] | "
                              f"{a:+.2f} [{alo:+.2f}, {ahi:+.2f}] | {v['rounds']} |")
             else:
-                lines.append(f"| `{v['op']}` | {v['verdict']} | — | — | — |")
+                lines.append(f"| {op_name(v['op'])} | {v['verdict']} | — | — | — |")
         lines.append("")
     return lines
 
@@ -1179,7 +1191,7 @@ def ops_loss_lines(ops_results: dict, ops_cols: list[str]) -> list[str]:
                 cell = ops_results[other]["cells"][op]
                 stat = "mean " if op in OPS_MEAN_RANKED else ""
                 if cell.get("complete") and ops_rank_ms(op, cell) < ops_rank_ms(op, own):
-                    losses.append(f"{op}: {other} {stat}{ops_rank_ms(op, cell):.1f} ms "
+                    losses.append(f"{op_name(op)}: {other} {stat}{ops_rank_ms(op, cell):.1f} ms "
                                   f"vs {ops_rank_ms(op, own):.1f} ms")
         lines.append(f"Losses for `{baseline}` (complete cells only; "
                      "screenshot at one viewport, `screenshot-720`):")
@@ -1647,7 +1659,7 @@ def write_publish_json(out_dir: Path, results: dict, contenders: dict,
         "notes": NOTES,
         "skipped": SKIPPED,
         "build_failed": BUILD_FAILED,
-        **({"ops_rest": OPS_REST} if OPS_REST else {}),
+        **({"ops_rest": OPS_REST, "op_labels": OP_LABELS} if OPS_REST else {}),
         # Browser memory: separate runs of the session, PSS swept this often.
         "mem_reps": mem_reps,
         "pss_ms": PSS_MS,
@@ -2241,7 +2253,9 @@ def main() -> int:
         lines.append("")
         lines.append("One CLI process (or one MCP `tools/call`) per op, against a warm "
                      "session, on the same fixture page. `goto` re-navigates to the "
-                     "listing; `fill` fills the search box; `click` clicks Search "
+                     "listing as the round's first op after the launch, and `goto-later` "
+                     "is the same goto as the round's last op, after every other op "
+                     "(the same rest offsets as `goto`); `fill` fills the search box; `click` clicks Search "
                      "(client-side filter, no navigation); `click-first` is the same "
                      "click as the first click on a freshly loaded listing, after the "
                      "tool's own fill (untimed); `click-submit` clicks the "
@@ -2284,7 +2298,7 @@ def main() -> int:
         lines.append("| op | " + " | ".join(f"`{n}`" for n in ops_cols) + " |")
         lines.append("|---|" + "---|" * len(ops_cols))
         for op in OPS:
-            row = [f"`{op}`"]
+            row = [op_name(op)]
             for name in ops_cols:
                 cell = ops_results[name]["cells"][op]
                 size = (", " + "/".join(cell["png"])) if cell.get("png") else ""

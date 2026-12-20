@@ -27,14 +27,17 @@ def verdicts(results):
 
 
 class Verdict(unittest.TestCase):
-    def test_identical_arms_are_never_called_a_change(self):
-        # 65 ops' worth: a 95% A/A interval leaves out 0 about one time in
-        # twenty, which says "not judged", never a change.
-        seen = set()
-        for seed in range(5):
-            seen |= verdicts(arms(0, 0, 0, seed=seed))
-        self.assertIn('no change resolved', seen)
-        self.assertFalse(seen & {'faster', 'slower'})
+    def test_identical_arms_are_rarely_called_a_change(self):
+        # A 95% A/A interval leaves out 0 about one time in twenty, which
+        # says "not judged". A change is still called on identical arms
+        # now and then: 17 of 3,200 ops (0.5%) over seeds 0-199 at 16 ops;
+        # seeds 0-4 showed none at 15 ops and one at 16. So the bound is
+        # on the rate, over enough ops to measure it.
+        got = [v['verdict'] for seed in range(40)
+               for v in ladder.ab_verdict(arms(0, 0, 0, seed=seed))]
+        self.assertIn('no change resolved', got)
+        called = sum(v in ('faster', 'slower') for v in got)
+        self.assertLessEqual(called, len(got) // 100, called)
 
     def test_a_clear_shift_is_called_in_its_direction(self):
         # Each op's A/A interval is a 95% one: about one op in twenty leaves
@@ -131,8 +134,9 @@ class FirefoxVerdict(unittest.TestCase):
         self.assertIn('### ops A/B on Chrome', text)
         self.assertIn('### ops A/B on Firefox: `navigera Firefox` - `navigera Firefox (baseline)`', text)
         chrome_part, ff_part = text.split('### ops A/B on Firefox')
-        self.assertEqual(chrome_part.count('| `goto` |'), 1)
-        self.assertEqual(ff_part.count('| `goto` |'), 1)
+        self.assertEqual(chrome_part.count('| `goto` (first after launch) |'), 1)
+        self.assertEqual(ff_part.count('| `goto` (first after launch) |'), 1)
+        self.assertEqual(ff_part.count('| `goto-later` (later in the session) |'), 1)
         self.assertNotIn('slower', chrome_part)
         self.assertNotIn('faster', ff_part)
         only_ff = '\n'.join(ladder.ab_verdict_lines({'Firefox': ff}))

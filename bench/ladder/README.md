@@ -73,7 +73,7 @@ per op from the run's seed (`LADDER_REST_SEED`, else the run id), the same
 for every tool, recorded in publish.json `ops_rest`. Screenshot cells add the
 one-frame share (reps under 24 ms), and `screenshot-720` ranks by its mean.
 Ops, on the listing page
-unless noted: `goto`, `fill`, `click` (Search, no navigation), `click-submit`
+unless noted: `goto` (the round's first op after the launch), `fill`, `click` (Search, no navigation), `click-submit`
 (the order form's submit, handled by the page script, no navigation),
 `click-large` (a button on `page_c`, ~60,000 elements with 40 open shadow
 roots, no navigation; the page is loaded and clicked once, untimed, before
@@ -93,7 +93,9 @@ before each rep), `screenshot` (at the tool's own default viewport),
 a 1280x720 viewport, untimed and undone after the rep: the losses rank this
 row, since the default viewports differ), and `form-batch` (fill two fields, click submit,
 read the status — one call for tools with a batch command, four calls
-otherwise). Tools: navigera (plus `navigera (baseline)` with `baseline_ref`,
+otherwise), and last `goto-later` (`goto`'s call as the round's last op,
+after every other op, with `goto`'s rest offsets: the tables name the two
+"first after launch" and "later in the session"). Tools: navigera (plus `navigera (baseline)` with `baseline_ref`,
 and on Firefox `navigera Firefox (baseline)`; each A/B with its A/A and its
 own verdict table),
 agent-browser, playwright-cli, Playwright MCP, Chrome DevTools MCP, and

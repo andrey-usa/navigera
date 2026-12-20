@@ -47,6 +47,10 @@ Ops (all on the ladder fixtures, page_a unless noted):
   click-large-first
                 the same click as the first action on a freshly loaded
                 page_c (untimed goto before each rep)
+  goto-later    goto's call and check, as the round's last op: a goto in a
+                session that has run every other op (goto times the first
+                ops after launch); it draws goto's rest offsets, so the two
+                cells differ only in where the round runs them
 
 Timing is the wall of the call itself: one CLI process (or one MCP
 tools/call) per op, against the warm session — the way an agent's tool
@@ -321,17 +325,21 @@ FRAME_S = 1 / 60
 
 OPS = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
        "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
-       "snapshot-again", "click-after-read", "click-large", "click-large-first")
+       "snapshot-again", "click-after-read", "click-large", "click-large-first",
+       "goto-later")
 # The ops whose timed call follows a rest of their own (a reset's, a
 # resize's or a load's); the others get the rep's offset as their rest.
 OWN_REST_OPS = ("fill", "click", "click-submit", "snapshot", "screenshot-720", "form-batch",
                 "click-first", "snapshot-first", "snapshot-again", "click-after-read",
                 "click-large", "click-large-first")
 # The ops on page_c; the session goes back to page_a (untimed) after each.
-# They run last: after a visit to page_c, every tool's snapshot of page_a
+# They run last but goto-later (a goto, which loads page_a afresh): after a visit to page_c, every tool's snapshot of page_a
 # took longer (locally navigera 8.3 -> 21.9 ms, agent-browser 33.6 -> 57.0),
 # so ahead of the other ops they would change those cells, not measure them.
 LARGE_OPS = ("click-large", "click-large-first")
+# An op timed as another one is, later in the round, draws that op's rest
+# offsets: its cell and the other's are paired rep by rep.
+REST_AS = {"goto-later": "goto"}
 # After an untimed goto to page_c, before the next call: the page has
 # loaded, and an agent's next call comes a model turn later.
 LOAD_REST_S = 0.3
@@ -477,7 +485,7 @@ class Tool:
         self.log("timed" if op in OPS else op, op, ms, True)
         return ms, out
 
-    def library_call(self, op: str, *, phase=None, **params):
+    def library_call(self, op: str, *, phase=None, log_as=None, **params):
         import select
         if not self.peer or self.peer.poll() is not None:
             raise RuntimeError("Firefox library endpoint is not running")
@@ -488,7 +496,8 @@ class Tool:
             raise RuntimeError(f"Firefox library {op} timed out")
         reply = json.loads(self.peer.stdout.readline())
         ms = (time.perf_counter() - t0) * 1000
-        self.log(phase or ("timed" if op in OPS else "verify"), op, ms, reply.get("ok", False))
+        label = log_as or op
+        self.log(phase or ("timed" if label in OPS else "verify"), label, ms, reply.get("ok", False))
         if not reply.get("ok"):
             raise RuntimeError(reply.get("error", "library call failed"))
         return ms, reply.get("value")
@@ -923,22 +932,22 @@ class Tool:
         time.sleep(base_s + self.jitter_s)
 
     # -- the ops ---------------------------------------------------------------
-    def op_goto(self, rep: int):
+    def op_goto(self, rep: int, op: str = "goto"):
         url = f"{self.base}/page_a.html"
         if self.library:
-            ms, _ = self.library_call("goto", url=url)
+            ms, _ = self.library_call("goto", url=url, log_as=op)
         elif self.name == "nv":
             exe = self.args.navigera or os.environ["NAVIGERA"]
             ms, _ = self.cli([exe, "--session", self.session, "goto", url],
-                             dict(os.environ), "goto")
+                             dict(os.environ), op)
         elif self.name == "ab":
             exe = os.environ.get("AGENT_BROWSER", "agent-browser")
             ms, _ = self.cli([exe, "--session", self.session,
-                              "open", url], dict(os.environ), "goto")
+                              "open", url], dict(os.environ), op)
         elif self.name == "pw":
             exe = os.environ.get("PLAYWRIGHT_CLI", "playwright-cli")
             ms, out = self.cli([exe, f"-s={self.session}", "goto", url],
-                               dict(os.environ), "goto", cwd=self.cwd)
+                               dict(os.environ), op, cwd=self.cwd)
         elif self.name in ("pwmcp", "cdmcp"):
             t0 = time.perf_counter()
             if self.name == "pwmcp":
@@ -950,11 +959,16 @@ class Tool:
         else:  # bu
             # Timed work is the navigation itself; the title check is the
             # shared untimed verification below, like every other tool.
-            ms, _ = self._bu_exec(f'goto_url("{url}")\nwait_for_load()\n', "goto")
+            ms, _ = self._bu_exec(f'goto_url("{url}")\nwait_for_load()\n', op)
         title = self.eval_value(TITLE)
         if title != self.expected["title_a"]:
-            raise RuntimeError(f"goto verify: title {title!r} != {self.expected['title_a']!r}")
+            raise RuntimeError(f"{op} verify: title {title!r} != {self.expected['title_a']!r}")
         return ms, 1, ""
+
+    def op_goto_later(self, rep: int):
+        # goto's work as the round's last op (OPS): the cost of a goto
+        # once the session has run every other op.
+        return self.op_goto(rep, "goto-later")
 
     def fill_q(self, op: str) -> float:
         """Fill #q with "widget", each tool's own fill; timed when op is."""
@@ -1583,6 +1597,7 @@ class Tool:
         "click-large-first": op_click_large_first, "read-text": op_read_text,
         "snapshot": op_snapshot, "screenshot": op_screenshot,
         "screenshot-720": op_screenshot_720, "form-batch": op_form_batch,
+        "goto-later": op_goto_later,
     }
 
     def run_op(self, op: str, reps: int, seed: int = 0, rep_offset: int = 0) -> dict:
@@ -1607,7 +1622,7 @@ class Tool:
         png_bytes: list[int] = []
         settled: list[str] = []
         # This round's reps are reps rep_offset.. of the cell.
-        offsets = rest_offsets(seed, op, rep_offset + reps)[rep_offset:]
+        offsets = rest_offsets(seed, REST_AS.get(op, op), rep_offset + reps)[rep_offset:]
         for rep in range(reps):
             self.shot_info = {}
             self.settle_info = ""

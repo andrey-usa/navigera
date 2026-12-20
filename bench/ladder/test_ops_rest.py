@@ -550,5 +550,90 @@ class ClickAfterRead(unittest.TestCase):
         self.assertTrue(all(ops_agent.OPS.index(op) > i for op in ops_agent.LARGE_OPS))
 
 
+
+class GotoLater(unittest.TestCase):
+    """goto-later: goto's call and check as the round's last op."""
+
+    def test_last_op_of_a_round(self):
+        import tempfile
+        self.assertEqual(ladder.OPS, ops_agent.OPS)
+        self.assertEqual(ops_agent.OPS[-1], 'goto-later')
+        self.assertEqual(ops_agent.OPS[0], 'goto')
+        self.assertNotIn('goto-later', ops_agent.OWN_REST_OPS)
+        self.assertNotIn('goto-later', ops_agent.LARGE_OPS)
+        # main runs the round in OPS order: goto-later after every other op.
+        order = []
+
+        def fake_run_op(self, op, reps, seed=0, rep_offset=0):
+            order.append(op)
+            return {'runs_ms': [1.0] * reps, 'median_ms': 1.0, 'calls': 1, 'ok': True}
+        with tempfile.TemporaryDirectory() as d, \
+                tempfile.TemporaryDirectory() as fixtures, \
+                patch.object(ops_agent, 'FIXTURES', Path(fixtures)), \
+                patch.object(sys, 'argv', ['ops_agent.py', '--tool', 'nv', '--reps', '5',
+                                           '--out', d, '--navigera', '/bin/navigera']), \
+                patch.dict('os.environ', {'LADDER_BASE': 'http://fixture'}), \
+                patch.object(ops_agent, 'preflight'), \
+                patch.object(ops_agent.Tool, 'start'), patch.object(ops_agent.Tool, 'close'), \
+                patch.object(ops_agent.Tool, 'run_op', fake_run_op):
+            (Path(fixtures) / 'expected.json').write_text('{}')
+            self.assertEqual(ops_agent.main(), 0)
+        self.assertEqual(order, list(ops_agent.OPS))
+        self.assertEqual(order[-1], 'goto-later')
+        self.assertEqual(order.count('goto-later'), 1)
+
+    def test_same_call_and_check_as_goto(self):
+        calls = {}
+        for op in ('goto', 'goto-later'):
+            t = tool('nv')
+            t.expected = {'title_a': 'Listing'}
+            with patch.object(ops_agent, 'run', return_value=(3.0, '')) as run_, \
+                    patch.object(t, 'eval_value', return_value='Listing'):
+                self.assertEqual(t.OP_METHODS[op](t, 0), (3.0, 1, ''))
+            calls[op] = run_.call_args.args[0]
+            self.assertEqual([c['op'] for c in t.calls if c['kind'] == 'timed'], [op])
+        self.assertEqual(calls['goto'], calls['goto-later'])
+        self.assertEqual(calls['goto'][-2:], ['goto', 'http://fixture/page_a.html'])
+
+    def test_library_sends_goto(self):
+        t = tool('pwff-node')
+        t.expected = {'title_a': 'Listing'}
+        with patch.object(t, 'library_call', return_value=(2.0, None)) as call, \
+                patch.object(t, 'eval_value', return_value='Listing'):
+            self.assertEqual(t.op_goto_later(0), (2.0, 1, ''))
+        self.assertEqual([(c.args, c.kwargs) for c in call.call_args_list],
+                         [(('goto',), {'url': 'http://fixture/page_a.html',
+                                       'log_as': 'goto-later'})])
+
+    def test_a_wrong_title_fails_the_rep(self):
+        t = tool('nv')
+        t.expected = {'title_a': 'Listing'}
+        with patch.object(ops_agent, 'run', return_value=(3.0, '')), \
+                patch.object(t, 'eval_value', return_value='Other'):
+            with self.assertRaisesRegex(RuntimeError, 'goto-later verify'):
+                t.op_goto_later(0)
+
+    def test_draws_gotos_rest_offsets(self):
+        goto, _ = run(tool('nv'), 'goto', 23, 5)
+        later, sleeps = run(tool('nv'), 'goto-later', 23, 5)
+        self.assertEqual(later['rest_offsets_ms'], goto['rest_offsets_ms'])
+        self.assertEqual(later['rest_offsets_ms'],
+                         [round(x * 1000, 3) for x in ops_agent.rest_offsets(23, 'goto', 10)[5:]])
+        # No rest of its own, as goto: the offset alone before each call.
+        self.assertEqual([round(s[-1] * 1000, 3) for s in sleeps], later['rest_offsets_ms'])
+
+    def test_tables_name_the_two_apart(self):
+        self.assertEqual(ladder.op_name('goto'), '`goto` (first after launch)')
+        self.assertEqual(ladder.op_name('goto-later'), '`goto-later` (later in the session)')
+        self.assertEqual(ladder.op_name('click'), '`click`')
+        verdicts = ladder.ab_verdict(
+            {label: {'cells': {op: {'round_ms': [5.0, 5.1, 4.9, 5.0]} for op in ladder.OPS}}
+             for label in ('navigera', 'navigera (baseline)', ladder.AA_LABEL)})
+        self.assertEqual(verdicts[-1]['op'], 'goto-later')
+        text = '\n'.join(ladder.ab_verdict_lines({'Chrome': verdicts}))
+        self.assertIn('| `goto-later` (later in the session) |', text)
+        self.assertIn('| `goto` (first after launch) |', text)
+
+
 if __name__ == '__main__':
     unittest.main()

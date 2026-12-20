@@ -143,6 +143,21 @@ def png_kb(cell, sep=""):
 # two modes and their median jumps: these ops rank by the mean. Runs from
 # before means were recorded rank by the median.
 MEAN_RANKED = ("screenshot-720",)
+# The ops in table order; goto and goto-later are one call at two places
+# in a round, named apart (publish.json's op_labels, else these).
+OP_NAMES = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
+            "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
+            "snapshot-again", "click-after-read", "click-large", "click-large-first",
+            "goto-later")
+OP_LABELS = doc.get("op_labels") or {"goto": "first after launch",
+                                     "goto-later": "later in the session"}
+
+
+def op_name(op, code=True):
+    """An op as the pages name it, with its OP_LABELS note if any."""
+    name = f"`{op}`" if code else op
+    return f"{name} ({OP_LABELS[op]})" if op in OP_LABELS else name
+
 
 
 def calls_note(cell):
@@ -366,9 +381,7 @@ if ops:
     ops_cols = [o for o in ops if o["name"] in ops_order]
     ops_cols.sort(key=lambda o: ops_order.index(o["name"]))
     ops_cols += [o for o in ops if o["name"] not in ops_order]
-    op_names = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
-                "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
-                "snapshot-again", "click-after-read", "click-large", "click-large-first")
+    op_names = OP_NAMES
     ops_label = {**label,
                  "navigera (baseline)": "`navigera` (baseline build)",
                  "navigera (A/A)": "`navigera` (this build again)",
@@ -382,8 +395,9 @@ if ops:
         numbers + ".",
         "",
         "One CLI process (or one MCP `tools/call`) per op, against a warm session,",
-        "on the same fixture page. `goto` re-navigates to the listing; `fill` fills",
-        "the search box; `click` clicks Search (client-side filter, no navigation);",
+        "on the same fixture page. `goto` re-navigates to the listing as the round's",
+        "first op after the launch, and `goto-later` is the same goto as the round's",
+        "last op, after every other op (the same rest offsets); `fill` fills the search box; `click` clicks Search (client-side filter, no navigation);",
         "`click-first` is the same click as the first click on a freshly loaded listing,",
         "after the tool's own fill (untimed);",
         "`click-submit` clicks the order form's submit, which a script handles (no",
@@ -429,7 +443,7 @@ if ops:
         # A run from before an op existed has no row for it.
         if not any(op in (o.get("cells") or {}) for o in ops_cols):
             continue
-        row = [f"`{op}`"]
+        row = [op_name(op)]
         for o in ops_cols:
             cell = (o.get("cells") or {}).get(op) or {}
             size = (", " + "/".join(cell["png"])) if cell.get("png") else ""
@@ -635,9 +649,7 @@ nav_arms = [o for o in ops if o["name"].startswith("navigera")
             and not o["name"].endswith(("(baseline)", "(A/A)"))]
 for nav_ops in nav_arms:
     engine = ops_engine(nav_ops)
-    for op in ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
-               "screenshot-720", "form-batch", "click-first", "snapshot-first",
-               "snapshot-again", "click-after-read", "click-large", "click-large-first"):
+    for op in (o for o in OP_NAMES if o != "screenshot"):
         mine = (nav_ops.get("cells") or {}).get(op) or {}
         mine_ms, mine_calls = rank_ms(op, mine), mine.get("calls")
         if mine_ms is None or mine.get("incomplete"):
@@ -658,7 +670,7 @@ for nav_ops in nav_arms:
             on = "" if engine == "Chrome" else f" on {engine}"
             # A screenshot loss names both PNG sizes: the faster file can be the larger.
             stat = " (mean)" if op in MEAN_RANKED and mine.get("mean_ms") is not None else ""
-            losses.append(f"{op} per call{on}{stat}: {tool(o)} {v:.1f} ms{png_note(o['cells'][op])}, "
+            losses.append(f"{op_name(op, code=False)} per call{on}{stat}: {tool(o)} {v:.1f} ms{png_note(o['cells'][op])}, "
                           f"{nav_ops['name']} {mine_ms:.1f} ms{png_note(mine)}")
 loss_text = ("Where another tool did better in this run (by more than 2%): " + "; ".join(losses) + "."
              if losses else "No other tool did better than navigera by more than 2% on any measure in this run.")
