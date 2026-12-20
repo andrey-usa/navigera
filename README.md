@@ -92,6 +92,8 @@ page says, only on what the agent asks.
 ## Supported browsers
 
 Chrome and Chromium, Edge, Brave, chrome-headless-shell and Electron apps.
+The default is Chrome ([search order](docs/navigera.md#browsers-and-engines));
+Brave and the others start with `--chromium <path>`.
 Experimental: Lightpanda, Obscura and Moli (`--engine lightpanda`,
 `obscura`, `moli`), and Firefox (`--engine firefox`, over WebDriver BiDi),
 Safari (`--engine safari`, through safaridriver) and any browser behind a
