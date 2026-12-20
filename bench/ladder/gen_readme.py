@@ -571,6 +571,19 @@ if serve:
     ]
     # Driver CPU is left out: the kernel counts it in 10 ms ticks, so every
     # native driver's tens of milliseconds are a tie.
+
+
+def own_trip(what, row):
+    """navigera's warm eval is timed by a client in another process, one JSON
+    line each way over `serve`'s stdin and stdout; every library times its
+    eval inside its own process. Where the run has navigera's own round trip
+    (`engine_mean_ms`, timed inside `serve`), the loss line says both. The
+    compared number stays the client's: it is what a `serve` client gets."""
+    own = (row.get("eval") or {}).get("engine_mean_ms") if what == "warm eval" else None
+    return f" through `serve` from another process (its own round trip {own:.2f} ms)" if own else ""
+
+
+if serve:
     for what, get, fmt in measures:
         mine = get(serve)
         rivals = [(get(r), r) for r in others if get(r) is not None]
@@ -578,13 +591,14 @@ if serve:
             continue
         v, r = min(rivals, key=lambda t: t[0])
         if v < mine * (1 - TIE):
-            losses.append(f"{what}: {short(r)} {fmt(v)}, navigera {fmt(mine)}")
+            losses.append(f"{what}: {short(r)} {fmt(v)}, navigera {fmt(mine)}{own_trip(what, serve)}")
 # The same measures on chrome-headless-shell: navigera against go-rod there.
 if shell and gorod_shell:
     for what, get, fmt in measures:
         mine, v = get(shell), get(gorod_shell)
         if mine is not None and v is not None and v < mine * (1 - TIE):
-            losses.append(f"{what} on chrome-headless-shell: {short(gorod_shell)} {fmt(v)}, navigera {fmt(mine)}")
+            losses.append(f"{what} on chrome-headless-shell: {short(gorod_shell)} {fmt(v)}, "
+                          f"navigera {fmt(mine)}{own_trip(what, shell)}")
 nav_agent = next((a for a in agent if a["name"] == "navigera" and a.get("wall_s")), None)
 if nav_agent:
     def kb(key):
