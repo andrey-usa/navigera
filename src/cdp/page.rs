@@ -4401,6 +4401,9 @@ pub struct Page {
     /// The document's listeners, asked for ahead of the read that wants
     /// them (see [`Page::listeners`]).
     listeners_started: Arc<std::sync::Mutex<Option<Started>>>,
+    /// The delta read of a read that will be patched, written with the
+    /// listeners and the node count (see [`Page::delta_ahead`]).
+    delta_started: Arc<std::sync::Mutex<Option<DeltaAhead>>>,
     /// An event loop turn asked for ahead (see [`Page::turn_start`]).
     turn_started: Arc<std::sync::Mutex<Option<Started>>>,
     /// The turn [`Page::turn_start`] was asked for is not needed: the
@@ -4472,6 +4475,16 @@ fn fn_missing(answer: &Value) -> bool {
 /// A command already written to the browser, its answer still to be read
 /// (see [`Page::start`]).
 type Started = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send>>;
+
+/// A delta read written ahead (see [`Page::delta_ahead`]): the journal
+/// it reads, its arguments, and its answer and first roots still to read.
+struct DeltaAhead {
+    journal: u64,
+    max: usize,
+    id: u64,
+    call: Started,
+    roots: Vec<Started>,
+}
 
 /// A tree read's snapshot, kept with the journal armed with it.
 struct Kept {
@@ -4637,6 +4650,7 @@ impl Page {
             document: Default::default(),
             prime_started: Default::default(),
             listeners_started: Default::default(),
+            delta_started: Default::default(),
             turn_started: Default::default(),
             turn_skipped: Default::default(),
             functions: Default::default(),
@@ -9388,7 +9402,13 @@ impl Page {
     }
 
     fn ax_tree_inner(&self, timeout: Duration, opts: &AxOptions) -> Result<Value> {
-        let tree = self.ax_tree_read(timeout, opts)?;
+        let tree = self.ax_tree_read(timeout, opts);
+        // A delta read written ahead that the read did not use (it read
+        // whole, or Chrome's tree): its roots are let go.
+        if self.delta_started.lock().unwrap().take().is_some() {
+            self.post("Runtime.releaseObjectGroup", json!({ "objectGroup": "nv-delta" }));
+        }
+        let tree = tree?;
         // An engine whose tree leaves shadow roots out (Obscura 0.2.7, see
         // `events::AX_SHADOW_PAGE`): what they hold is listed from the page,
         // and the documents of frames too where no `Iframe` line holds one.
@@ -9422,7 +9442,9 @@ impl Page {
         // A read that may be patched asks for the document's listeners in
         // the same round trip as the node count (see `read_delta`).
         *self.listeners_started.lock().unwrap() = None;
-        if tree_opts && forced.is_none() && prior.is_some() && opts.journal && delta_reads() {
+        let patching = tree_opts && forced.is_none() && opts.journal && delta_reads();
+        let mut counted = None;
+        if let Some(prior) = prior.as_ref().filter(|_| patching) {
             let generation = self.nav_generation();
             let document = self.document.lock().unwrap().clone().filter(|(g, _)| *g == generation);
             if let Some((_, object)) = document {
@@ -9432,8 +9454,16 @@ impl Page {
                     timeout,
                 ));
             }
+            // The node count, then the delta read itself, in the same
+            // round trip: it was one of its own after the count.
+            counted = Some(self.start("Memory.getDOMCounters", json!({}), timeout));
+            self.delta_ahead(prior, timeout);
         }
-        let nodes = if tree_opts && forced.is_none() { self.dom_nodes(timeout) } else { None };
+        let nodes = match counted {
+            Some(counted) => self.finish(counted).ok().and_then(|c| c.get("nodes").and_then(Value::as_u64)),
+            None if tree_opts && forced.is_none() => self.dom_nodes(timeout),
+            None => None,
+        };
         // `both`: Chrome's tree, a separator line, then the snapshot's, of
         // the same page load (for checking one against the other).
         if tree_opts && forced.as_deref().map(str::trim) == Some("both") {
@@ -9714,6 +9744,28 @@ impl Page {
         )
     }
 
+    /// The delta read [`Self::read_delta`] would send for `prior`, written
+    /// now, behind the listeners and the node count, so it shares their
+    /// round trip. Only where the read will be patched as things stand
+    /// (`ax_tree_dom`'s test); a read that ends up whole or from Chrome's
+    /// tree lets it go ([`Self::ax_tree_inner`]): it armed a journal that
+    /// the read's own arming replaces, as after a delta read that failed.
+    fn delta_ahead(&self, prior: &Kept, timeout: Duration) {
+        self.prime_settled();
+        let primed = *self.primed.lock().unwrap();
+        let Some(doc) = prior.snap.docs.first() else { return };
+        if !(primed == Some(prior.journal) || (primed.is_none() && prior.rested)) {
+            return;
+        }
+        let max = (doc.parent.len() / 8).max(500);
+        let id = JOURNAL_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let args = [json!(prior.journal), json!(max), json!(id)];
+        if let Some(call) = self.call_fn_start(delta_fn(), &args, false, timeout) {
+            let roots = (0..EARLY_ROOTS).map(|i| self.root_start(i, timeout)).collect();
+            *self.delta_started.lock().unwrap() = Some(DeltaAhead { journal: prior.journal, max, id, call, roots });
+        }
+    }
+
     /// The tree read after an action, as the last read's snapshot (`prior`)
     /// with what changed since read again from the page (see
     /// [`JOURNAL_DELTA`]): the cost of the change, not of the page. The new
@@ -9773,24 +9825,33 @@ impl Page {
         // 10 us against 6.5 on a 10,000-row page, Chrome 153), and both
         // then build the whole tree: past an eighth of the page, capture.
         let max = (doc.parent.len() / 8).max(500);
-        let id = JOURNAL_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Written ahead with the listeners (see `delta_ahead`), else now.
+        let ahead = self.delta_started.lock().unwrap().take().filter(|a| a.journal == prior.journal && a.max == max);
+        let id =
+            ahead.as_ref().map_or_else(|| JOURNAL_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), |a| a.id);
         let started = std::time::Instant::now();
         // The first roots it leaves are asked for behind it, in its round
         // trip (see `describe_roots`); most reads change one or two.
         let delta_args = [json!(prior.journal), json!(max), json!(id)];
         let mut early = Vec::new();
-        let r = match self.call_fn_start(delta_fn(), &delta_args, false, timeout) {
-            Some(started) => {
-                early = (0..EARLY_ROOTS).map(|i| self.root_start(i, timeout)).collect();
-                match self.finish(started) {
-                    Err(e) if global_gone(&e) => {
-                        self.forget_global();
-                        early.clear();
-                        self.call_fn(delta_fn(), &delta_args, false, timeout)
-                    }
-                    other => other,
-                }
+        let call = match ahead {
+            Some(ahead) => {
+                early = ahead.roots;
+                Some(ahead.call)
             }
+            None => self.call_fn_start(delta_fn(), &delta_args, false, timeout).inspect(|_| {
+                early = (0..EARLY_ROOTS).map(|i| self.root_start(i, timeout)).collect();
+            }),
+        };
+        let r = match call {
+            Some(started) => match self.finish(started) {
+                Err(e) if global_gone(&e) => {
+                    self.forget_global();
+                    early.clear();
+                    self.call_fn(delta_fn(), &delta_args, false, timeout)
+                }
+                other => other,
+            },
             None => self.call_fn(delta_fn(), &delta_args, false, timeout),
         };
         if r.is_err() || early.is_empty() {
