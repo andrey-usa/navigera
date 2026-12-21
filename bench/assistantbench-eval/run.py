@@ -53,7 +53,7 @@ SYSTEM = """You are a web-browsing agent solving a realistic task on the live we
 
 Use the browser tools to find the answer. You have no search API: to search, navigate to a search engine (for example https://html.duckduckgo.com/html/?q=YOUR+QUERY or https://www.bing.com/search?q=YOUR+QUERY) and follow result links. Verify facts on the destination pages, not only in search snippets. Keep brief notes in your replies before tool calls so findings survive in the conversation.
 
-You have at most 35 turns; plan to answer by turn 25. Be economical: prefer one bulk extraction (browser_evaluate returning the page text or links you need) over repeated snapshots, use scoped snapshots instead of full-page ones, do not revisit pages you have already read, and keep a running candidate list in your notes. If a site blocks you or a search is unproductive after two tries, change approach instead of repeating it.
+You have at most {max_turns} turns; plan to answer well before the cap. Be economical: prefer one bulk extraction (browser_evaluate returning the page text or links you need) over repeated snapshots, use scoped snapshots instead of full-page ones, do not revisit pages you have already read, and keep a running candidate list in your notes. If a site blocks you or a search is unproductive after two tries, change approach instead of repeating it.
 
 When you have the answer, end with exactly one line of the form:
 The final answer is: ANSWER
@@ -520,7 +520,8 @@ def run_task(key, task, config, spend):
             return [{"type": "text", "text": text,
                      "cache_control": {"type": "ephemeral"}}]
 
-        messages = [{"role": "system", "content": cached_text(SYSTEM)},
+        system = SYSTEM.format(max_turns=max_turns)
+        messages = [{"role": "system", "content": cached_text(system)},
                     {"role": "user", "content": cached_text(task["task"])}]
         while turns < max_turns:
             if time.time() - started > timeout:
@@ -528,6 +529,9 @@ def run_task(key, task, config, spend):
                 break
             if cost >= cost_cap:
                 termination = "per_task_cost_cap"
+                break
+            if spend.exhausted():
+                termination = "dispatch_spend_cap"
                 break
             if cache:
                 # Move the rolling breakpoint to the latest message:
@@ -595,7 +599,8 @@ def run_task(key, task, config, spend):
                                  "content": text})
         else:
             termination = "max_turns"
-        if termination == "max_turns" and not error:
+        if termination == "max_turns" and not error \
+                and not spend.exhausted():
             # One tool-free call so findings gathered by the turn cap
             # still become an answer (or an explicit abstention).
             messages.append({"role": "user", "content": (
