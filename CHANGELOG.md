@@ -23,6 +23,19 @@ All notable changes to this project are documented here. The format follows
   1.0.9 reports popups nowhere. The docs say to use Chrome or Lightpanda
   1.0.8 where popups must stay inside the allowlist.
 
+### Changed
+
+- A read of the page patched from the last one asks for what changed in
+  the same round trip as the listener and node counts it checks first:
+  one round trip fewer per read again, and per click, fill or press
+  after a read. The answer is the same. The benchmark's ops A/B on CI
+  (run [50737971171](https://github.com/andrey-usa/navigera/actions/runs/50737971171), Chrome 158, 6 rounds, against the build
+  before): snapshot 5.25 -> 5.06 ms (-0.31 [-0.46, -0.12], its A/A
+  -0.02) and snapshot-again 5.36 -> 5.00 ms (-0.37 [-0.72, -0.06], A/A
+  -0.05); click-after-read 9.87 -> 9.19 ms is not resolved (-0.83
+  [-1.73, +0.82]); no other op resolved a change (form-batch not judged:
+  its A/A differed from itself).
+
 ### Fixed
 
 - Lightpanda 1.0.10: a page opened with `target=_blank` or `window.open`
