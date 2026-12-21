@@ -66,6 +66,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Chrome: a click no longer makes its element `clickable`. The listener
+  navigera puts on the element to tell where the click went stayed there
+  until the next click, or for 10 s, and was read as the page's: a plain
+  `<div>` whose parent handles the click was reported as newly
+  `clickable` by its own click, and by each `ax` after it. A click on
+  another element then took the listener off, which had the page
+  captured whole again instead of patched from the last read. The
+  window's listener tells the same; the element has one only inside a
+  closed shadow root, and only until its click.
 - Lightpanda 1.0.10: a page opened with `target=_blank` or `window.open`
   is followed into the one tab again, and closed once followed (1.0.10
   reports it only to a connection that attaches new pages as they open,

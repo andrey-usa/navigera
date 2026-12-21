@@ -1118,7 +1118,11 @@ const CLICK_PREP: &str = crate::page_js!(concat!(
                 };
                 w.addEventListener(kind, onWin, true);
                 w.addEventListener('mouseup', onUp, true);
-                el.addEventListener(kind, onEl, true);
+                // Only where the window can't tell (its event's path starts at
+                // the host): a click listener on the element would make it
+                // `clickable` in the next read, and a whole capture of the one
+                // after, when it comes off.
+                if (closed) el.addEventListener(kind, onEl, { capture: true, once: true });
                 w.top.__nvOff = off;
                 w.top.__nvOffEnd = offEnd;
                 setTimeout(offEnd, 10000);

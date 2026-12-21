@@ -179,6 +179,28 @@ fn a_click_whose_click_event_lands_off_the_element_says_so() {
     assert_eq!(s.text(&["text", "--selector", "#out"]), "went");
 }
 
+/// The listener that tells where a click went is navigera's, not the page's:
+/// left on the element, it made a plain one `clickable` in the click's change
+/// report and in every read until the next click.
+#[test]
+fn a_click_leaves_its_element_no_more_clickable_than_it_was() {
+    if !chrome() {
+        return;
+    }
+    let s = Session::start("click-mark", &[]);
+    let page = "<title>Rows</title><p id=status>idle</p><div id=rows><div id=a>Alpha</div><div id=b>Beta</div></div>\
+        <script>let n = 0; document.getElementById('rows').onclick = () => document.getElementById('status').textContent = 'n' + ++n;</script>";
+    s.ok(&["goto", &format!("data:text/html,{}", page.replace('#', "%23"))]);
+    // Without the page line: its address holds the page's source.
+    let tree = || s.text(&["ax"]).lines().skip(1).collect::<Vec<_>>().join("\n");
+    let before = tree();
+    assert!(before.contains("]: Alpha Beta") && before.contains("- paragraph: idle"), "{before}");
+    for (i, id) in ["#a", "#b", "#a"].iter().enumerate() {
+        s.ok(&["click", "--selector", id]);
+        assert_eq!(tree(), before.replace("paragraph: idle", &format!("paragraph: n{}", i + 1)), "after {id}");
+    }
+}
+
 /// A locator by role and name, or by label, costs one pass over the page:
 /// each candidate's `el.labels` used to scan the document on its first read,
 /// so the first call on 12000 buttons took about 9 s. Timed at two sizes so a
