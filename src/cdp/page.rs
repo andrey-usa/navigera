@@ -2622,7 +2622,7 @@ pub const MOUSE_AT: &str = r#"function (el, dx, dy) {
 /// Attributes pages put an icon button's tooltip in, most specific first
 /// (`title` names the element in Chrome's tree already, unless a label or
 /// text does: then it is the tooltip shown here).
-const TOOLTIP_ATTRS: &[&str] = &[
+const TOOLTIP_ATTRS: [&str; 10] = [
     "data-tooltip",
     "data-tip",
     "data-title",
@@ -8844,6 +8844,22 @@ fn zip_facts(
     Ok(out)
 }
 
+/// The values of `names` among one element's attribute pairs (name,
+/// value, name, value...), read in one pass: each the first pair of its
+/// name, as a lookup by name finds it, and "" where there is none.
+fn attrs_of<'a, const N: usize>(snap: &'a Snap, pairs: &[i64], names: [&str; N]) -> [&'a str; N] {
+    let mut out = [""; N];
+    let mut found = [false; N];
+    for p in pairs.chunks(2) {
+        let name = snap.at(p[0]);
+        if let Some(k) = (0..N).find(|&k| !found[k] && names[k] == name) {
+            out[k] = snap.at(p.get(1).copied().unwrap_or(-1));
+            found[k] = true;
+        }
+    }
+    out
+}
+
 /// What a snapshot shows a user could click (see [`Page::clickables`]).
 fn clickables_from(snap: &Snap) -> ax::Clickables {
     {
@@ -8860,32 +8876,60 @@ fn clickables_from(snap: &Snap) -> ax::Clickables {
             // once: arrays, not maps).
             let n = parents.len();
             let at = |v: i64| usize::try_from(v).ok().filter(|&i| i < n);
-            // Each element's element children, in order.
-            let mut children: Vec<Vec<i64>> = vec![Vec::new(); n];
-            // Each element's own text nodes, in order.
-            let mut own_text: Vec<Vec<&str>> = vec![Vec::new(); n];
+            // Each element's element children and its own text nodes, in
+            // order: one list of each for the document, cut by offsets
+            // (node p's are `at[p]..at[p + 1]`), not a list per node.
+            let mut kid_at = vec![0u32; n + 1];
+            let mut text_at = vec![0u32; n + 1];
+            // Text nodes with something besides white space.
+            let mut worded = vec![false; n];
             // Elements with text of their own somewhere inside.
             let mut texted = vec![false; n];
             for (i, &parent) in parents.iter().enumerate() {
                 let Some(p) = at(parent) else { continue };
-                if types.get(i) == Some(&1) {
-                    children[p].push(i as i64);
-                }
-                let value = values.get(i).map_or("", |&v| text(v));
-                if types.get(i) == Some(&3) && !value.trim().is_empty() {
-                    own_text[p].push(value);
-                    let mut up = parent;
-                    for _ in 0..64 {
-                        match at(up) {
-                            Some(u) if !texted[u] => texted[u] = true,
-                            _ => break,
+                match types.get(i) {
+                    Some(&1) => kid_at[p + 1] += 1,
+                    Some(&3) if !values.get(i).map_or("", |&v| text(v)).trim().is_empty() => {
+                        text_at[p + 1] += 1;
+                        worded[i] = true;
+                        let mut up = parent;
+                        for _ in 0..64 {
+                            match at(up) {
+                                Some(u) if !texted[u] => texted[u] = true,
+                                _ => break,
+                            }
+                            up = parents[up as usize];
                         }
-                        up = parents[up as usize];
                     }
+                    _ => {}
                 }
             }
-            let children_of = |i: i64| -> &[i64] { at(i).map_or(&[], |i| children[i].as_slice()) };
-            let own_text_of = |i: i64| -> &[&str] { at(i).map_or(&[], |i| own_text[i].as_slice()) };
+            for p in 0..n {
+                kid_at[p + 1] += kid_at[p];
+                text_at[p + 1] += text_at[p];
+            }
+            // Filled through each node's offset, which then holds the next
+            // node's: moved back one place after.
+            let mut kids = vec![0i64; kid_at[n] as usize];
+            let mut own_text = vec![""; text_at[n] as usize];
+            for (i, &parent) in parents.iter().enumerate() {
+                let Some(p) = at(parent) else { continue };
+                if types.get(i) == Some(&1) {
+                    kids[kid_at[p] as usize] = i as i64;
+                    kid_at[p] += 1;
+                } else if worded[i] {
+                    own_text[text_at[p] as usize] = values.get(i).map_or("", |&v| text(v));
+                    text_at[p] += 1;
+                }
+            }
+            for offsets in [&mut kid_at, &mut text_at] {
+                offsets.copy_within(0..n, 1);
+                offsets[0] = 0;
+            }
+            let children_of =
+                |i: i64| -> &[i64] { at(i).map_or(&[], |i| &kids[kid_at[i] as usize..kid_at[i + 1] as usize]) };
+            let own_text_of =
+                |i: i64| -> &[&str] { at(i).map_or(&[], |i| &own_text[text_at[i] as usize..text_at[i + 1] as usize]) };
             let texted = |i: i64| at(i).is_some_and(|i| texted[i]);
             let mut listening = vec![false; n];
             for &i in doc.clickable.iter().filter(|&&i| i < n) {
@@ -9056,19 +9100,22 @@ fn clickables_from(snap: &Snap) -> ax::Clickables {
             // What an element with no text is, by the page's own markup: a
             // tooltip attribute, else its icon (an icon font's class, an SVG
             // sprite's symbol, an image's file name), its own or inside it.
-            let icon_hint = |i: i64| -> Option<String> {
+            // `queue` is the walk's, kept from one element to the next.
+            let icon_hint = |i: i64, queue: &mut Vec<(i64, i32)>| -> Option<String> {
                 let short = |v: &str| {
                     let v = v.split_whitespace().collect::<Vec<_>>().join(" ");
                     let cut: String = v.chars().take(60).collect();
                     serde_json::to_string(&cut).unwrap_or_default()
                 };
-                for name in TOOLTIP_ATTRS {
-                    let v = attr_of(i, name).trim();
+                for (name, v) in TOOLTIP_ATTRS.iter().zip(attrs_of(snap, pairs_of(i), TOOLTIP_ATTRS)) {
+                    let v = v.trim();
                     if !v.is_empty() {
                         return Some(format!("{name}={}", short(v)));
                     }
                 }
-                let mut queue = std::collections::VecDeque::from([(i, 0)]);
+                queue.clear();
+                queue.push((i, 0));
+                let mut next = 0;
                 let mut img = None;
                 // Last resorts: a vector icon with nothing to call it by, an
                 // inline (`data:`) image. They still say it is an icon.
@@ -9076,26 +9123,29 @@ fn clickables_from(snap: &Snap) -> ax::Clickables {
                 let file_of = |url: &str| -> String {
                     url.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("").trim().to_string()
                 };
-                let mut seen = 0;
-                while let Some((at, depth)) = queue.pop_front() {
-                    seen += 1;
-                    if seen > 24 {
+                while let Some(&(at, depth)) = queue.get(next) {
+                    next += 1;
+                    if next > 24 {
                         break;
                     }
-                    let icon = attr_of(at, "data-icon").trim();
+                    let [icon, class, testid, style, href, xlink_href, src] = attrs_of(
+                        snap,
+                        pairs_of(at),
+                        ["data-icon", "class", "data-testid", "style", "href", "xlink:href", "src"],
+                    );
+                    let icon = icon.trim();
                     if !icon.is_empty() {
                         return Some(format!("icon={}", short(icon)));
                     }
-                    if let Some(class) = attr_of(at, "class").split_whitespace().find(|c| icon_class(c)) {
+                    if let Some(class) = class.split_whitespace().find(|c| icon_class(c)) {
                         return Some(format!("icon={}", short(class)));
                     }
                     // An icon component's test id (`<svg data-testid="DeleteIcon">`).
-                    let testid = attr_of(at, "data-testid").trim();
+                    let testid = testid.trim();
                     if !testid.is_empty() && matches!(tag_of(at), "svg" | "SVG") {
                         return Some(format!("icon={}", short(testid)));
                     }
                     // A background image set on the element itself.
-                    let style = attr_of(at, "style");
                     if img.is_none() && style.contains("url(") {
                         let url = style.split("url(").nth(1).unwrap_or("").split(')').next().unwrap_or("");
                         let url = url.trim().trim_matches(['"', '\'']);
@@ -9106,16 +9156,13 @@ fn clickables_from(snap: &Snap) -> ax::Clickables {
                     }
                     match tag_of(at) {
                         "use" | "USE" => {
-                            let href = Some(attr_of(at, "href"))
-                                .filter(|h| !h.is_empty())
-                                .unwrap_or(attr_of(at, "xlink:href"));
+                            let href = Some(href).filter(|h| !h.is_empty()).unwrap_or(xlink_href);
                             let symbol = href.rsplit(['#', '/']).next().unwrap_or("").trim();
                             if !symbol.is_empty() {
                                 return Some(format!("icon={}", short(symbol)));
                             }
                         }
                         "IMG" if img.is_none() => {
-                            let src = attr_of(at, "src");
                             let file = file_of(src);
                             if !file.is_empty() && !src.starts_with("data:") {
                                 img = Some(format!("img={}", short(&file)));
@@ -9127,45 +9174,50 @@ fn clickables_from(snap: &Snap) -> ax::Clickables {
                         _ => {}
                     }
                     if depth < 4 {
-                        for &k in children_of(at) {
-                            queue.push_back((k, depth + 1));
-                        }
+                        queue.extend(children_of(at).iter().map(|&k| (k, depth + 1)));
                     }
                 }
                 // A description says it better than "an icon" does.
                 img.or(bare.filter(|_| attr_of(i, "aria-describedby").trim().is_empty()))
             };
+            let mut queue = Vec::new();
+            out.hints.reserve(types.iter().filter(|&&t| t == 1).count());
             for (i, &backend) in backends.iter().enumerate() {
                 if types.get(i) != Some(&1) {
                     continue;
                 }
                 let index = i as i64;
                 let backend = backend as u64;
-                let attr = |name: &str| {
-                    pairs_of(index)
-                        .chunks(2)
-                        .find(|p| text(p[0]) == name)
-                        .map(|p| text(p.get(1).copied().unwrap_or(-1)).trim().to_string())
-                };
-                let selector = if let Some(id) = attr("id").filter(|id| !id.is_empty()) {
-                    Some(format!("#{id}"))
-                } else {
-                    attr("class").and_then(|c| c.split_whitespace().next().map(|c| format!(".{c}")))
-                };
                 // With no text inside (an icon button): what the page says it is.
-                let what = if texted(index) { None } else { icon_hint(index) };
-                match (selector, what) {
-                    (Some(s), Some(w)) => out.hints.insert(backend, format!("{s} {w}")),
-                    (Some(h), None) | (None, Some(h)) => out.hints.insert(backend, h),
-                    (None, None) => None,
+                let what = if texted(index) { None } else { icon_hint(index, &mut queue) };
+                // `#id`, else `.class` (the first), then what it is: one
+                // string, made once.
+                let [id, class, draggable] = attrs_of(snap, pairs_of(index), ["id", "class", "draggable"]);
+                let id = id.trim();
+                let (sign, selector) =
+                    if id.is_empty() { ('.', class.split_whitespace().next().unwrap_or("")) } else { ('#', id) };
+                let hint = match (selector, what) {
+                    ("", what) => what,
+                    (selector, what) => {
+                        let mut hint =
+                            String::with_capacity(1 + selector.len() + what.as_ref().map_or(0, |w| 1 + w.len()));
+                        hint.push(sign);
+                        hint.push_str(selector);
+                        if let Some(what) = what {
+                            hint.push(' ');
+                            hint.push_str(&what);
+                        }
+                        Some(hint)
+                    }
                 };
+                if let Some(hint) = hint {
+                    out.hints.insert(backend, hint);
+                }
                 let parent = parents.get(i).copied().unwrap_or(-1);
                 // `draggable=true` is a handle a user grabs, handler or not.
                 // The cheap tests first: most elements fail them, and
                 // whether a click could land walks the ancestors.
-                if (listening[i]
-                    || (pointer(index) && !pointer(parent))
-                    || attr("draggable").as_deref() == Some("true"))
+                if (listening[i] || (pointer(index) && !pointer(parent)) || draggable.trim() == "true")
                     && landable(index)
                 {
                     match items(index) {
