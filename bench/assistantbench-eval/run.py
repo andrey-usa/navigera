@@ -53,6 +53,8 @@ SYSTEM = """You are a web-browsing agent solving a realistic task on the live we
 
 Use the browser tools to find the answer. You have no search API: to search, navigate to a search engine (for example https://html.duckduckgo.com/html/?q=YOUR+QUERY or https://www.bing.com/search?q=YOUR+QUERY) and follow result links. Verify facts on the destination pages, not only in search snippets. Keep brief notes in your replies before tool calls so findings survive in the conversation.
 
+You have at most 35 turns; plan to answer by turn 25. Be economical: prefer one bulk extraction (browser_evaluate returning the page text or links you need) over repeated snapshots, use scoped snapshots instead of full-page ones, do not revisit pages you have already read, and keep a running candidate list in your notes. If a site blocks you or a search is unproductive after two tries, change approach instead of repeating it.
+
 When you have the answer, end with exactly one line of the form:
 The final answer is: ANSWER
 ANSWER must be concise and machine-readable: a number (digits only, no currency symbol or unit unless the task asks for one), a short string, a JSON list of strings, or a JSON list of objects, whichever the task calls for. For a list, give a JSON list on that single line, e.g. The final answer is: ["Name One", "Name Two"]. Do not add explanation after that line.
@@ -427,9 +429,11 @@ def openai_tools(mcp_tools):
 def chat(key, messages, tools):
     # max_tokens caps the in-flight credit reservation on the shared
     # key; observed per-turn outputs are a few hundred tokens.
-    body = {"model": MODEL, "messages": messages, "tools": tools,
-            "tool_choice": "auto", "max_tokens": 4096,
-            "usage": {"include": True}}
+    body = {"model": MODEL, "messages": messages,
+            "max_tokens": 4096, "usage": {"include": True}}
+    if tools:
+        body["tools"] = tools
+        body["tool_choice"] = "auto"
     data = json.dumps(body).encode()
     last = None
     for attempt in range(8):
@@ -577,19 +581,48 @@ def run_task(key, task, config, spend):
                     text = mcp.tool_call(name, args)
                 except Exception as e:
                     text = f"ERROR: {type(e).__name__}: {e}"
-                truncated = len(text) > RESULT_CAP
+                cap_chars = int(config.get("result_cap_chars", RESULT_CAP))
+                truncated = len(text) > cap_chars
                 calls.append({
                     "tool": name,
                     "url": str(args.get("url", ""))[:200] or None,
                     "result_chars": len(text), "truncated": truncated,
                     "seconds": round(time.time() - t0, 2)})
                 if truncated:
-                    text = text[:RESULT_CAP] + "\n[result truncated]"
+                    text = text[:cap_chars] + "\n[result truncated]"
                 messages.append({"role": "tool",
                                  "tool_call_id": tc.get("id"),
                                  "content": text})
         else:
             termination = "max_turns"
+        if termination == "max_turns" and not error:
+            # One tool-free call so findings gathered by the turn cap
+            # still become an answer (or an explicit abstention).
+            messages.append({"role": "user", "content": (
+                "Turn budget reached. Using only what you have found "
+                "so far, give your best-supported answer now, or "
+                "abstain if you have no supported candidate. End with "
+                "exactly one line: The final answer is: ANSWER "
+                "(or an empty string to abstain).")})
+            try:
+                resp = chat(key, messages, [])
+                turns += 1
+                usage = resp.get("usage") or {}
+                tokens_in += usage.get("prompt_tokens") or 0
+                tokens_out += usage.get("completion_tokens") or 0
+                tokens_cached += (usage.get("prompt_tokens_details")
+                                  or {}).get("cached_tokens") or 0
+                turn_cost = usage.get("cost") or 0.0
+                cost += turn_cost
+                spend.add(turn_cost)
+                choices = resp.get("choices") or []
+                if choices:
+                    completion = (choices[0].get("message") or {}) \
+                        .get("content") or ""
+                    if extract_final(completion):
+                        termination = "max_turns_forced_answer"
+            except RuntimeError as e:
+                error = str(e)
     except Exception as e:
         error = f"{type(e).__name__}: {e}"
         termination = "harness_error"

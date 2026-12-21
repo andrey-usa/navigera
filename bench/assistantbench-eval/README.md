@@ -43,6 +43,15 @@ predictions; nothing is submitted anywhere by this harness.
   death) are infrastructure exclusions. A site being down, slow, or
   blocking the browser is a task outcome.
 
+Amendment after the first dev batch (19 of 32 tasks hit the turn
+cap with no answer, answer rate 34%): the prompt now states the
+turn budget and economical-extraction guidance, tool results are
+capped at 16,000 chars, and hitting the turn cap triggers one
+tool-free final-answer call from findings so far. The amended
+protocol is validated on four turn-capped dev tasks, then the full
+dev split is re-run under it for the headline score; all spend
+counts toward the cap.
+
 `config.json` selects the mode and task slice; a push to the
 experiment branch touching this directory is the dispatch. Results
 land in the workflow artifact as `results.json`, rewritten after
