@@ -578,17 +578,22 @@ def run(key, config):
     skipped = []
     lock = threading.Lock()
     started = time.time()
-    slots = [ChromeSlot(i) for i in range(concurrency)]
-    slot_queue = collections.deque(slots)
+    # Playwright's sync API is thread-affine: each worker thread owns
+    # its Chrome slot for the whole dispatch.
+    slot_local = threading.local()
+    slots = []
+    slot_counter = [0]
     slot_lock = threading.Lock()
 
     def take_slot():
-        with slot_lock:
-            return slot_queue.popleft()
-
-    def give_slot(slot):
-        with slot_lock:
-            slot_queue.append(slot)
+        if not hasattr(slot_local, "slot"):
+            with slot_lock:
+                index = slot_counter[0]
+                slot_counter[0] += 1
+            slot_local.slot = ChromeSlot(index)
+            with slot_lock:
+                slots.append(slot_local.slot)
+        return slot_local.slot
 
     def write():
         valid = [r for r in records if not r["infrastructure_failure"]]
@@ -612,12 +617,9 @@ def run(key, config):
                 skipped.append(f"{task_def['id']}@{seed}")
             return None
         slot = take_slot()
-        try:
-            rec = run_episode(
-                key, slot, task_def, seed, pool[index % len(pool)],
-                SNowInstance, config, spend)
-        finally:
-            give_slot(slot)
+        rec = run_episode(
+            key, slot, task_def, seed, pool[index % len(pool)],
+            SNowInstance, config, spend)
         with lock:
             records.append(rec)
             write()
