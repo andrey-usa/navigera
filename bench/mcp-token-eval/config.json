@@ -1,1 +1,1 @@
-{"mode": "run", "arms": ["navigera"], "tasks": ["hn", "wiki", "mdn"], "reps": 3, "model": "anthropic/claude-sonnet-5", "max_turns": 25, "nonce": 2}
+{"mode": "run", "arms": ["glazyr"], "tasks": ["hn", "wiki", "mdn"], "reps": 3, "model": "anthropic/claude-sonnet-5", "max_turns": 25, "nonce": 3}
