@@ -147,8 +147,8 @@ MEAN_RANKED = ("screenshot-720",)
 # in a round, named apart (publish.json's op_labels, else these).
 OP_NAMES = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
             "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
-            "snapshot-again", "click-after-read", "click-large", "click-large-first",
-            "goto-later")
+            "snapshot-again", "click-after-read", "click-other", "click-large",
+            "click-large-first", "goto-later")
 OP_LABELS = doc.get("op_labels") or {"goto": "first after launch",
                                      "goto-later": "later in the session"}
 
@@ -412,7 +412,10 @@ if ops:
         "the page the last read read), `snapshot-again` the second read of it",
         "before any action (goto and first read untimed); `click-after-read` is",
         "click-submit's click after the tool's own snapshot (untimed), an agent's",
-        "read-then-act; `screenshot` writes a PNG at the tool's own default",
+        "read-then-act, and `click-other` a click after a read whose last click was on",
+        "another button (two buttons under one handler on their parent, the same listing",
+        "otherwise);",
+        "`screenshot` writes a PNG at the tool's own default",
         "viewport (the PNG's size in the cell); `screenshot-720` is the same capture after",
         "the tool's own resize command set a 1280x720 viewport (untimed, undone after), so",
         "every tool captures the same pixels; `form-batch` fills two fields,",

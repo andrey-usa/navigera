@@ -550,6 +550,108 @@ class ClickAfterRead(unittest.TestCase):
         self.assertTrue(all(ops_agent.OPS.index(op) > i for op in ops_agent.LARGE_OPS))
 
 
+class ClickOther(unittest.TestCase):
+    """click-other: on page_d, the tool's own click on #share, a reset and
+    the tool's own snapshot (all untimed, checked), then the timed click on
+    #save: the last click was never on the timed click's element."""
+    SNAP = SnapshotFirst.SNAP
+
+    def nv(self, other='share: done|1|/page_d.html'):
+        t = tool('nv')
+        t.base = 'http://fixture'
+        states = []
+
+        def cli(argv, env, op, **kw):
+            t.log('timed' if op in ops_agent.OPS else op, op, 1.0, True, ' '.join(argv[3:]))
+            if argv[3] == 'click':
+                states.append(other if argv[5] == '#share' else 'save: done|1|/page_d.html')
+            return 1.0, self.SNAP if argv[3] == 'ax' else ''
+
+        def eval_value(expr):
+            t.log('verify', 'verify', 0.0, True, expr)
+            return states[-1] if expr == ops_agent.OTHER_STATE else 1
+        t.cli, t.eval_value = cli, eval_value
+        return t
+
+    def test_the_other_button_untimed_a_read_then_this_one_timed(self):
+        t = self.nv()
+        with patch.object(ops_agent.time, 'sleep'):
+            cell = t.run_op('click-other', 2)
+        self.assertEqual(cell['runs_ms'], [1.0, 1.0], cell)
+        reset = ('verify', f'(() => {{ {t.OTHER_RESET}; return 1 }})()')
+        rep = [reset, ('setup', 'click --selector #share'), ('verify', ops_agent.OTHER_STATE),
+               reset, ('setup', 'ax'), ('timed', 'click --selector #save'),
+               ('verify', ops_agent.OTHER_STATE)]
+        calls = [(c['kind'], c['detail']) for c in t.calls]
+        self.assertEqual(calls[:15], [('setup', 'goto http://fixture/page_d.html')] + rep * 2)
+        self.assertEqual({c['op'] for c in t.calls if c['kind'] == 'timed'}, {'click-other'})
+        # Then back to page_a, for the ops after it.
+        self.assertEqual(calls[15], ('setup', 'goto http://fixture/page_a.html'))
+
+    def test_a_click_that_did_not_land_once_fails_the_rep_before_the_timed_one(self):
+        for state in ('|0|/page_d.html', 'share: done|2|/page_d.html', 'share: done|1|/page_a.html'):
+            t = self.nv(other=state)
+            with patch.object(ops_agent.time, 'sleep'):
+                cell = t.run_op('click-other', 1)
+            self.assertFalse(cell['ok'])
+            self.assertIn(f'click-other setup: page state {state!r}', cell['errors'][0])
+            self.assertNotIn('timed', [c['kind'] for c in t.calls])
+
+    def test_mcp_clicks_by_the_uid_of_the_last_snapshot(self):
+        t = tool('cdmcp')
+        sent, reads = [], []
+
+        def mcp_call(name, args, op='verify'):
+            if name == 'take_snapshot':
+                # Every snapshot numbers the page anew.
+                reads.append(op)
+                n = len(reads)
+                return 1.0, (f'uid={n}_0 RootWebArea\n  uid={n}_1 heading "Search results"\n'
+                             f'  uid={n}_2 button "Search"\n  uid={n}_7 button "Save list"\n'
+                             f'  uid={n}_8 button "Share list"\n' + f'  uid={n}_3 generic\n' * 10)
+            sent.append((name, args, op))
+            return 1.0, ''
+        t.mcp = SimpleNamespace(schemas={})
+        with patch.object(t, '_mcp_call', side_effect=mcp_call), \
+                patch.object(t, 'setup'), patch.object(t, 'check_other'), \
+                patch.object(t, 'goto_setup'), patch.object(ops_agent.time, 'sleep'):
+            self.assertEqual(t.op_click_other(0), (1.0, 1, ''))
+        self.assertEqual(sent, [('click', {'uid': '1_8'}, 'setup'),
+                                ('click', {'uid': '2_7'}, 'click-other')])
+
+    def test_library_other_click_and_read_setup_click_timed(self):
+        t = tool('pwff-node')
+        with patch.object(t, 'library_call', return_value=(2.0, self.SNAP)) as call, \
+                patch.object(t, 'setup'), patch.object(t, 'check_other'), \
+                patch.object(t, 'goto_setup'), patch.object(ops_agent.time, 'sleep'):
+            self.assertEqual(t.op_click_other(0), (2.0, 1, ''))
+        self.assertEqual([(c.args, c.kwargs) for c in call.call_args_list],
+                         [(('click',), {'selector': '#share', 'phase': 'setup'}),
+                          (('snapshot',), {'phase': 'setup'}),
+                          (('click',), {'selector': '#save'})])
+
+    def test_library_without_a_snapshot_api_is_not_run(self):
+        for code in ('ppff', 'wdioff'):
+            cell = tool(code).run_op('click-other', 10)
+            self.assertIsNone(cell['median_ms'])
+            self.assertIn('no read before the click', cell['not_run'])
+
+    def test_after_click_after_read_before_the_page_c_ops(self):
+        self.assertIn('click-other', ops_agent.OWN_REST_OPS)
+        self.assertEqual(ladder.OPS, ops_agent.OPS)
+        i = ops_agent.OPS.index('click-other')
+        self.assertEqual(ops_agent.OPS[i - 1], 'click-after-read')
+        self.assertTrue(all(ops_agent.OPS.index(op) > i for op in ops_agent.LARGE_OPS))
+
+    def test_the_page_has_two_buttons_without_listeners_of_their_own(self):
+        import gen_fixtures
+        page = gen_fixtures.gen_page_d()
+        self.assertIn('<button id="save" type="button">Save list</button>', page)
+        self.assertIn('<button id="share" type="button">Share list</button>', page)
+        self.assertIn("getElementById('acts').addEventListener('click'", page)
+        for own in ("getElementById('save')", "getElementById('share')", 'onclick'):
+            self.assertNotIn(own, page)
+
 
 class GotoLater(unittest.TestCase):
     """goto-later: goto's call and check as the round's last op."""

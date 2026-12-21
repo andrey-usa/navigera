@@ -206,8 +206,8 @@ OPTIONAL_SCENARIOS = ("eval", "cold", "realworld", "browse", "agent", "parallel"
 # Matched-operation per-call stage: one call per op, warm session.
 OPS = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
        "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
-       "snapshot-again", "click-after-read", "click-large", "click-large-first",
-       "goto-later")
+       "snapshot-again", "click-after-read", "click-other", "click-large",
+       "click-large-first", "goto-later")
 # Two cells of one call at two places in the round, named so a reader
 # tells them apart: goto is the round's first op after the launch,
 # goto-later the same goto as the round's last op.
@@ -2272,7 +2272,10 @@ def main() -> int:
                      "so it is never the page the last read read), `snapshot-again` the "
                      "second read of it before any action (goto and first read untimed); "
                      "`click-after-read` is click-submit's click after the tool's own "
-                     "snapshot (untimed), an agent's read-then-act; "
+                     "snapshot (untimed), an agent's read-then-act, and "
+                     "`click-other` a click after a read whose last click was on another "
+                     "button (two buttons under one handler on their parent, the same "
+                     "listing otherwise); "
                      "`screenshot` writes a PNG at the tool's "
                      "own default viewport (its size in the cell); `screenshot-720` "
                      "is the same capture after the tool's own resize command set "

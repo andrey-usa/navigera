@@ -33,6 +33,13 @@ Ops (all on the ladder fixtures, page_a unless noted):
                 the same click as click-submit, after the tool's own read:
                 click-submit's reset, then the tool's own snapshot and a
                 rest before each rep (untimed), then the timed click
+  click-other   click #save on page_d (page_a's listing plus two buttons
+                one handler on their parent serves, no navigation), after
+                the tool's own click on the other one, #share (untimed,
+                checked), a reset of the status line, the tool's own
+                snapshot and a rest. An agent rarely clicks one element
+                twice running; the other click cells do, so what a tool
+                leaves on the element it clicked costs them nothing
   screenshot    screenshot to a file, at the tool's own default viewport
   screenshot-720
                 the same capture after the tool's own resize command set a
@@ -325,18 +332,20 @@ FRAME_S = 1 / 60
 
 OPS = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
        "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
-       "snapshot-again", "click-after-read", "click-large", "click-large-first",
-       "goto-later")
+       "snapshot-again", "click-after-read", "click-other", "click-large",
+       "click-large-first", "goto-later")
 # The ops whose timed call follows a rest of their own (a reset's, a
 # resize's or a load's); the others get the rep's offset as their rest.
 OWN_REST_OPS = ("fill", "click", "click-submit", "snapshot", "screenshot-720", "form-batch",
                 "click-first", "snapshot-first", "snapshot-again", "click-after-read",
-                "click-large", "click-large-first")
-# The ops on page_c; the session goes back to page_a (untimed) after each.
+                "click-other", "click-large", "click-large-first")
+# The ops on page_c.
 # They run last but goto-later (a goto, which loads page_a afresh): after a visit to page_c, every tool's snapshot of page_a
 # took longer (locally navigera 8.3 -> 21.9 ms, agent-browser 33.6 -> 57.0),
 # so ahead of the other ops they would change those cells, not measure them.
 LARGE_OPS = ("click-large", "click-large-first")
+# Every op on a page other than page_a: the same way back after each.
+AWAY_OPS = LARGE_OPS + ("click-other",)
 # An op timed as another one is, later in the round, draws that op's rest
 # offsets: its cell and the other's are paired rep by rep.
 REST_AS = {"goto-later": "goto"}
@@ -380,8 +389,16 @@ LARGE_STATE = ("(() => [document.title, document.getElementsByTagName('*').lengt
 LARGE_AFTER = ("(() => [document.getElementById('status').textContent, "
                "document.getElementById('{row}').classList.contains('on'), "
                "location.pathname].join('|'))()")
+# click-other's state on page_d: the last button its handler named, how
+# many clicks it saw since the reset, path.
+OTHER_STATE = ("(() => [document.getElementById('status').textContent, "
+               "window.__acts || 0, location.pathname].join('|'))()")
 VIEWPORT = ("(() => window.innerWidth + 'x' + window.innerHeight + '@' "
             "+ window.devicePixelRatio)()")
+
+# The buttons the ops click, id -> accessible name.
+BUTTONS = {"search": "Search", "place": "Place order", "more": "More",
+           "save": "Save list", "share": "Share list"}
 
 # The browser-use harness's documented AX-click workflow (from its skill):
 # AX tree -> DOM box model -> click_at_xy. Reused for its click ops.
@@ -403,7 +420,7 @@ def click_named(name, role="button"):
 
 def preflight(base: str, expected: dict) -> None:
     """Fetch each fixture page over HTTP before any tool runs."""
-    for page in ("page_a.html", "page_b.html", "page_c.html"):
+    for page in ("page_a.html", "page_b.html", "page_c.html", "page_d.html"):
         url = f"{base}/{page}"
         try:
             with urllib.request.urlopen(url, timeout=10) as r:
@@ -414,7 +431,7 @@ def preflight(base: str, expected: dict) -> None:
             raise RuntimeError(f"preflight: {url} returned {r.status}")
         if not body:
             raise RuntimeError(f"preflight: {url} served an empty page")
-    print(f"preflight: {base}/page_a.html, page_b.html and page_c.html serve over HTTP",
+    print(f"preflight: {base}/page_a.html, page_b.html, page_c.html and page_d.html serve over HTTP",
           flush=True)
 
 
@@ -460,6 +477,8 @@ class Tool:
         self._before_resize: tuple[int, int] = (0, 0)  # screenshot-720's undo
         # click-large: page_c is loaded and was clicked once (untimed).
         self._large_warm = False
+        # click-other: page_d is loaded.
+        self._page_d = False
         # Set when a page_c op could not return the session to page_a.
         self.lost_page = ""
         # The current rep's rest offset (s); rest() adds it.
@@ -812,7 +831,8 @@ class Tool:
     # #q is the first textbox (no accessible name); the rest match by name.
     MCP_PATTERNS = {"search": r'button "Search', "cust": r'textbox "Name"',
                     "qty": r'textbox "Qty"', "place": r'button "Place order"',
-                    "more": r'button "More"'}
+                    "more": r'button "More"', "save": r'button "Save list"',
+                    "share": r'button "Share list"'}
 
     def _mcp_resolve_one(self, element: str, snap: str | None = None):
         """Resolve one element's ref/uid from a fresh snapshot (untimed setup).
@@ -869,10 +889,9 @@ class Tool:
                 ms, _ = self._mcp_call("browser_click", {"target": f"#{element}"}, op)
             else:
                 self._mcp_resolve_one(element, snap)
-                name = {"search": "Search button", "place": "Place order button",
-                        "more": "More button"}[element]
                 ms, _ = self._mcp_call("browser_click",
-                                       {"element": name, "ref": self._refs[element]}, op)
+                                       {"element": f"{BUTTONS[element]} button",
+                                        "ref": self._refs[element]}, op)
         else:
             self._mcp_resolve_one(element, snap)
             ms, _ = self._cd_call("click", {"uid": self._uids[element]}, op)
@@ -1005,30 +1024,34 @@ class Tool:
             raise RuntimeError(f"fill verify: value {value!r} != 'widget'")
         return ms, 1, ""
 
-    def click_search(self, op: str) -> float:
-        """Click #search, each tool's own click; timed when op is."""
+    def click_id(self, element: str, op: str, snap: str | None = None) -> float:
+        """Click #element, each tool's own click; timed when op is one of OPS.
+        snap: the MCP snapshot just read, for the tools that click by ref."""
         if self.library:
-            ms, _ = self.library_call("click", selector="#search",
+            ms, _ = self.library_call("click", selector=f"#{element}",
                                       **({} if op in OPS else {"phase": op}))
         elif self.name == "nv":
             exe = self.args.navigera or os.environ["NAVIGERA"]
             ms, _ = self.cli([exe, "--session", self.session, "click",
-                              "--selector", "#search"], dict(os.environ), op)
+                              "--selector", f"#{element}"], dict(os.environ), op)
         elif self.name == "ab":
             exe = os.environ.get("AGENT_BROWSER", "agent-browser")
             ms, _ = self.cli([exe, "--session", self.session,
-                              "click", "#search"], dict(os.environ), op)
+                              "click", f"#{element}"], dict(os.environ), op)
         elif self.name == "pw":
             exe = os.environ.get("PLAYWRIGHT_CLI", "playwright-cli")
-            ms, out = self.cli([exe, f"-s={self.session}", "click", "#search"],
-                               dict(os.environ), op, cwd=self.cwd)
+            ms, _ = self.cli([exe, f"-s={self.session}", "click", f"#{element}"],
+                             dict(os.environ), op, cwd=self.cwd)
         elif self.name in ("pwmcp", "cdmcp"):
-            ms = self._mcp_click("search", op)
+            ms = self._mcp_click(element, op, snap)
         else:  # bu
-            # Timed work is the click only; the visible-count read is the
+            # Timed work is the click only; the reads that check it are the
             # shared untimed verification, like every other tool.
-            ms, _ = self._bu_exec(BU_CLICK + 'click_named("Search")\n', op)
+            ms, _ = self._bu_exec(BU_CLICK + f'click_named("{BUTTONS[element]}")\n', op)
         return ms
+
+    def click_search(self, op: str) -> float:
+        return self.click_id("search", op)
 
     # Same starting state for every timed click on #search (untimed setup):
     # the box holds "widget" and every card shows, so the click filters the
@@ -1072,29 +1095,7 @@ class Tool:
     PLACE_RESET = "document.getElementById('status').textContent=''; window.__placed=0"
 
     def click_place(self, op: str, snap: str | None = None) -> float:
-        """Click #place, each tool's own click; timed (op is one of OPS).
-        snap: the MCP snapshot just read, for the tools that click by ref."""
-        if self.library:
-            ms, _ = self.library_call("click", selector="#place")
-        elif self.name == "nv":
-            exe = self.args.navigera or os.environ["NAVIGERA"]
-            ms, _ = self.cli([exe, "--session", self.session, "click",
-                              "--selector", "#place"], dict(os.environ), op)
-        elif self.name == "ab":
-            exe = os.environ.get("AGENT_BROWSER", "agent-browser")
-            ms, _ = self.cli([exe, "--session", self.session,
-                              "click", "#place"], dict(os.environ), op)
-        elif self.name == "pw":
-            exe = os.environ.get("PLAYWRIGHT_CLI", "playwright-cli")
-            ms, out = self.cli([exe, f"-s={self.session}", "click", "#place"],
-                               dict(os.environ), op, cwd=self.cwd)
-        elif self.name in ("pwmcp", "cdmcp"):
-            ms = self._mcp_click("place", op, snap)
-        else:  # bu
-            # Timed work is the click only; the placed/status reads are the
-            # shared untimed verification, like every other tool.
-            ms, _ = self._bu_exec(BU_CLICK + 'click_named("Place order")\n', op)
-        return ms
+        return self.click_id("place", op, snap)
 
     def check_placed(self, op: str):
         """Untimed: one order placed by the click, and no navigation."""
@@ -1126,6 +1127,33 @@ class Tool:
         self.check_placed("click-after-read")
         return ms, 1, ""
 
+    # click-other's starting state every rep: the status and the counter
+    # cleared (untimed).
+    OTHER_RESET = "document.getElementById('status').textContent=''; window.__acts=0"
+
+    def check_other(self, step: str, button: str):
+        """Untimed: the handler saw one click since the reset, on button."""
+        got = str(self.eval_value(OTHER_STATE))
+        want = f"{button}: done|1|/page_d.html"
+        if got != want:
+            raise RuntimeError(f"click-other {step}: page state {got!r} != {want!r}")
+
+    def op_click_other(self, rep: int):
+        # Two buttons in turn, a read between them: the timed click's target
+        # is never the last one's.
+        if not self._page_d:
+            self.goto_setup(f"{self.base}/page_d.html")
+            self._page_d = True
+        self.setup(self.OTHER_RESET)
+        self.click_id("share", "setup")
+        self.check_other("setup", "share")
+        self.setup(self.OTHER_RESET)
+        self.snapshot_call("setup")
+        self.rest(SETUP_REST_S)
+        ms = self.click_id("save", "click-other", self.last_snap)
+        self.check_other("verify", "save")
+        return ms, 1, ""
+
     def goto_setup(self, url: str):
         """Untimed navigation (setup), each tool's own goto, then a rest."""
         if self.library:
@@ -1146,33 +1174,12 @@ class Tool:
             self._cd_goto(url, "setup")
         else:  # bu
             self._bu_exec(f'goto_url("{url}")\nwait_for_load()\n', "setup")
-        self._large_warm = False
+        self._large_warm = self._page_d = False
         self.rest(LOAD_REST_S)
 
     def click_more(self, op: str) -> float:
-        """One click on page_c's #more, each tool's own click; timed when op is."""
-        if self.library:
-            ms, _ = self.library_call("click", selector="#more",
-                                      **({} if op in OPS else {"phase": op}))
-        elif self.name == "nv":
-            exe = self.args.navigera or os.environ["NAVIGERA"]
-            ms, _ = self.cli([exe, "--session", self.session, "click",
-                              "--selector", "#more"], dict(os.environ), op)
-        elif self.name == "ab":
-            exe = os.environ.get("AGENT_BROWSER", "agent-browser")
-            ms, _ = self.cli([exe, "--session", self.session,
-                              "click", "#more"], dict(os.environ), op)
-        elif self.name == "pw":
-            exe = os.environ.get("PLAYWRIGHT_CLI", "playwright-cli")
-            ms, _ = self.cli([exe, f"-s={self.session}", "click", "#more"],
-                             dict(os.environ), op, cwd=self.cwd)
-        elif self.name in ("pwmcp", "cdmcp"):
-            ms = self._mcp_click("more", op)
-        else:  # bu
-            # The same AX-click route as its other clicks: on page_c the AX
-            # tree it reads is the large page's, part of its timed click.
-            ms, _ = self._bu_exec(BU_CLICK + 'click_named("More")\n', op)
-        return ms
+        # browser-use's AX tree is the large page's here, part of its click.
+        return self.click_id("more", op)
 
     def check_large(self, op: str, marked_status: str):
         """Untimed: page_c is the page, whole (elements, open shadow roots),
@@ -1593,6 +1600,7 @@ class Tool:
         "goto": op_goto, "fill": op_fill, "click": op_click,
         "click-first": op_click_first, "snapshot-first": op_snapshot_first,
         "snapshot-again": op_snapshot_again, "click-after-read": op_click_after_read,
+        "click-other": op_click_other,
         "click-submit": op_click_submit, "click-large": op_click_large,
         "click-large-first": op_click_large_first, "read-text": op_read_text,
         "snapshot": op_snapshot, "screenshot": op_screenshot,
@@ -1602,11 +1610,11 @@ class Tool:
 
     def run_op(self, op: str, reps: int, seed: int = 0, rep_offset: int = 0) -> dict:
         if (self.library and op in ("snapshot", "snapshot-first", "snapshot-again",
-                                    "click-after-read")
+                                    "click-after-read", "click-other")
                 and self.name in ("ppff", "wdioff")):
             reason = ("Puppeteer BiDi has no accessibility snapshot API" if self.name == "ppff"
                       else "WebdriverIO has no Firefox accessibility snapshot API")
-            if op == "click-after-read":
+            if op in ("click-after-read", "click-other"):
                 reason += ", so no read before the click"
             return {"runs_ms": [], "median_ms": None, "calls": 0, "ok": False,
                     "not_run": reason}
@@ -1649,7 +1657,7 @@ class Tool:
                 errors.append(f"rep {rep}: {' '.join(str(e).split())[:300]}")
                 print(f"  [ops] {self.name} {op} rep {rep + 1}/{reps}: FAILED ({e})",
                       flush=True)
-        if op in LARGE_OPS:
+        if op in AWAY_OPS:
             # The ops after it run on page_a. Not back there, this op's
             # cell is failed and main ends the round: their reps could not
             # pass.
