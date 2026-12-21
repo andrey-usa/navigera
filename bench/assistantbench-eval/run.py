@@ -668,6 +668,10 @@ def run(key, config):
                        "spent_usd": 0.0})
         return 1
     selected, _ = select_tasks(config)
+    try:
+        headroom_start = key_headroom(key)
+    except Exception as e:
+        headroom_start = {"error": f"{type(e).__name__}: {e}"}
     cap = float(config.get("spend_cap_usd", 5.0))
     spend = Spend(cap)
     concurrency = int(config.get("concurrency", 4))
@@ -686,6 +690,7 @@ def run(key, config):
             records.append(rec)
             write_results({
                 "mode": "run", "config": config,
+                "key_headroom_start": headroom_start,
                 "grader_controls_ok": ok,
                 "records": sorted(records, key=lambda r: r["id"]),
                 "skipped_spend_cap": skipped,
