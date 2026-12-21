@@ -1,0 +1,1 @@
+{"arms":["navigera","agent-browser"],"max_turns":25,"mode":"smoke","model":"anthropic/claude-sonnet-5","nonce":1,"reps":3,"tasks":["hn","wiki","mdn"]}
