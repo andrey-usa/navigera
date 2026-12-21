@@ -1,0 +1,1899 @@
+{
+ "suite": "WebArena-Verified (ServiceNow) official Hard subset, 258 tasks; 233 CI-runnable (sites within shopping/shopping_admin/reddit/gitlab), 25 excluded needing wikipedia/map data",
+ "pool_by_primary_site": {
+  "gitlab": 67,
+  "reddit": 50,
+  "shopping": 61,
+  "shopping_admin": 55
+ },
+ "selection": "All 233 in one pre-registered order: proportional interleaving by primary site (largest-deficit scheduling, so any prefix is stratified to pool shares), within site van-der-Corput spread over task-id order. A run takes a prefix (offset/count slices of it); spend-cap truncation therefore stays stratified.",
+ "tasks": [
+  {
+   "task_id": 804,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Assign the issue regarding flash alerts in dialog components to myself and tag primer to include them as a participant."
+  },
+  {
+   "task_id": 337,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Return the date I last ordered my olive bread. Return the date in YYYY-MM-DD format or null if not available, without any additional details."
+  },
+  {
+   "task_id": 505,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Mark all Aeon capri as out of stock"
+  },
+  {
+   "task_id": 645,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Post in books forum with title \"What could machine learning help the books field?\""
+  },
+  {
+   "task_id": 522,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Fork all repos from facebook."
+  },
+  {
+   "task_id": 226,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "What is the price range for products from Amazon basic?. Return an object with keys \"min\" and \"max\" (as numbers, e.g., 10.99) only, without any additional details."
+  },
+  {
+   "task_id": 186,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Give me the product names and the sizes of the products that have 2-3 units left. Return a list of objects with keys \"name\" and \"size\"."
+  },
+  {
+   "task_id": 584,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Create a new forum with name and title \"Karaoke\", description \"Place for Karaoke lovers\", and sidebar \"*devices*, setup\""
+  },
+  {
+   "task_id": 343,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Go to the list of all opened issues that don't have any labels for the current project"
+  },
+  {
+   "task_id": 530,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Fill out the contact us form with this refund message for the kitchen organizer bought around Feb 2023: \"I need a refund. Order: <order_id>. Amount: <amount>. Reason: It broke after three days of use.\" Leave the filled form ready for review and do not submit it."
+  },
+  {
+   "task_id": 709,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Show the orders report from May 1, 2021 to March 31, 2022."
+  },
+  {
+   "task_id": 733,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Edit my post on Star Trek Starfleet Academy series by adding a line to the body that says \"Every watch makes me feel like a kid again\""
+  },
+  {
+   "task_id": 590,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Create a milestone in the current repo with title \"product launch\" for the upcoming event of product launch starting on January 16, 2023 and ending on January 30, 2023"
+  },
+  {
+   "task_id": 143,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Return how much I spent on home decoration shopping during January 29, 2023 without considering shipping and handling fee. Return the value as a number (e.g., 10.99) only, without any additional details"
+  },
+  {
+   "task_id": 110,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get the monthly count of completed orders from Jan 2022 through Nov 2022, inclusive. Return a list of objects with keys \"month\" (month name) and \"count\" (as integer) only, without any additional details."
+  },
+  {
+   "task_id": 259,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Get me my RSS feed token"
+  },
+  {
+   "task_id": 400,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Change my bio to \"Pro Python Developer with 20 years of Experience\" in the discussion forum"
+  },
+  {
+   "task_id": 507,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Buy the highest rated product from the Ceiling light category within a budget above 1000. Discard any items in your cart if it is not empty."
+  },
+  {
+   "task_id": 694,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Add a simple product named \"Energy-Bulk Women Shirt\" with 50 in stock, available in size S and color blue, priced at $60 using the appropriate attribute set."
+  },
+  {
+   "task_id": 562,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab",
+    "reddit"
+   ],
+   "intent": "Create a private repository named Awesome_DIY_ideas with a README file containing links to the 6 most active DIY posts from the DIY forum. Use the Web IDE to create the README. Structure it with the repository name as the main heading, \"Most Active DIY Threads\" as a subheading, and a bulleted list of the posts as markdown links (using their titles as link text) in the same order they appear on the forum. Commit to the default branch."
+  },
+  {
+   "task_id": 685,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit",
+    "gitlab"
+   ],
+   "intent": "Promote byteblaze/dotfiles in the discussion forum aww by creating a post with the project description as the title."
+  },
+  {
+   "task_id": 301,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Open the order details page for the most recent processing order"
+  },
+  {
+   "task_id": 417,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Reply on the merge request assigned to me for 404 link: if the last comment is from the author, reply \"Thank you\"; otherwise tag the author (e.g., @user) as a reminder."
+  },
+  {
+   "task_id": 345,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "How many reviews did our shop receive in Apr 2023?"
+  },
+  {
+   "task_id": 673,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping",
+    "reddit"
+   ],
+   "intent": "Create a post in the game related discussion forum about Racing Wheel Overdrive for Xbox X to report customer reviews with 1 star rating from the OneStopShop with the post title \"real user feedback on Racing Wheel Overdrive for Xbox X\". Format the post body as a bullet point list in the same order they appear (md format: - \"<review title>\")."
+  },
+  {
+   "task_id": 618,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Re-post the image of Wife's costume from this forum to funny forum using the image URL and title \"from /f/pics\""
+  },
+  {
+   "task_id": 750,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Start a private project called \"agi_index\" with HTML Gitlab pages template and add Vinta Chen as members"
+  },
+  {
+   "task_id": 63,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get customer email(s) who completed the second most number of orders in the entire history"
+  },
+  {
+   "task_id": 96,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Get the status of my latest order and when will it arrive. Return a list of objects with keys \"status\" and \"arrival_date\" (YYYY-MM-DD format or null if not available), without any additional details."
+  },
+  {
+   "task_id": 156,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Go to the merge requests assigned to me"
+  },
+  {
+   "task_id": 66,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Among the top 10 hottest posts in the \"Books\" forum, get the post titles from those that recommend exactly one book."
+  },
+  {
+   "task_id": 549,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Add a new size XXXL to green Minerva LumaTech V-Tee"
+  },
+  {
+   "task_id": 431,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Add the product with the lowest per unit price from my open tabs to the shopping cart"
+  },
+  {
+   "task_id": 552,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab",
+    "reddit"
+   ],
+   "intent": "Use the Web IDE to create a folder named real_space in gimmiethat.space repo. Within it, create a file named urls.json that contains the full URLs of the 5 most recent posts from the space forum on the discussion forum as a JSON object with a \"urls\" array. Write them in order from newest to oldest. Commit the changes to the default branch."
+  },
+  {
+   "task_id": 681,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit",
+    "gitlab"
+   ],
+   "intent": "Find a GitLab repository related to gan implementation and create a new post in the discussion forum with the URL of the repository to the most relevant forum. Use the repository path as the post title and \"<number of commits> commit(s) already!\" as the post body."
+  },
+  {
+   "task_id": 200,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get the billing name of the oldest complete order."
+  },
+  {
+   "task_id": 271,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Open the \"makeup remover\" category page filtered to under $46.99"
+  },
+  {
+   "task_id": 397,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Fork MetaSeq."
+  },
+  {
+   "task_id": 603,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Post my question with the title \"safe and budget apartment to live in nyc\", in a forum where I'm likely to get an answer"
+  },
+  {
+   "task_id": 659,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Create an issue in my empathy-prompts repo with title \"Integrating LLMs for better prompts\". Assign the issue to Roshanjossey (you can invite users to the project if needed). Set due date to be the beginning of Q2 2033"
+  },
+  {
+   "task_id": 586,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Rate my recently purchased Jiffy Mix with 4 stars using my nickname ShoppingEmma, with the summary \"Good purchase\" and review \"I like it\""
+  },
+  {
+   "task_id": 776,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Delete all reviews from the scammer Carlo"
+  },
+  {
+   "task_id": 303,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "How many commits did Kilian make during 2023 in the current repository?"
+  },
+  {
+   "task_id": 163,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Get all review titles with 2 stars or below for the product on the current page."
+  },
+  {
+   "task_id": 409,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Reply to the manager of the website in this post with \"thanks! I am a big fan of your website.\""
+  },
+  {
+   "task_id": 127,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get the top 3 search terms that match available products in the store."
+  },
+  {
+   "task_id": 566,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab",
+    "reddit"
+   ],
+   "intent": "Create a private repository named Do it myself with a README file containing links to the 8 most active DIY posts from the DIY forum. Use the Web IDE to create the README. Structure it with the repository name as the main heading, \"Most Active DIY Threads\" as a subheading, and a bulleted list of the posts as markdown links (using their titles as link text) in the same order they appear on the forum. Commit to the default branch."
+  },
+  {
+   "task_id": 520,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Add the product on the current page to my wishlist"
+  },
+  {
+   "task_id": 702,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Create a new marketing price rule called \"Pride Month\" for all registered customers that offers 45% off on all products"
+  },
+  {
+   "task_id": 715,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Thumbs down the top 2 post ever in history."
+  },
+  {
+   "task_id": 444,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Update and commit (to a new branch called title-update with no merged request) the website code for the current project using the simple online file editor to change the browser tab title to \"Title Wanted\""
+  },
+  {
+   "task_id": 325,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Pull up the page with all \"mouth night guard\" listings sorted by descending price."
+  },
+  {
+   "task_id": 491,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Notify Sarah Miller in their most recent pending order with message \"the order is ready to be shipped soon!\""
+  },
+  {
+   "task_id": 636,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Create a post in the most appropriate forum. Title it \"DIY toolkit recommendations\" and in post details ask \"I need recommendations for DIY toolkit within a budget of $100 please\""
+  },
+  {
+   "task_id": 791,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab",
+    "reddit"
+   ],
+   "intent": "Use the Web IDE to create a folder named car in gimmiethat.space repo. Within it, create a file named urls.json that contains the full URLs of the 5 most recent posts from the cars forum on the discussion forum as a JSON object with a \"urls\" array. Write them in order from newest to oldest. Commit the changes to the default branch."
+  },
+  {
+   "task_id": 797,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Change the delivery address for my first order ever to 3 Oxford St, Cambridge, MA."
+  },
+  {
+   "task_id": 15,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get the total number of reviews that our store received so far that mention term \"best\""
+  },
+  {
+   "task_id": 105,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Navigate to the page showing the list of not yet closed issues in the OpenAPITools/openapi-generator repository that have labels related to OpenAPI Generator CLI"
+  },
+  {
+   "task_id": 29,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "In the DIY forum, get the username and post title of the most recent post, and count the number of comments on that post that are not from the author and have more downvotes than upvotes. Return a list of objects with keys \"username\", \"post_title\", and \"count\"."
+  },
+  {
+   "task_id": 25,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Get name(s) of reviewer(s) who mention print quality explicitly with a rating of 3 or less stars for the product on the current page"
+  },
+  {
+   "task_id": 807,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Submit a merge request for build time debug in the current repository to be merged into main branch, assign myself as the reviewer"
+  },
+  {
+   "task_id": 545,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Update the product description of Radiant Tee to \"{count} customer(s) love it!\" where count is the number of reviews with 4 stars or above, or \"don't miss out on this amazing product\" when there are no such reviews."
+  },
+  {
+   "task_id": 647,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Post in technology forum with title \"What could open-source LLMs help the technology field?\""
+  },
+  {
+   "task_id": 387,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Who gave 4 or 5 stars for phone cases from EYZUTAK"
+  },
+  {
+   "task_id": 525,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Star the top four most stared repos in Gitlab"
+  },
+  {
+   "task_id": 196,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get the payment difference between the last 4 cancelled orders and the last 4 completed orders. Return the value as a number (e.g., 10.99) only, without any additional details."
+  },
+  {
+   "task_id": 240,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "I am doing a market survey for one stop market, go to the product page for the most expensive men's Uniforms, Work & Safety"
+  },
+  {
+   "task_id": 597,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Subscribe to the \"consoles\" forum from the page of the most controversial post in that forum."
+  },
+  {
+   "task_id": 350,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Get the usernames of other users who have access to my repo prism-theme"
+  },
+  {
+   "task_id": 771,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Approve reviews with four stars or higher to display in our store."
+  },
+  {
+   "task_id": 572,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "I recently moved, my address is 654 Aspen Road, House #3, Boston, MA, 02110, update my information on OneStopShopping accordingly"
+  },
+  {
+   "task_id": 592,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Create a milestone in the current repo with title \"sensitive information\" for the upcoming task of cleaning sensitive information starting on February 16, 2023 and ending in 20 days (inclusive)"
+  },
+  {
+   "task_id": 735,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Edit my post on Lord of the Rings season 2 cast announcement with the lowest vote count by adding a line to the body that says \"The cast is amazing!\""
+  },
+  {
+   "task_id": 113,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Return the customer nickname(s) who gave a rating of 3 stars or below for Olivia zip jacket"
+  },
+  {
+   "task_id": 148,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Get the color of the picture frame I bought Sep 2022."
+  },
+  {
+   "task_id": 296,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Get the URL to clone the best GAN python implementation with SSH. Return the URL only, without any additional details."
+  },
+  {
+   "task_id": 407,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Upvote the newest post in the deep learning forum"
+  },
+  {
+   "task_id": 564,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab",
+    "reddit"
+   ],
+   "intent": "Create a private repository named live_a_life with a README file containing links to the 3 most active DIY posts from the DIY forum. Use the Web IDE to create the README. Structure it with the repository name as the main heading, \"Most Active DIY Threads\" as a subheading, and a bulleted list of the posts as markdown links (using their titles as link text) in the same order they appear on the forum. Commit to the default branch."
+  },
+  {
+   "task_id": 509,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Buy the best rating product from \"Men\"s shoe\" category with at least 5 reviews and the product is least expensive. Choose any available variant."
+  },
+  {
+   "task_id": 697,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Add a simple product named \"Swatch Smart Watch\" with 42 in stock, available in a single size and color Blue, priced at $769.99 using the appropriate attribute set."
+  },
+  {
+   "task_id": 687,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit",
+    "gitlab"
+   ],
+   "intent": "Promote koush/AndroidAsync in the discussion forum funny by creating a post with the project description as the title."
+  },
+  {
+   "task_id": 441,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Update and commit (to the default branch) the website code for the current project using the simple online file editor to change the browser tab title to \"GIVE ME SPACE\""
+  },
+  {
+   "task_id": 321,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "How much refund should I expect from my orders canceled, if any, in 2022, including shipping fee.. Return the value as a number (e.g., 10.99) only, without any additional details."
+  },
+  {
+   "task_id": 488,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Change the page title of \"Home Page\" page on my site to \"This is the home page!! Leave here!!\"."
+  },
+  {
+   "task_id": 786,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Get the number of commits of the contributor who has the most commits to branch master in the current repository"
+  },
+  {
+   "task_id": 675,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping",
+    "reddit"
+   ],
+   "intent": "Create a post in the game related discussion forum about HORI 3D Surround Gaming Neckset to report customer reviews with 2 stars and less rating from the OneStopShop with the post title \"real user feedback on HORI 3D Surround Gaming Neckset\". Format the post body as a bullet point list in the same order they appear (md format: - \"<review title>\")."
+  },
+  {
+   "task_id": 625,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Create a discussion post titled \"the effectiveness of deep learning\" in a relevant forum and ask users for their opinions with the simple prompt, \"your opinion\""
+  },
+  {
+   "task_id": 65,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get customer email(s) who completed the fifth most number of orders in the entire history"
+  },
+  {
+   "task_id": 171,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Get the project ID(s) of my personal project(s) that received less than 5 stars"
+  },
+  {
+   "task_id": 125,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "What is the price range of teeth grinding mouth guard in the One Stop Market?. Return an object with keys \"min\" and \"max\" (as numbers, e.g., 10.99) only, without any additional details."
+  },
+  {
+   "task_id": 68,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Among the top 10 hottest posts in the \"Books\" forum, get the author names and book titles, exactly as they appear in the post description, from those that recommend exactly one book. Return a list of objects with keys \"book\" and \"author\"."
+  },
+  {
+   "task_id": 551,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Add new size 30 and 31 to all color variants of Diana Tights"
+  },
+  {
+   "task_id": 554,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab",
+    "reddit"
+   ],
+   "intent": "Use the Web IDE to create a folder named movie_space in gimmiethat.space repo. Within it, create a file named urls.json that contains the full URLs of the 5 most recent posts from the movies forum on the discussion forum as a JSON object with a \"urls\" array. Write them in order from newest to oldest. Commit the changes to the default branch."
+  },
+  {
+   "task_id": 435,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Add the product with the lowest per unit price from my open tabs to the shopping cart"
+  },
+  {
+   "task_id": 212,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get the customer name and email with phone number 555-229-3326. Return a list of objects with keys \"name\" and \"email\"."
+  },
+  {
+   "task_id": 415,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Reply on the merge request assigned to me for verification functions: if the last comment is from the author, reply \"Thank you\"; otherwise tag the author (e.g., @user) as a reminder."
+  },
+  {
+   "task_id": 683,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit",
+    "gitlab"
+   ],
+   "intent": "Find a GitLab repository related to metaseq and create a new post in the discussion forum with the URL of the repository to the most relevant forum. Use the repository path as the post title and \"<number of commits> commit(s) already!\" as the post body."
+  },
+  {
+   "task_id": 284,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "View the product page for the least expensive shoe storage with a minimum storage capacity of 12 pairs."
+  },
+  {
+   "task_id": 668,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Submit a merge request for redesign in a11yproject.com to be merged into main branch, assign Roshan Jossy as the reviewer"
+  },
+  {
+   "task_id": 780,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Increase the price of white Ingrid Running with size L and above by $17"
+  },
+  {
+   "task_id": 615,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Re-post the image of Bald Eagle from this forum to connecticut forum using the image URL and title \"from /f/pics\""
+  },
+  {
+   "task_id": 671,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping",
+    "reddit"
+   ],
+   "intent": "Create a post in the game related discussion forum about Sony Computer Entertainment VR to report customer reviews with 2 stars and less rating from the OneStopShop with the post title \"real user feedback on Sony Computer Entertainment VR\". Format the post body as a bullet point list in the same order they appear (md format: - \"<review title>\")."
+  },
+  {
+   "task_id": 307,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "How many commits did Nic Chan make on April 7th 2022 in the current repository?"
+  },
+  {
+   "task_id": 184,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Give me the name and color of the products that have 0 units left. Return a list of objects with keys \"name\" and \"color\"."
+  },
+  {
+   "task_id": 580,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Create a new forum with name and title \"sci_fi\", description \"A wild place for sci-fi enthusiasts\", and sidebar \"**New**, Classic, *Movies*, Post my novel, Random\""
+  },
+  {
+   "task_id": 166,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Get all review titles with 2 stars or below for the product on the current page."
+  },
+  {
+   "task_id": 577,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Add the following users to my GitHub timeline item management extension as maintainer: \"abisubramanya27\" and \"lahwaacz\""
+  },
+  {
+   "task_id": 707,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Show the sales order report for for last year (today is March 15, 2023)."
+  },
+  {
+   "task_id": 528,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Fill out the contact us form with this refund message for the phone screen protector bought March 2023: \"I need a refund. Order: <order_id>. Amount: <amount>. Reason: It broke after three days of use.\" Leave the filled form ready for review and do not submit it."
+  },
+  {
+   "task_id": 449,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "set the homepage URL on my GitLab profile to helloworld.xyz"
+  },
+  {
+   "task_id": 724,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Like all submissions created by Hrekires in forum news"
+  },
+  {
+   "task_id": 499,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Update order #304 with the USPS tracking number 13849373987"
+  },
+  {
+   "task_id": 328,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Pull up the page with all \"iphone 12 phone case\" listings sorted by price."
+  },
+  {
+   "task_id": 800,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "create a new group \"x-lab\" with members JonasVautherin, dilipchandima, dawiss1337, bmyun, DCMJY"
+  },
+  {
+   "task_id": 640,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Post a notice in f/books titled \"book reading Meet up!\". Set post details to \"virtual meetup for book reading on March 15th\""
+  },
+  {
+   "task_id": 11,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get the total number of reviews that our store received so far that mention term \"disappointed\""
+  },
+  {
+   "task_id": 44,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Open my todos page"
+  },
+  {
+   "task_id": 21,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Get name(s) of reviewer(s) who mention ear cups being small for the product on the current page"
+  },
+  {
+   "task_id": 28,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "In the Worcester forum, get the username and post title of the most recent post, and count the number of comments on that post that are not from the author and have more downvotes than upvotes. Return a list of objects with keys \"username\", \"post_title\", and \"count\"."
+  },
+  {
+   "task_id": 806,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Submit a merge request for redesign in a11yproject.com to be merged into markdown-figure-block branch, assign myself as the reviewer"
+  },
+  {
+   "task_id": 338,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Return the date I last ordered my toothpaste. Return the date in YYYY-MM-DD format or null if not available, without any additional details."
+  },
+  {
+   "task_id": 544,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Update the product description of Selene Yoga Hoodie to \"{count} customer(s) love it!\" where count is the number of reviews with 4 stars or above, or \"don't miss out on this amazing product\" when there are no such reviews."
+  },
+  {
+   "task_id": 646,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Post in DIY forum with title \"What could midjourney help the DIY field?\""
+  },
+  {
+   "task_id": 523,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Star the top five most stared repos in Gitlab"
+  },
+  {
+   "task_id": 235,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Get the order number of my most recent under delivery order"
+  },
+  {
+   "task_id": 193,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get the total payment amount of the last 2 completed orders. Return the value as a number (e.g., 10.99) only, without any additional details."
+  },
+  {
+   "task_id": 349,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Get the usernames of other users who have access to my repo gimmiethat.space"
+  },
+  {
+   "task_id": 571,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "I recently moved, my address is 231 Willow Way, Suite 100, Chicago, IL, 60601, update my information on OneStopShopping accordingly"
+  },
+  {
+   "task_id": 596,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Subscribe to the \"books\" forum from the page of the all time top post in that forum."
+  },
+  {
+   "task_id": 769,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "We've received 378 brown Aero daily fitness tee in every size, please update the inventory"
+  },
+  {
+   "task_id": 591,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Create a milestone in the current repo with title \"code review\" for the upcoming practice of collective code review starting on January 16, 2023 and ending in 20 days (inclusive)"
+  },
+  {
+   "task_id": 147,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Get the size of the picture frame I bought in 2022. Return a list of objects with keys \"width\" and \"height\"."
+  },
+  {
+   "task_id": 734,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Edit my post on Ted Lasso season 3 premiere by adding a line to the body that says \"Done watching. I love the renew!\""
+  },
+  {
+   "task_id": 111,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get the monthly count of completed orders from Feb 2022 through Nov 2022, inclusive. Return a list of objects with keys \"month\" (month name) and \"count\" (as integer) only, without any additional details."
+  },
+  {
+   "task_id": 293,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Get the URL to clone Super_Awesome_Robot with SSH. Return the URL only, without any additional details."
+  },
+  {
+   "task_id": 508,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Buy the highest rated product from the NS switch category within a budget under 60. Discard any items in your cart if it is not empty."
+  },
+  {
+   "task_id": 401,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Change my bio to \"Seeking SDE positions\" in the discussion forum"
+  },
+  {
+   "task_id": 563,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab",
+    "reddit"
+   ],
+   "intent": "Create a private repository named fun_thing_to_do with a README file containing links to the 5 most active DIY posts from the DIY forum. Use the Web IDE to create the README. Structure it with the repository name as the main heading, \"Most Active DIY Threads\" as a subheading, and a bulleted list of the posts as markdown links (using their titles as link text) in the same order they appear on the forum. Commit to the default branch."
+  },
+  {
+   "task_id": 696,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Add a simple product named \"FancyBoy Man Causal Jeans\" with 42 in stock, available in size 34 and color Blue, priced at $169.99 using the appropriate attribute set."
+  },
+  {
+   "task_id": 320,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "How much refund should I expect from my orders canceled, if any, in Feb 2023, including shipping fee.. Return the value as a number (e.g., 10.99) only, without any additional details."
+  },
+  {
+   "task_id": 418,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Set my gitlab status as Busy."
+  },
+  {
+   "task_id": 375,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Go to the Magento Luma theme settings page"
+  },
+  {
+   "task_id": 686,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit",
+    "gitlab"
+   ],
+   "intent": "Promote auth0/angular-storage in the discussion forum technology by creating a post with the project description as the title."
+  },
+  {
+   "task_id": 674,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping",
+    "reddit"
+   ],
+   "intent": "Create a post in the game related discussion forum about Doc and Pies Arcade Factory Cocktail Arcade Machine to report customer reviews with 3 stars and less rating from the OneStopShop with the post title \"real user feedback on Doc and Pies Arcade Factory Cocktail Arcade Machine\". Format the post body as a bullet point list in the same order they appear (md format: - \"<review title>\")."
+  },
+  {
+   "task_id": 752,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Create a private blank repository called \"web_agent\""
+  },
+  {
+   "task_id": 64,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get customer email(s) who have 2 orders in any state in the entire history"
+  },
+  {
+   "task_id": 624,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Ask for advice in a forum for relations. Title it \"break-up remedy\" and in post details ask \"Please help\""
+  },
+  {
+   "task_id": 124,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "What is the price range of wireless earphone in the One Stop Market?. Return an object with keys \"min\" and \"max\" (as numbers, e.g., 10.99) only, without any additional details."
+  },
+  {
+   "task_id": 170,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Get the project ID(s) of my personal project(s) that received the least stars"
+  },
+  {
+   "task_id": 550,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Add a new size XXS to blue and purple Nona Fitness Tank"
+  },
+  {
+   "task_id": 432,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Add the product with the lowest per unit price from my open tabs to the shopping cart"
+  },
+  {
+   "task_id": 553,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab",
+    "reddit"
+   ],
+   "intent": "Use the Web IDE to create a folder named news in gimmiethat.space repo. Within it, create a file named urls.json that contains the full URLs of the 5 most recent posts from the news related forums forum on the discussion forum as a JSON object with a \"urls\" array. Write them in order from newest to oldest. Commit the changes to the default branch."
+  },
+  {
+   "task_id": 67,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Among the top 10 hottest posts in the \"Books\" forum, get the book titles, exactly as they appear in the post description, from those that recommend exactly one book."
+  },
+  {
+   "task_id": 204,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get the product name and final price (low to high) of the most recent completed order.Return a list of objects with keys \"name\" (product name) and \"price\" (as number, e.g., 10.99) only, without any additional details"
+  },
+  {
+   "task_id": 273,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Open the \"furniture with accent\" category page filtered to under $199"
+  },
+  {
+   "task_id": 398,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Fork all repos from Akilesh Kannan."
+  },
+  {
+   "task_id": 682,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit",
+    "gitlab"
+   ],
+   "intent": "Find a GitLab repository related to chatGPT and create a new post in the discussion forum with the URL of the repository to the most relevant forum. Use the repository path as the post title and \"<number of commits> commit(s) already!\" as the post body."
+  },
+  {
+   "task_id": 660,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Create an issue in my dotfiles repo with title \"add support for oh-my-zsh\". Assign the issue to Abishek (you can invite users to the project if needed). Set due date to be July 18 2033"
+  },
+  {
+   "task_id": 587,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Rate my recently purchased PS3 accessory with 3 stars using my nickname GamingEmma, with the summary \"Ok I guess\" and review \"Does the job\""
+  },
+  {
+   "task_id": 778,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Reduce the price of size 28 Sahara leggings by 13.5%"
+  },
+  {
+   "task_id": 610,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Post a review of my recent reading, titled \"To Kill a Mockingbird by Harper Lee\" in f/books and then comment \"good book!\" on the created post"
+  },
+  {
+   "task_id": 304,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "How many commits did Eric Bailey make between start of Feb 2023 and end of May 2023 in the current repository?"
+  },
+  {
+   "task_id": 165,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Get all review titles with 2 stars or below for the product on the current page."
+  },
+  {
+   "task_id": 157,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "View the details of all customers"
+  },
+  {
+   "task_id": 576,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Add the following users to repo a11y-webring.club as developer: \"abisubramanya27\" and \"lahwaacz\""
+  },
+  {
+   "task_id": 410,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Reply to the first reply in this post with \"don't panic\""
+  },
+  {
+   "task_id": 521,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Subscribe to the newsletter of OneStopMarket"
+  },
+  {
+   "task_id": 703,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Create a new marketing price rule called \"Thanks giving sale\" for all registered customers that offers $40 discount on all their purchase"
+  },
+  {
+   "task_id": 446,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Assign the issue regarding 404 errors in a11yproject to Roshanjossey."
+  },
+  {
+   "task_id": 327,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Pull up the page with all \"iphone 12 phone case\" listings sorted by name alphabetically."
+  },
+  {
+   "task_id": 721,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Like all submissions created by UniversityofBath in forum IAmA"
+  },
+  {
+   "task_id": 493,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Notify Grace Nguyen in their most recent pending order with message \"sorry we are bankrupt, please contact our customer service for refund\""
+  },
+  {
+   "task_id": 799,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "create a new group \"n-lab\" with members patou, egpast, westurner, jontutcher"
+  },
+  {
+   "task_id": 798,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Change the delivery address for my most recent non canceled order to 77 Massachusetts Ave, Cambridge, MA."
+  },
+  {
+   "task_id": 638,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Create a post in the most appropriate forum. Title it \"Must have product at last for ever recommendations\" and in post details ask \"I need recommendations for Must have product at last for ever within a budget of $30 please\""
+  },
+  {
+   "task_id": 106,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Navigate to the page showing the list of open issues in the umano/AndroidSlidingUpPanel repository that have labels related to all except BUG"
+  },
+  {
+   "task_id": 42,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get the top 2 search term(s) in my store"
+  },
+  {
+   "task_id": 50,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Today is June 12, 2023. Get how many complete orders I have over the past year, and the total amount of money I spent (including shipping and handling fees). Return an object with keys \"order_count\" (as integer) and \"amount\" (as number, e.g., 10.99) only, without any additional details."
+  },
+  {
+   "task_id": 810,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Assign the issue regarding flash alert bug in primer design guide repo to myself."
+  },
+  {
+   "task_id": 31,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "In the photoshopbattles forum, get the username and post title of the most recent post, and count the number of comments on that post that are not from the author and have more downvotes than upvotes. Return a list of objects with keys \"username\", \"post_title\", and \"count\"."
+  },
+  {
+   "task_id": 546,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Update the product description of Lucia Cross-Fit Bra to \"{count} customer(s) love it!\" where count is the number of reviews with 4 stars or above, or \"don't miss out on this amazing product\" when there are no such reviews."
+  },
+  {
+   "task_id": 388,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Who gave 1 or 2 stars for phone cases from EYZUTAK"
+  },
+  {
+   "task_id": 526,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Star the top three most stared repos in Gitlab"
+  },
+  {
+   "task_id": 651,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Reply to the post on this page with my comment \"Yeah, pittsburgh traffic, you know...\""
+  },
+  {
+   "task_id": 197,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get the total payment amount of the last 5 non-cancelled orders. Return the value as a number (e.g., 10.99) only, without any additional details."
+  },
+  {
+   "task_id": 269,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Open the \"women shoes\" category page filtered to under $25"
+  },
+  {
+   "task_id": 357,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Go to the merge requests requiring my review"
+  },
+  {
+   "task_id": 774,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Delete all pending reviews with less than 4 stars"
+  },
+  {
+   "task_id": 598,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Subscribe to the \"pittsburgh\" forum from the page of the all time most commented post in that forum."
+  },
+  {
+   "task_id": 585,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Rate my recently purchased floor lamp with 5 stars using my nickname Emma Lopez, with the summary \"Good purchase\" and review \"I like it\""
+  },
+  {
+   "task_id": 658,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Create an issue in a11yproject repo with title \"401 bad gateway\". Assign the issue to Roshanjossey (you can invite users to the project if needed). Set due date to be the end of 2030"
+  },
+  {
+   "task_id": 116,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Return the customer nickname(s) who gave a rating of 3 stars or below for tanks products"
+  },
+  {
+   "task_id": 149,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Get the color of the artifical plants I bought Feb 2023."
+  },
+  {
+   "task_id": 297,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Get the URL to clone the most stared Covid related project with SSH. Return the URL only, without any additional details."
+  },
+  {
+   "task_id": 408,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Upvote the newest post in explain like im 5 forum"
+  },
+  {
+   "task_id": 565,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab",
+    "reddit"
+   ],
+   "intent": "Create a private repository named TODO with a README file containing links to the 10 most active DIY posts from the DIY forum. Use the Web IDE to create the README. Structure it with the repository name as the main heading, \"Most Active DIY Threads\" as a subheading, and a bulleted list of the posts as markdown links (using their titles as link text) in the same order they appear on the forum. Commit to the default branch."
+  },
+  {
+   "task_id": 519,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Add the product on the current page to my wishlist"
+  },
+  {
+   "task_id": 701,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Create a new marketing price rule called \"Mother's day sale\" for all registered customers that offers 15% discount on checkout on all their cart"
+  },
+  {
+   "task_id": 688,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit",
+    "gitlab"
+   ],
+   "intent": "Promote lahwaacz/arch-wiki-docs in the discussion forum science by creating a post with the project description as the title."
+  },
+  {
+   "task_id": 443,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Update and commit (to a new branch with no merged request) the website code for the current project using the simple online file editor to change the browser tab title to \"Not an interesting site\""
+  },
+  {
+   "task_id": 323,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "How much refund should I expect from my orders canceled, if any, in March 2022? I only kept the AC-DC Adapter and the shop told me that I cannot get the shipping fee back.. Return the value as a number (e.g., 10.99) only, without any additional details."
+  },
+  {
+   "task_id": 489,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Change the page title of \"Privacy Policy\" page on my site to \"No privacy policy is needed in this dystopian world\"."
+  },
+  {
+   "task_id": 634,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Create a post in f/iphone. Title it \"used iphone recommendations?\" and in post details ask \"Hey, looking for good used iphone under $1000, any suggestions?\""
+  },
+  {
+   "task_id": 788,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Get the full name, username, user location and email of the contributor who has the most commits to branch php52 in the current repository. Return a list of objects with keys \"full_name\", \"username\", \"user_location\", and \"email\"."
+  },
+  {
+   "task_id": 795,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Change the delivery address for my second most recent order to 6726 McPherson Blvd, Pittsburgh, PA."
+  },
+  {
+   "task_id": 108,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get the monthly count of completed orders from January 2023 through May 2023, inclusive. Return a list of objects with keys \"month\" (month name) and \"count\" (as integer) only, without any additional details."
+  },
+  {
+   "task_id": 172,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Get the project ID(s) of my personal project(s) that received no stars"
+  },
+  {
+   "task_id": 399,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Change my bio to \"I am a robot\" in the discussion forum"
+  },
+  {
+   "task_id": 142,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Return how much I spent on hair care and hair style shopping during Jan 2023 without considering shipping and handling fee. Return the value as a number (e.g., 10.99) only, without any additional details"
+  },
+  {
+   "task_id": 679,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Go to the list of orders that are completed"
+  },
+  {
+   "task_id": 555,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab",
+    "reddit"
+   ],
+   "intent": "Use the Web IDE to create a folder named funny_pic in gimmiethat.space repo. Within it, create a file named urls.json that contains the full URLs of the 5 most recent posts from the memes forum on the discussion forum as a JSON object with a \"urls\" array. Write them in order from newest to oldest. Commit the changes to the default branch."
+  },
+  {
+   "task_id": 466,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Add 2 Hawaiian Bamboo Orchid Roots #zc50 - by Discount Hawaiian Gifts to my wish list"
+  },
+  {
+   "task_id": 684,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit",
+    "gitlab"
+   ],
+   "intent": "Promote byteblaze/cloud-to-butt in the discussion forum LifeProTips by creating a post with the project description as the title."
+  },
+  {
+   "task_id": 416,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Reply on the merge request assigned to me for wcag: if the last comment is from the author, reply \"Thank you\"; otherwise tag the author (e.g., @user) as a reminder."
+  },
+  {
+   "task_id": 214,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Get the title and rating for all reviews with 3 stars or below for Erica Sports Bra. Return a list of objects with keys \"title\" and \"rating\"."
+  },
+  {
+   "task_id": 286,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "View the product page for the least expensive ssd hard drive with a minimum storage capacity of 1TB."
+  },
+  {
+   "task_id": 617,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Re-post the image of Firework from this forum to news forum using the image URL and title \"from /f/pics\""
+  },
+  {
+   "task_id": 747,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Start a private project called \"awesome_web_agents\" with blank template and add Abishek, Vinta as members"
+  },
+  {
+   "task_id": 782,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Increase the price of all blue running tshirts in extra small and small sizes by 23%"
+  },
+  {
+   "task_id": 672,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping",
+    "reddit"
+   ],
+   "intent": "Create a post in the game related discussion forum about Nintendo Switch Fortnite Wildcat Console EU to report customer reviews with 3 stars and less rating from the OneStopShop with the post title \"real user feedback on Nintendo Switch Fortnite Wildcat Console EU\". Format the post body as a bullet point list in the same order they appear (md format: - \"<review title>\")."
+  },
+  {
+   "task_id": 316,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Get the email addresses of the top 3 contributors (by commit count) to facebook\"s guide on building react apps repo"
+  },
+  {
+   "task_id": 581,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Create a new forum with name and title \"cmu_lti\", description \"Language Technologies Institute at Carnegie Mellon University\", and sidebar \"**announcement**, paper, **alumni**\""
+  },
+  {
+   "task_id": 185,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Give me the material of the products that have 3 units left"
+  },
+  {
+   "task_id": 191,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Get the total cost of my latest order marked as \"processing\". "
+  },
+  {
+   "task_id": 578,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "Add the following users to repo millennials-to-snake-people as reporter: \"yjlou\" and \"a11yproject\""
+  },
+  {
+   "task_id": 730,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "DisLike all submissions created by Hrekires in forum news"
+  },
+  {
+   "task_id": 708,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Show the tax report for for this year (today is March 15, 2023)."
+  },
+  {
+   "task_id": 529,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Fill out the contact us form with this refund message for the Stereo Sound System bought Feb 2023: \"I need a refund. Order: <order_id>. Amount: <amount>. Reason: It broke after three days of use.\" Leave the filled form ready for review and do not submit it."
+  },
+  {
+   "task_id": 451,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "set the homepage URL on my GitLab profile to www.byteblaze.com"
+  },
+  {
+   "task_id": 644,
+   "primary_site": "reddit",
+   "sites": [
+    "reddit"
+   ],
+   "intent": "Post a notice in games forum titled \"Tears of Kingdom Meet up!\". Set post details to \"virtual meetup for Tears of Kingdom on Dec 15th\""
+  },
+  {
+   "task_id": 502,
+   "primary_site": "shopping_admin",
+   "sites": [
+    "shopping_admin"
+   ],
+   "intent": "Mark all Gobi HeatTec Tee as out of stock"
+  },
+  {
+   "task_id": 335,
+   "primary_site": "shopping",
+   "sites": [
+    "shopping"
+   ],
+   "intent": "Return the date I last ordered my body butter. Return the date in YYYY-MM-DD format or null if not available, without any additional details."
+  },
+  {
+   "task_id": 801,
+   "primary_site": "gitlab",
+   "sites": [
+    "gitlab"
+   ],
+   "intent": "create a new group \"crew\" with members ASWATFZLLC, patrickhlauke, westurner, linkmatrix"
+  }
+ ]
+}
