@@ -1,1 +1,1 @@
-{"mode": "smoke", "arms": ["agent-browser"], "tasks": ["hn"], "reps": 1, "model": "anthropic/claude-sonnet-5", "max_turns": 25, "nonce": 7}
+{"mode": "run", "arms": ["agent-browser"], "tasks": ["hn", "wiki", "mdn"], "reps": 1, "rep_start": 2, "model": "anthropic/claude-sonnet-5", "max_turns": 25, "nonce": 8}
