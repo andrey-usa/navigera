@@ -1,10 +1,10 @@
 {
-  "mode": "smoke",
+  "mode": "run",
   "model": "anthropic/claude-sonnet-5",
   "offset": 0,
   "count": 8,
   "max_spend": 3.0,
   "max_turns": 40,
   "deadline_minutes": 150,
-  "nonce": 1
+  "nonce": 2
 }
