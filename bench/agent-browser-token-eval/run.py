@@ -706,7 +706,8 @@ def run(key, config):
     records = []
     spent = 0.0
     for arm in config["arms"]:
-        for rep in range(1, config["reps"] + 1):
+        for rep in range(config.get("rep_start", 1),
+                         config.get("rep_start", 1) + config["reps"]):
             for task_id in config["tasks"]:
                 if spent > SPEND_CAP:
                     print(f"SPEND CAP ${SPEND_CAP} reached at ${spent:.4f}; stopping")
