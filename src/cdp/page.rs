@@ -2449,6 +2449,20 @@ const WIRING_MAX: Duration = Duration::from_secs(5);
 /// on 0.15.0).
 const HASH_WAIT: Duration = Duration::from_millis(250);
 
+/// `NAVIGERA_NO_CLICK_CHECK` (a diagnostic knob): no check of what a click
+/// reached. Read once, as the process's other knobs are.
+fn click_check_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("NAVIGERA_NO_CLICK_CHECK").is_some())
+}
+
+/// `NAVIGERA_AX_SOURCE=chrome|dom|both`: which tree a read prints (for
+/// comparing them), read once.
+fn ax_source() -> Option<&'static str> {
+    static SOURCE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SOURCE.get_or_init(|| std::env::var("NAVIGERA_AX_SOURCE").ok()).as_deref()
+}
+
 /// Tests only: how long after a press its arrival is read
 /// (`NAVIGERA_TEST_CLICK_READ_DELAY_MS`), as on a loaded machine, so that a
 /// page's timer lands between the two.
@@ -5717,7 +5731,7 @@ impl Page {
     fn counts_press(&self) -> bool {
         const_calls()
             && !self.shared.is_single_target()
-            && std::env::var_os("NAVIGERA_NO_CLICK_CHECK").is_none()
+            && !click_check_off()
             && wiring_check()
             && self.shared.nav_state(&self.session_id).committed_at.is_none_or(|t| t.elapsed() < YOUNG_PAGE)
     }
@@ -6717,7 +6731,7 @@ impl Page {
         }
         // Watch what the click changes (not on Lightpanda: no layout, so its
         // clicks are DOM events anyway).
-        let effects = !self.shared.is_single_target() && std::env::var_os("NAVIGERA_NO_CLICK_CHECK").is_none();
+        let effects = !self.shared.is_single_target() && !click_check_off();
         let young_ms = if again > 0 && wiring_check() { YOUNG_PAGE.as_millis() as u64 } else { 0 };
         let started = std::time::Instant::now();
         // What listens is counted in the page as the press comes (see
@@ -6901,8 +6915,7 @@ impl Page {
         // round trip: counted in the page as the press came (CLICK_PREP), so
         // a listener the page adds after it isn't. A handler the click
         // itself added is, which only ever stops another click.
-        let check = point.get("check").and_then(Value::as_bool) == Some(true)
-            && std::env::var_os("NAVIGERA_NO_CLICK_CHECK").is_none(); // diagnostic knob
+        let check = point.get("check").and_then(Value::as_bool) == Some(true) && !click_check_off(); // diagnostic knob
         let Arrival { arrived, heard, missed, mut off, nav: nav_read, effect: first_effect } = if check {
             self.press_arrived(young, nav, armed, timeout)
         } else {
@@ -9490,7 +9503,7 @@ impl Page {
         // A large page's tree is built from the DOM snapshot; anything that
         // path can't serve falls back to Chrome's tree below.
         // `NAVIGERA_AX_SOURCE=chrome|dom` picks one (for comparing them).
-        let forced = std::env::var("NAVIGERA_AX_SOURCE").ok();
+        let forced = ax_source();
         // A read that may be patched asks for the document's listeners in
         // the same round trip as the node count (see `read_delta`).
         *self.listeners_started.lock().unwrap() = None;
@@ -9518,7 +9531,7 @@ impl Page {
         };
         // `both`: Chrome's tree, a separator line, then the snapshot's, of
         // the same page load (for checking one against the other).
-        if tree_opts && forced.as_deref().map(str::trim) == Some("both") {
+        if tree_opts && forced.map(str::trim) == Some("both") {
             let chrome = self.ax_tree_full(timeout, opts, None)?;
             let dom = self.ax_tree_dom(timeout, opts, None, false)?;
             return Ok(Value::String(format!(
@@ -9528,7 +9541,7 @@ impl Page {
             )));
         }
         let from_dom = tree_opts
-            && match forced.as_deref().map(str::trim) {
+            && match forced.map(str::trim) {
                 Some("dom") => true,
                 Some(_) => false,
                 None => nodes.is_some(),
@@ -9755,7 +9768,7 @@ impl Page {
     /// The elements with a click, mousedown or mouseup listener of their
     /// own (what `isClickable` counts besides links, fields and editable
     /// text), in every document: one call, ~5 ms on a 10,000-row page.
-    fn listeners(&self, timeout: Duration) -> Option<std::collections::HashSet<i64>> {
+    fn listeners(&self, timeout: Duration) -> Option<FxSet<i64>> {
         let started = std::time::Instant::now();
         // The document is kept between reads (see `kept_object`); one from
         // a document since replaced is refused, and asked for again.

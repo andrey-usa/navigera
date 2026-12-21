@@ -50,6 +50,19 @@ All notable changes to this project are documented here. The format follows
   -0.10 ms [-0.13, -0.06], within what its A/A moved (-0.16 [-0.51,
   +0.02]), and snapshot-again -0.09 [-0.23, +0.00]; no op resolved a
   change.
+- A read patched from the last one, and the change report of a click,
+  fill or press after a read, do less work around the reading: the
+  elements with a listener are looked up with the same fast hash the
+  snapshot's node ids use (one lookup per element each such read), and
+  the timing and diagnostic switches are read from the environment once
+  instead of on every call (several thousand instructions a call with
+  the static build). The answer is the same. Measured with callgrind
+  (the static release build, Chrome 158, the benchmark's page_a, 20
+  reps): an `ax` made after a script cleared two fields 6.81M -> 6.51M
+  instructions; a click on the order button after a read, with its
+  change report, 7.81M -> 7.48M. No time is claimed: that is below what
+  the ops A/B resolves on CI (its A/A moved snapshot by 0.16 ms in run
+  [50741920600](https://github.com/andrey-usa/navigera/actions/runs/50741920600)).
 
 ### Fixed
 
