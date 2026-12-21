@@ -1,0 +1,51 @@
+name: assistantbench-eval
+
+# AssistantBench tasks driven by anthropic/claude-sonnet-5 over the
+# navigera MCP server (bench/assistantbench-eval/run.py). The config
+# file in the branch selects smoke vs paid run and the task slice; a
+# push to the experiment branch is the dispatch. Keys:
+# OPENROUTER_API_KEY in the `main` environment.
+
+on:
+  push:
+    branches: [experiment-83]
+    paths:
+      - bench/assistantbench-eval/**
+      - .github/workflows/assistantbench-eval.yml
+
+permissions:
+  contents: read
+
+jobs:
+  eval:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    environment: main
+    env:
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - name: Chrome and navigera
+        run: |
+          echo "CHROME_BIN=$(which google-chrome)" >> "$GITHUB_ENV"
+          google-chrome --version
+          node --version
+          npm install -g navigera@0.20.0
+          navigera --version
+      - name: AssistantBench eval
+        run: python3 bench/assistantbench-eval/run.py
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: assistantbench-eval-results
+          path: bench/assistantbench-eval/results.json
+          if-no-files-found: ignore

@@ -1,0 +1,1 @@
+{"concurrency":4,"count":214,"max_turns":35,"mode":"smoke","nonce":1,"order":"file","per_task_cost_cap_usd":0.6,"spend_cap_usd":5.0,"split":"all","start":0,"task_timeout_s":900}
