@@ -505,8 +505,19 @@ def run_task(key, task, config, spend):
         record["server_info"] = mcp.server_info
         tools = openai_tools(mcp.tools())
         record["tool_count"] = len(tools)
-        messages = [{"role": "system", "content": SYSTEM},
-                    {"role": "user", "content": task["task"]}]
+        # Prompt caching: breakpoints on the system prompt, the task,
+        # and (rolling) the latest tool result. History is then kept
+        # verbatim instead of stubbed, so the cached prefix matches.
+        cache = bool(config.get("prompt_cache", True))
+
+        def cached_text(text):
+            if not cache:
+                return text
+            return [{"type": "text", "text": text,
+                     "cache_control": {"type": "ephemeral"}}]
+
+        messages = [{"role": "system", "content": cached_text(SYSTEM)},
+                    {"role": "user", "content": cached_text(task["task"])}]
         while turns < max_turns:
             if time.time() - started > timeout:
                 termination = "task_timeout"
@@ -514,7 +525,18 @@ def run_task(key, task, config, spend):
             if cost >= cost_cap:
                 termination = "per_task_cost_cap"
                 break
-            prune_history(messages)
+            if cache:
+                # Move the rolling breakpoint to the latest message:
+                # unwrap previously wrapped tool results, wrap the last.
+                for m in messages:
+                    if m.get("role") == "tool" and \
+                            isinstance(m.get("content"), list):
+                        m["content"] = m["content"][0]["text"]
+                last = messages[-1]
+                if last.get("role") == "tool":
+                    last["content"] = cached_text(last["content"])
+            else:
+                prune_history(messages)
             try:
                 resp = chat(key, messages, tools)
             except RuntimeError as e:

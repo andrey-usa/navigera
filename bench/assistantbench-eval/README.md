@@ -18,8 +18,10 @@ predictions; nothing is submitted anywhere by this harness.
   `max_tokens=4096` per turn (in-flight credit reservation cap),
   402/429 backoff; credit deaths are infrastructure failures.
 - Per task: at most 35 model turns, 900 s wall, $0.60 model cost.
-  Tool results are capped at 40,000 chars; all but the 8 most
-  recent tool results are stubbed out of the history.
+  Tool results are capped at 40,000 chars. Prompt caching is on
+  (breakpoints on system, task, and the latest tool result), so
+  history is kept verbatim; without caching, all but the 8 most
+  recent tool results would be stubbed out instead.
 - The agent has no search API; it searches by navigating to a
   search engine. It must end with `The final answer is: ...`, or an
   empty answer to abstain instead of guessing.
