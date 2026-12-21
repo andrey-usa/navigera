@@ -39,7 +39,7 @@ jobs:
           echo "CHROME_BIN=$(which google-chrome)" >> "$GITHUB_ENV"
           google-chrome --version
           node --version
-          npm install -g agent-browser@0.45.1
+          npm install -g agent-browser@0.45.1 navigera@0.20.0
           agent-browser install
           agent-browser --version
       - name: Token eval

@@ -522,7 +522,7 @@ def cli(cmd, env_extra=None, timeout=120):
 def latency():
     """Their 8 scenarios; setup untimed, 1 warmup + 10 measured."""
     ab_env = {"AGENT_BROWSER_SESSION": "latency-eval"}
-    nav = ["npx", "-y", "navigera@0.20.0", "-s", "latency-eval"]
+    nav = ["navigera", "-s", "latency-eval"]  # 0.20.0, global install
     arms = {
         "agent-browser": {
             "open_blank": lambda: cli(["agent-browser", "open", "about:blank"], ab_env),
@@ -548,6 +548,7 @@ def latency():
         },
     }
     scenarios = {}
+    cli(nav + ["start"])
     for arm, ops in arms.items():
         print(f"== latency {arm}", flush=True)
         results = {}
@@ -668,6 +669,12 @@ def smoke(key, config):
                     ok = False
             shell_run("agent-browser close", session, timeout=30)
     lat = latency()
+    for arm, scenarios in lat.items():
+        for name, res in scenarios.items():
+            if res["errors"]:
+                print(f"  latency {arm} {name}: {len(res['errors'])} errors, "
+                      f"first: {res['errors'][0][:160]!r}")
+                ok = False
     (HERE / "results.json").write_text(json.dumps(
         {"config": config, "latency": lat}, indent=1))
     print("SMOKE", "OK" if ok else "FAILED")
