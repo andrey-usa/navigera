@@ -47,9 +47,9 @@ KEEP_FULL_RESULTS = 6
 
 SYSTEM = """You are a web agent operating a ServiceNow instance through browser tools. You are already logged in and on the task's start page.
 
-Complete the task in the user message exactly as specified. Work efficiently: take a snapshot to see the page, act on element refs, and re-snapshot after navigation or when refs go stale. ServiceNow pages often put content in iframes; the snapshot covers them. Fill every required field with the exact values given. Submit/save/order as the task requires and wait for confirmation before finishing.
+Complete the task in the user message exactly as specified. The first user message includes a snapshot of the start page; act on its element refs immediately. Do not navigate away, check history, or expand the tool list. Batch independent actions in one turn: fill all form fields whose refs you already have in a single turn with parallel tool calls. Re-snapshot only after navigation, submission, or when refs go stale. ServiceNow pages often put content in iframes; the snapshot covers them. Fill every required field with the exact values given, including reference fields (type the value, then click the matching suggestion). Submit/save/order as the task requires and wait for confirmation before finishing.
 
-You have at most 15 turns. When the task is complete, reply with a short summary and no tool calls. If the task asks a question (knowledge base, dashboard, chart), end your reply with exactly one line:
+You have at most 15 turns; budget them so the submission happens by turn 12. When the task is complete, reply with a short summary and no tool calls. If the task asks a question (knowledge base, dashboard, chart), end your reply with exactly one line:
 The final answer is: ANSWER
 with the concise answer. If you cannot complete the task, say so plainly instead of guessing.
 """
@@ -378,8 +378,12 @@ def run_episode(key, slot, task_def, seed, instance_entry, SNowInstance,
         record["server_info"] = mcp.server_info
         tools = openai_tools(mcp.tools())
         record["tool_count"] = len(tools)
+        initial = mcp.tool_call("browser_snapshot", {})
+        record["initial_snapshot_chars"] = len(initial)
         messages = [{"role": "system", "content": SYSTEM},
-                    {"role": "user", "content": goal}]
+                    {"role": "user", "content":
+                     goal + "\n\nSnapshot of the start page:\n"
+                     + initial[:RESULT_CAP]}]
         while turns < max_turns:
             if time.time() - started > timeout:
                 termination = "episode_timeout"
@@ -452,7 +456,7 @@ def run_episode(key, slot, task_def, seed, instance_entry, SNowInstance,
             record["teardown_errors"] = teardown_episode(task, page)
         if mcp is not None:
             mcp.close()
-    infra = reward is None
+    infra = reward is None or termination == "model_error"
     record.update({
         "turns": turns, "tool_calls": calls,
         "tool_call_count": len(calls),
