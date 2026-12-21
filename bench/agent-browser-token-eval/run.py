@@ -355,11 +355,14 @@ def openai_tools(mcp_tools):
 # ---------------------------------------------------------------- model loop
 
 def chat(key, model, messages, tools):
+    # max_tokens caps the in-flight credit reservation; observed
+    # per-turn outputs are a few hundred tokens on both arms.
     body = {"model": model, "messages": messages, "tools": tools,
-            "tool_choice": "auto", "usage": {"include": True}}
+            "tool_choice": "auto", "max_tokens": 4096,
+            "usage": {"include": True}}
     data = json.dumps(body).encode()
     last = None
-    for attempt in range(4):
+    for attempt in range(6):
         req = urllib.request.Request(API, data=data, method="POST")
         req.add_header("Content-Type", "application/json")
         req.add_header("Authorization", f"Bearer {key}")
@@ -369,6 +372,11 @@ def chat(key, model, messages, tools):
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:300]
             last = f"HTTP {e.code}: {detail}"
+            if e.code == 402:
+                # In-flight budget contention on the shared key:
+                # wait for concurrent requests to settle, then retry.
+                time.sleep(45 * (attempt + 1))
+                continue
             if e.code not in (429, 500, 502, 503, 504):
                 break
         except Exception as e:
