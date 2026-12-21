@@ -1,1 +1,1 @@
-{"concurrency": 3, "count": 33, "episode_timeout_s": 900, "max_turns": 15, "mode": "run", "nonce": 3, "per_episode_cost_cap_usd": 1.0, "reps": 1, "seed_base": 42, "spend_cap_usd": 12.0, "start": 0}
+{"concurrency": 3, "count": 33, "episode_timeout_s": 900, "max_turns": 15, "mode": "smoke", "nonce": 4, "per_episode_cost_cap_usd": 1.0, "reps": 1, "seed_base": 42, "spend_cap_usd": 12.0, "start": 0}
