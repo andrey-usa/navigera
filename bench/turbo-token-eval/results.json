@@ -1,0 +1,381 @@
+{
+ "fixture_hashes_sha256_16": {
+  "/dense": "50e6025ce26369f7",
+  "/complex-form": "6b46f7e7ab068175",
+  "/warmup": "b6d0eee788655c88"
+ },
+ "reps": 3,
+ "tokenizer": "tiktoken o200k_base",
+ "turbo": {
+  "server": {
+   "name": "turbo-browser-mcp",
+   "version": "0.7.8"
+  },
+  "cells": {
+   "dense_snapshot_capped4000": {
+    "chars": 4014,
+    "tokens": 1152,
+    "tokens_all": [
+     1152,
+     1152,
+     1152
+    ],
+    "ms_median": 40.0,
+    "ms_all": [
+     55.3,
+     40.0,
+     31.7
+    ],
+    "sample": "tabId=1 | chars=3968 | truncated=true | ms=52\nURL: http://127.0.0.1:35067/dense\nTitle: Dense SaaS Operations Console\nMode: interactive | Frames: 1 | Elements: 149\n[f0:e1] <a> \"Nav Workspace 1\" href=\"#section-0\"\n[f0:e2] <a> \"Nav Workspace 2\" href=\"#section-1\"\n[f0:e3] <a> \"Nav Workspace 3\" href=\"#section-2\"\n[f0:e4] <a> \"Nav Workspace 4\" href=\"#section-3\"\n[f0:e5] <a> \"Nav Workspace 5\" href=\"#section-4\"\n[f0:e6] <a> \"Nav Workspace 6\" href=\"#section-5\"\n[f0:e7] <a> \"Nav Workspace 7\" href=\"#section-6\"\n[f0:e8] <a> \"Nav Workspace 8\" href=\"#section-7\"\n[f0:e9] <button> \"Add Dynamic Field\"\n[f0:e10] <button"
+   },
+   "post_click_click_output": {
+    "chars": 83,
+    "tokens": 28,
+    "tokens_all": [
+     28,
+     28,
+     28
+    ],
+    "ms_median": 300.0,
+    "ms_all": [
+     297.4,
+     300.4,
+     300.0
+    ],
+    "sample": "{\"tabId\":1,\"ok\":true,\"action\":\"click\",\"frameIdx\":0,\"button\":\"left\",\"elapsedMs\":294}"
+   },
+   "post_click_delta": {
+    "chars": 4002,
+    "tokens": 1125,
+    "tokens_all": [
+     1125,
+     1125,
+     1125
+    ],
+    "ms_median": 23.2,
+    "ms_all": [
+     22.4,
+     24.8,
+     23.2
+    ],
+    "sample": "tabId=1 | chars=3956 | truncated=true | ms=21\nURL: http://127.0.0.1:35067/dense\nTitle: Dense SaaS Operations Console\nMode: interactive | Frames: 1 | Elements: 150 | Delta: true\n*[f0:e150] <input:text> \"DynamicToken\"\n*[f0:e58] <button> \"Inventory Action Row Item #48 - Configure Settings\"\n*[f0:e59] <button> \"Inventory Action Row Item #49 - Configure Settings\"\n*[f0:e60] <button> \"Inventory Action Row Item #50 - Configure Settings\"\n*[f0:e61] <button> \"Inventory Action Row Item #51 - Configure Settings\"\n*[f0:e62] <button> \"Inventory Action Row Item #52 - Configure Settings\"\n*[f0:e63] <button> \"Inve"
+   },
+   "dense_snapshot_uncapped": {
+    "chars": 10605,
+    "tokens": 2889,
+    "tokens_all": [
+     2889,
+     2889,
+     2889
+    ],
+    "ms_median": 35.4,
+    "ms_all": [
+     34.5,
+     35.4,
+     37.6
+    ],
+    "sample": "tabId=2 | chars=10557 | truncated=false | ms=32\nURL: http://127.0.0.1:35067/dense\nTitle: Dense SaaS Operations Console\nMode: interactive | Frames: 1 | Elements: 149\n[f0:e1] <a> \"Nav Workspace 1\" href=\"#section-0\"\n[f0:e2] <a> \"Nav Workspace 2\" href=\"#section-1\"\n[f0:e3] <a> \"Nav Workspace 3\" href=\"#section-2\"\n[f0:e4] <a> \"Nav Workspace 4\" href=\"#section-3\"\n[f0:e5] <a> \"Nav Workspace 5\" href=\"#section-4\"\n[f0:e6] <a> \"Nav Workspace 6\" href=\"#section-5\"\n[f0:e7] <a> \"Nav Workspace 7\" href=\"#section-6\"\n[f0:e8] <a> \"Nav Workspace 8\" href=\"#section-7\"\n[f0:e9] <button> \"Add Dynamic Field\"\n[f0:e10] <butt"
+   },
+   "post_click_delta_after_uncapped": {
+    "chars": 215,
+    "tokens": 73,
+    "tokens_all": [
+     73,
+     73,
+     73
+    ],
+    "ms_median": 17.9,
+    "ms_all": [
+     18.6,
+     17.9,
+     16.6
+    ],
+    "sample": "tabId=2 | chars=169 | truncated=false | ms=18\nURL: http://127.0.0.1:35067/dense\nTitle: Dense SaaS Operations Console\nMode: interactive | Frames: 1 | Elements: 150 | Delta: true\n*[f0:e150] <input:text> \"DynamicToken\""
+   },
+   "full_snapshot_after_click": {
+    "chars": 10643,
+    "tokens": 2902,
+    "tokens_all": [
+     2902,
+     2902,
+     2902
+    ],
+    "ms_median": 21.3,
+    "ms_all": [
+     26.4,
+     20.8,
+     21.3
+    ],
+    "sample": "tabId=1 | chars=10595 | truncated=false | ms=25\nURL: http://127.0.0.1:35067/dense\nTitle: Dense SaaS Operations Console\nMode: interactive | Frames: 1 | Elements: 150\n[f0:e1] <a> \"Nav Workspace 1\" href=\"#section-0\"\n[f0:e2] <a> \"Nav Workspace 2\" href=\"#section-1\"\n[f0:e3] <a> \"Nav Workspace 3\" href=\"#section-2\"\n[f0:e4] <a> \"Nav Workspace 4\" href=\"#section-3\"\n[f0:e5] <a> \"Nav Workspace 5\" href=\"#section-4\"\n[f0:e6] <a> \"Nav Workspace 6\" href=\"#section-5\"\n[f0:e7] <a> \"Nav Workspace 7\" href=\"#section-6\"\n[f0:e8] <a> \"Nav Workspace 8\" href=\"#section-7\"\n[f0:e9] <button> \"Add Dynamic Field\"\n[f0:e150] <inp"
+   },
+   "form_args_plus_result": {
+    "chars": 2681,
+    "tokens": 845,
+    "tokens_all": [
+     845,
+     845,
+     845
+    ],
+    "ms_median": 527.3,
+    "ms_all": [
+     527.3,
+     530.7,
+     514.1
+    ],
+    "sample": "{\"fields\": [{\"keys\": [\"full name\"], \"value\": \"Trung Thanh\"}, {\"keys\": [\"email\"], \"value\": \"bench@example.com\"}, {\"keys\": [\"phone\"], \"value\": \"+84-900-123-456\"}, {\"keys\": [\"portfolio\"], \"value\": \"https://github.com/Tthanh2k6\"}, {\"keys\": [\"availability\"], \"value\": \"2026-12-01\"}, {\"keys\": [\"country\"], \"option\": \"Vietnam\"}, {\"check\": \"5+ years\"}, {\"check\": \"Open to remote work\"}, {\"keys\": [\"cover note\"], \"value\": \"Automated 10-field form benchmark note.\"}, {\"check\": \"Accept Terms\"}], \"returnSnapshot\": true, \"snapshotMode\": \"forms\"}\n{\"tabId\":3,\"filledCount\":10,\"filled\":[{\"idx\":0,\"frameIdx\":0,\"tag\":"
+   },
+   "form_result_only": {
+    "chars": 2147,
+    "tokens": 686,
+    "tokens_all": [
+     686,
+     686,
+     686
+    ],
+    "ms_median": 527.3,
+    "ms_all": [
+     527.3,
+     530.7,
+     514.1
+    ],
+    "sample": "{\"tabId\":3,\"filledCount\":10,\"filled\":[{\"idx\":0,\"frameIdx\":0,\"tag\":\"input\",\"label\":\"f-name | full name | full name\",\"value\":\"Trung Thanh\"},{\"idx\":1,\"frameIdx\":0,\"tag\":\"input\",\"label\":\"f-email | email address | email address\",\"value\":\"bench@example.com\"},{\"idx\":2,\"frameIdx\":0,\"tag\":\"input\",\"label\":\"f-phone | phone number | phone number\",\"value\":\"+84-900-123-456\"},{\"idx\":3,\"frameIdx\":0,\"tag\":\"input\",\"label\":\"f-url | portfolio url | portfolio url\",\"value\":\"https://github.com/Tthanh2k6\"},{\"idx\":4,\"frameIdx\":0,\"tag\":\"input\",\"label\":\"f-date | availability date | availability date\",\"value\":\"2026-12-01"
+   },
+   "form_lean_args_plus_result": {
+    "chars": 1729,
+    "tokens": 503,
+    "tokens_all": [
+     503,
+     503,
+     503
+    ],
+    "ms_median": 503.7,
+    "ms_all": [
+     503.7,
+     518.4,
+     499.8
+    ],
+    "sample": "{\"fields\": [{\"keys\": [\"full name\"], \"value\": \"Trung Thanh\"}, {\"keys\": [\"email\"], \"value\": \"bench@example.com\"}, {\"keys\": [\"phone\"], \"value\": \"+84-900-123-456\"}, {\"keys\": [\"portfolio\"], \"value\": \"https://github.com/Tthanh2k6\"}, {\"keys\": [\"availability\"], \"value\": \"2026-12-01\"}, {\"keys\": [\"country\"], \"option\": \"Vietnam\"}, {\"check\": \"5+ years\"}, {\"check\": \"Open to remote work\"}, {\"keys\": [\"cover note\"], \"value\": \"Automated 10-field form benchmark note.\"}, {\"check\": \"Accept Terms\"}], \"returnSnapshot\": false, \"snapshotMode\": \"forms\"}\n{\"tabId\":4,\"filledCount\":10,\"filled\":[{\"idx\":0,\"frameIdx\":0,\"tag\""
+   },
+   "upload_args_plus_result": {
+    "chars": 237,
+    "tokens": 74,
+    "tokens_all": [
+     74,
+     74,
+     74
+    ],
+    "ms_median": 49.1,
+    "ms_all": [
+     49.1,
+     51.8,
+     45.0
+    ],
+    "sample": "{\"action\": \"upload\", \"selector\": \"#f-resume\", \"file\": \"/home/hatch/workspace/turbo-browser-token-test/harness/Trung_Thanh_Resume.pdf\"}\n{\"tabId\":3,\"ok\":true,\"action\":\"upload\",\"frameIdx\":0,\"files\":[\"Trung_Thanh_Resume.pdf\"],\"elapsedMs\":48}"
+   }
+  },
+  "schema_all": {
+   "count": 11,
+   "full_chars": 10467,
+   "full_tokens": 2549,
+   "compact_chars": 9995,
+   "compact_tokens": 2443
+  },
+  "schema_core": {
+   "count": 6,
+   "full_chars": 7295,
+   "full_tokens": 1774,
+   "compact_chars": 7029,
+   "compact_tokens": 1714
+  },
+  "instructions_tokens": 57,
+  "instructions_chars": 264,
+  "form_verify": [
+   "{\"tabId\":3,\"frameIdx\":0,\"result\":\"{\\\"name\\\":\\\"Trung Thanh\\\",\\\"email\\\":\\\"bench@example.com\\\",\\\"country\\\":\\\"vn\\\",\\\"exp\\\":\\\"5+\\\",\\\"remote\\\":true,\\\"terms\\\":true,\\\"note\\\":\\\"Automated 10-field form benchmark note.\\\"}\",\"savePath\":null}",
+   "{\"tabId\":3,\"frameIdx\":0,\"result\":\"{\\\"name\\\":\\\"Trung Thanh\\\",\\\"email\\\":\\\"bench@example.com\\\",\\\"country\\\":\\\"vn\\\",\\\"exp\\\":\\\"5+\\\",\\\"remote\\\":true,\\\"terms\\\":true,\\\"note\\\":\\\"Automated 10-field form benchmark note.\\\"}\",\"savePath\":null}",
+   "{\"tabId\":3,\"frameIdx\":0,\"result\":\"{\\\"name\\\":\\\"Trung Thanh\\\",\\\"email\\\":\\\"bench@example.com\\\",\\\"country\\\":\\\"vn\\\",\\\"exp\\\":\\\"5+\\\",\\\"remote\\\":true,\\\"terms\\\":true,\\\"note\\\":\\\"Automated 10-field form benchmark note.\\\"}\",\"savePath\":null}"
+  ],
+  "upload_verify": [
+   "{\"tabId\":3,\"frameIdx\":0,\"result\":\"Trung_Thanh_Resume.pdf:49152\",\"savePath\":null}",
+   "{\"tabId\":3,\"frameIdx\":0,\"result\":\"Trung_Thanh_Resume.pdf:49152\",\"savePath\":null}",
+   "{\"tabId\":3,\"frameIdx\":0,\"result\":\"Trung_Thanh_Resume.pdf:49152\",\"savePath\":null}"
+  ]
+ },
+ "navigera": {
+  "server": {
+   "name": "navigera",
+   "version": "0.20.0"
+  },
+  "cells": {
+   "dense_snapshot": {
+    "chars": 13949,
+    "tokens": 4046,
+    "tokens_all": [
+     4046,
+     4046,
+     4046
+    ],
+    "ms_median": 7.1,
+    "ms_all": [
+     45.8,
+     6.8,
+     7.1
+    ],
+    "sample": "page \"Dense SaaS Operations Console\" http://127.0.0.1:35067/dense\n- banner:\n  - navigation \"Primary\":\n    - link \"Nav Workspace 1\" [ref=13] url=#section-0\n    - link \"Nav Workspace 2\" [ref=16] url=#section-1\n    - link \"Nav Workspace 3\" [ref=19] url=#section-2\n    - link \"Nav Workspace 4\" [ref=22] url=#section-3\n    - link \"Nav Workspace 5\" [ref=25] url=#section-4\n    - link \"Nav Workspace 6\" [ref=28] url=#section-5\n    - link \"Nav Workspace 7\" [ref=31] url=#section-6\n    - link \"Nav Workspace 8\" [ref=34] url=#section-7\n- main:\n  - heading \"Operations Console\" [level=1]\n  - paragraph: Producti"
+   },
+   "dense_snapshot_limit60": {
+    "chars": 2864,
+    "tokens": 859,
+    "tokens_all": [
+     859,
+     859,
+     859
+    ],
+    "ms_median": 4.8,
+    "ms_all": [
+     7.9,
+     4.6,
+     4.8
+    ],
+    "sample": "page \"Dense SaaS Operations Console\" http://127.0.0.1:35067/dense\n- banner:\n  - navigation \"Primary\":\n    - link \"Nav Workspace 1\" [ref=13] url=#section-0\n    - link \"Nav Workspace 2\" [ref=16] url=#section-1\n    - link \"Nav Workspace 3\" [ref=19] url=#section-2\n    - link \"Nav Workspace 4\" [ref=22] url=#section-3\n    - link \"Nav Workspace 5\" [ref=25] url=#section-4\n    - link \"Nav Workspace 6\" [ref=28] url=#section-5\n    - link \"Nav Workspace 7\" [ref=31] url=#section-6\n    - link \"Nav Workspace 8\" [ref=34] url=#section-7\n- main:\n  - heading \"Operations Console\" [level=1]\n  - paragraph: Producti"
+   },
+   "post_click_change_report": {
+    "chars": 35,
+    "tokens": 12,
+    "tokens_all": [
+     12,
+     12,
+     12
+    ],
+    "ms_median": 27.8,
+    "ms_all": [
+     53.0,
+     17.8,
+     27.8
+    ],
+    "sample": "+ textbox \"DynamicToken\" [ref=1172]"
+   },
+   "full_snapshot_after_click": {
+    "chars": 13987,
+    "tokens": 4059,
+    "tokens_all": [
+     4059,
+     4059,
+     4059
+    ],
+    "ms_median": 4.5,
+    "ms_all": [
+     6.7,
+     4.1,
+     4.5
+    ],
+    "sample": "page \"Dense SaaS Operations Console\" http://127.0.0.1:35067/dense\n- banner:\n  - navigation \"Primary\":\n    - link \"Nav Workspace 1\" [ref=13] url=#section-0\n    - link \"Nav Workspace 2\" [ref=16] url=#section-1\n    - link \"Nav Workspace 3\" [ref=19] url=#section-2\n    - link \"Nav Workspace 4\" [ref=22] url=#section-3\n    - link \"Nav Workspace 5\" [ref=25] url=#section-4\n    - link \"Nav Workspace 6\" [ref=28] url=#section-5\n    - link \"Nav Workspace 7\" [ref=31] url=#section-6\n    - link \"Nav Workspace 8\" [ref=34] url=#section-7\n- main:\n  - heading \"Operations Console\" [level=1]\n  - paragraph: Producti"
+   },
+   "form_args_plus_result": {
+    "chars": 5037,
+    "tokens": 1453,
+    "tokens_all": [
+     1453,
+     1453,
+     1453
+    ],
+    "ms_median": 54.6,
+    "ms_all": [
+     60.0,
+     54.6,
+     53.7
+    ],
+    "sample": "{\"steps\": [{\"op\": \"fill\", \"selector\": \"#f-name\", \"value\": \"Trung Thanh\"}, {\"op\": \"fill\", \"selector\": \"#f-email\", \"value\": \"bench@example.com\"}, {\"op\": \"fill\", \"selector\": \"#f-phone\", \"value\": \"+84-900-123-456\"}, {\"op\": \"fill\", \"selector\": \"#f-url\", \"value\": \"https://github.com/Tthanh2k6\"}, {\"op\": \"fill\", \"selector\": \"#f-date\", \"value\": \"2026-12-01\"}, {\"op\": \"select\", \"selector\": \"#f-country\", \"values\": [\"vn\"]}, {\"op\": \"click\", \"selector\": \"#exp-5\"}, {\"op\": \"click\", \"selector\": \"#f-remote\"}, {\"op\": \"fill\", \"selector\": \"#f-note\", \"value\": \"Automated 10-field form benchmark note.\"}, {\"op\": \"click"
+   },
+   "form_result_only": {
+    "chars": 4408,
+    "tokens": 1241,
+    "tokens_all": [
+     1241,
+     1241,
+     1241
+    ],
+    "ms_median": 54.6,
+    "ms_all": [
+     60.0,
+     54.6,
+     53.7
+    ],
+    "sample": "1. fill: ok\n2. fill: ok\n3. fill: ok\n4. fill: ok\n5. fill: ok\n6. select: {\n  \"selected\": [\n    \"Vietnam\"\n  ]\n}\n7. click: ok\n8. click: ok\n9. fill: ok\n10. click: ok\npage \"Senior Engineer Application Form\" http://127.0.0.1:35067/complex-form\n- banner:\n  - navigation \"Header Links\":\n    - link \"Application Policy Section 1\" [ref=1195] url=#guide-0\n    - link \"Application Policy Section 2\" [ref=1198] url=#guide-1\n    - link \"Application Policy Section 3\" [ref=1201] url=#guide-2\n    - link \"Application Policy Section 4\" [ref=1204] url=#guide-3\n    - link \"Application Policy Section 5\" [ref=1207] url=#"
+   },
+   "form_lean_args_plus_result": {
+    "chars": 808,
+    "tokens": 287,
+    "tokens_all": [
+     287,
+     287,
+     287
+    ],
+    "ms_median": 48.1,
+    "ms_all": [
+     46.5,
+     48.2,
+     48.1
+    ],
+    "sample": "{\"steps\": [{\"op\": \"fill\", \"selector\": \"#f-name\", \"value\": \"Trung Thanh\"}, {\"op\": \"fill\", \"selector\": \"#f-email\", \"value\": \"bench@example.com\"}, {\"op\": \"fill\", \"selector\": \"#f-phone\", \"value\": \"+84-900-123-456\"}, {\"op\": \"fill\", \"selector\": \"#f-url\", \"value\": \"https://github.com/Tthanh2k6\"}, {\"op\": \"fill\", \"selector\": \"#f-date\", \"value\": \"2026-12-01\"}, {\"op\": \"select\", \"selector\": \"#f-country\", \"values\": [\"vn\"]}, {\"op\": \"click\", \"selector\": \"#exp-5\"}, {\"op\": \"click\", \"selector\": \"#f-remote\"}, {\"op\": \"fill\", \"selector\": \"#f-note\", \"value\": \"Automated 10-field form benchmark note.\"}, {\"op\": \"click"
+   },
+   "form_lean_plus_form_snapshot": {
+    "chars": 1230,
+    "tokens": 416,
+    "tokens_all": [
+     416,
+     416,
+     416
+    ],
+    "ms_median": 51.0,
+    "ms_all": [
+     49.7,
+     51.0,
+     51.0
+    ],
+    "sample": "1. fill: ok\n2. fill: ok\n3. fill: ok\n4. fill: ok\n5. fill: ok\n6. select: {\n  \"selected\": [\n    \"Vietnam\"\n  ]\n}\n7. click: ok\n8. click: ok\n9. fill: ok\n10. click: ok\npage \"Senior Engineer Application Form\" http://127.0.0.1:35067/complex-form\n- form:\n  - textbox \"Full Name\" [required, ref=1402] value=\"Trung Thanh\"\n  - textbox \"Email Address\" [required, ref=1403] value=\"bench@example.com\"\n  - textbox \"Phone Number\" [ref=1404] value=\"+84-900-123-456\"\n  - textbox \"Portfolio URL\" [ref=1405] value=\"https://github.com/Tthanh2k6\"\n  - date \"Availability Date\" [ref=1554] value=\"2026-12-01\"\n  - combobox \"Coun"
+   },
+   "upload_args_plus_result": {
+    "chars": 134,
+    "tokens": 43,
+    "tokens_all": [
+     43,
+     43,
+     43
+    ],
+    "ms_median": 2.9,
+    "ms_all": [
+     2.9,
+     2.6,
+     3.0
+    ],
+    "sample": "{\"selector\": \"#f-resume\", \"paths\": [\"/home/hatch/workspace/turbo-browser-token-test/harness/Trung_Thanh_Resume.pdf\"]}\n{\n  \"files\": 1\n}"
+   }
+  },
+  "schema_default": {
+   "count": 13,
+   "full_chars": 9302,
+   "full_tokens": 2149,
+   "compact_chars": 7951,
+   "compact_tokens": 1798
+  },
+  "schema_more": {
+   "count": 13,
+   "full_chars": 6933,
+   "full_tokens": 1562,
+   "compact_chars": 6825,
+   "compact_tokens": 1538
+  },
+  "instructions_tokens": 107,
+  "instructions_chars": 519,
+  "form_verify": [
+   "{\"name\":\"Trung Thanh\",\"email\":\"bench@example.com\",\"country\":\"vn\",\"exp\":\"5+\",\"remote\":true,\"terms\":true,\"note\":\"Automated 10-field form benchmark note.\"}",
+   "{\"name\":\"Trung Thanh\",\"email\":\"bench@example.com\",\"country\":\"vn\",\"exp\":\"5+\",\"remote\":true,\"terms\":true,\"note\":\"Automated 10-field form benchmark note.\"}",
+   "{\"name\":\"Trung Thanh\",\"email\":\"bench@example.com\",\"country\":\"vn\",\"exp\":\"5+\",\"remote\":true,\"terms\":true,\"note\":\"Automated 10-field form benchmark note.\"}"
+  ],
+  "upload_verify": [
+   "Trung_Thanh_Resume.pdf:49152",
+   "Trung_Thanh_Resume.pdf:49152",
+   "Trung_Thanh_Resume.pdf:49152"
+  ]
+ }
+}
