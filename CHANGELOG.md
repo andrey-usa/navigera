@@ -45,7 +45,11 @@ All notable changes to this project are documented here. The format follows
   read. They are made beside the tree's index (1.21M), which now waits
   about 0.1M on them instead of 1.1M. An `ax` made after a script
   cleared two fields 7.80M -> 6.81M; that `ax` and the click's change
-  report after it 17.78M -> 15.81M.
+  report after it 17.78M -> 15.81M. Too little to resolve in time on CI:
+  the ops A/B (run [50741920600](https://github.com/andrey-usa/navigera/actions/runs/50741920600), Chrome 158, 12 rounds) has snapshot
+  -0.10 ms [-0.13, -0.06], within what its A/A moved (-0.16 [-0.51,
+  +0.02]), and snapshot-again -0.09 [-0.23, +0.00]; no op resolved a
+  change.
 
 ### Fixed
 
