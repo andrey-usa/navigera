@@ -35,6 +35,17 @@ All notable changes to this project are documented here. The format follows
   -0.05); click-after-read 9.87 -> 9.19 ms is not resolved (-0.83
   [-1.73, +0.82]); no other op resolved a change (form-batch not judged:
   its A/A differed from itself).
+- A read finds what a user could click, and the `#id` / `.class` / icon
+  hint of each element, with less work: children kept in flat lists,
+  each element's attributes read once, each hint written once. The
+  answer is the same: on 90 saved pages (the benchmark's three and 87
+  of the test sites') the marks match the build before's exactly.
+  Measured with callgrind (the static release build, Chrome 158, the
+  benchmark's page_a, 20 reps): the marks 2.29M -> 1.30M instructions a
+  read. They are made beside the tree's index (1.21M), which now waits
+  about 0.1M on them instead of 1.1M. An `ax` made after a script
+  cleared two fields 7.80M -> 6.81M; that `ax` and the click's change
+  report after it 17.78M -> 15.81M.
 
 ### Fixed
 
