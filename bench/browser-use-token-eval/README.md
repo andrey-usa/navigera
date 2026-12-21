@@ -27,7 +27,9 @@ browser-use 1.0.12 (Python `Agent`, its own loop) with
 OpenRouter, driving local headless Chrome. The proxy records usage
 per model call and enforces the cap. No cloud browser, no judge
 model: grading is the deterministic grader from the Glazyr test,
-with wrong-answer controls in smoke mode.
+with wrong-answer controls in smoke mode. Browser-use's
+built-in judge is disabled (`judge=False`) for the same reason;
+all other agent settings are the library defaults.
 
 `config.json` selects the mode: `smoke` (no model spend) or `run`
 (the paid runs, one arm per dispatch). A push to the experiment

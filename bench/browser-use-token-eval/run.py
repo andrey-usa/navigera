@@ -562,7 +562,11 @@ def run_one_browser_use(key, model, task_id, rep, proxy):
     answer, error, steps = "", None, None
     try:
         Agent, llm, browser = browser_use_objects(key, model, proxy.port)
-        agent = Agent(TASKS[task_id]["prompt"], llm=llm, browser=browser)
+        # judge=False: grading is the deterministic grader here;
+        # browser-use's built-in judge would add model calls that
+        # are evaluation, not browsing.
+        agent = Agent(TASKS[task_id]["prompt"], llm=llm, browser=browser,
+                      judge=False)
         result = asyncio.run(asyncio.wait_for(agent.run(),
                                               timeout=RUN_TIMEOUT))
         final = getattr(result, "final_result", None)
