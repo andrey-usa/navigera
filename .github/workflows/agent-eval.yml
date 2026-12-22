@@ -27,8 +27,10 @@ name: agent-eval
 # endpoint serves (e.g. DeepSeek V4.1 Flash via SiliconFlow, whose key is
 # SILICONFLOW_API_KEY in the main environment; one key for every tool job).
 # `endpoint: openrouter` sends the same runs to OpenRouter instead
-# (OPENROUTER_API_KEY), for a model SiliconFlow does not serve; `rates` are
-# that model's list prices for the cost table.
+# (OPENROUTER_API_KEY), `endpoint: deepinfra` to DeepInfra
+# (DEEPINFRA_API_KEY), e.g. for a model SiliconFlow does not serve; `rates`
+# are that model's list prices for the cost table. Each endpoint gets its own
+# key only: with that secret unset, no model runs.
 #
 # `os: windows` (or `both`) runs the same jobs on windows-latest: the agent's
 # shell is PowerShell there, and rows read `<tool> (windows)`.
@@ -64,7 +66,7 @@ on:
         description: "model id for the chosen agent (Gemini free tier: a Flash-Lite model has the largest daily quota)"
         default: "gemini-3.5-flash-lite"
       endpoint:
-        description: "agent openai: siliconflow (SILICONFLOW_API_KEY) or openrouter (OPENROUTER_API_KEY; model ids as OpenRouter names them); agent claude: openrouter sends Claude Code through OpenRouter with that key"
+        description: "agent openai: siliconflow (SILICONFLOW_API_KEY), openrouter (OPENROUTER_API_KEY) or deepinfra (DEEPINFRA_API_KEY), model ids as each names them; agent claude: openrouter sends Claude Code through OpenRouter with that key"
         default: "siliconflow"
       rates:
         description: "list prices of the model, USD per million tokens: new input,cached input,output (empty: the built-in card, DeepSeek-V4.1-Flash only)"
@@ -197,16 +199,22 @@ jobs:
             else
               echo "HAS_KEY=true" >> "$GITHUB_ENV"
             fi
-          elif [ "$AGENT" = openai ] && [ -z "$SILICONFLOW_API_KEY" ]; then
-            echo "::notice title=agent eval::no SILICONFLOW_API_KEY in the main environment; only the scripted baseline ran."
-            echo "HAS_KEY=false" >> "$GITHUB_ENV"
+          elif [ "$AGENT" = openai ]; then
+            if [ -z "$SILICONFLOW_API_KEY$OPENAI_API_KEY" ]; then
+              echo "::notice title=agent eval::no key for endpoint ${ENDPOINT:-siliconflow} in the main environment; only the scripted baseline ran."
+              echo "HAS_KEY=false" >> "$GITHUB_ENV"
+            else
+              echo "HAS_KEY=true" >> "$GITHUB_ENV"
+            fi
           elif [ "$HAS_KEY" != true ]; then
             echo "::notice title=agent eval::no Gemini key in the main environment; only the scripted baseline ran."
           else
             echo "::notice title=agent eval key::$TOOL (${{ matrix.run.os }}) used $KEY_SLOT"
           fi
         env:
-          SILICONFLOW_API_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
+          ENDPOINT: ${{ inputs.endpoint }}
+          SILICONFLOW_API_KEY: ${{ (inputs.endpoint || 'siliconflow') == 'siliconflow' && secrets.SILICONFLOW_API_KEY || '' }}
+          OPENAI_API_KEY: ${{ inputs.endpoint == 'openrouter' && secrets.OPENROUTER_API_KEY || inputs.endpoint == 'deepinfra' && secrets.DEEPINFRA_API_KEY || '' }}
           ANTHROPIC_API_KEY: ${{ inputs.endpoint == 'openrouter' && secrets.OPENROUTER_API_KEY || secrets.ANTHROPIC_API_KEY }}
       - name: Model smoke test
         id: smoke
@@ -216,9 +224,9 @@ jobs:
         if: "!cancelled() && env.HAS_KEY == 'true' && env.MODE != 'scripted'"
         env:
           GEMINI_API_KEY: ${{ ((matrix.run.key == 'GEMINI_API_KEY_2' && secrets.GEMINI_API_KEY_2) || (matrix.run.key == 'GEMINI_API_KEY_3' && secrets.GEMINI_API_KEY_3) || secrets.GEMINI_API_KEY) }}
-          SILICONFLOW_API_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
-          OPENAI_API_KEY: ${{ inputs.endpoint == 'openrouter' && secrets.OPENROUTER_API_KEY || '' }}
-          OPENAI_BASE_URL: ${{ inputs.endpoint == 'openrouter' && 'https://openrouter.ai/api/v1' || '' }}
+          SILICONFLOW_API_KEY: ${{ (inputs.endpoint || 'siliconflow') == 'siliconflow' && secrets.SILICONFLOW_API_KEY || '' }}
+          OPENAI_API_KEY: ${{ inputs.endpoint == 'openrouter' && secrets.OPENROUTER_API_KEY || inputs.endpoint == 'deepinfra' && secrets.DEEPINFRA_API_KEY || '' }}
+          OPENAI_BASE_URL: ${{ inputs.endpoint == 'openrouter' && 'https://openrouter.ai/api/v1' || inputs.endpoint == 'deepinfra' && 'https://api.deepinfra.com/v1/openai' || '' }}
           ANTHROPIC_API_KEY: ${{ inputs.agent == 'claude' && (inputs.endpoint == 'openrouter' && secrets.OPENROUTER_API_KEY || secrets.ANTHROPIC_API_KEY) || '' }}
           ANTHROPIC_BASE_URL: ${{ inputs.agent == 'claude' && inputs.endpoint == 'openrouter' && 'https://openrouter.ai/api' || '' }}
         run: |
@@ -234,9 +242,9 @@ jobs:
         if: "!cancelled() && env.HAS_KEY == 'true' && (env.MODE == 'onboard' || env.MODE == 'both') && steps.smoke.outcome == 'success'"
         env:
           GEMINI_API_KEY: ${{ ((matrix.run.key == 'GEMINI_API_KEY_2' && secrets.GEMINI_API_KEY_2) || (matrix.run.key == 'GEMINI_API_KEY_3' && secrets.GEMINI_API_KEY_3) || secrets.GEMINI_API_KEY) }}
-          SILICONFLOW_API_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
-          OPENAI_API_KEY: ${{ inputs.endpoint == 'openrouter' && secrets.OPENROUTER_API_KEY || '' }}
-          OPENAI_BASE_URL: ${{ inputs.endpoint == 'openrouter' && 'https://openrouter.ai/api/v1' || '' }}
+          SILICONFLOW_API_KEY: ${{ (inputs.endpoint || 'siliconflow') == 'siliconflow' && secrets.SILICONFLOW_API_KEY || '' }}
+          OPENAI_API_KEY: ${{ inputs.endpoint == 'openrouter' && secrets.OPENROUTER_API_KEY || inputs.endpoint == 'deepinfra' && secrets.DEEPINFRA_API_KEY || '' }}
+          OPENAI_BASE_URL: ${{ inputs.endpoint == 'openrouter' && 'https://openrouter.ai/api/v1' || inputs.endpoint == 'deepinfra' && 'https://api.deepinfra.com/v1/openai' || '' }}
           ANTHROPIC_API_KEY: ${{ inputs.agent == 'claude' && (inputs.endpoint == 'openrouter' && secrets.OPENROUTER_API_KEY || secrets.ANTHROPIC_API_KEY) || '' }}
           ANTHROPIC_BASE_URL: ${{ inputs.agent == 'claude' && inputs.endpoint == 'openrouter' && 'https://openrouter.ai/api' || '' }}
         run: |
@@ -257,9 +265,9 @@ jobs:
         if: "!cancelled() && env.HAS_KEY == 'true' && (env.MODE == 'skilled' || env.MODE == 'both') && steps.smoke.outcome == 'success'"
         env:
           GEMINI_API_KEY: ${{ ((matrix.run.key == 'GEMINI_API_KEY_2' && secrets.GEMINI_API_KEY_2) || (matrix.run.key == 'GEMINI_API_KEY_3' && secrets.GEMINI_API_KEY_3) || secrets.GEMINI_API_KEY) }}
-          SILICONFLOW_API_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
-          OPENAI_API_KEY: ${{ inputs.endpoint == 'openrouter' && secrets.OPENROUTER_API_KEY || '' }}
-          OPENAI_BASE_URL: ${{ inputs.endpoint == 'openrouter' && 'https://openrouter.ai/api/v1' || '' }}
+          SILICONFLOW_API_KEY: ${{ (inputs.endpoint || 'siliconflow') == 'siliconflow' && secrets.SILICONFLOW_API_KEY || '' }}
+          OPENAI_API_KEY: ${{ inputs.endpoint == 'openrouter' && secrets.OPENROUTER_API_KEY || inputs.endpoint == 'deepinfra' && secrets.DEEPINFRA_API_KEY || '' }}
+          OPENAI_BASE_URL: ${{ inputs.endpoint == 'openrouter' && 'https://openrouter.ai/api/v1' || inputs.endpoint == 'deepinfra' && 'https://api.deepinfra.com/v1/openai' || '' }}
           ANTHROPIC_API_KEY: ${{ inputs.agent == 'claude' && (inputs.endpoint == 'openrouter' && secrets.OPENROUTER_API_KEY || secrets.ANTHROPIC_API_KEY) || '' }}
           ANTHROPIC_BASE_URL: ${{ inputs.agent == 'claude' && inputs.endpoint == 'openrouter' && 'https://openrouter.ai/api' || '' }}
         run: |

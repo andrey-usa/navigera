@@ -632,7 +632,7 @@ def run_openai(prompt: str, work: Path, env: dict, args) -> dict:
     # (`secret_in_context`); dropped before the record is written.
     context = []
     tokens_in = tokens_out = tokens_total = tokens_cached = 0
-    requests = tool_calls = 0
+    requests = tool_calls = printed = 0
     timed_out = False
     exit_code = 0
     # The model's commands run without this job's credentials: the harness
@@ -683,6 +683,7 @@ def run_openai(prompt: str, work: Path, env: dict, args) -> dict:
             context.append(output)
             if len(output) > TOOL_OUTPUT_LIMIT:
                 output = output[:2000] + "\n[output truncated]\n" + output[-TOOL_OUTPUT_LIMIT + 2000:]
+            printed += len(output)
             messages.append({"role": "tool", "tool_call_id": call.get("id") or "",
                              "content": output or "(no output)"})
     else:
@@ -695,7 +696,7 @@ def run_openai(prompt: str, work: Path, env: dict, args) -> dict:
         "requests": requests or None, "models": [args.model] if requests else [],
         "tokens_in": tokens_in or None, "tokens_out": tokens_out or None,
         "tokens_total": tokens_total or None, "tokens_cached": tokens_cached or None,
-        "tool_calls": tool_calls, "printed_chars": sum(len(text) for text in context),
+        "tool_calls": tool_calls, "printed_chars": printed,
         "errors": errors[-3:], "stderr_tail": errors[-1] if errors and exit_code else "",
         "_context": "\n".join(context + texts),
     }
