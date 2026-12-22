@@ -116,6 +116,30 @@ TOOLS = {
         "cmd": "playwright-cli", "skill": "playwright-cli",
         "repo": "https://github.com/microsoft/playwright-cli",
     },
+    # MCP servers (`mcp`: the server as an agent's config names it), for
+    # `--agent claude`: each as its vendor sets it up for Claude Code,
+    # headless on the runs' Chrome.
+    "playwright-mcp": {
+        "cmd": "mcp__playwright__", "skill": "playwright",
+        "repo": "https://github.com/microsoft/playwright-mcp",
+        "mcp": {"command": "playwright-mcp",
+                "args": ["--headless", "--isolated", "--no-sandbox", "--executable-path", "$CHROME_BIN"]},
+    },
+    "chrome-devtools-mcp": {
+        "cmd": "mcp__chrome-devtools__", "skill": "chrome-devtools",
+        "repo": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
+        "mcp": {"command": "chrome-devtools-mcp",
+                "args": ["--headless", "--isolated", "--no-usage-statistics", "--chromeArg=--no-sandbox",
+                         "--executablePath", "$CHROME_BIN"]},
+    },
+    # Its own mode for fewer tokens: three tools (navigate, evaluate, screenshot).
+    "chrome-devtools-mcp-slim": {
+        "cmd": "mcp__chrome-devtools__", "skill": "chrome-devtools",
+        "repo": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
+        "mcp": {"command": "chrome-devtools-mcp",
+                "args": ["--slim", "--headless", "--isolated", "--no-usage-statistics", "--chromeArg=--no-sandbox",
+                         "--executablePath", "$CHROME_BIN"]},
+    },
 }
 
 # The binary each engine tool needs; the scripted baseline runs a tool when
@@ -134,6 +158,16 @@ FINAL ANSWER: <answer>"""
 # Claude Code finds skills itself (`.claude/skills/`, or a plugin's): the
 # same words as SKILLED_PROMPT without a file path, for every tool.
 CLAUDE_PROMPT = """You are in {workdir}. The command-line browser tool `{cmd}` is installed, and its usage guide is available to you as the skill "{skill}". Load that skill first, then use `{cmd}` (through shell commands) for every browser interaction. Do not drive a browser through other libraries or scripts, and do not fetch the website with curl, wget or similar.
+
+The website is running at {base}.
+
+Task: {task}
+
+When you are done, end your reply with one line exactly in this form:
+FINAL ANSWER: <answer>"""
+
+# An MCP server's tools need no skill: the same words again.
+MCP_PROMPT = """You are in {workdir}. The browser tools of the MCP server "{skill}" are available to you. Use them for every browser interaction. Do not drive a browser through other libraries or scripts, and do not fetch the website with curl, wget or similar.
 
 The website is running at {base}.
 
@@ -301,10 +335,13 @@ def prepare(tool: str, mode: str, root: Path, args) -> tuple[Path, dict]:
     if TOOLS[tool].get("code_only") and (args.agent == "claude" or WINDOWS):
         raise RuntimeError(f"{tool}: the code-only arm is set up for Gemini CLI and OpenAI-compatible "
                            "agents on Linux and macOS only")
+    if TOOLS[tool].get("mcp") and args.agent != "claude":
+        raise RuntimeError(f"{tool}: MCP servers are set up for --agent claude only")
     if args.agent == "claude":
         # Each tool as a Claude Code user gets it: navigera's plugin folder
-        # (`--plugin-dir`, see run_claude), agent-browser's own skill in the
-        # project's `.claude/skills/`. Claude Code reads neither `.agents/`
+        # (`--plugin-dir`, see run_claude), agent-browser's and
+        # playwright-cli's own skill in the project's `.claude/skills/`, an
+        # MCP server in the config (`--mcp-config`). Claude Code reads neither `.agents/`
         # nor the shell's skills, so nothing else is offered.
         if TOOLS[tool]["cmd"] == "navigera" and args.nv_bin_dir:
             env["PATH"] = os.pathsep.join([args.nv_bin_dir, env.get("PATH", "")])
@@ -313,6 +350,13 @@ def prepare(tool: str, mode: str, root: Path, args) -> tuple[Path, dict]:
             if os.environ.get("AGENT_BROWSER_SKILL_DIR"):
                 src = Path(os.environ["AGENT_BROWSER_SKILL_DIR"])
             shutil.copytree(src, work / ".claude" / "skills" / "agent-browser")
+        elif tool == "playwright-cli":
+            install_playwright_cli(work, env, "claude", ".claude")
+        elif TOOLS[tool].get("mcp"):
+            server = TOOLS[tool]["mcp"]
+            server = {"command": exe(server["command"], env),
+                      "args": [a.replace("$CHROME_BIN", chrome) for a in server["args"]]}
+            (root / "mcp.json").write_text(json.dumps({"mcpServers": {TOOLS[tool]["skill"]: server}}))
         else:
             raise RuntimeError(f"--agent claude: no Claude Code skill set up for {tool}")
         return work, env
@@ -334,15 +378,21 @@ def prepare(tool: str, mode: str, root: Path, args) -> tuple[Path, dict]:
         src = Path(npm_root()) / "agent-browser" / "skills" / "agent-browser"
         shutil.copytree(src, skills / "agent-browser")
     elif tool == "playwright-cli":
-        subprocess.run([exe("playwright-cli", env), "install", "--skills=agents"], cwd=work, env=env,
-                       capture_output=True, timeout=300)
-        if not (skills / "playwright-cli" / "SKILL.md").exists():
-            raise RuntimeError("playwright-cli install --skills=agents wrote no skill")
-        (work / ".playwright").mkdir(exist_ok=True)
-        (work / ".playwright" / "cli.config.json").write_text(json.dumps({"browser": {
-            "browserName": "chromium",
-            "launchOptions": {"executablePath": chrome, "headless": True, "chromiumSandbox": False}}}))
+        install_playwright_cli(work, env, "agents", ".agents")
     return work, env
+
+
+def install_playwright_cli(work: Path, env: dict, agent: str, folder: str):
+    """playwright-cli's own skill, installed by itself for `agent`, and its
+    config: the runs' Chrome, headless."""
+    subprocess.run([exe("playwright-cli", env), "install", f"--skills={agent}"], cwd=work, env=env,
+                   capture_output=True, timeout=300)
+    if not (work / folder / "skills" / "playwright-cli" / "SKILL.md").exists():
+        raise RuntimeError(f"playwright-cli install --skills={agent} wrote no skill")
+    (work / ".playwright").mkdir(exist_ok=True)
+    (work / ".playwright" / "cli.config.json").write_text(json.dumps({"browser": {
+        "browserName": "chromium",
+        "launchOptions": {"executablePath": env["CHROME_BIN"], "headless": True, "chromiumSandbox": False}}}))
 
 
 # The code-only arm's `navigera`: a shell script (no interpreter start per
@@ -645,7 +695,7 @@ def run_openai(prompt: str, work: Path, env: dict, args) -> dict:
         "requests": requests or None, "models": [args.model] if requests else [],
         "tokens_in": tokens_in or None, "tokens_out": tokens_out or None,
         "tokens_total": tokens_total or None, "tokens_cached": tokens_cached or None,
-        "tool_calls": tool_calls,
+        "tool_calls": tool_calls, "printed_chars": sum(len(text) for text in context),
         "errors": errors[-3:], "stderr_tail": errors[-1] if errors and exit_code else "",
         "_context": "\n".join(context + texts),
     }
@@ -688,9 +738,13 @@ def claude_env(env: dict) -> dict:
 
 def run_claude(prompt: str, work: Path, env: dict, args, tool: str) -> dict:
     """The run_gemini record shape, from Claude Code's stream-json."""
+    mcp = TOOLS[tool].get("mcp")
+    allowed = CLAUDE_TOOLS + (f" mcp__{TOOLS[tool]['skill']}" if mcp else "")
     cmd = [exe(args.claude), "-p", prompt, "--model", args.model, "--output-format", "stream-json", "--verbose",
            "--max-turns", str(GEMINI_SETTINGS["model"]["maxSessionTurns"]), "--strict-mcp-config",
-           "--allowedTools", CLAUDE_TOOLS, "--disallowedTools", CLAUDE_DENIED]
+           "--allowedTools", allowed, "--disallowedTools", CLAUDE_DENIED]
+    if mcp:
+        cmd += ["--mcp-config", str(work.parent / "mcp.json")]
     if TOOLS[tool]["cmd"] == "navigera" and args.mode == "skilled":
         cmd += ["--plugin-dir", str(REPO / "skills")]
     started = time.time()
@@ -758,6 +812,8 @@ def run_claude(prompt: str, work: Path, env: dict, args, tool: str) -> dict:
         "tokens_total": (tokens_in or 0) + (usage.get("output_tokens") or 0) or None,
         "tokens_cached": read or None, "tool_calls": len(uses),
         "cost_usd": result.get("total_cost_usd"), "skills_loaded": skills,
+        "printed_chars": sum(len(text) for text, _ in results.values()),
+        "mcp_servers": next((e.get("mcp_servers") for e in events if e.get("subtype") == "init"), None) or [],
         "errors": errors[-3:], "stderr_tail": stderr_tail(err) if proc.returncode else "",
         "_context": "\n".join(context + texts),
     }
@@ -1139,7 +1195,8 @@ def render(mode: str, agent: str, model: str, runs: list, tools: list, tasks: li
     if costed:
         priced = rates(model) is not None
         lines += ["", "| task | tool | passed | median turns | median new input tokens | median output tokens | "
-                  "median est. cost | cost per pass | median wall |", "|---|---|---|---|---|---|---|---|---|"]
+                  "median chars tools printed | median est. cost | cost per pass | median wall |",
+                  "|---|---|---|---|---|---|---|---|---|---|"]
         for task in tasks:
             for tool in tools:
                 rs = [r for r in costed if label(r) == tool and r["task"] == task]
@@ -1154,6 +1211,7 @@ def render(mode: str, agent: str, model: str, runs: list, tools: list, tasks: li
                     f"| {task} | `{tool}` | {ok}/{len(rs)} | {fmt(med([r.get('requests') for r in rs]))} | "
                     f"{fmt(med([r['tokens_in'] - (r.get('tokens_cached') or 0) for r in rs]))} | "
                     f"{fmt(med([r.get('tokens_out') for r in rs]))} | "
+                    f"{fmt(med([r.get('printed_chars') for r in rs]))} | "
                     f"{fmt(med(costs) if known else None, '${:.5f}')} | "
                     f"{fmt(sum(costs) / ok if known and ok else None, '${:.5f}')} | "
                     f"{fmt(med([r.get('wall_s') for r in rs]), '{:.0f}s')} |")
@@ -1292,6 +1350,7 @@ def main() -> int:
                     work, env = prepare(tool, args.mode, root, args)
                     spec = TOOLS[tool]
                     template = ONBOARD_PROMPT if args.mode == "onboard" \
+                        else MCP_PROMPT if spec.get("mcp") \
                         else CLAUDE_PROMPT if args.agent == "claude" else SKILLED_PROMPT
                     prompt = template.format(workdir=work, cmd=spec["cmd"], skill=spec["skill"], name=tool,
                                              repo=spec["repo"], base=site.base, task=task["prompt"])
@@ -1332,11 +1391,17 @@ def main() -> int:
                         rec["secret_in_context"] = any(sid in context for sid in sids)
                     if spec.get("code_only"):
                         rec.update(code_calls(root, shells, args.nv_bin_dir))
+                    used = sum(1 for c in shells if spec["cmd"] in c)
+                    if spec.get("mcp"):
+                        used = sum(1 for name in res["tools_used"] if str(name).startswith(spec["cmd"]))
+                        # A run whose server never came up measured nothing.
+                        if any(s.get("status") == "failed" for s in res["mcp_servers"]):
+                            raise RuntimeError(f"the MCP server did not start: {res['mcp_servers']}")
                     rec.update({
                         "infra": bool(infra_why),
                         "ok": ok and not switched, "why": why + infra_why + stuck,
                         "answer": answer[-300:],
-                        "tool_commands": sum(1 for c in shells if spec["cmd"] in c),
+                        "tool_commands": used,
                         "off_tool_commands": [c[:200] for c in shells if OFF_TOOL.search(c)],
                         "shell_count": len(shells),
                     })

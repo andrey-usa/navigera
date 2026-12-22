@@ -40,7 +40,7 @@ on:
   workflow_dispatch:
     inputs:
       tools:
-        description: "comma-separated: navigera,navigera-lightpanda,navigera-obscura,navigera-moli,navigera-shell,navigera-code,agent-browser,agent-browser-lightpanda,playwright-cli (none: no agent runs)"
+        description: "comma-separated: navigera,navigera-lightpanda,navigera-obscura,navigera-moli,navigera-shell,navigera-code,agent-browser,agent-browser-lightpanda,playwright-cli; with agent claude also playwright-mcp,chrome-devtools-mcp,chrome-devtools-mcp-slim (none: no agent runs)"
         default: "navigera,navigera-lightpanda,agent-browser,playwright-cli"
       lightpanda:
         description: "Lightpanda stable release tag for the navigera-lightpanda tools (empty: the newest stable)"
@@ -106,7 +106,10 @@ jobs:
                   "navigera-code": "GEMINI_API_KEY_2",
                   "navigera-obscura": "GEMINI_API_KEY_2", "navigera-moli": "GEMINI_API_KEY_3",
                   "agent-browser": "GEMINI_API_KEY_2", "agent-browser-lightpanda": "GEMINI_API_KEY",
-                  "playwright-cli": "GEMINI_API_KEY_3"}
+                  "playwright-cli": "GEMINI_API_KEY_3",
+                  # MCP servers: agent claude only, whose key is not one of these.
+                  "playwright-mcp": "GEMINI_API_KEY", "chrome-devtools-mcp": "GEMINI_API_KEY",
+                  "chrome-devtools-mcp-slim": "GEMINI_API_KEY"}
           # Windows legs take the next slot over, so `os: both` spreads the
           # load over the keys instead of doubling it on each.
           rotate = {"GEMINI_API_KEY": "GEMINI_API_KEY_2", "GEMINI_API_KEY_2": "GEMINI_API_KEY_3",
@@ -244,8 +247,10 @@ jobs:
         if: "!cancelled() && env.HAS_KEY == 'true' && (env.MODE == 'skilled' || env.MODE == 'both') && !startsWith(env.TOOL, 'navigera') && steps.smoke.outcome == 'success'"
         run: |
           case "$TOOL" in
-            agent-browser*) npm install -g agent-browser@0.43.0 ;;
-            playwright-cli) npm install -g @playwright/cli@0.1.24 ;;
+            agent-browser*) npm install -g agent-browser@0.45.1 ;;
+            playwright-cli) npm install -g @playwright/cli@0.1.27 ;;
+            playwright-mcp) npm install -g @playwright/mcp@0.0.88 ;;
+            chrome-devtools-mcp*) npm install -g chrome-devtools-mcp@1.17.0 ;;
           esac
           npm ls -g --depth=0
       - name: Skilled runs (tool installed, its own skill in the workspace)
