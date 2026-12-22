@@ -211,12 +211,13 @@ fn a_rule_written_past_a_watch_the_page_took_off_is_read() {
         return;
     }
     let s = Session::start("rule-watch", &[]);
-    // Large enough that a click's report patches the last read.
-    let rows: String = (0..1500).map(|i| format!("<li>Row <b>{i}</b></li>")).collect();
+    // Large enough that a click's report patches the last read, and written
+    // by the page: in its address, the rows are past a Windows command line.
+    let rows = "document.querySelector('ul').innerHTML = Array.from({length: 1500}, (_, i) => `<li>Row <b>${i}</b></li>`).join('');";
     let page = format!(
         "<title>Rules</title><style id=st>.late{{display:none}}</style><p id=status>idle</p><p class=late>Late text</p>\
-        <nav><button id=back>Back</button><button id=show>Show</button></nav><ul>{rows}</ul>\
-        <script>const P = CSSStyleDeclaration.prototype, own = Object.getOwnPropertyDescriptor(P, 'setProperty');\
+        <nav><button id=back>Back</button><button id=show>Show</button></nav><ul></ul>\
+        <script>{rows} const P = CSSStyleDeclaration.prototype, own = Object.getOwnPropertyDescriptor(P, 'setProperty');\
         const held = document.getElementById('st').sheet.cssRules[0].style, say = (t) => document.getElementById('status').textContent = t;\
         document.querySelector('nav').onclick = (e) => {{\
         if (e.target.id === 'back') {{ Object.defineProperty(P, 'setProperty', own); say('back'); }} else {{ held.setProperty('display', 'block'); say('shown'); }} }};</script>"
@@ -254,11 +255,12 @@ fn a_page_with_a_get_attribute_of_its_own_is_read_as_it_is() {
         return;
     }
     let s = Session::start("own-get-attribute", &[]);
-    // Large enough that a click's report patches the last read.
-    let rows: String = (0..1500).map(|i| format!("<li>Row <b>{i}</b></li>")).collect();
+    // Large enough that a click's report patches the last read, and written
+    // by the page: in its address, the rows are past a Windows command line.
+    let rows = "document.querySelector('ul').innerHTML = Array.from({length: 1500}, (_, i) => `<li>Row <b>${i}</b></li>`).join('');";
     let page = format!(
-        "<title>Own</title><div id=slot></div><nav><button id=add>Add</button><button id=form>Form</button></nav><ul>{rows}</ul>\
-        <script>const P = Element.prototype, get = P.getAttribute, names = P.getAttributeNames;\
+        "<title>Own</title><div id=slot></div><nav><button id=add>Add</button><button id=form>Form</button></nav><ul></ul>\
+        <script>{rows} const P = Element.prototype, get = P.getAttribute, names = P.getAttributeNames;\
         P.getAttribute = function (k) {{ return 'page ' + get.call(this, k); }};\
         P.getAttributeNames = function () {{ return names.call(this).filter((k) => k !== 'title'); }};\
         document.querySelector('nav').onclick = (e) => {{ document.getElementById('slot').innerHTML = e.target.id === 'add' ?\
