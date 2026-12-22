@@ -31,6 +31,10 @@ page "Checkout — Acme" http://shop.test/checkout
   A snapshot that cut anything says so on its second line. Before a reading
   or compliance judgment (terms, policies, contracts), read in full: `text`
   (the whole page as it reads), `text --selector main`, or `ax --full-text`.
+- A table row is one line: `row: "A-1042" | "Due" | button "Pay" [ref=31]`,
+  under its table's `columns:`. A row printed over several lines has a cell
+  with several things in it, or fewer cells than the table has columns (an
+  empty cell is not in the tree): read those by the cells themselves.
 - Nesting shows what belongs together (which "Add to cart" sits in which
   product). Iframes and open shadow DOM are included; links show their `url=`.
 - Collapsed or hidden content (closed `<details>`, hover menus, inactive
