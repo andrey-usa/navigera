@@ -35,6 +35,10 @@ All notable changes to this project are documented here. The format follows
   counted past ten, and "waited N ms for network quiet" is printed only
   when the wait ran out. `--output raw` and `json`, `expect ax` and MCP
   print what they did.
+- The skill says everything once: 4.1 KB instead of 5.2 KB (the plugin's:
+  4.2 KB instead of 5.4 KB), with an example of the tree, one first call,
+  and no turn spent on a version check or on `quit` alone. A test holds
+  both files, and what one session on the test shop prints, to a size.
 - What an action changed in a table is told by row: a row that came or
   went is one line with all its cells. Lines were matched by their text
   alone, so the next page of a table said only the cells that no row of
