@@ -2516,7 +2516,7 @@ fn a_text_entry_that_changes_nothing_else_skips_reading_the_page_again() {
     assert!(r[7].contains("Imported tip"), "a style from an @imported sheet: {r:?}");
     assert!(r[8].contains("clicked 1") && !r[8].contains("Lovelace") && !r[8].contains("first note"), "{r:?}");
     assert!(r[9].contains("~ checkbox \"Agree\" [checked, ref="), "{r:?}");
-    assert!(r[10].contains("value=\"Large\"") && r[10].contains("\"Large (selected)\""), "{r:?}");
+    assert!(r[10].starts_with("~ combobox") && r[10].ends_with("value=\"Large\""), "{r:?}");
     assert!(r[11].contains("~ radio \"Ground\" [ref=") && r[11].contains("~ radio \"Air\" [checked, ref="), "{r:?}");
     assert!(r[13].contains("~ checkbox \"Later\" [checked, ref="), "a state a script set after the read: {r:?}");
     assert!(
@@ -2724,7 +2724,7 @@ fn a_click_on_a_large_page_reads_only_what_it_changed() {
     let r = &reports[0];
     assert!(r[0].contains("edited 1"), "{r:?}");
     assert!(r[1].contains("Inserted"), "a row added: {r:?}");
-    assert!(r[2].contains("- cell \"SKU-00004\""), "a row removed: {r:?}");
+    assert_eq!(r[2], "- row: \"SKU-00004\" | \"Item 4\" | \"4.99\"", "a row removed: {r:?}");
     assert!(r[3].contains("Alpha"), "a menu a sibling rule shows: {r:?}");
     assert!(r[4].contains("Hidden section"), "{r:?}");
     assert!(r[5].contains("Dialog text"), "{r:?}");

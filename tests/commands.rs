@@ -1094,7 +1094,8 @@ fn compact_output_says_only_what_changed() {
             )
         };
         let (ok, out, _) = compact(&["goto", &format!("{base}/form")]);
-        assert!(ok && out.contains("\"title\":\"form\"") && out.contains("/form"), "[{engine}] {out}");
+        // It opened where it was sent: the title says so.
+        assert_eq!((ok, out.as_str()), (true, r#"{"title":"form"}"#), "[{engine}]");
         assert_eq!(compact(&["fill", "--label", "Email address", "a@b.c"]).1, "ok", "[{engine}]");
         // A box that flipped is what `check` asked for: `ok`; one already
         // checked says so.

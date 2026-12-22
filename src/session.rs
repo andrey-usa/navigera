@@ -1030,6 +1030,10 @@ pub fn start(config: &SessionConfig, name: &str, output: &mut dyn Write) -> Exit
                     }
                 }
             }
+            // Compact: `status` has where the server's files are.
+            if let (true, Value::Object(started)) = (config.compact, &mut response["result"]) {
+                started.retain(|k, _| !matches!(k.as_str(), "socket" | "log" | "pid"));
+            }
             print_json(output, &response, config);
             return ExitCode::SUCCESS;
         }

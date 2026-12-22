@@ -25,6 +25,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Compact output (the CLI's default, for agents) says the same in fewer
+  tokens. `ax` and `ax --grep` print a table row, a paragraph with links
+  or code in it, and a container of one line on one line, and leave out a
+  picture named as its link is; `start` prints the session's name alone
+  (`status` has its log, pid and socket), and `goto` leaves out the
+  address when the page opened where it was sent. A select whose choice
+  changed is told without its list of options, lines that are gone are
+  counted past ten, and "waited N ms for network quiet" is printed only
+  when the wait ran out. `--output raw` and `json`, `expect ax` and MCP
+  print what they did.
+- What an action changed in a table is told by row: a row that came or
+  went is one line with all its cells. Lines were matched by their text
+  alone, so the next page of a table said only the cells that no row of
+  the last page had (`+ cell "A-14"`, without its amount or status).
 - A read of the page patched from the last one asks for what changed in
   the same round trip as the listener and node counts it checks first:
   one round trip fewer per read again, and per click, fill or press

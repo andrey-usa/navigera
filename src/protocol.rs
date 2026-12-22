@@ -3840,9 +3840,23 @@ fn change_journal() -> bool {
     *ON.get_or_init(|| std::env::var("NAVIGERA_CHANGE_JOURNAL").map_or(true, |v| v.trim() != "0"))
 }
 
+/// The end of the note a read that waited leaves (`waited 50 ms for network
+/// quiet`).
+const QUIET_NOTE: &str = " ms for network quiet";
+
+/// Whether compact output prints a note: not that a read waited, which is
+/// over and asks nothing of the reader, unless it gave up waiting.
+fn note_to_print(note: &str, config: &SessionConfig) -> bool {
+    let waited = note.strip_suffix(QUIET_NOTE).and_then(|n| n.rsplit("waited ").next()?.parse::<u128>().ok());
+    !config.compact || waited.is_none_or(|ms| ms >= NETWORK_QUIET_MAX.as_millis())
+}
+
 /// At most this many changed lines follow an action; past that the page
 /// is better read again with `ax`.
 const CHANGE_LINES: usize = 40;
+
+/// Lines an action's change report shows of what is gone.
+const GONE_LINES: usize = 10;
 
 /// How long an action's first request may take to show before the page is
 /// read again to say what the action changed, on a page that can't run
@@ -4851,6 +4865,11 @@ impl Driver {
             // The look shows what the steps before it changed.
             self.owed = None;
         }
+        if let (true, Command::Ax { .. } | Command::Grep { .. }, Some(Value::String(tree))) =
+            (compact, command, result.as_mut())
+        {
+            *tree = crate::lean::tree(tree);
+        }
         let Some(value) = result.as_ref() else { return };
         let (own, state) = split_state(value);
         let Some(state) = state else { return };
@@ -4869,7 +4888,18 @@ impl Driver {
                 }
                 (_, own) => own,
             };
-            let short = compact_result(own, &state, before.as_ref());
+            let mut short = compact_result(own, &state, before.as_ref());
+            // A page that opened at the address it was sent to: the title
+            // says it did; an address that is another one says where it is.
+            if let (Command::Goto { url, .. }, Value::Object(map)) = (command, &mut short) {
+                let asked = normalize_url(url);
+                let there = state.get("url").and_then(Value::as_str);
+                let bare = |u: &'_ str| u.strip_suffix('/').unwrap_or(u).len();
+                let same = |there: &str| there[..bare(there)] == asked[..bare(&asked)];
+                if map.contains_key("title") && there.is_some_and(same) {
+                    map.remove("url");
+                }
+            }
             *result = Some(self.page_change(command, &short).unwrap_or(short));
             self.session.turn_drop();
         }
@@ -5737,7 +5767,7 @@ impl Driver {
             }
         }
         if quiet_waited_ms > 0 {
-            notes.push(format!("waited {quiet_waited_ms} ms for network quiet"));
+            notes.push(format!("waited {quiet_waited_ms}{QUIET_NOTE}"));
         }
         Ok(Outcome { result, dialogs, new_tabs, notes, recovered: None })
     }
@@ -7279,7 +7309,10 @@ pub fn print_cli_response(output: &mut dyn Write, response: &Value, config: &Ses
         );
     }
     for n in response.get("notes").and_then(Value::as_array).into_iter().flatten() {
-        eprintln!("note: {}", n.as_str().unwrap_or_default());
+        let note = n.as_str().unwrap_or_default();
+        if note_to_print(note, config) {
+            eprintln!("note: {note}");
+        }
     }
     if let Some(tabs) = response.get("new_tabs").and_then(Value::as_array) {
         eprintln!(
@@ -8084,7 +8117,7 @@ pub(crate) fn reports_page_change(command: &Command) -> bool {
 /// (`[ref=3]`, `[checked, ref=3]`): not inside a quoted name and not in
 /// the text after `: `, where a page may write anything. Returns the byte
 /// offsets of that tag's `[` and `]` and the ref's range in the line.
-fn ref_tags(line: &str) -> Option<(usize, usize, std::ops::Range<usize>)> {
+pub(crate) fn ref_tags(line: &str) -> Option<(usize, usize, std::ops::Range<usize>)> {
     let b = line.as_bytes();
     let (mut i, mut quoted) = (0, false);
     while i < b.len() {
@@ -8117,7 +8150,7 @@ fn node_ref(line: &str) -> Option<&str> {
 }
 
 /// The JSON string `s` starts with, and its length in bytes.
-fn quoted_at(s: &str) -> Option<(String, usize)> {
+pub(crate) fn quoted_at(s: &str) -> Option<(String, usize)> {
     let b = s.as_bytes();
     if b.first() != Some(&b'"') {
         return None;
@@ -8387,47 +8420,217 @@ fn tree_change(before: &str, after: &str, typed: &[&str]) -> Option<String> {
     if is_cut(&before) {
         drop_tail(&mut added, &after, start);
     }
-    let mut added: Vec<&TreeLine> = added.into_iter().map(|j| &a[j]).collect();
-    let mut removed: Vec<&TreeLine> = removed.into_iter().map(|i| &b[i]).collect();
-    let gone_refs: HashMap<&str, &str> = removed.iter().filter_map(|l| l.node_ref().map(|r| (r, l.line))).collect();
-    let new_refs: HashMap<&str, ()> = added.iter().filter_map(|l| l.node_ref()).map(|r| (r, ())).collect();
+    removed.iter_mut().for_each(|i| *i += start);
+    added.iter_mut().for_each(|j| *j += start);
+    // The line a line is matched with, by their places in the whole trees.
+    let mate_in = |mates: &[u32], i: usize, own: usize, other: usize| match i.checked_sub(start) {
+        None => Some(i),
+        Some(at) if at < mates.len() => (mates[at] != NONE).then(|| mates[at] as usize + start),
+        Some(_) => Some(i + other - own),
+    };
+    let (nb, na) = (before.len(), after.len());
+    let hash_in = |lines: &[TreeLine], tree: &[&str], i: usize| {
+        let read = i.checked_sub(start).and_then(|at| lines.get(at));
+        read.map_or_else(|| TreeLine::of(tree[i], &hasher).hash, |line| line.hash)
+    };
+    let gone = Side {
+        tree: &before,
+        span: start..nb - end,
+        list: &removed,
+        mate: &|i| mate_in(&b_mate, i, nb, na),
+        hash: &|i| hash_in(&b, &before, i),
+    };
+    let new = Side {
+        tree: &after,
+        span: start..na - end,
+        list: &added,
+        mate: &|j| mate_in(&a_mate, j, na, nb),
+        hash: &|j| hash_in(&a, &after, j),
+    };
+    change_lines(&gone, &new, typed)
+}
+
+/// One of the two trees [`tree_change`] compared.
+struct Side<'a> {
+    tree: &'a [&'a str],
+    /// Its lines between those the same at both trees' ends.
+    span: std::ops::Range<usize>,
+    /// Its lines that came or went, in order.
+    list: &'a [usize],
+    /// The other tree's line that one of its lines is matched with.
+    mate: &'a dyn Fn(usize) -> Option<usize>,
+    /// The hash of a line's key, the same in both trees.
+    hash: &'a dyn Fn(usize) -> u64,
+}
+
+/// What [`tree_change`] prints for the lines that are `gone` and those that
+/// are `new`.
+///
+/// Lines are matched by their text, so two rows with a cell that reads the
+/// same share a match and the cells of a new row are not all new. So a table
+/// row is read as one thing: a row the other tree has as well did not
+/// change; one that is new is told whole, on one line as `ax` prints it; of
+/// one that is still there, the lines that changed.
+///
+/// Past [`GONE_LINES`] the lines that are gone are counted: what is there
+/// now is what the next step needs.
+fn change_lines(gone: &Side, new: &Side, typed: &[&str]) -> Option<String> {
+    use std::collections::HashMap;
+    fn refs_of<'a>(side: &Side<'a>) -> HashMap<&'a str, &'a str> {
+        side.list
+            .iter()
+            .map(|&i| side.tree[i].trim_start())
+            .filter_map(|line| node_ref(line).map(|r| (r, line)))
+            .collect()
+    }
     // A bare container (`listitem:`) or a list marker says nothing a reader
     // needs: the lines under it carry the text and the refs.
-    fn says_something(l: &TreeLine) -> bool {
-        let line = l.line.strip_prefix("- ").unwrap_or(l.line);
+    fn says_something(line: &str) -> bool {
+        let line = line.strip_prefix("- ").unwrap_or(line);
         if line.starts_with("ListMarker") {
             return false;
         }
-        l.node_ref().is_some() || line.contains('"') || !line.trim_end().ends_with(':')
+        ref_tags(line).is_some() || line.contains('"') || !line.trim_end().ends_with(':')
     }
-    added.retain(|l| says_something(l));
-    removed.retain(|l| says_something(l));
-    let mut lines = Vec::new();
-    for l in &added {
-        let line = l.line;
-        let was = l.node_ref().and_then(|r| gone_refs.get(r));
-        let changed = was.is_some();
-        if let Some(was) = was {
-            if typed.iter().any(|v| !v.is_empty() && line.contains(v) && !was.contains(v)) {
+    // Whether the row at `row` of `side`, `listed` of whose lines came or
+    // went, is not a row of `other` (`others`: the refs of what came or went
+    // there): none of its elements is there, and its
+    // first cell came or went, or most of it, or what it still reads like is
+    // not one row.
+    fn is_whole(
+        (side, other): (&Side, &Side),
+        others: &HashMap<&str, &str>,
+        row: &std::ops::Range<usize>,
+        listed: &[usize],
+    ) -> bool {
+        let lines = row.start + 1..row.end;
+        let there = |i: usize| {
+            node_ref(side.tree[i]).is_some_and(|r| {
+                others.contains_key(r) || (side.mate)(i).is_some_and(|m| node_ref(other.tree[m]) == Some(r))
+            })
+        };
+        if lines.clone().any(there) {
+            return false;
+        }
+        let depth = |i: usize| side.tree[i].len() - side.tree[i].trim_start().len();
+        let first = lines.clone().skip(1).find(|&i| depth(i) <= depth(lines.start)).unwrap_or(lines.end);
+        let mut places = lines.clone().filter_map(|i| Some((side.mate)(i)?.wrapping_sub(i)));
+        let place = places.next();
+        listed.iter().any(|i| (lines.start..first).contains(i))
+            || listed.iter().filter(|i| lines.contains(i)).count() * 2 > lines.len()
+            || places.any(|p| Some(p) != place)
+    }
+    // Each row of a tree by its first line, and what it reads as: its lines
+    // without their refs, which a table drawn again has new. A row outside
+    // the span is a row of the other tree too, but for the one at each end:
+    // lines gone from between two rows leave their parts as one row.
+    let hasher = std::collections::hash_map::RandomState::new();
+    let rows_of = |side: &Side| -> Vec<(usize, u64)> {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let read = |i: usize| {
+            let mut read = hasher.build_hasher();
+            crate::lean::extent(side.tree, i).for_each(|i| (side.hash)(i).hash(&mut read));
+            (i, read.finish())
+        };
+        let (from, to) = (side.span.start.saturating_sub(1), side.tree.len().min(side.span.end + 1));
+        crate::lean::Rows::of(side.tree).within(from..to).into_iter().map(read).collect()
+    };
+    // The rows of each tree that the other has not, or not as often.
+    let rows = [rows_of(gone), rows_of(new)];
+    let mut count: HashMap<u64, [usize; 2]> = HashMap::new();
+    for (which, rows) in rows.iter().enumerate() {
+        rows.iter().for_each(|(_, read)| count.entry(*read).or_default()[which] += 1);
+    }
+    let differ = [0, 1].map(|which| {
+        let more = rows[which].iter().filter(|(_, read)| count[read][which] > count[read][1 - which]);
+        more.map(|&(i, _)| i).collect::<Vec<usize>>()
+    });
+    // Those rows on one line each, where `ax` prints them so.
+    let on_a_line = [gone, new].map(|side| {
+        let mut rows = crate::lean::Rows::of(side.tree);
+        let differ = &differ[usize::from(std::ptr::eq(side, new))];
+        differ.iter().filter_map(|&i| Some((i, rows.at(i)?.text))).collect::<HashMap<usize, String>>()
+    });
+    let (gone_refs, new_refs) = (refs_of(gone), refs_of(new));
+    let told = |side: &Side, other: &Side, which: usize, one: &dyn Fn(&str) -> Option<String>| {
+        let (mark, others) = [('-', &new_refs), ('+', &gone_refs)][which];
+        let mut next_row = differ[which].iter().copied().peekable();
+        let mut rows = crate::lean::Rows::of(side.tree);
+        let mut list = side.list;
+        let mut out = Vec::new();
+        // The rows whose changed lines are told one by one.
+        let mut open = std::collections::HashSet::new();
+        loop {
+            // The next line or row that differs, from the top.
+            let i = match (list.first(), next_row.peek()) {
+                (Some(&line), Some(&row)) => line.min(row),
+                (Some(&i), None) | (None, Some(&i)) => i,
+                (None, None) => break,
+            };
+            let row = rows.over(i).filter(|row| !open.contains(&row.start));
+            if let Some(row) = row {
+                while next_row.next_if(|&r| r < row.start).is_some() {}
+                let differs = next_row.next_if_eq(&row.start).is_some();
+                let (listed, rest) = list.split_at(list.partition_point(|&l| l < row.end));
+                if !differs {
+                    list = rest;
+                    continue;
+                }
+                // The row it was or became, by its first cell, when it differs
+                // too: both are told whole or neither, or a row that changed
+                // reads as one that is gone.
+                let first = Some(row.start + 1).filter(|&cell| cell < row.end);
+                let became = first.and_then(side.mate).and_then(|m| m.checked_sub(1));
+                let alone = became.is_some_and(|b| {
+                    crate::lean::is_row(other.tree[b])
+                        && differ[1 - which].binary_search(&b).is_ok()
+                        && !on_a_line[1 - which].contains_key(&b)
+                });
+                let line = on_a_line[which].get(&row.start).filter(|_| !alone);
+                if let Some(line) = line.filter(|_| is_whole((side, other), others, &row, listed)) {
+                    out.push(format!("{mark} {line}"));
+                    list = rest;
+                    continue;
+                }
+                open.insert(row.start);
+            }
+            if list.first() != Some(&i) {
+                // A row that differs in what is told line by line.
+                next_row.next_if_eq(&i);
                 continue;
             }
+            list = &list[1..];
+            let line = side.tree[i].trim_start();
+            if says_something(line) {
+                out.extend(one(line));
+            }
         }
-        let mark = if changed { '~' } else { '+' };
-        lines.push(format!("{mark} {}", line.strip_prefix("- ").unwrap_or(line)));
-    }
-    for l in &removed {
-        if l.node_ref().is_some_and(|r| new_refs.contains_key(r)) {
-            continue;
+        out
+    };
+    let bare = |line: &'_ str| line.strip_prefix("- ").unwrap_or(line).len();
+    let mut lines = told(new, gone, 1, &|line| {
+        let was = node_ref(line).and_then(|r| gone_refs.get(r)).copied();
+        if was.is_some_and(|was| typed.iter().any(|v| !v.is_empty() && line.contains(v) && !was.contains(v))) {
+            return None;
         }
-        lines.push(format!("- {}", l.line.strip_prefix("- ").unwrap_or(l.line)));
-    }
+        let mark = if was.is_some() { '~' } else { '+' };
+        Some(format!("{mark} {}", crate::lean::changed(&line[line.len() - bare(line)..], was)))
+    });
+    let gone = told(gone, new, 0, &|line| {
+        let still = node_ref(line).is_some_and(|r| new_refs.contains_key(r));
+        (!still).then(|| format!("- {}", crate::lean::gone(&line[line.len() - bare(line)..])))
+    });
+    let uncounted = if gone.len() > GONE_LINES + 1 { GONE_LINES } else { gone.len() };
+    lines.extend_from_slice(&gone[..uncounted]);
     if lines.is_empty() {
         return None;
     }
     let more = lines.len().saturating_sub(CHANGE_LINES);
     lines.truncate(CHANGE_LINES);
     if more > 0 {
-        lines.push(format!("... and {more} more changed lines (`ax` reads the page)"));
+        lines.push(format!("... and {} more changed lines (`ax` reads the page)", more + gone.len() - uncounted));
+    } else if uncounted < gone.len() {
+        lines.push(format!("- ... and {} more lines gone", gone.len() - uncounted));
     }
     Some(lines.join("\n"))
 }
@@ -8665,7 +8868,10 @@ pub fn print_batch(output: &mut dyn Write, response: &Value, config: &SessionCon
         return print_cli_response(output, response, config);
     }
     for n in response.get("notes").and_then(Value::as_array).into_iter().flatten() {
-        eprintln!("note: {}", n.as_str().unwrap_or_default());
+        let note = n.as_str().unwrap_or_default();
+        if note_to_print(note, config) {
+            eprintln!("note: {note}");
+        }
     }
     let results = response.pointer("/result/results").and_then(Value::as_array).cloned().unwrap_or_default();
     for r in &results {
@@ -9084,6 +9290,79 @@ mod tests {
             Some("+ text: \"x [ref=2] y2\"\n- text: \"x [ref=2] y\"\n- button \"B\" [ref=2]")
         );
         // Past the cap the rest is counted.
+        // A table's next page: its rows, one a line, with the cells both
+        // pages happen to have; past ten, what is gone is counted.
+        let page = |from: usize| {
+            let row = |i: usize| {
+                let (total, status) = (i % 3, ["Paid", "Due"][i % 2]);
+                format!("\n  - row:\n    - cell \"A-{i}\"\n    - cell \"${total}\"\n    - cell \"{status}\"")
+            };
+            format!("- table:{}", (from..from + 14).map(row).collect::<String>())
+        };
+        let out = super::tree_change(&page(0), &page(14), &[]).unwrap();
+        let out: Vec<&str> = out.lines().collect();
+        assert_eq!(out[0], "+ row: \"A-14\" | \"$2\" | \"Paid\"", "{out:#?}");
+        assert_eq!(out[13], "+ row: \"A-27\" | \"$0\" | \"Due\"", "{out:#?}");
+        assert_eq!(out[14], "- row: \"A-0\" | \"$0\" | \"Paid\"", "{out:#?}");
+        assert_eq!(out[24..], ["- ... and 4 more lines gone"], "{out:#?}");
+        // One cell of a row: that cell.
+        let was = page(0);
+        let now = was.replace("\"A-3\"\n    - cell \"$0\"", "\"A-3\"\n    - cell \"$9\"");
+        assert_eq!(super::tree_change(&was, &now, &[]).unwrap(), "+ cell \"$9\"\n- cell \"$0\"");
+        // A row gone: that row, and nothing of the rows that read partly
+        // like it; and a cell that now reads as one of the row that is gone.
+        let row = |i: usize| page(i).split("\n  - row:").nth(1).unwrap().to_string();
+        let now = was.replacen(&format!("\n  - row:{}", row(5)), "", 1);
+        assert_eq!(super::tree_change(&was, &now, &[]).unwrap(), "- row: \"A-5\" | \"$2\" | \"Due\"");
+        let now = now.replace(&row(8), &row(8).replace("Paid", "Due"));
+        let out = super::tree_change(&was, &now, &[]).unwrap();
+        assert!(out.lines().any(|l| l == "- row: \"A-5\" | \"$2\" | \"Due\""), "{out}");
+        assert!(out.lines().any(|l| l == "+ row: \"A-8\" | \"$2\" | \"Due\""), "{out}");
+        assert_eq!(out.lines().count(), 3, "{out}");
+        // Drawn again, with a new ref in each row, less one row: that row.
+        let table = |from: usize, without: usize| {
+            let row = |i: usize| {
+                let status = ["Paid", "Due"][i % 2];
+                format!(
+                    "\n  - row:\n    - cell \"A-{i}\"\n    - cell \"{status}\"\n    - cell:\n      - button \"Pay\" [ref={}]",
+                    from + i
+                )
+            };
+            format!("- table:{}", (0..9).filter(|&i| i != without).map(row).collect::<String>())
+        };
+        let out = super::tree_change(&table(100, 99), &table(200, 4), &[]).unwrap();
+        assert!(out.contains("- row: \"A-4\" | \"Paid\" | button \"Pay\" [ref=104]"), "{out}");
+        assert!(out.lines().count() <= 2, "{out}");
+        // A second row that reads as one that was there is new.
+        let now = format!("{was}\n  - row:{}", row(5));
+        assert_eq!(super::tree_change(&was, &now, &[]).unwrap(), "+ row: \"A-5\" | \"$2\" | \"Due\"");
+        // A table in a row of another: a row of its own, and what changed in
+        // the outer row before and after it.
+        let nested = |a: &str, b: &str, c: &str| {
+            format!(
+                "- table:\n  - row:\n    - cell \"{a}\"\n    - cell:\n      - link \"K\" [ref=1] url=/k\n      - table:\n        \
+                 - row:\n          - cell \"in\"\n          - cell \"{b}\"\n    - cell \"{c}\""
+            )
+        };
+        let out = super::tree_change(&nested("a", "b", "c"), &nested("A", "B", "C"), &[]).unwrap();
+        for told in ["+ cell \"A\"", "+ cell \"B\"", "+ cell \"C\"", "- cell \"c\""] {
+            assert!(out.lines().any(|l| l == told), "{told}: {out}");
+        }
+        // A row that lost its button has a cell with nothing in it, and is
+        // not on one line now: what changed in it, not a row that is gone.
+        let order = |rest: &str| {
+            let head = "\n    - columnheader \"Order\"\n    - columnheader \"Status\"\n    - columnheader \"Do\"";
+            format!("- table:\n  - row:{head}\n  - row:\n    - cell \"A-1\"{rest}")
+        };
+        let due = order("\n    - cell \"Due\"\n    - cell:\n      - button \"Pay\" [ref=3]");
+        let out = super::tree_change(&due, &order("\n    - cell \"Paid\""), &[]).unwrap();
+        assert_eq!(out, "+ cell \"Paid\"\n- cell \"Due\"\n- button \"Pay\" [ref=3]");
+        // A row still there (its box has the ref it had): what changed in it.
+        let boxed = |on: &str| {
+            format!("- table:\n  - row:\n    - cell:\n      - checkbox \"All\" [{on}ref=4]\n    - cell \"x\"")
+        };
+        let out = super::tree_change(&boxed(""), &boxed("checked, "), &[]).unwrap();
+        assert_eq!(out, "~ checkbox \"All\" [checked, ref=4]");
         let many: String = (0..50).map(|i| format!("\n- text: row {i}")).collect();
         let out = super::tree_change(before, &format!("{before}{many}"), &[]).unwrap();
         assert_eq!(out.lines().count(), super::CHANGE_LINES + 1);
@@ -9095,10 +9374,9 @@ mod tests {
     /// reading of a ref), each match found by a search from the top.
     #[allow(clippy::all)]
     mod reference {
-        use super::super::{node_ref, CHANGE_LINES};
+        use super::super::node_ref;
         pub(super) fn tree_change_reference(before: &str, after: &str, typed: &[&str]) -> Option<String> {
             use crate::cdp::ax::is_cut_line;
-            use std::collections::HashMap;
             fn key(line: &str) -> String {
                 let line = line.trim_start();
                 let Some(r) = node_ref(line) else { return line.to_string() };
@@ -9200,48 +9478,23 @@ mod tests {
             if is_cut(&before) {
                 drop_tail(&mut added, &after);
             }
-            let mut added: Vec<&str> = added.into_iter().map(|j| after[j].trim_start()).collect();
-            let mut removed: Vec<&str> = removed.into_iter().map(|i| before[i].trim_start()).collect();
-            let gone_refs: HashMap<&str, &str> = removed.iter().filter_map(|l| node_ref(l).map(|r| (r, *l))).collect();
-            let new_refs: HashMap<&str, ()> = added.iter().filter_map(|l| node_ref(l)).map(|r| (r, ())).collect();
-            // A bare container (`listitem:`) or a list marker says nothing a reader
-            // needs: the lines under it carry the text and the refs.
-            fn says_something(line: &str) -> bool {
-                let line = line.strip_prefix("- ").unwrap_or(line);
-                if line.starts_with("ListMarker") {
-                    return false;
-                }
-                node_ref(line).is_some() || line.contains('"') || !line.trim_end().ends_with(':')
-            }
-            added.retain(|l| says_something(l));
-            removed.retain(|l| says_something(l));
-            let mut lines = Vec::new();
-            for line in &added {
-                let was = node_ref(line).and_then(|r| gone_refs.get(r));
-                let changed = was.is_some();
-                if let Some(was) = was {
-                    if typed.iter().any(|v| !v.is_empty() && line.contains(v) && !was.contains(v)) {
-                        continue;
-                    }
-                }
-                let mark = if changed { '~' } else { '+' };
-                lines.push(format!("{mark} {}", line.strip_prefix("- ").unwrap_or(line)));
-            }
-            for line in &removed {
-                if node_ref(line).is_some_and(|r| new_refs.contains_key(r)) {
-                    continue;
-                }
-                lines.push(format!("- {}", line.strip_prefix("- ").unwrap_or(line)));
-            }
-            if lines.is_empty() {
-                return None;
-            }
-            let more = lines.len().saturating_sub(CHANGE_LINES);
-            lines.truncate(CHANGE_LINES);
-            if more > 0 {
-                lines.push(format!("... and {more} more changed lines (`ax` reads the page)"));
-            }
-            Some(lines.join("\n"))
+            let hasher = std::collections::hash_map::RandomState::new();
+            let hash = |line: &str| super::super::TreeLine::of(line, &hasher).hash;
+            let gone = super::super::Side {
+                tree: &before,
+                span: 0..nb,
+                list: &removed,
+                mate: &|i| b_mate[i],
+                hash: &|i| hash(before[i]),
+            };
+            let new = super::super::Side {
+                tree: &after,
+                span: 0..na,
+                list: &added,
+                mate: &|j| a_mate[j],
+                hash: &|j| hash(after[j]),
+            };
+            super::super::change_lines(&gone, &new, typed)
         }
     }
 
@@ -9267,7 +9520,7 @@ mod tests {
             let indent = "  ".repeat(next(4));
             let w = words[next(if few { 2 } else { words.len() })];
             let r = 1 + next(12);
-            match if few { [0, 3, 7, 10][next(4)] } else { next(11) } {
+            match if few { [0, 3, 7, 10, 11, 12, 12][next(7)] } else { next(15) } {
                 0 => format!("{indent}- button \"{w}\" [ref={r}]"),
                 1 => format!("{indent}- checkbox \"{w}\" [checked, ref={r}]"),
                 2 => format!("{indent}- textbox \"{w}\" [ref={r}]: {}", words[next(words.len())]),
@@ -9278,6 +9531,10 @@ mod tests {
                 7 => format!("{indent}- link \"{w}\" [ref={r}] url=/{w}"),
                 8 => format!("{indent}- status [ref={r}]: {w}"),
                 9 => format!("{indent}- combobox \"{w}\" [ref={r}] value=\"{w}\""),
+                11 => format!("{indent}- row:"),
+                12 => format!("{indent}- cell \"{w}\""),
+                13 => format!("{indent}- cell:"),
+                14 => format!("{indent}- table:"),
                 _ => format!("{indent}- button \"{w}\""),
             }
         };
@@ -9355,6 +9612,118 @@ mod tests {
                 reference::tree_change_reference(&b, &a, typed),
                 "case {case}:\n--- before\n{b}\n--- after\n{a}"
             );
+        }
+    }
+
+    /// Tables whose rows have a first cell of their own and others that many
+    /// share, then rows added, gone, moved or with a cell changed, all drawn
+    /// again with new refs or none: the report has each new and gone row
+    /// whole, what changed in one that stayed, and no row that did not change.
+    #[test]
+    fn a_changed_table_is_told_by_its_rows() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        type Row = (usize, Vec<usize>);
+        let text = |(id, cells): &Row, sep: &str, pad: &str| {
+            let cells: Vec<String> = cells.iter().map(|c| format!("{pad}\"v{c}\"")).collect();
+            format!("{pad}\"id{id}\"{sep}{}", cells.join(sep))
+        };
+        for case in 0..3000 {
+            let columns = 1 + next(4);
+            let mut id = 0;
+            let mut fresh = |next: &mut dyn FnMut(usize) -> usize| -> Row {
+                id += 1;
+                (id, (0..columns).map(|_| next(3)).collect())
+            };
+            let before: Vec<Row> = (0..2 + next(8)).map(|_| fresh(&mut next)).collect();
+            let mut after = before.clone();
+            for _ in 0..1 + next(4) {
+                let at = next(after.len());
+                match next(4) {
+                    0 if after.len() > 1 => drop(after.remove(at)),
+                    1 => after.insert(at, fresh(&mut next)),
+                    2 => after[at].1[next(columns)] = next(3),
+                    _ => {
+                        let row = after.remove(at);
+                        after.insert(next(after.len() + 1), row)
+                    }
+                }
+            }
+            let buttons = next(2) == 0;
+            let tree = |rows: &[Row], from: usize| {
+                let mut out = String::from("- main:\n  - table:");
+                for (i, row) in rows.iter().enumerate() {
+                    out += &format!("\n    - row:\n{}", text(row, "\n", "      - cell "));
+                    if buttons {
+                        out += &format!("\n      - cell:\n        - button \"Pay\" [ref={}]", from + i);
+                    }
+                }
+                out + "\n  - paragraph: end"
+            };
+            let (b, a) = (tree(&before, 100), tree(&after, 200));
+            let out = super::tree_change(&b, &a, &[]).unwrap_or_default();
+            let said = |row: &Row, mark: char| {
+                let whole = format!("{mark} row: {}", text(row, " | ", ""));
+                out.lines().any(|l| l == whole || buttons && l.starts_with(&format!("{whole} | button")))
+            };
+            let case = || format!("case {case}:\n--- before\n{b}\n--- after\n{a}\n--- report\n{out}");
+            let gone_cut = out.contains("more lines gone");
+            for row in &after {
+                match before.iter().find(|r| r.0 == row.0) {
+                    None => assert!(said(row, '+'), "a new row, {}", case()),
+                    Some(was) if was == row => {
+                        assert!(!out.contains(&format!("\"id{}\"", row.0)), "a row that stayed, {}", case())
+                    }
+                    Some(was) => {
+                        let shown = |c: usize| out.lines().any(|l| l == format!("+ cell \"v{c}\""));
+                        let cells = row.1.iter().zip(&was.1).filter(|(now, was)| now != was);
+                        assert!(
+                            said(row, '+') || cells.clone().all(|(now, _)| shown(*now)),
+                            "a row changed, {}",
+                            case()
+                        );
+                    }
+                }
+            }
+            for row in before.iter().filter(|r| after.iter().all(|a| a.0 != r.0)) {
+                assert!(gone_cut || said(row, '-'), "a row gone, {}", case());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing, by hand: cargo test --release --lib tree_change_time -- --ignored --nocapture"]
+    fn tree_change_time() {
+        let row = |i: usize, v: usize| {
+            format!(
+                "\n  - row:\n    - cell \"SKU-{i}\"\n    - cell \"Item {}\"\n    - cell \"{v}.99\"\n    - cell:\n      - button \"Act\" [ref={i}]",
+                i % 7
+            )
+        };
+        let table = |v: &dyn Fn(usize) -> Option<usize>| {
+            format!("- table:{}", (0..1500).filter_map(|i| v(i).map(|v| row(i, v))).collect::<String>())
+        };
+        let before = table(&|i| Some(i % 5));
+        for (name, after) in [
+            ("one cell", table(&|i| Some(if i == 700 { 9 } else { i % 5 }))),
+            ("a row gone", table(&|i| (i != 3).then_some(i % 5))),
+            ("ends changed", table(&|i| Some(if i == 0 || i == 1499 { 9 } else { i % 5 }))),
+            ("every row", table(&|i| Some(5 + i % 5))),
+        ] {
+            let mut times: Vec<_> = (0..60)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    std::hint::black_box(super::tree_change(&before, &after, &[]));
+                    t.elapsed()
+                })
+                .collect();
+            times.sort();
+            println!("{name}: {} lines, median {:?}", before.lines().count(), times[30]);
         }
     }
 
