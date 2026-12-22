@@ -40,6 +40,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 # navigera prints compact output by default; this reads its JSON lines.
@@ -60,14 +61,46 @@ VISIBLE = "(() => document.querySelectorAll('.card:not(.hidden)').length)()"
 ROWS = "(() => document.querySelectorAll('#rows tr').length)()"
 
 
+# How long one CLI call may take before it is killed.
+CALL_MAX_S = 120.0
+
+
 def run(argv: list[str], env: dict, cwd: str | None = None, stdin: str | None = None) -> tuple[float, str]:
-    t0 = time.perf_counter()
-    p = subprocess.run(argv, env=env, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=120)
-    ms = (time.perf_counter() - t0) * 1000.0
+    """One CLI call: its time from spawn to exit, in ms, and its stdout.
+
+    The limit is a timer of its own, never subprocess's `timeout=`: with
+    one, Python does not block until the process exits but asks, and when
+    the pipes closed a moment before the process could be reaped it sleeps
+    1 ms (then 2, 4, ...) before asking again: a call of 2 to 5 ms would
+    read 1 ms or more too long, whichever CLI tool it is.
+    """
+    late = threading.Event()
+    p = None
+
+    def stop():
+        late.set()
+        if p is not None:
+            p.kill()
+
+    # Started before the clock: the call's time holds none of it.
+    limit = threading.Timer(CALL_MAX_S, stop)
+    limit.daemon = True
+    limit.start()
+    try:
+        t0 = time.perf_counter()
+        p = subprocess.Popen(argv, env=env, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             stdin=None if stdin is None else subprocess.PIPE)
+        out, err = p.communicate(stdin)
+        ms = (time.perf_counter() - t0) * 1000.0
+    finally:
+        limit.cancel()
+    if late.is_set():
+        raise RuntimeError(f"{argv[:5]}... still running after {CALL_MAX_S:g} s: killed\nstdout: {out[-1500:]}\n"
+                           f"stderr: {err[-1500:]}")
     if p.returncode != 0:
-        raise RuntimeError(f"{argv[:5]}... exited {p.returncode}\nstdout: {p.stdout[-1500:]}\n"
-                           f"stderr: {p.stderr[-1500:]}")
-    return ms, p.stdout
+        raise RuntimeError(f"{argv[:5]}... exited {p.returncode}\nstdout: {out[-1500:]}\n"
+                           f"stderr: {err[-1500:]}")
+    return ms, out
 
 
 def result_of(tool: str, out: str):

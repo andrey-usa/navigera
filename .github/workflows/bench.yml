@@ -302,6 +302,7 @@ jobs:
           python3 bench/ladder/test_contender_builds.py
           python3 bench/ladder/test_ops_rest.py
           python3 bench/ladder/test_ab_verdict.py
+          python3 bench/ladder/test_cli_timing.py
           node --check bench/ladder/contenders/firefox_library.mjs
 
       - name: Generate fixtures
