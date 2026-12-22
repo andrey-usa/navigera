@@ -6161,7 +6161,7 @@ impl Driver {
                     what.push(format!("selector {sel:?} gone"));
                 }
                 if let Some(t) = text {
-                    checks.push(format!("{deep}.text().includes({})", json!(t)));
+                    checks.push(text_or_name(deep, VISIBLE, t));
                     what.push(format!("text {t:?}"));
                 }
                 if let Some(u) = url {
@@ -8038,6 +8038,15 @@ fn with_change(command: &Command, short: &Value, change: String) -> String {
                 map.remove(k);
             }
         }
+        // "Nothing on the page changed" above the lines that did: a menu that
+        // opens under the mouse, or a page that answered after the watch.
+        if let Some(Value::String(note)) = map.get_mut("no_effect") {
+            if !note.contains("it only sent") {
+                *note = "the click itself changed nothing at once: these lines came with the mouse moving there, \
+                         or a little later"
+                    .into();
+            }
+        }
         if map.is_empty() {
             return change;
         }
@@ -8046,6 +8055,23 @@ fn with_change(command: &Command, short: &Value, change: String) -> String {
         Value::String(ok) if ok == "ok" => change,
         other => format!("{other}\n{change}"),
     }
+}
+
+/// `wait --text`: the page shows `text`, or a visible element is named by it
+/// (`button "Add Gear to cart"` in `ax`, where the button itself reads "Add
+/// to cart"). `click --text` finds an element by either; a wait for a name
+/// read off the tree used to run out beside the button it named.
+fn text_or_name(deep: &str, visible: &str, text: &str) -> String {
+    let quoted = text.chars().fold(String::new(), |mut q, c| {
+        match c {
+            '"' | '\\' => q.extend(['\\', c]),
+            '\n' | '\r' | '\u{c}' => q.push_str(&format!("\\{:x} ", c as u32)),
+            _ => q.push(c),
+        }
+        q
+    });
+    let named = ["aria-label", "placeholder", "alt", "title"].map(|a| format!("[{a}*=\"{quoted}\"]")).join(",");
+    format!("({deep}.text().includes({}) || {deep}.all({}).some({visible}))", json!(text), json!(named))
 }
 
 /// Which steps of a compact batch leave their change report to a later
@@ -9903,6 +9929,21 @@ mod tests {
         let chk = Command::SetChecked { checked: true, target: Default::default(), timeout_ms: None };
         let flipped = "~ checkbox \"Gift\" [ref=3] checked";
         assert_eq!(with_change(&chk, &json!({ "checked": true, "changed": true }), flipped.into()), flipped);
+        // A click that did nothing, above what the mouse opened: the note
+        // does not deny the lines under it. One that names requests is kept.
+        let click = Command::Click {
+            target: TargetArgs::default(),
+            timeout_ms: None,
+            button: None,
+            force: false,
+            until_gone: None,
+        };
+        let menu = "+ link \"Orders\" [ref=45] url=/account";
+        let said = with_change(&click, &json!({ "no_effect": "nothing on the page changed in 205 ms" }), menu.into());
+        assert!(said.starts_with("{\"no_effect\":\"the click itself changed nothing at once"), "{said}");
+        assert!(!said.contains("nothing on the page") && said.ends_with(menu), "{said}");
+        let sent = json!({ "no_effect": "nothing on the page changed in 205 ms; it only sent GET /ping" });
+        assert!(with_change(&click, &sent, menu.into()).contains("it only sent GET /ping"));
         assert_eq!(
             with_change(&chk, &json!({ "checked": true, "changed": false }), "+ text: x".into()),
             "{\"changed\":false,\"checked\":true}\n+ text: x"

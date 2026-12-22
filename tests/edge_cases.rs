@@ -454,6 +454,40 @@ fn wait_considers_every_match() {
     assert!(took < Duration::from_secs(3), "global --timeout-ms ignored: {took:?}");
 }
 
+/// `wait --text` takes the name `ax` prints for a control, as `click --text`
+/// does: a visible element's label, not a hidden one's, and any characters.
+#[test]
+fn wait_text_takes_a_control_by_its_name() {
+    if !chrome_available() {
+        return;
+    }
+    let s = Session::start("named");
+    s.ok(&["goto", "data:text/html,<body><button id=b>Add to cart</button>"]);
+    let name = r#"Add "Gear" \ 5' to cart"#;
+    let set = |at: &str, style: &str| {
+        let js = format!(
+            "(b => {{ b.style.cssText = {style:?}; for (const a of ['aria-label', 'title']) b.removeAttribute(a); \
+             b.setAttribute({at:?}, {name:?}); return 1; }})(document.getElementById('b'))"
+        );
+        s.ok(&["eval", &js]);
+    };
+    let wait = |ms: &str| s.run(&["wait", "--text", name, "--timeout-ms", ms]).0["ok"].clone();
+    assert_eq!(wait("300"), false, "nothing is named so yet");
+    for at in ["aria-label", "title"] {
+        set(at, "");
+        assert_eq!(wait("3000"), true, "{at}");
+        set(at, "display:none");
+        assert_eq!(wait("300"), false, "hidden, {at}");
+    }
+    // One that arrives while the wait is on, in an open shadow root.
+    s.ok(&[
+        "eval",
+        "setTimeout(() => { const h = document.body.appendChild(document.createElement('div')); \
+         h.attachShadow({mode: 'open'}).innerHTML = '<input placeholder=\"Gift code\">'; }, 300), 1",
+    ]);
+    s.ok(&["wait", "--text", "Gift code", "--timeout-ms", "5000"]);
+}
+
 /// Shift chords type the shifted character; Enter outside a form doesn't
 /// pay the navigation grace.
 #[test]

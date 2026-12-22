@@ -102,6 +102,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `wait --text` also takes the name of a visible control (`aria-label`,
+  `placeholder`, `alt`, `title`), as `click --text` does: a wait for
+  "Add Gear to cart", read off the tree, ran out beside the button of that
+  name because the button itself reads "Add to cart".
+- Compact output: a click that did nothing itself, on a menu the mouse
+  opens, no longer says that nothing on the page changed above the lines
+  that did.
 - Chrome: a click no longer makes its element `clickable`. The listener
   navigera puts on the element to tell where the click went stayed there
   until the next click, or for 10 s, and was read as the page's: a plain
