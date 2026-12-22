@@ -4,16 +4,17 @@
 Each agent has a session of its own, the way parallel agents use a tool:
 navigera a named session each (`-s`; one shared browser, a context each, or
 `--own-browser`), agent-browser and playwright-cli a session each, the MCP
-servers one server process each. Every session opens the listing page and
+servers one server process each, browser-use tabs of its own in one Chrome
+(a `BH_OWNER` each: the agents share its cookies). Every session opens the listing page and
 takes a snapshot. Then this prints one JSON line {"ready": true, "up_s",
 "session_ms": [...]} and holds everything open until a line arrives on
 stdin, while the ladder sums the memory of every process the tool started;
 then it closes them all and prints {"closed": true}.
 
-    parallel.py --tool nv|nv-own|ab|pw|pwmcp|cdmcp --n 4
+    parallel.py --tool nv|nv-own|ab|pw|pwmcp|cdmcp|cdslim|bu --n 4
 
 Env: LADDER_BASE, CHROME_BIN, NAVIGERA, AGENT_BROWSER, PLAYWRIGHT_CLI,
-PLAYWRIGHT_MCP, CHROME_DEVTOOLS_MCP (as cli_agent.py).
+PLAYWRIGHT_MCP, CHROME_DEVTOOLS_MCP, BROWSER_USE (as cli_agent.py).
 """
 import argparse
 import json
@@ -29,7 +30,7 @@ import cli_agent  # noqa: E402  (Mcp client and run(), same directory)
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--tool", choices=["nv", "nv-own", "ab", "pw", "pwmcp", "cdmcp"], required=True)
+    ap.add_argument("--tool", choices=["nv", "nv-own", "ab", "pw", "pwmcp", "cdmcp", "cdslim", "bu"], required=True)
     ap.add_argument("--n", type=int, required=True)
     args = ap.parse_args()
     base = os.environ["LADDER_BASE"]
@@ -79,6 +80,22 @@ def main() -> int:
             run([exe, f"-s={s}", "snapshot"], cwd)
             session_ms.append((time.perf_counter() - t) * 1000)
             closers.append(lambda s=s: run([exe, f"-s={s}", "close"], cwd))
+    elif args.tool == "bu":
+        exe = os.environ.get("BROWSER_USE", "browser-use")
+        browser, port = cli_agent.launch_chrome(chrome, env)
+        env.update(BU_CDP_URL=f"http://127.0.0.1:{port}", BU_NAME=tag, BH_TAB_MARKER="0",
+                   ANONYMIZED_TELEMETRY="false")
+
+        def cell(owner, code):
+            cli_agent.run([exe], {**env, "BH_OWNER": owner}, None, code)
+
+        for s in names:
+            t = time.perf_counter()
+            cell(s, f"new_tab({url!r})\nwait_for_load()\n")
+            cell(s, cli_agent.BU_SNAPSHOT)
+            session_ms.append((time.perf_counter() - t) * 1000)
+            closers.append(lambda s=s: cell(s, "release_tabs()\n"))
+        closers.append(browser.terminate)
     else:
         for s in names:
             cwd = tempfile.mkdtemp(prefix=f"{args.tool}-")
@@ -92,7 +109,14 @@ def main() -> int:
             else:
                 exe = os.environ.get("CHROME_DEVTOOLS_MCP", "chrome-devtools-mcp")
                 mcp = cli_agent.Mcp([exe, "--headless", "--executable-path", chrome, "--isolated",
-                                     "--chrome-arg=--no-sandbox", "--no-usage-statistics"], env, cwd)
+                                     "--chrome-arg=--no-sandbox", "--no-usage-statistics"]
+                                    + (["--slim"] if args.tool == "cdslim" else []), env, cwd)
+                if args.tool == "cdslim":
+                    mcp.tool("navigate", {"url": url})
+                    mcp.tool("evaluate", {"script": cli_agent.PAGE_TEXT})
+                    session_ms.append((time.perf_counter() - t) * 1000)
+                    closers.append(mcp.close)
+                    continue
                 page = {}
                 if "pageId" in mcp.schemas.get("navigate_page", {}):
                     _, text = mcp.tool("list_pages", {})

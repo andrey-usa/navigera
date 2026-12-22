@@ -61,6 +61,18 @@ still up (`start warm`). Snapshot sizes are each tool's default output,
 what an agent reads. `navigera (batch)` runs the known steps in `batch`
 calls as navigera's skill tells agents to; `navigera (own browser)` and
 `navigera (baseline)` (with `baseline_ref`) are diagnostics.
+Each time is the median of nine sessions, the tools interleaved. Tools start
+their browser in different calls (navigera in `start`, agent-browser inside
+its first `open`), so the table cuts every session at one point, the first
+page open: `start to first page` up to there, `per step` the mean of the
+eleven steps after it (`agent_steps.py`). Until 2026-12-22 the per-call mean
+left out navigera's `start` but not the others' browser start: run
+50994580658 read 21 ms against agent-browser's 81, and is 20 against 24 by
+this cut. `Chrome DevTools MCP --slim` has three tools (navigate, evaluate,
+screenshot): it fills and clicks by script, reads the page's text where the
+others take a snapshot, and opens the second page in the same tab.
+browser-use attaches to a running Chrome, so its start is the bench
+launching one; its usage data is off, as Chrome DevTools MCP's is.
 
 **Matched operations** (`contenders/ops_agent.py`, scenario `ops`):
 one call per op, warm session, median of 10 with the mean beside it — the

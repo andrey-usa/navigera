@@ -15,6 +15,15 @@ Tools:
   pw      playwright-cli -s=<name> <op>               (Microsoft, Playwright daemon)
   pwmcp   @playwright/mcp over stdio                   (Microsoft, MCP)
   cdmcp   chrome-devtools-mcp over stdio               (Google, Puppeteer, MCP)
+  cdslim  chrome-devtools-mcp --slim                   (its three-tool mode)
+  bu      browser-use, a Python cell per step on stdin (its own CLI)
+
+`--slim` has navigate, evaluate and screenshot and nothing else: it fills and
+clicks by script, reads the page's text where the others take a snapshot, and
+opens the detail page in the same tab. browser-use attaches to a running
+Chrome, so its `start` is this script launching one; it has no snapshot
+command either, and prints the accessibility tree through its documented
+`cdp()` route, as in ops_agent.py.
 
 Extra steps, outside the canonical session and its total (`wall_s`):
 `snapshot b`, a snapshot of the 1000-row detail page (the large page an
@@ -31,7 +40,8 @@ Prints one JSON line: {tool, wall_s, total_wall_s, calls, steps:[{op, ms}],
 snapshot_bytes, snapshot_b_bytes, counts, extract_out}. `calls` is how many
 tool calls (commands, or MCP tools/call) the canonical session took: an
 agent's turns, which `batch` cuts. Env: NAVIGERA, CHROME_BIN, LADDER_BASE,
-AGENT_BROWSER, PLAYWRIGHT_CLI, PLAYWRIGHT_MCP, CHROME_DEVTOOLS_MCP (binaries).
+AGENT_BROWSER, PLAYWRIGHT_CLI, PLAYWRIGHT_MCP, CHROME_DEVTOOLS_MCP,
+BROWSER_USE (binaries).
 """
 import argparse
 import json
@@ -59,6 +69,30 @@ EXTRACT = ("(() => Array.from(document.querySelectorAll('.card')).map(c => ({"
            "v: c.dataset.vendor})))()")
 VISIBLE = "(() => document.querySelectorAll('.card:not(.hidden)').length)()"
 ROWS = "(() => document.querySelectorAll('#rows tr').length)()"
+
+# What `--slim` does by script, having no tool for it.
+PAGE_TEXT = "(() => document.body.innerText)()"
+JS_FILL = ("(() => { const q = document.querySelector('#q'); q.value = 'widget'; "
+           "q.dispatchEvent(new Event('input', {bubbles: true})); return q.value })()")
+JS_CLICK = "(() => { document.querySelector('#search').click(); return true })()"
+
+# browser-use: its skill's way to click (accessibility tree -> box -> point)
+# and to read a page, the same cells ops_agent.py times.
+BU_NAMES = '''
+def _nm(n):
+    v = n.get("name")
+    return v.get("value") if isinstance(v, dict) else v
+def _rl(n):
+    v = n.get("role")
+    return v.get("value") if isinstance(v, dict) else v
+nodes = cdp("Accessibility.getFullAXTree")["nodes"]
+'''
+BU_SNAPSHOT = BU_NAMES + '''print("\\n".join(f"{_rl(n)} {_nm(n) or ''}" for n in nodes))
+'''
+BU_CLICK = BU_NAMES + '''hit = [n for n in nodes if _nm(n) == "Search" and _rl(n) == "button"][0]
+q = cdp("DOM.getBoxModel", backendNodeId=hit["backendDOMNodeId"])["model"]["content"]
+click_at_xy(sum(q[0::2]) / 4, sum(q[1::2]) / 4)
+'''
 
 
 # How long one CLI call may take before it is killed.
@@ -347,6 +381,74 @@ def run_cli(tool: str, args, base: str, env: dict):
     return time.perf_counter() - t0, steps, values, sizes, calls
 
 
+def launch_chrome(chrome: str, env: dict) -> tuple[subprocess.Popen, int]:
+    """A headless Chrome with a DevTools port, for a tool that attaches to
+    one: the process and its port, once the port is open."""
+    profile = tempfile.mkdtemp(prefix="buagent-")
+    p = subprocess.Popen([chrome, "--headless=new", "--no-sandbox", "--remote-debugging-port=0",
+                          f"--user-data-dir={profile}", "about:blank"], env=env,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ready = os.path.join(profile, "DevToolsActivePort")
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            with open(ready) as f:
+                return p, int(f.readline())
+        except (OSError, ValueError):
+            time.sleep(0.002)
+    p.kill()
+    p.wait()
+    raise RuntimeError("browser-use's Chrome opened no DevTools port in 30 s")
+
+
+def run_bu(args, base: str, env: dict):
+    exe = os.environ.get("BROWSER_USE", "browser-use")
+    steps, values, sizes = [], {}, {}
+    t0 = time.perf_counter()
+    chrome, port = launch_chrome(args.chrome or env["CHROME_BIN"], env)
+    steps.append({"op": "start", "ms": round((time.perf_counter() - t0) * 1000.0, 2)})
+    # A daemon and tabs of this run's own; no marker in the page titles the
+    # gate compares; no usage data, as for Chrome DevTools MCP.
+    env = {**env, "BU_CDP_URL": f"http://127.0.0.1:{port}", "BU_NAME": args.session, "BH_OWNER": args.session,
+           "BH_TAB_MARKER": "0", "ANONYMIZED_TELEMETRY": "false"}
+
+    def cell(name, code):
+        ms, out = run([exe], env, None, code)
+        steps.append({"op": name, "ms": round(ms, 2)})
+        return out
+
+    def ev(name, expr):
+        out = cell(name, f"import json\nprint(json.dumps(js({expr!r})))\n")
+        values[name] = json.loads(out.strip().splitlines()[-1])
+
+    try:
+        cell("goto", f"new_tab({base + '/page_a.html'!r})\nwait_for_load()\n")
+        ev("eval title", TITLE)
+        ev("eval count", CARDS)
+        ev("eval extract", EXTRACT)
+        sizes["snapshot"] = len(cell("snapshot", BU_SNAPSHOT).encode())
+        cell("fill", 'fill_input("#q", "widget")\n')
+        cell("click", BU_CLICK)
+        ev("eval visible", VISIBLE)
+        cell("screenshot", f"capture_screenshot({args.shot_out!r})\n")
+        cell("tab new", f"new_tab({base + '/page_b.html'!r})\nwait_for_load()\n")
+        ev("eval title b", TITLE)
+        ev("eval rows", ROWS)
+        sizes["snapshot b"] = len(cell("snapshot b", BU_SNAPSHOT).encode())
+        cell("close", "release_tabs()\n")
+    finally:
+        c0 = time.perf_counter()
+        chrome.terminate()
+        try:
+            chrome.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            chrome.kill()
+            chrome.wait()
+        steps.append({"op": "exit", "ms": round((time.perf_counter() - c0) * 1000.0, 2)})
+    calls = sum(1 for st in steps if st["op"] not in EXTRA_OPS + ("start", "exit"))
+    return time.perf_counter() - t0, steps, values, sizes, calls
+
+
 def run_mcp(tool: str, args, base: str, env: dict):
     chrome = args.chrome or env["CHROME_BIN"]
     cwd = tempfile.mkdtemp(prefix=f"{tool}-")
@@ -359,7 +461,7 @@ def run_mcp(tool: str, args, base: str, env: dict):
     else:
         exe = os.environ.get("CHROME_DEVTOOLS_MCP", "chrome-devtools-mcp")
         argv = [exe, "--headless", "--executable-path", chrome, "--isolated",
-                "--chrome-arg=--no-sandbox", "--no-usage-statistics"]
+                "--chrome-arg=--no-sandbox", "--no-usage-statistics"] + (["--slim"] if tool == "cdslim" else [])
     mcp = Mcp(argv, env, cwd)
     steps.append({"op": "start", "ms": round((time.perf_counter() - t0) * 1000.0, 2)})
 
@@ -402,6 +504,22 @@ def run_mcp(tool: str, args, base: str, env: dict):
             ev("eval rows", ROWS)
             snapshot_b = step("snapshot b", "browser_snapshot", {})
             step("close", "browser_close", {})
+        elif tool == "cdslim":
+            def script(name, expr):
+                return step(name, "evaluate", {"script": expr})  # its result, as JSON
+
+            step("goto", "navigate", {"url": f"{base}/page_a.html"})
+            for name, expr in (("eval title", TITLE), ("eval count", CARDS), ("eval extract", EXTRACT)):
+                values[name] = json.loads(script(name, expr))
+            snapshot = script("snapshot", PAGE_TEXT)
+            script("fill", JS_FILL)
+            script("click", JS_CLICK)
+            values["eval visible"] = json.loads(script("eval visible", VISIBLE))
+            step("screenshot", "screenshot", {"filePath": args.shot_out})
+            step("tab new", "navigate", {"url": f"{base}/page_b.html"})
+            values["eval title b"] = json.loads(script("eval title b", TITLE))
+            values["eval rows"] = json.loads(script("eval rows", ROWS))
+            snapshot_b = script("snapshot b", PAGE_TEXT)
         else:
             # 1.10 defaults to --page-id-routing: page tools need a pageId.
             page = {"id": None}
@@ -448,7 +566,7 @@ def run_mcp(tool: str, args, base: str, env: dict):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--tool", choices=["nv", "nvb", "ab", "pw", "pwmcp", "cdmcp"], required=True)
+    ap.add_argument("--tool", choices=["nv", "nvb", "ab", "pw", "pwmcp", "cdmcp", "cdslim", "bu"], required=True)
     ap.add_argument("--navigera", default="", help="navigera binary (default $NAVIGERA)")
     ap.add_argument("--own-browser", action="store_true",
                     help="navigera: `start --own-browser` instead of the shared browser")
@@ -460,8 +578,10 @@ def main() -> int:
 
     base = os.environ["LADDER_BASE"]
     env = dict(os.environ)
-    if args.tool in ("pwmcp", "cdmcp"):
+    if args.tool in ("pwmcp", "cdmcp", "cdslim"):
         total, steps, values, sizes, calls = run_mcp(args.tool, args, base, env)
+    elif args.tool == "bu":
+        total, steps, values, sizes, calls = run_bu(args, base, env)
     else:
         total, steps, values, sizes, calls = run_cli(args.tool, args, base, env)
     # The canonical session's wall leaves the extra steps out, so it stays

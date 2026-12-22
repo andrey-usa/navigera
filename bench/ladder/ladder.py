@@ -80,6 +80,9 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from agent_steps import first_page_ms, step_ms  # noqa: E402  (same directory)
+
 # navigera prints compact output by default; this reads its JSON lines.
 os.environ.setdefault("NAVIGERA_OUTPUT", "json")
 
@@ -983,9 +986,9 @@ AGENT_DAEMON_MARKERS = (b"agent-browser", b"playwright-cli", b"@playwright/cli",
                         # daemons above.
                         b"browser-host")
 
-# Agent steps outside the canonical session (cli_agent.EXTRA_OPS): reported
-# on their own, left out of the total and the per-step mean.
-AGENT_EXTRA_OPS = ("snapshot b", "start warm", "quit warm")
+# Sessions per agent tool. The tools are within a few ms of each other per
+# step, less than one session varies: medians of these, not the best one.
+AGENT_REPS = 9
 
 
 def kill_agent_daemons() -> None:
@@ -1014,11 +1017,11 @@ def kill_agent_daemons() -> None:
 def bench_agent(tools: dict[str, list[str]], env: dict, out_dir: Path,
                 chrome_tag: str, expected: dict, base_extract: str | None) -> dict:
     """Agent-style CLI scenario (contenders/cli_agent.py): every step is its own
-    process against a warm background session. Best of 3 by total wall."""
+    process against a warm background session. Medians of AGENT_REPS runs."""
     # Interleaved like the ladder's reps: each tool's first run, then each
-    # tool's second in the reverse order, then the third.
+    # tool's second in the reverse order, and so on.
     runs_by: dict[str, list] = {name: [] for name in tools}
-    for rep in range(3):
+    for rep in range(AGENT_REPS):
         for name in (list(tools) if rep % 2 == 0 else list(reversed(list(tools)))):
             extra = tools[name]
             runs = runs_by[name]
@@ -1031,7 +1034,7 @@ def bench_agent(tools: dict[str, list[str]], env: dict, out_dir: Path,
             try:
                 _, _, _, out = run_once(cmd, env, 300, chrome_tag)
             except RuntimeError as e:
-                print(f"  [agent] {name} rep {rep + 1}/3: FAILED ({e})", flush=True)
+                print(f"  [agent] {name} rep {rep + 1}/{AGENT_REPS}: FAILED ({e})", flush=True)
                 runs.append({"ok": False, "error": " ".join(str(e).split())[-400:]})
                 continue
             doc = json.loads(out.decode().strip().splitlines()[-1])
@@ -1041,22 +1044,34 @@ def bench_agent(tools: dict[str, list[str]], env: dict, out_dir: Path,
                    "title_b": expected["title_b"], "rows_b": expected["rows_b"]}
             ok = counts == exp and (base_extract is None
                                     or normalized_extract(str(extract)) == base_extract)
-            ops = [s["ms"] for s in doc["steps"]
-                   if s["op"] not in ("start", "close", "exit") + AGENT_EXTRA_OPS]
+            first, step = first_page_ms(doc["steps"]), step_ms(doc["steps"])
             runs.append({"ok": ok, "wall_s": doc["wall_s"], "steps": doc["steps"],
                          "total_wall_s": doc.get("total_wall_s"), "calls": doc.get("calls"),
-                         "op_mean_ms": sum(ops) / len(ops),
+                         "first_page_ms": first, "step_ms": step,
                          "snapshot_bytes": doc["snapshot_bytes"],
                          "snapshot_b_bytes": doc.get("snapshot_b_bytes"), "counts": counts})
-            print(f"  [agent] {name} rep {rep + 1}/3: wall {doc['wall_s']:.2f}s "
-                  f"op mean {sum(ops) / len(ops):.1f} ms ok={ok}", flush=True)
+            print(f"  [agent] {name} rep {rep + 1}/{AGENT_REPS}: wall {doc['wall_s']:.2f}s"
+                  + (f" first page {first:.0f} ms, step {step:.1f} ms" if step else "") + f" ok={ok}", flush=True)
     kill_agent_daemons()
     results = {}
     for name, runs in runs_by.items():
         good = [r for r in runs if r.get("ok")]
-        best = min(good, key=lambda r: r["wall_s"]) if good else (runs[0] if runs else {})
-        results[name] = {"runs": runs, "best": best}
+        results[name] = {"runs": runs, "mid": agent_medians(good) if good else (runs[0] if runs else {})}
     return results
+
+
+def agent_medians(good: list[dict]) -> dict:
+    """One tool's sessions as one: every time the median over them (each
+    step's too), the rest (counts, sizes, calls) as in the last, which the
+    gate holds equal."""
+    out = dict(good[-1])
+    for key in ("wall_s", "total_wall_s", "first_page_ms", "step_ms"):
+        have = [r[key] for r in good if r.get(key) is not None]
+        out[key] = statistics.median(have) if have else None
+    by_op = [{s["op"]: s["ms"] for s in r["steps"]} for r in good]
+    out["steps"] = [{"op": s["op"], "ms": round(statistics.median(m[s["op"]] for m in by_op if s["op"] in m), 2)}
+                    for s in good[-1]["steps"]]
+    return out
 
 
 def bench_parallel(tools: dict[str, str], env: dict, chrome_tag: str) -> dict:
@@ -1707,17 +1722,20 @@ def write_publish_json(out_dir: Path, results: dict, contenders: dict,
         # Browser memory: separate runs of the session, PSS swept this often.
         "mem_reps": mem_reps,
         "pss_ms": PSS_MS,
+        "agent_reps": AGENT_REPS,
         "agent_cli": [
             {"name": name,
-             "ok": bool(r["best"].get("ok")),
-             "wall_s": r3(r["best"].get("wall_s")),
+             "ok": bool(r["mid"].get("ok")) and all(x.get("ok") for x in r["runs"]),
+             "wall_s": r3(r["mid"].get("wall_s")),
              "runs_wall_s": [r3(x.get("wall_s")) for x in r["runs"]],
-             "op_mean_ms": r3(r["best"].get("op_mean_ms")),
-             "total_wall_s": r3(r["best"].get("total_wall_s")),
-             "calls": r["best"].get("calls"),
-             "snapshot_bytes": r["best"].get("snapshot_bytes"),
-             "snapshot_b_bytes": r["best"].get("snapshot_b_bytes"),
-             "steps": r["best"].get("steps"),
+             "first_page_ms": r3(r["mid"].get("first_page_ms")),
+             "step_ms": r3(r["mid"].get("step_ms")),
+             "runs_step_ms": [r3(x.get("step_ms")) for x in r["runs"]],
+             "total_wall_s": r3(r["mid"].get("total_wall_s")),
+             "calls": r["mid"].get("calls"),
+             "snapshot_bytes": r["mid"].get("snapshot_bytes"),
+             "snapshot_b_bytes": r["mid"].get("snapshot_b_bytes"),
+             "steps": r["mid"].get("steps"),
              **({"errors": [x["error"] for x in r["runs"] if x.get("error")]}
                 if any(x.get("error") for x in r["runs"]) else {})}
             for name, r in (agent_results or {}).items()
@@ -2071,6 +2089,9 @@ def main() -> int:
             ("Playwright MCP", "pwmcp", "PLAYWRIGHT_MCP", "playwright-mcp", "npm i -g @playwright/mcp"),
             ("Chrome DevTools MCP", "cdmcp", "CHROME_DEVTOOLS_MCP", "chrome-devtools-mcp",
              "npm i -g chrome-devtools-mcp"),
+            ("Chrome DevTools MCP --slim", "cdslim", "CHROME_DEVTOOLS_MCP", "chrome-devtools-mcp",
+             "npm i -g chrome-devtools-mcp"),
+            ("browser-use", "bu", "BROWSER_USE", "browser-use", "pip install 'browser-use[cli]'"),
         ]:
             found = os.environ.get(env_var) or shutil.which(binary)
             if found:
@@ -2096,6 +2117,8 @@ def main() -> int:
             ("playwright-cli", "pw", "PLAYWRIGHT_CLI", "playwright-cli"),
             ("Playwright MCP", "pwmcp", "PLAYWRIGHT_MCP", "playwright-mcp"),
             ("Chrome DevTools MCP", "cdmcp", "CHROME_DEVTOOLS_MCP", "chrome-devtools-mcp"),
+            ("Chrome DevTools MCP --slim", "cdslim", "CHROME_DEVTOOLS_MCP", "chrome-devtools-mcp"),
+            ("browser-use", "bu", "BROWSER_USE", "browser-use"),
         ]:
             found = os.environ.get(env_var) or shutil.which(binary)
             if found:
@@ -2269,31 +2292,34 @@ def main() -> int:
         lines.extend(build_failed_rows(failed_builds, 5))
         lines.append("")
     if agent_results:
-        lines.append("### agent tools: one CLI process (or one MCP tools/call) per step, warm session (best of 3)")
+        lines.append("### agent tools: one CLI process (or one MCP tools/call) per step, warm session "
+                     f"(medians of {AGENT_REPS})")
         lines.append("")
-        lines.append("| tool | kind | calls | total wall | mean per call | snapshot | snapshot output | "
-                     "1000-row snapshot | its output | 2nd session start | gate |")
-        lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
+        lines.append("| tool | kind | calls | total wall | start to first page | mean per step after | snapshot | "
+                     "snapshot output | 1000-row snapshot | its output | 2nd session start | gate |")
+        lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
         for name, r in agent_results.items():
-            b = r["best"]
+            b = r["mid"]
             kind = "MCP" if "MCP" in name else "CLI"
             if not b.get("wall_s"):
                 err = next((x.get("error", "") for x in r["runs"] if x.get("error")), "")
-                lines.append(f"| `{name}` | {kind} | — | failed | — | — | — | — | — | — | ✗ {err[-160:].replace('|', '/')} |")
+                lines.append(f"| `{name}` | {kind} | — | failed | — | — | — | — | — | — | — | ✗ {err[-160:].replace('|', '/')} |")
                 continue
-            step_ms = {st["op"]: st["ms"] for st in b.get("steps") or []}
-            snap_b = step_ms.get("snapshot b")
-            warm = step_ms.get("start warm")
-            lines.append(f"| `{name}` | {kind} | {b.get('calls') or '—'} | {b['wall_s']:.2f}s | {b['op_mean_ms']:.1f} ms | "
-                         f"{step_ms.get('snapshot', 0):.0f} ms | {b['snapshot_bytes'] / 1024:.1f} KB | "
+            op_ms = {st["op"]: st["ms"] for st in b.get("steps") or []}
+            snap_b = op_ms.get("snapshot b")
+            warm = op_ms.get("start warm")
+            lines.append(f"| `{name}` | {kind} | {b.get('calls') or '—'} | {b['wall_s']:.2f}s | "
+                         + (f"{b['first_page_ms']:.0f} ms | {b['step_ms']:.1f} ms | " if b.get("step_ms") else "— | — | ")
+                         + f"{op_ms.get('snapshot', 0):.0f} ms | {b['snapshot_bytes'] / 1024:.1f} KB | "
                          + (f"{snap_b:.0f} ms | {(b.get('snapshot_b_bytes') or 0) / 1024:.1f} KB | "
                             if snap_b is not None else "— | — | ")
                          + (f"{warm:.0f} ms | " if warm is not None else "— | ")
                          + f"{'✓' if b['ok'] else '✗'} |")
         lines.append("")
-        lines.append("Snapshot output is each tool's default (what an agent reads). The 1000-row snapshot "
-                     "and the 2nd session start are extra steps, outside the total. `navigera (batch)` puts "
-                     "the known steps in three `batch` calls (per step = per call).")
+        lines.append("Start to first page: from nothing running to the listing page open. Snapshot output is each "
+                     "tool's default (what an agent reads); `--slim` has no snapshot, so its row reads the page's "
+                     "text. The 1000-row snapshot and the 2nd session start are extra steps, outside the total. "
+                     "`navigera (batch)` puts the known steps in three `batch` calls, so it has no time per step.")
         lines.append("")
     if ops_results:
         # Fixed column order: navigera first, then the baseline A/B build,

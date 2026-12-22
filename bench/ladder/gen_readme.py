@@ -12,12 +12,16 @@ measures where another tool beat navigera in the run to a section closing
 it, or to the page --losses names (docs/losses.md), and the matched-operations
 table to the page --ops names (docs/operations.md: the results page stays
 under the site's 1,500 words); README.md's `## Benchmarks` gets the headline: one table of
-the main drivers, the per-call time of the agent tools, the same list of
+the main drivers, the agent tools' time to a first page and per step, the same list of
 losses, and a link to the page. Without it, every table goes to README.md
 (how runs before the docs site were written)."""
 import json
+import os
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from agent_steps import first_page_ms, step_ms  # noqa: E402  (same directory)
 
 args = sys.argv[1:]
 opts = {}
@@ -330,49 +334,86 @@ label = {
     "playwright-cli": f"`playwright-cli` {ver('@playwright/cli', '')} (Microsoft)".replace("  ", " "),
     "Playwright MCP": f"Playwright MCP {ver('@playwright/mcp', '')} (Microsoft)".replace("  ", " "),
     "Chrome DevTools MCP": f"Chrome DevTools MCP {ver('chrome-devtools-mcp', '')} (Google)".replace("  ", " "),
+    "Chrome DevTools MCP --slim": f"Chrome DevTools MCP {ver('chrome-devtools-mcp', '')} `--slim` (Google)".replace("  ", " "),
+    "browser-use": f"`browser-use` {ver('browser-use', '')}".replace("  ", " "),
 }
 # Diagnostic agent rows (the A/B baseline build, a browser of its own) stay
 # out of the README.
 agent = [a for a in doc.get("agent_cli") or []
          if a["name"] not in ("navigera (baseline)", "navigera (own browser)")]
+
+def first_of(a):
+    """An agent tool's start to first page, ms: the run's own median, or for
+    runs from before it was published, from the session's steps."""
+    return a.get("first_page_ms") or first_page_ms(a.get("steps"))
+
+
+def step_of(a):
+    """Its mean time per step after that, ms, found the same way."""
+    return a.get("step_ms") or step_ms(a.get("steps"))
+
+
+# Runs from before `agent_reps` published each tool's best session of three.
+agent_of = f"medians of {doc['agent_reps']}" if doc.get("agent_reps") else "best of 3"
 if agent:
     lines += [
-        "### Agent tools (scripted, warm session, best of 3)",
+        f"### Agent tools (scripted, warm session, {agent_of})",
         "",
         "The same canonical session plus one page snapshot, driven as an agent's",
         "tool calls: CLI tools run one process per step, MCP servers get one",
         "`tools/call` per step over a persistent connection.",
+        "Tools start their browser in different calls, so its start is a column of",
+        "its own: from nothing running to the first page open. `per step` is the mean",
+        "of the eleven steps after that, the same ones for every tool.",
         "Snapshot sizes are each tool's default output, what the agent reads.",
         "Outside the session's total, each tool also snapshots the 1000-row page,",
         "and navigera starts a second agent's session while the first one's browser",
         "is up.",
         "",
-        "| tool | kind | calls | total wall | per call | snapshot | its size | 1000-row snapshot | its size | 2nd session start | gate |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| tool | kind | calls | total wall | start to first page | per step | snapshot | its size | 1000-row snapshot | its size | 2nd session start | gate |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for a in agent:
         kind = "MCP" if "MCP" in a["name"] else "CLI"
         if not a.get("wall_s"):
-            lines.append(f"| {label.get(a['name'], a['name'])} | {kind} | — | failed | — | — | — | — | — | — | ✗ |")
+            lines.append(f"| {label.get(a['name'], a['name'])} | {kind} | — | failed | — | — | — | — | — | — | — | ✗ |")
             continue
         steps = {s_['op']: s_['ms'] for s_ in a.get("steps") or []}
         big = steps.get("snapshot b")
         warm = steps.get("start warm")
+        first, step = first_of(a), step_of(a)
         lines.append(
             f"| {label.get(a['name'], a['name'])} | {kind} | {a.get('calls') or '—'} | {a['wall_s']:.2f}s | "
-            f"{a['op_mean_ms']:.0f} ms | {steps.get('snapshot', 0):.0f} ms | {a['snapshot_bytes'] / 1024:.0f} KB | "
+            + (f"{first:.0f} ms | {step:.0f} ms | " if step else "— | — | ")
+            + f"{steps.get('snapshot', 0):.0f} ms | {a['snapshot_bytes'] / 1024:.0f} KB | "
             + (f"{big:.0f} ms | {(a.get('snapshot_b_bytes') or 0) / 1024:.0f} KB | " if big is not None else "— | — | ")
             + (f"{warm:.0f} ms | " if warm is not None else "— | ")
             + f"{'✓' if a['ok'] else '✗'} |")
     lines += [
         "",
-        "Per-call time includes process start (CLI) or JSON-RPC (MCP), the hop to",
+        "A step's time includes process start (CLI) or JSON-RPC (MCP), the hop to",
         "the daemon, and the CDP work. Playwright's tool backend, shared by",
         "playwright-cli and Playwright MCP, waits a fixed 500 ms after every action;",
         "playwright-cli also starts a Node process per step. `batch` saves calls, an",
-        "agent's turns, not time.",
+        "agent's turns, not time; its calls hold several steps each, so it has no",
+        "time per step.",
         "",
     ]
+    names = {a["name"] for a in agent}
+    if "Chrome DevTools MCP --slim" in names:
+        lines += [
+            "`--slim` has three tools (navigate, evaluate, screenshot): it fills and clicks",
+            "by script, not with real mouse and keyboard events, opens the second page in",
+            "the same tab, and its `snapshot` is the page's text, with nothing to act on.",
+            "",
+        ]
+    if "browser-use" in names:
+        lines += [
+            "browser-use attaches to a running Chrome, so its start is the bench launching",
+            "one; each step is a Python cell, and its snapshot is the accessibility tree",
+            "printed through its `cdp()` route, as it has no snapshot command.",
+            "",
+        ]
 ops = doc.get("ops") or []
 if ops:
     ops_order = ["navigera", "navigera (baseline)", "navigera (A/A)", "agent-browser",
@@ -520,11 +561,14 @@ if par:
         "",
         "N agents, each with a session of its own, all open at once on the listing",
         "after a snapshot. Memory is every process the tool started (browsers,",
-        "daemons, servers), summed as PSS."
+        "daemons, servers), summed as PSS.",
         "",
         "| tool | " + " | ".join(f"{n} agent{'s' if n > 1 else ''}" for n in ns) + " | per extra agent |",
         "|---|" + "---|" * (len(ns) + 1),
     ]
+    if any(p_["name"] == "browser-use" for p_ in par):
+        lines[-3:-3] = ["browser-use's agents share one Chrome and its cookies, a tab each; navigera's",
+                        "share one Chrome with cookies of their own; the others start one each."]
     for p_ in par:
         ok = [r_ for r_ in p_["runs"] if "pss_mb" in r_]
         cells = [f"{r_['pss_mb']:.0f} MB" if "pss_mb" in r_ else "failed" for r_ in p_["runs"]]
@@ -607,17 +651,29 @@ if nav_agent:
     def kb(key):
         return lambda a: (a.get(key) or 0) / 1024 or None
     for what, get, fmt in [
-        ("time per agent tool call", lambda a: a.get("op_mean_ms"), lambda v: f"{v:.0f} ms"),
+        ("agent session, start to first page", first_of, lambda v: f"{v:.0f} ms"),
+        ("agent session, time per step once the first page is open", step_of, lambda v: f"{v:.1f} ms"),
         ("snapshot size", kb("snapshot_bytes"), lambda v: f"{v:.0f} KB"),
         ("1000-row snapshot size", kb("snapshot_b_bytes"), lambda v: f"{v:.0f} KB"),
     ]:
         mine = get(nav_agent)
-        rivals = [(get(a), a) for a in agent if not a["name"].startswith("navigera") and a.get("wall_s") and get(a)]
+        # `--slim` reads page text, not a snapshot: no size to compare.
+        rivals = [(get(a), a) for a in agent if not a["name"].startswith("navigera") and a.get("wall_s") and get(a)
+                  and not ("snapshot" in what and a["name"].endswith("--slim"))]
         if mine is None or not rivals:
             continue
         v, a = min(rivals, key=lambda t: t[0])
         if v < mine * (1 - TIE):
             losses.append(f"{what}: {tool(a)} {fmt(v)}, navigera {fmt(mine)}")
+# Memory of the most agents open at once: navigera as it runs by default.
+held = {p_["name"]: next((r_["pss_mb"] for r_ in reversed(p_["runs"]) if "pss_mb" in r_), None) for p_ in par}
+if par and held.get("navigera"):
+    v, name = min(((v, n) for n, v in held.items() if v and not n.startswith("navigera")), default=(None, None))
+    if v and v < held["navigera"] * (1 - TIE):
+        losses.append(f"memory with {par[0]['runs'][-1]['n']} agents open: {tool({'name': name})} {v:.0f} MB, "
+                      f"navigera {held['navigera']:.0f} MB")
+
+
 def ops_engine(o):
     """The browser an ops arm drives: the Firefox arms say so in their name."""
     return "Firefox" if "Firefox" in o["name"] else "Chrome"
@@ -770,11 +826,14 @@ if page_path:
                     + (f"{ev:.2f} ms" if ev is not None else "—") + f" | {r['session']['driver_rss_mb']:.0f} MB |")
     head.append("")
     calls = [a for a in agent if a.get("wall_s") and a["name"] in
-             ("navigera", "agent-browser", "Playwright MCP", "Chrome DevTools MCP", "playwright-cli")]
+             ("navigera", "agent-browser", "Playwright MCP", "Chrome DevTools MCP", "Chrome DevTools MCP --slim",
+              "playwright-cli", "browser-use") and step_of(a)]
     if calls:
-        calls.sort(key=lambda a: a["op_mean_ms"])
-        head += ["Through an agent's tool calls, one step takes "
-                 + ", ".join(f"{a['op_mean_ms']:.0f} ms with {tool(a)}" for a in calls) + " (same run).", ""]
+        def ranked(get, fmt):
+            return ", ".join(f"{fmt(get(a))} with {tool(a)}" for a in sorted(calls, key=get))
+        head += ["Through an agent's tool calls, the browser starts and opens its first page in "
+                 + ranked(first_of, lambda v: f"{v / 1000:.2f} s") + ". Each step after that takes "
+                 + ranked(step_of, lambda v: f"{v:.0f} ms") + " (same run).", ""]
     head += [loss_text, "",
              f"Every table, the method and how to rerun it: [Benchmarks]({site}).", ""]
     lines = head
