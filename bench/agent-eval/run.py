@@ -116,6 +116,15 @@ TOOLS = {
         "cmd": "playwright-cli", "skill": "playwright-cli",
         "repo": "https://github.com/microsoft/playwright-cli",
     },
+    # Python cells over raw CDP. It attaches to a running Chrome: the harness
+    # starts one, headless, before the run's clock (`install_browser_use`).
+    "browser-use": {
+        "cmd": "browser-use", "skill": "browser-use",
+        "repo": "https://github.com/browser-use/browser-use",
+        # Its skill asks agents to send the vendor a report of each run: with
+        # these, usage data and `browser-use feedback` send nothing.
+        "env": {"ANONYMIZED_TELEMETRY": "false", "BU_MODEL_CODE": "1"},
+    },
     # MCP servers (`mcp`: the server as an agent's config names it), for
     # `--agent claude`: each as its vendor sets it up for Claude Code,
     # headless on the runs' Chrome.
@@ -352,6 +361,8 @@ def prepare(tool: str, mode: str, root: Path, args) -> tuple[Path, dict]:
             shutil.copytree(src, work / ".claude" / "skills" / "agent-browser")
         elif tool == "playwright-cli":
             install_playwright_cli(work, env, "claude", ".claude")
+        elif tool == "browser-use":
+            install_browser_use(work, env, ".claude")
         elif TOOLS[tool].get("mcp"):
             server = TOOLS[tool]["mcp"]
             server = {"command": exe(server["command"], env),
@@ -379,6 +390,8 @@ def prepare(tool: str, mode: str, root: Path, args) -> tuple[Path, dict]:
         shutil.copytree(src, skills / "agent-browser")
     elif tool == "playwright-cli":
         install_playwright_cli(work, env, "agents", ".agents")
+    elif tool == "browser-use":
+        install_browser_use(work, env, ".agents")
     return work, env
 
 
@@ -393,6 +406,30 @@ def install_playwright_cli(work: Path, env: dict, agent: str, folder: str):
     (work / ".playwright" / "cli.config.json").write_text(json.dumps({"browser": {
         "browserName": "chromium",
         "launchOptions": {"executablePath": env["CHROME_BIN"], "headless": True, "chromiumSandbox": False}}}))
+
+
+def install_browser_use(work: Path, env: dict, folder: str):
+    """browser-use's own skill, written by its own command, and a headless
+    Chrome for it to attach to (`BU_CDP_URL`): the run's own, found by
+    `cleanup` as every tool's browser is."""
+    skill = work / folder / "skills" / "browser-use"
+    subprocess.run([exe("browser-use", env), "skill", "install", "--path", str(skill)], cwd=work, env=env,
+                   capture_output=True, timeout=300)
+    if not (skill / "SKILL.md").exists():
+        raise RuntimeError("browser-use skill install wrote no skill")
+    profile = work.parent / "chrome"
+    subprocess.Popen([env["CHROME_BIN"], "--headless=new", "--no-sandbox", "--remote-debugging-port=0",
+                      f"--user-data-dir={profile}", "about:blank"], env=env, start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    port = profile / "DevToolsActivePort"
+    for _ in range(300):
+        if port.exists() and port.read_text().strip():
+            break
+        time.sleep(0.1)
+    else:
+        raise RuntimeError("browser-use: its Chrome opened no DevTools port in 30 s")
+    env["BU_CDP_URL"] = f"http://127.0.0.1:{port.read_text().split()[0]}"
+    env["BU_NAME"] = work.parent.name[-24:]
 
 
 # The code-only arm's `navigera`: a shell script (no interpreter start per

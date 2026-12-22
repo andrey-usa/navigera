@@ -37,10 +37,12 @@ through SiliconFlow by default; `OPENAI_BASE_URL`, `SILICONFLOW_API_KEY`), so
 a result can be checked against a second model family.
 
 `--agent claude` runs Claude Code headless, fresh configuration per run,
-each tool as its users get it: navigera's plugin, agent-browser's and
-playwright-cli's own skills, and three MCP servers in Claude Code's config
+each tool as its users get it: navigera's plugin, agent-browser's,
+playwright-cli's and browser-use's own skills, and three MCP servers in Claude Code's config
 (`playwright-mcp`, `chrome-devtools-mcp`, and `chrome-devtools-mcp-slim`,
-its own three-tool mode). Web tools are off; the cost is Claude Code's figure. The workflow's
+its own three-tool mode). browser-use attaches to a Chrome the harness
+starts before the clock (the other tools start theirs inside the run), and
+its reports to its vendor are off. Web tools are off; the cost is Claude Code's figure. The workflow's
 `agent: claude` needs `ANTHROPIC_API_KEY` in the main environment (the
 agent's shell never sees it); locally, Claude Code's own sign-in works:
 

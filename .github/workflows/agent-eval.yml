@@ -42,7 +42,7 @@ on:
   workflow_dispatch:
     inputs:
       tools:
-        description: "comma-separated: navigera,navigera-lightpanda,navigera-obscura,navigera-moli,navigera-shell,navigera-code,agent-browser,agent-browser-lightpanda,playwright-cli; with agent claude also playwright-mcp,chrome-devtools-mcp,chrome-devtools-mcp-slim (none: no agent runs)"
+        description: "comma-separated: navigera,navigera-lightpanda,navigera-obscura,navigera-moli,navigera-shell,navigera-code,agent-browser,agent-browser-lightpanda,playwright-cli,browser-use; with agent claude also playwright-mcp,chrome-devtools-mcp,chrome-devtools-mcp-slim (none: no agent runs)"
         default: "navigera,navigera-lightpanda,agent-browser,playwright-cli"
       lightpanda:
         description: "Lightpanda stable release tag for the navigera-lightpanda tools (empty: the newest stable)"
@@ -108,7 +108,7 @@ jobs:
                   "navigera-code": "GEMINI_API_KEY_2",
                   "navigera-obscura": "GEMINI_API_KEY_2", "navigera-moli": "GEMINI_API_KEY_3",
                   "agent-browser": "GEMINI_API_KEY_2", "agent-browser-lightpanda": "GEMINI_API_KEY",
-                  "playwright-cli": "GEMINI_API_KEY_3",
+                  "playwright-cli": "GEMINI_API_KEY_3", "browser-use": "GEMINI_API_KEY",
                   # MCP servers: agent claude only, whose key is not one of these.
                   "playwright-mcp": "GEMINI_API_KEY", "chrome-devtools-mcp": "GEMINI_API_KEY",
                   "chrome-devtools-mcp-slim": "GEMINI_API_KEY"}
@@ -257,6 +257,7 @@ jobs:
           case "$TOOL" in
             agent-browser*) npm install -g agent-browser@0.45.1 ;;
             playwright-cli) npm install -g @playwright/cli@0.1.27 ;;
+            browser-use) python -m pip install -q browser-use==1.0.12 && python -m pip show browser-use | head -2 ;;
             playwright-mcp) npm install -g @playwright/mcp@0.0.88 ;;
             chrome-devtools-mcp*) npm install -g chrome-devtools-mcp@1.17.0 ;;
           esac
