@@ -63,6 +63,24 @@ All notable changes to this project are documented here. The format follows
   change report, 7.81M -> 7.48M. No time is claimed: that is below what
   the ops A/B resolves on CI (its A/A moved snapshot by 0.16 ms in run
   [50741920600](https://github.com/andrey-usa/navigera/actions/runs/50741920600)).
+- A read of the page patched from the last one brings the ids of what
+  changed in its own round trip, where it asked for each in another; and
+  the record of changes it leaves for the next read takes what this one
+  just checked (the style sheets, the form controls' state, what the
+  state-dependent style rules match) instead of looking again. The
+  answer is the same. The benchmark's ops A/B on CI (run
+  [51075354828](https://github.com/andrey-usa/navigera/actions/runs/51075354828), Chrome 158, Xeon 6973P-C, 24 rounds of 20
+  reps on five ops, against the build before): click-after-read
+  9.37 -> 8.81 ms (-0.54 [-0.60, -0.41], its A/A -0.03 [-0.19, +0.17]),
+  click-other 9.64 -> 9.09 (-0.59 [-0.79, -0.45], A/A +0.04 [-0.16,
+  +0.22]), snapshot 5.25 -> 4.66 (-0.58 [-0.64, -0.54], A/A +0.01
+  [-0.01, +0.06]); click-submit and read-text, which it does not touch,
+  did not move. Two shorter runs of this change, 12 rounds of 5 reps
+  (runs [50950710689](https://github.com/andrey-usa/navigera/actions/runs/50950710689) and [50980003665](https://github.com/andrey-usa/navigera/actions/runs/50980003665)), were too noisy to
+  resolve the clicks; a run of an earlier version of it, which had a
+  defect, did ([50920823315](https://github.com/andrey-usa/navigera/actions/runs/50920823315)). agent-browser 0.45.0 is still ahead on
+  both clicks: 6.2 against 8.7 ms and 6.7 against 8.5 in the full run
+  before this change ([50994580658](https://github.com/andrey-usa/navigera/actions/runs/50994580658)).
 
 ### Fixed
 

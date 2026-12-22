@@ -22,7 +22,7 @@ use super::domax;
 use super::events::Shared;
 use super::fxhash::{FxMap, FxSet};
 use super::logs::Report;
-use super::snap::{Child, Dirt, NewLayout, NewNode, Op, Snap, CAPTURE_STYLES, STYLES};
+use super::snap::{Child, Dirt, NewLayout, NewNode, Op, Snap, SnapDoc, CAPTURE_STYLES, STYLES};
 
 /// Mouse presses the browser acknowledged, in this process. An op that
 /// pressed and then lost its tab closed the tab itself (a Close button):
@@ -1457,8 +1457,9 @@ fn from_ascii_safe(value: Value) -> Result<Value> {
 /// leaves the journal broken: the page is read again. Arming costs a walk
 /// for shadow roots, by `nvRoots`, whose list it leaves fresh: the next
 /// click's change watch then walks only what was inserted since. After a
-/// delta read (`known`: see [`delta_fn`]) it takes that read's documents
-/// and roots, found in the same task just before, and walks nothing. The
+/// delta read (`known`: see [`delta_fn`]) it takes what that read found or
+/// checked in the same task just before (the documents and roots, the
+/// controls' state, the sheets, what is animated), and walks nothing. The
 /// rest is paid only before an entry.
 const JOURNAL_ARM: &str = crate::page_js!(concat!(
     r#"(id, known) => {
@@ -1539,13 +1540,14 @@ const JOURNAL_ARM: &str = crate::page_js!(concat!(
         }
         return out;
     };
-    j.controls = j.formOf();
+    j.controls = (known && known.form) || j.formOf();
     j.controls0 = j.controls;
     // Per sheet: its rule count and whether it is switched off; a sheet a
     // script builds (adopted) can be rewritten whole, so its text too.
-    j.sheetCount = (scope) => {
+    // `sheets`: the scope's, from `sheetsOf`.
+    j.sheetCount = (scope, sheets) => {
         const own = new Set(scope.adoptedStyleSheets || []);
-        return j.sheetsOf(scope).map((sh) => {
+        return sheets.map((sh) => {
             let n = -1;
             try { n = sh.cssRules.length; } catch (_) {}
             let text = '';
@@ -1553,7 +1555,11 @@ const JOURNAL_ARM: &str = crate::page_js!(concat!(
             return n + (sh.disabled ? 'off' : 'on') + text;
         });
     };
-    j.inv0 = j.scopes.map((scope) => [scope, j.sheetsOf(scope), j.sheetCount(scope)]);
+    j.inventoryOf = () => j.scopes.map((scope) => {
+        const sheets = j.sheetsOf(scope);
+        return [scope, sheets, j.sheetCount(scope, sheets)];
+    });
+    j.inv0 = (known && known.inv) || j.inventoryOf();
     j.view = () => innerWidth + 'x' + innerHeight + 'x' + devicePixelRatio;
     j.view0 = j.view();
     // Elements whose animation or transition moves what the tree reads.
@@ -1573,7 +1579,7 @@ const JOURNAL_ARM: &str = crate::page_js!(concat!(
         }
         return out;
     };
-    j.anim0 = j.animated();
+    j.anim0 = (known && known.anim) || j.animated();
     const counted = (r) => {
         if (j.recs.length < RECORDS_MAX) j.recs.push(r); else j.over = true;
         // A framework writing a field's value attribute as it is typed.
@@ -1629,8 +1635,13 @@ const JOURNAL_ARM: &str = crate::page_js!(concat!(
 /// prime fails then, whatever comes after), and a sheet it stopped in
 /// remembers how many it had, so a later prime in the document fails
 /// without walking it again.
+///
+/// `known`: given with the arming, in the same task. The sheets are then
+/// the arming's, and after a delta read (see [`delta_fn`]) the selectors
+/// and what they match are that read's, and the watch on style rule writes
+/// is the last journal's, left in place where it still is.
 const JOURNAL_PRIME: &str = crate::page_js!(
-    r#"(id, entry, rest) => {
+    r#"(id, entry, rest, known) => {
     const W = window, SELECTORS_MAX = 400, MATCHED_MAX = 20000;
     const j = W.__nvJournal;
     if (!j || j.id !== id) return 'gone';
@@ -1640,7 +1651,7 @@ const JOURNAL_PRIME: &str = crate::page_js!(
         // Primed at the read: its matches and watch speak for everything
         // since, the action included.
         if (!entry) return '';
-        if (j.cssom) return 'changed before the entry';
+        if (j.watch.hit) return 'changed before the entry';
         for (let i = 0; i < j.tracked.length; i++) {
             const m = j.matches(j.tracked[i][0], j.tracked[i][1]);
             const was = j.matched[i];
@@ -1710,44 +1721,53 @@ const JOURNAL_PRIME: &str = crate::page_js!(
         return out;
     };
     j.matches = (scope, sel) => { try { return [...scope.querySelectorAll(sel)]; } catch (_) { return null; } };
-    j.tracked = [];
-    j.inventory = [];
-    const sheets = [];
-    for (const scope of j.scopes) {
-        j.inventory.push([scope, j.sheetsOf(scope), j.sheetCount(scope)]);
-        for (const sheet of j.sheetsOf(scope)) sheets.push([scope, sheet]);
-    }
-    if (rest) {
-        let rules = 0;
-        for (const [, sheet] of sheets) {
-            const hit = cache.get(sheet);
-            try { if (!hit || hit.n !== sheet.cssRules.length) rules += sheet.cssRules.length; } catch (_) {}
+    // The state-dependent selectors and what each matches now; why not.
+    const select = () => {
+        j.tracked = [];
+        const sheets = [];
+        for (const [scope, list] of j.inventory) for (const sheet of list) sheets.push([scope, sheet]);
+        if (rest) {
+            let rules = 0;
+            for (const [, sheet] of sheets) {
+                const hit = cache.get(sheet);
+                try { if (!hit || hit.n !== sheet.cssRules.length) rules += sheet.cssRules.length; } catch (_) {}
+            }
+            // More than twice the page's elements? Counted only as far as
+            // that (a count of every element is a walk of the page).
+            let need = Math.ceil(rules / 2);
+            for (const d of j.docs) {
+                if (need <= 0) break;
+                const all = d.getElementsByTagName('*');
+                need = all.item(need - 1) ? 0 : need - all.length;
+            }
+            if (need > 0) return 'style rules';
         }
-        // More than twice the page's elements? Counted only as far as
-        // that (a count of every element is a walk of the page).
-        let need = Math.ceil(rules / 2);
-        for (const d of j.docs) {
-            if (need <= 0) break;
-            const all = d.getElementsByTagName('*');
-            need = all.item(need - 1) ? 0 : need - all.length;
+        for (const [scope, sheet] of sheets) {
+            const sel = sheetSelectors(sheet, SELECTORS_MAX - j.tracked.length);
+            if (sel === null) return 'style sheet';
+            if (sel === false) return 'state styles';
+            for (const x of sel) j.tracked.push([scope, x]);
+            if (j.tracked.length > SELECTORS_MAX) return 'state styles';
         }
-        if (need > 0) return 'style rules';
-    }
-    for (const [scope, sheet] of sheets) {
-        const sel = sheetSelectors(sheet, SELECTORS_MAX - j.tracked.length);
-        if (sel === null) return 'style sheet';
-        if (sel === false) return 'state styles';
-        for (const x of sel) j.tracked.push([scope, x]);
-        if (j.tracked.length > SELECTORS_MAX) return 'state styles';
-    }
-    j.matched = [];
-    let total = 0;
-    for (const [scope, sel] of j.tracked) {
-        const m = j.matches(scope, sel);
-        if (m === null) return 'selector';
-        total += m.length;
-        if (total > MATCHED_MAX) return 'state styles';
-        j.matched.push(m);
+        j.matched = [];
+        let total = 0;
+        for (const [scope, sel] of j.tracked) {
+            const m = j.matches(scope, sel);
+            if (m === null) return 'selector';
+            total += m.length;
+            if (total > MATCHED_MAX) return 'state styles';
+            j.matched.push(m);
+        }
+        return '';
+    };
+    j.inventory = known ? j.inv0 : j.inventoryOf();
+    if (known && known.matched) {
+        j.tracked = known.tracked;
+        j.matched = known.matched;
+        if (j.matched.reduce((n, m) => n + m.length, 0) > MATCHED_MAX) return 'state styles';
+    } else {
+        const why = select();
+        if (why) return why;
     }
     // A script that writes a style rule (its declarations, its selector, a
     // media list, a rule inserted into a group) changes no DOM and may
@@ -1760,46 +1780,67 @@ const JOURNAL_PRIME: &str = crate::page_js!(
     // ...`, which no prototype carries in Chrome), now or while no command
     // runs.
     j.unhook();
-    j.cssom = false;
-    const hooks = [];
-    const flag = () => { j.cssom = true; };
-    const wrap = (proto, k, when) => {
-        const d = proto && Object.getOwnPropertyDescriptor(proto, k);
-        if (!d || !d.configurable) return;
-        const w = { ...d };
-        if (typeof d.value === 'function') {
-            const f = d.value;
-            w.value = { [k](...a) { if (!when || when(this)) flag(); return f.apply(this, a); } }[k];
-        } else {
-            if (d.get) { const g = d.get; w.get = function () { if (!when || when(this)) flag(); return g.call(this); }; }
-            if (d.set) { const st = d.set; w.set = function (v) { if (!when || when(this)) flag(); return st.call(this, v); }; }
+    const watchRules = () => {
+        // `hit`: one was written. `whole`: the documents are these, and
+        // every way in is still ours.
+        const w = { hit: false, on: true, hooks: [] };
+        const flag = () => { w.hit = true; };
+        const ours = (h) => {
+            const now = Object.getOwnPropertyDescriptor(h.proto, h.k);
+            return !!now && now.value === h.w.value && now.get === h.w.get && now.set === h.w.set;
+        };
+        const wrap = (proto, k, when) => {
+            const d = proto && Object.getOwnPropertyDescriptor(proto, k);
+            if (!d || !d.configurable) return;
+            const w1 = { ...d };
+            if (typeof d.value === 'function') {
+                const f = d.value;
+                w1.value = { [k](...a) { if (!when || when(this)) flag(); return f.apply(this, a); } }[k];
+            } else {
+                if (d.get) { const g = d.get; w1.get = function () { if (!when || when(this)) flag(); return g.call(this); }; }
+                if (d.set) { const st = d.set; w1.set = function (v) { if (!when || when(this)) flag(); return st.call(this, v); }; }
+            }
+            Object.defineProperty(proto, k, w1);
+            w.hooks.push({ proto, k, d, w: w1 });
+        };
+        const ofRule = (st) => !!st.parentRule;
+        const docs = j.docs;
+        for (const d of docs) {
+            const v = d.defaultView;
+            if (!v) continue;
+            for (const C of [v.CSSStyleRule, v.CSSNestedDeclarations, v.CSSKeyframeRule]) {
+                if (C) for (const k of ['style', 'styleMap', 'selectorText']) wrap(C.prototype, k);
+            }
+            if (v.CSSStyleDeclaration) {
+                const P = v.CSSStyleDeclaration.prototype;
+                wrap(P, 'setProperty', ofRule); wrap(P, 'removeProperty', ofRule); wrap(P, 'cssText', ofRule);
+            }
+            if (v.MediaList) for (const k of ['mediaText', 'appendMedium', 'deleteMedium']) wrap(v.MediaList.prototype, k);
+            if (v.CSSGroupingRule) for (const k of ['insertRule', 'deleteRule']) wrap(v.CSSGroupingRule.prototype, k);
+            if (v.CSSStyleSheet) for (const k of ['insertRule', 'deleteRule', 'addRule', 'removeRule', 'replace', 'replaceSync']) wrap(v.CSSStyleSheet.prototype, k);
         }
-        Object.defineProperty(proto, k, w);
+        w.whole = (now) => w.on && now.length === docs.length && now.every((d, i) => d === docs[i]) && w.hooks.every(ours);
         // Put back only while ours is in place: a script that put its own
         // there meanwhile keeps it.
-        hooks.push(() => {
-            const now = Object.getOwnPropertyDescriptor(proto, k);
-            if (now && now.value === w.value && now.get === w.get && now.set === w.set) Object.defineProperty(proto, k, d);
-        });
+        w.off = () => {
+            w.on = false;
+            for (const h of w.hooks.splice(0)) { try { if (ours(h)) Object.defineProperty(h.proto, h.k, h.d); } catch (_) {} }
+        };
+        return w;
     };
-    const ofRule = (st) => !!st.parentRule;
-    for (const d of j.docs) {
-        const v = d.defaultView;
-        if (!v) continue;
-        for (const C of [v.CSSStyleRule, v.CSSNestedDeclarations, v.CSSKeyframeRule]) {
-            if (C) for (const k of ['style', 'styleMap', 'selectorText']) wrap(C.prototype, k);
-        }
-        if (v.CSSStyleDeclaration) {
-            const P = v.CSSStyleDeclaration.prototype;
-            wrap(P, 'setProperty', ofRule); wrap(P, 'removeProperty', ofRule); wrap(P, 'cssText', ofRule);
-        }
-        if (v.MediaList) for (const k of ['mediaText', 'appendMedium', 'deleteMedium']) wrap(v.MediaList.prototype, k);
-        if (v.CSSGroupingRule) for (const k of ['insertRule', 'deleteRule']) wrap(v.CSSGroupingRule.prototype, k);
-        if (v.CSSStyleSheet) for (const k of ['insertRule', 'deleteRule', 'addRule', 'removeRule', 'replace', 'replaceSync']) wrap(v.CSSStyleSheet.prototype, k);
+    // The last journal's, still in place: kept, from here on this one's
+    // (nothing ran since it was handed over but this task's own reads).
+    let watch = known && known.watch;
+    if (watch && watch.whole(j.docs)) {
+        known.watch = null;
+        watch.hit = false;
+    } else {
+        if (watch) { watch.off(); known.watch = null; }
+        watch = watchRules();
     }
-    const unhook = () => { for (const off of hooks.splice(0)) { try { off(); } catch (_) {} } return j.cssom; };
-    j.unhook = unhook;
-    if (!rest) setTimeout(() => { if (hooks.length) { unhook(); j.cssom = true; } }, 10000);
+    j.watch = watch;
+    j.unhook = () => { watch.off(); return watch.hit; };
+    if (!rest) setTimeout(() => { if (watch.on && j.watch === watch) { watch.off(); watch.hit = true; } }, 10000);
     j.primed = true;
     return '';
 }"#
@@ -1812,13 +1853,17 @@ const JOURNAL_PRIME: &str = crate::page_js!(
 /// must have been primed before the action (see [`JOURNAL_PRIME`]), which
 /// keeps the state-dependent style rules' matches and watches style rule
 /// writes. Returns why not as a string, or `{ ops, n }`: `ops` are
-/// `{ k: 'r', d, f }` (node `d` of `window.__nvDeltaRoots` and its
-/// subtree, read again as facts `f`) and `{ k: 'c', d, ch, gone }` (node
-/// `d`'s children are now `ch`: `{ d, f }` for a new one, `{ ws: f }` for
-/// new whitespace text; of the read's own, a run length when none was
-/// taken away (`gone` 0), else its name, or `{ w }` for whitespace text,
-/// and `{ ws: f, old }` for whitespace text of its own read again, its
-/// neighbour having changed), `n` the facts in all.
+/// `{ k: 'r', f }` (a node and its subtree, read again as facts `f`) and
+/// `{ k: 'c', ch, gone }` (a node's children are now `ch`: `{ f }` for a
+/// new one, `{ f, own }` for whitespace text of the read's read again in
+/// its place, its neighbour having changed, and a run length for the
+/// read's own, kept in order; `gone` are the ones taken away), `n` the
+/// facts in all and `ps` the places of the nodes with pseudo-elements. The
+/// nodes themselves are left in `window.__nvDeltaNodes`
+/// for their ids ([`DELTA_NODES`]): one per fact, in the ops' order, with
+/// the parent of a `c` op before its children's; then the ones taken away,
+/// which `gone` names by their place there. The list holds no node twice:
+/// a second mention would come back without its id.
 ///
 /// Which subtrees: the target of each attribute change, each changed text
 /// node, each parent whose children changed (its whole subtree when small;
@@ -1844,10 +1889,10 @@ const JOURNAL_PRIME: &str = crate::page_js!(
 /// its DOM, changed (whether it has a box follows what comes before it).
 ///
 /// The facts per node, in preorder (`p` its parent's place, -1 for the
-/// root): type `t`, name `n`, value `v`, `w` for whitespace text (which
-/// `DOM.describeNode` leaves out), laid out `l`, layout text `lt`, the six
-/// styles `s` (a text node has its parent's), box `b`, clickable `c` (by
-/// Chrome's rules but listeners, which `getEventListeners` gives), form
+/// root): type `t`, name `n`, value `v`, laid out `l`, layout text `lt`,
+/// the six styles `s` (a text node has its parent's), box `b`, clickable
+/// `c` (by Chrome's rules but listeners, which `getEventListeners` gives;
+/// the attributes come with the ids, see [`given_attributes`]), form
 /// state `iv`/`tv`/`ck`/`sel`, and pseudo-elements `ps` (before, after,
 /// marker: each `{ pt, s, lt }`). Anything this can't state as the
 /// snapshot would (generated content from counters, a marker other than
@@ -1860,7 +1905,15 @@ const JOURNAL_DELTA: &str = crate::page_js!(
     if (!j || j.id !== id) return 'gone';
     if (j.broken) return j.broken;
     let cssom;
-    if (j.primed) { cssom = j.unhook(); j.primed = false; }
+    if (j.primed && known) {
+        // Left in place for the next journal, which takes it over at the
+        // end of this task (see delta_fn).
+        cssom = j.watch.hit;
+        known.watch = j.watch;
+        j.watch = null;
+        j.unhook = () => false;
+        j.primed = false;
+    } else if (j.primed) { cssom = j.unhook(); j.primed = false; }
     else if (j.used) cssom = j.used.cssom || j.unhook();
     else return 'not primed';
     j.used = null;
@@ -1869,8 +1922,8 @@ const JOURNAL_DELTA: &str = crate::page_js!(
     j.flush();
     if (j.over) return 'records';
     if (j.e2) return 'event';
-    // The arming after this read, in the same task, takes the documents
-    // and roots found here (see delta_fn).
+    // The arming after this read, in the same task, takes what is found or
+    // checked here (see delta_fn).
     const docs = j.docsOf();
     if (known) known.docs = docs;
     if (docs.length !== j.docs.length || docs.some((d, i) => d !== j.docs[i])) return 'frames';
@@ -1880,9 +1933,13 @@ const JOURNAL_DELTA: &str = crate::page_js!(
     for (const [scope, sheets, counts] of j.inv0) {
         const now = j.sheetsOf(scope);
         if (now.length !== sheets.length || now.some((sh, i) => sh !== sheets[i])) return 'style sheet';
-        const n = j.sheetCount(scope);
+        const n = j.sheetCount(scope, now);
         if (n.some((c, i) => c !== counts[i])) return 'style sheet';
     }
+    // The same scopes, in the same order, with the same sheets: the next
+    // journal's are this one's.
+    const same = roots.every((r, i) => r === j.roots[i]);
+    if (known && same) known.inv = j.inv0;
     if (j.view() !== j.view0) return 'viewport';
     // Container queries follow a box's size, which no record shows.
     const W = window;
@@ -1920,8 +1977,8 @@ const JOURNAL_DELTA: &str = crate::page_js!(
     // Generated content is looked for only where a sheet could set it
     // (and in <q>, whose quotes are the browser's own).
     let anyGenerated = false;
-    for (const scope of j.scopes) {
-        for (const sheet of j.sheetsOf(scope)) {
+    for (const [, sheets] of j.inv0) {
+        for (const sheet of sheets) {
             const v = shapeOf(sheet);
             if (!v) return 'style sheet';
             if (v.container) return 'container';
@@ -1930,15 +1987,23 @@ const JOURNAL_DELTA: &str = crate::page_js!(
         }
     }
     const WS = /^[\t\n\v\f\r \u1680\u2000-\u200a\u2028\u2029\u205f\u3000]*$/;
-    const styling = (n) => n.nodeType === 1 && (n.matches('style, link') || !!n.querySelector('style, link'));
-    const rep = new Set(), kids = new Set(), added = new Set(), lost = new Set(), touched = new Set();
+    const holds = (n, sel) => n.nodeType === 1 && (n.matches(sel) || !!n.querySelector(sel));
+    const styling = (n) => holds(n, 'style, link');
+    // Whether a form control came, went or moved.
+    let controls = false;
+    const control = (n) => { controls = controls || holds(n, 'input, textarea, select'); };
+    const rep = new Set(), kids = new Set(), added = new Set(), lost = new Map(), touched = new Set();
     for (const r of j.recs) {
         const t = r.target;
         if (t.nodeType !== 9 && t.ownerDocument !== document) return 'frame';
         if (r.type === 'childList') {
-            for (const a of r.addedNodes) { added.add(a); if (styling(a)) return 'style sheet'; }
-            for (const a of r.removedNodes) if (styling(a)) return 'style sheet';
-            if (r.removedNodes.length) lost.add(t);
+            for (const a of r.addedNodes) { added.add(a); if (styling(a)) return 'style sheet'; control(a); }
+            for (const a of r.removedNodes) {
+                if (styling(a)) return 'style sheet';
+                control(a);
+                if (!lost.has(t)) lost.set(t, new Set());
+                lost.get(t).add(a);
+            }
             if (r.nextSibling) touched.add(r.nextSibling);
             kids.add(t);
         } else if (r.type === 'attributes') {
@@ -1950,17 +2015,27 @@ const JOURNAL_DELTA: &str = crate::page_js!(
             rep.add(WS.test(t.data) || !p ? p : t);
         }
     }
-    for (const [c, sig] of j.controls0) if (j.sig(c) !== sig) rep.add(c);
+    const form = [], matched = [];
+    for (const [c, sig] of j.controls0) {
+        const now = j.sig(c);
+        if (now !== sig) rep.add(c);
+        form.push([c, now]);
+    }
+    if (known && same && !controls && form.every(([c]) => c.isConnected)) known.form = form;
     for (let i = 0; i < j.tracked.length; i++) {
         const m = j.matches(j.tracked[i][0], j.tracked[i][1]);
         if (!m) return 'selector';
+        matched.push(m);
         const was = new Set(j.matched[i]), now = new Set(m);
         for (const e of m) if (!was.has(e)) rep.add(e);
         for (const e of j.matched[i]) if (!now.has(e)) rep.add(e);
     }
+    if (known && same) { known.tracked = j.tracked; known.matched = matched; }
     for (const t of j.toggled) rep.add(t);
     for (const t of j.anim0) rep.add(t);
-    for (const t of j.animated()) rep.add(t);
+    const animated = j.animated();
+    if (known) known.anim = animated;
+    for (const t of animated) rep.add(t);
     const head = document.head;
     const placed = (n) => {
         if (n.nodeType === 9 || n.nodeType === 11) return 'document';
@@ -2140,6 +2215,7 @@ const JOURNAL_DELTA: &str = crate::page_js!(
         return out;
     };
     let total = 0, why = '';
+    const nodes = [], pseudos = [];
     const facts = (root) => {
         const list = [];
         const top = skippedAt(root);
@@ -2153,7 +2229,6 @@ const JOURNAL_DELTA: &str = crate::page_js!(
                 // As the snapshot has it: no box, no style.
                 if (n.nodeType === 1 && (FRAMED.has(n.tagName) || n.shadowRoot)) { why = 'frame or shadow root'; return null; }
                 if (n.nodeType === 3 || n.nodeType === 8) f.v = n.data;
-                if (n.nodeType === 3 && WS.test(n.data)) f.w = 1;
                 if (n.nodeType === 1) {
                     if (n.closest('[contenteditable]:not([contenteditable=false])')) { why = 'editable'; return null; }
                     f.c = (n.localName === 'a' || n.localName === 'area') ? n.hasAttribute('href') : n.tagName === 'INPUT' ? !n.matches(':disabled') : false;
@@ -2163,6 +2238,7 @@ const JOURNAL_DELTA: &str = crate::page_js!(
                 }
                 const at = list.length;
                 list.push(f);
+                nodes.push(n);
                 if (n.nodeName !== 'TEMPLATE') {
                     const ks = n.childNodes;
                     for (let i = ks.length - 1; i >= 0; i--) stack.push([ks[i], at, true]);
@@ -2193,11 +2269,10 @@ const JOURNAL_DELTA: &str = crate::page_js!(
                     }
                     // A modal dialog's or an open popover's backdrop, in the top layer.
                     if (n.matches(':modal, :popover-open')) ps.push({ pt: 'backdrop', s: styleOf(getComputedStyle(n, '::backdrop')), lt: null });
-                    if (ps.length) f.ps = ps;
+                    if (ps.length) { f.ps = ps; pseudos.push(nodes.length); }
                 }
             } else if (n.nodeType === 3) {
                 f.v = n.data;
-                if (WS.test(n.data)) f.w = 1;
                 f.l = textLayout(n);
                 const pe = n.parentElement;
                 if (f.l) {
@@ -2217,6 +2292,7 @@ const JOURNAL_DELTA: &str = crate::page_js!(
             }
             const at = list.length;
             list.push(f);
+            nodes.push(n);
             if (n.nodeName !== 'TEMPLATE') {
                 const ks = n.childNodes;
                 for (let i = ks.length - 1; i >= 0; i--) {
@@ -2239,50 +2315,49 @@ const JOURNAL_DELTA: &str = crate::page_js!(
     for (const r of reps) guess += r.nodeType === 1 ? 2 * r.getElementsByTagName('*').length + 1 : 1;
     for (const p of lists) for (const c of p.childNodes) if (added.has(c)) guess += c.nodeType === 1 ? 2 * c.getElementsByTagName('*').length + 1 : 1;
     if (guess > max) return 'large';
-    const objs = [], ops = [];
+    const ops = [];
     for (const r of reps) {
         const f = facts(r);
         if (!f) return why;
-        objs.push(r);
-        ops.push({ k: 'r', d: objs.length - 1, f });
+        ops.push({ k: 'r', f });
     }
-    // A parent's children: new ones read; the rest are the read's own.
-    // Where none was taken away, the rest are its old children in order,
-    // given as run lengths. Else each is named (its id comes from
-    // describeNode), and old whitespace text, which describeNode leaves
-    // out, is the old child after the last one named.
+    // A parent's children: new ones read; the rest are the read's own, less
+    // the ones taken away, in order: given as run lengths.
+    const taken = [];
     for (const p of lists) {
         if (p.shadowRoot) return 'shadow root';
-        objs.push(p);
-        const d = objs.length - 1, ch = [], gone = lost.has(p);
+        nodes.push(p);
+        const ch = [];
         let run = 0;
         for (const c of p.childNodes) {
-            const ws = c.nodeType === 3 && WS.test(c.data);
-            if (added.has(c)) {
-                if (run) { ch.push(run); run = 0; }
-                const f = facts(c);
-                if (!f) return why;
-                if (ws) ch.push({ ws: f });
-                else { objs.push(c); ch.push({ d: objs.length - 1, f }); }
-            } else if (ws && (touched.has(c) || (c.previousSibling && added.has(c.previousSibling)))) {
-                // Whether whitespace has a box follows what comes before it.
-                if (run) { ch.push(run); run = 0; }
-                const f = facts(c);
-                if (!f) return why;
-                ch.push({ ws: f, old: c.data });
-            } else if (!gone) {
+            const fresh = added.has(c);
+            // Whether whitespace has a box follows what comes before it.
+            if (!fresh && !(c.nodeType === 3 && WS.test(c.data) && (touched.has(c) || (c.previousSibling && added.has(c.previousSibling))))) {
                 run++;
-            } else if (c.nodeType === 3 && WS.test(c.data)) {
-                ch.push({ w: c.data });
-            } else {
-                ch.push(c.nodeName);
+                continue;
             }
+            if (run) { ch.push(run); run = 0; }
+            const f = facts(c);
+            if (!f) return why;
+            ch.push(fresh ? { f } : { f, own: 1 });
         }
         if (run) ch.push(run);
-        ops.push({ k: 'c', d, ch, gone: gone ? 1 : 0 });
+        const op = { k: 'c', ch };
+        ops.push(op);
+        if (lost.has(p)) taken.push([op, lost.get(p)]);
     }
-    Object.defineProperty(W, '__nvDeltaRoots', { value: objs, configurable: true, enumerable: false, writable: true });
-    return { ops, n: total };
+    if (taken.length) {
+        // One taken from here may have been read there.
+        const at = new Map(nodes.map((n, i) => [n, i]));
+        for (const [op, list] of taken) {
+            op.gone = [...list].map((n) => {
+                if (!at.has(n)) at.set(n, nodes.push(n) - 1);
+                return at.get(n);
+            });
+        }
+    }
+    Object.defineProperty(W, '__nvDeltaNodes', { value: nodes, configurable: true, enumerable: false, writable: true });
+    return { ops, n: total, ps: pseudos };
 }"#
 );
 
@@ -2390,7 +2465,7 @@ const JOURNAL_CHECK: &str = crate::page_js!(
     for (const [scope, sheets, counts] of j.inventory) {
         const now = j.sheetsOf(scope);
         if (now.length !== sheets.length || now.some((sh, i) => sh !== sheets[i])) return 'style sheet';
-        const n = j.sheetCount(scope);
+        const n = j.sheetCount(scope, now);
         if (n.some((c, i) => c !== counts[i])) return 'style sheet';
     }
     for (let i = 0; i < j.tracked.length; i++) {
@@ -4495,13 +4570,14 @@ fn fn_missing(answer: &Value) -> bool {
 type Started = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send>>;
 
 /// A delta read written ahead (see [`Page::delta_ahead`]): the journal
-/// it reads, its arguments, and its answer and first roots still to read.
+/// it reads, its arguments, and its answer and its nodes' ids still to
+/// read.
 struct DeltaAhead {
     journal: u64,
     max: usize,
     id: u64,
     call: Started,
-    roots: Vec<Started>,
+    nodes: Started,
 }
 
 /// A tree read's snapshot, kept with the journal armed with it.
@@ -4554,7 +4630,7 @@ fn arm_fn() -> &'static str {
         if rest_prime() {
             format!(
                 "(id, known) => {{ const a = ({JOURNAL_ARM})(id, known); \
-                 if (a && !a.broken) a.rest = ({JOURNAL_PRIME})(id, false, true); return a; }}"
+                 if (a && !a.broken) a.rest = ({JOURNAL_PRIME})(id, false, true, known || {{}}); return a; }}"
             )
         } else {
             JOURNAL_ARM.to_string()
@@ -4564,14 +4640,17 @@ fn arm_fn() -> &'static str {
 
 /// [`JOURNAL_DELTA`] for the journal `prior`, then the arming of `id`
 /// (see [`arm_fn`]), in one task: `(prior, max, id) => { d, a }`. The
-/// arming takes the documents and shadow roots the delta found (`known`),
-/// as nothing runs in between: one walk of the page for both.
+/// arming takes what the delta found or checked (`known`: the documents,
+/// shadow roots, sheets, form controls, the state-dependent rules'
+/// matches, what is animated), as nothing runs in between: one walk of the
+/// page for both. The watch on style rule writes stays in place from one
+/// journal to the next; one the new journal did not take comes off.
 fn delta_fn() -> &'static str {
     static FN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     FN.get_or_init(|| {
         format!(
-            "(prior, max, id) => {{ const known = {{}}; const d = ({JOURNAL_DELTA})(prior, max, known); \
-             const a = ({})(id, known); return {{ d, a }}; }}",
+            "(prior, max, id) => {{ const known = {{}}; try {{ const d = ({JOURNAL_DELTA})(prior, max, known); \
+             const a = ({})(id, known); return {{ d, a }}; }} finally {{ if (known.watch) known.watch.off(); }} }}",
             arm_fn()
         )
     })
@@ -4622,9 +4701,8 @@ fn arming_of(id: u64, a: &Value) -> Arming {
 /// Change journal ids, one per arming.
 static JOURNAL_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Ids for whitespace text read by [`JOURNAL_DELTA`], which
-/// `DOM.describeNode` leaves out: never a ref, so any id no node has.
-static SYNTHETIC_IDS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1 << 40);
+/// The nodes [`JOURNAL_DELTA`] left, taken from the page.
+const DELTA_NODES: &str = "(() => { const n = window.__nvDeltaNodes; delete window.__nvDeltaNodes; return n; })()";
 
 /// The listener types that make a node `isClickable` in a snapshot.
 const CLICK_LISTENERS: [&str; 3] = ["click", "mousedown", "mouseup"];
@@ -8579,10 +8657,6 @@ fn delta_reads() -> bool {
     *ON.get_or_init(|| std::env::var("NAVIGERA_DELTA_READ").map_or(true, |v| v.trim() != "0"))
 }
 
-/// How many of a delta read's roots are asked for behind the read itself,
-/// before it has said how many there are (see [`Page::read_delta`]).
-const EARLY_ROOTS: usize = 2;
-
 /// Whether navigera's own functions are called with their values as
 /// arguments (see [`Page::call_fn`]); `NAVIGERA_CONST_CALLS=0` writes the
 /// values into the script text every time, to compare against.
@@ -8731,25 +8805,92 @@ fn clickable_by_rule(snap: &Snap, d: usize, i: usize) -> Option<bool> {
     }
 }
 
+/// The elements a page's script can attach a shadow root to, custom
+/// elements (a dash in the name) aside.
+const SHADOW_HOSTS: [&str; 18] = [
+    "article",
+    "aside",
+    "blockquote",
+    "body",
+    "div",
+    "footer",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "main",
+    "nav",
+    "p",
+    "section",
+    "span",
+];
+
+/// A node a delta read left, as the browser gives it: its id, and the rest
+/// for [`given_attributes`].
+struct Given<'a> {
+    id: i64,
+    node: &'a Value,
+}
+
+/// The nodes a delta read left (see [`DELTA_NODES`]), in their order, from
+/// the answer to [`Page::delta_nodes`]. Why not where one has no id, or
+/// holds a shadow root the page's scripts can't reach (a closed one; the
+/// browser's own, in a text field, say, are listed closed too).
+fn delta_given(answer: &Value) -> std::result::Result<Vec<Given<'_>>, &'static str> {
+    let list = answer.pointer("/result/deepSerializedValue/value").and_then(Value::as_array).ok_or("no node ids")?;
+    list.iter()
+        .map(|v| {
+            let node = v.get("value").ok_or("a node without an id")?;
+            let host = || {
+                let name = node.get("localName").and_then(Value::as_str).unwrap_or("");
+                SHADOW_HOSTS.contains(&name) || name.contains('-')
+            };
+            if node.get("shadowRoot").is_some_and(|r| !r.is_null()) && host() {
+                return Err("a shadow root");
+            }
+            let id = node.get("backendNodeId").and_then(Value::as_i64).ok_or("a node without an id")?;
+            Ok(Given { id, node })
+        })
+        .collect()
+}
+
+/// One node's attributes, by the browser's word and not the page's: a page
+/// may have put a `getAttribute` of its own in place. By name, not in the
+/// element's order: they are only ever looked up by name (of two with one
+/// name, which only a script's `setAttributeNS` makes, one is given).
+/// Why not where the page's facts `f`, which list `kids` children, are not
+/// of the node the browser has: a page can replace what gave those too.
+fn given_attributes(f: &Value, kids: usize, node: &Value) -> std::result::Result<Vec<(String, String)>, &'static str> {
+    let same_type = f.get("t").and_then(Value::as_i64) == node.get("nodeType").and_then(Value::as_i64);
+    let same_kids = node.get("childNodeCount").and_then(Value::as_u64) == Some(kids as u64);
+    // `n` is the name with its prefix, upper case in an HTML document.
+    let same_name = node.get("localName").and_then(Value::as_str).is_none_or(|local| {
+        let name = f.get("n").and_then(Value::as_str).unwrap_or("");
+        let end = name.len().checked_sub(local.len()).and_then(|at| name.get(at..));
+        end.is_some_and(|end| end.eq_ignore_ascii_case(local))
+    });
+    if !(same_type && same_kids && same_name) {
+        return Err("the page moved under the read");
+    }
+    let given = node.get("attributes").and_then(Value::as_object).into_iter().flatten();
+    given.map(|(k, v)| Ok((k.clone(), v.as_str().ok_or("attributes")?.to_string()))).collect()
+}
+
 /// The nodes of one subtree as [`Snap::patch`] takes them: the page's
-/// facts ([`JOURNAL_DELTA`], preorder, each with its parent's place) with
-/// the ids, names, values and attributes of `DOM.describeNode` of the same
-/// subtree (`desc`, Null for a lone whitespace text node, which it leaves
-/// out). Fails where the two don't line up: the page changed between them.
-fn zip_facts(
-    desc: &Value,
+/// facts ([`JOURNAL_DELTA`], preorder, each with its parent's place), each
+/// with its id and attributes (`given`, in the same order), and the ids of
+/// the pseudo-elements a node shows, from its `DOM.describeNode` (`shown`,
+/// by the node's id).
+fn read_facts(
     facts: &[Value],
+    given: &[Given],
+    shown: &FxMap<i64, Value>,
     listened: &dyn Fn(i64) -> bool,
 ) -> std::result::Result<Vec<NewNode>, &'static str> {
     let str_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); facts.len()];
-    for (i, f) in facts.iter().enumerate() {
-        match f.get("p").and_then(Value::as_i64) {
-            Some(p) if p >= 0 && (p as usize) < i => kids[p as usize].push(i),
-            Some(-1) if i == 0 => {}
-            _ => return Err("facts out of order"),
-        }
-    }
     let layout_of = |f: &Value, text: Option<String>, bounds: Option<&Value>| -> Option<NewLayout> {
         if f.get("l").and_then(Value::as_bool) != Some(true) && f.get("pt").is_none() {
             return None;
@@ -8764,69 +8905,50 @@ fn zip_facts(
         }
         Some(NewLayout { text, styles, bounds: b })
     };
-    let mut out: Vec<NewNode> = Vec::new();
-    let mut stack: Vec<(usize, Option<&Value>, usize)> = vec![(0, (!desc.is_null()).then_some(desc), usize::MAX)];
-    while let Some((fi, d, parent)) = stack.pop() {
-        let f = facts.get(fi).ok_or("facts")?;
+    // Each fact's parent, and how many children the facts list for each.
+    let mut parents: Vec<usize> = Vec::with_capacity(facts.len());
+    let mut kids = vec![0; facts.len()];
+    for (i, f) in facts.iter().enumerate() {
+        parents.push(match f.get("p").and_then(Value::as_i64) {
+            Some(-1) if i == 0 => usize::MAX,
+            Some(p) if (0..i as i64).contains(&p) => p as usize,
+            _ => return Err("facts out of order"),
+        });
+        if let Some(n) = kids.get_mut(parents[i]) {
+            *n += 1;
+        }
+    }
+    let mut out: Vec<NewNode> = Vec::with_capacity(facts.len());
+    // Where each fact's node is in `out`, which has pseudo-elements between.
+    let mut place: Vec<usize> = Vec::with_capacity(facts.len());
+    for (i, (f, &Given { id: backend, node })) in facts.iter().zip(given).enumerate() {
+        let parent = place.get(parents[i]).copied().unwrap_or(usize::MAX);
         let ty = f.get("t").and_then(Value::as_i64).ok_or("facts")?;
-        let name = str_of(f, "n").ok_or("facts")?;
-        let whitespace = f.get("w").is_some();
-        let backend = match d {
-            Some(d) => {
-                if d.get("nodeName").and_then(Value::as_str) != Some(name.as_str()) {
-                    return Err("the page moved under the read");
-                }
-                if d.get("contentDocument").is_some() {
-                    return Err("a frame");
-                }
-                let shadowed = d.get("shadowRoots").and_then(Value::as_array).into_iter().flatten();
-                if shadowed.into_iter().any(|r| r.get("shadowRootType").and_then(Value::as_str) != Some("user-agent")) {
-                    return Err("a shadow root");
-                }
-                d.get("backendNodeId").and_then(Value::as_i64).ok_or("no id")?
-            }
-            None if whitespace => SYNTHETIC_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            None => return Err("the page moved under the read"),
-        };
-        let attrs: Vec<(String, String)> = d
-            .and_then(|d| d.get("attributes"))
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.chunks(2)
-                    .map(|p| {
-                        (
-                            p[0].as_str().unwrap_or("").to_string(),
-                            p.get(1).and_then(Value::as_str).unwrap_or("").to_string(),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let text = (ty == 3).then(|| str_of(f, "lt")).flatten();
         let at = out.len();
+        place.push(at);
         out.push(NewNode {
             parent,
             ty,
             value: if ty == 3 || ty == 8 { Some(str_of(f, "v").unwrap_or_default()) } else { None },
-            name,
+            name: str_of(f, "n").ok_or("facts")?,
             backend,
-            attrs,
+            attrs: given_attributes(f, kids[i], node)?,
             pseudo: None,
             input_value: str_of(f, "iv"),
             text_value: str_of(f, "tv"),
             checked: f.get("ck").is_some(),
             selected: f.get("sel").is_some(),
             clickable: f.get("c").and_then(Value::as_bool) == Some(true) || (ty == 1 && listened(backend)),
-            layout: layout_of(f, text, None),
+            layout: layout_of(f, (ty == 3).then(|| str_of(f, "lt")).flatten(), None),
         });
         // Pseudo-elements come first among an element's children, in
         // the order both the snapshot and describeNode give them.
-        let shown: &[Value] =
-            d.and_then(|d| d.get("pseudoElements")).and_then(Value::as_array).map_or(&[], Vec::as_slice);
         let read: &[Value] = f.get("ps").and_then(Value::as_array).map_or(&[], Vec::as_slice);
-        if shown.len() != read.len() {
-            return Err("pseudo-elements");
+        if read.is_empty() {
+            continue;
         }
+        let shown = shown.get(&backend).and_then(|d| d.get("pseudoElements")).and_then(Value::as_array);
+        let shown = shown.filter(|shown| shown.len() == read.len()).ok_or("pseudo-elements")?;
         for dp in shown {
             let pt = dp.get("pseudoType").and_then(Value::as_str).ok_or("pseudo-elements")?.to_string();
             let fp = read
@@ -8843,22 +8965,77 @@ fn zip_facts(
                 ..NewNode::default()
             });
         }
-        let shown: &[Value] = d.and_then(|d| d.get("children")).and_then(Value::as_array).map_or(&[], Vec::as_slice);
-        let mut shown = shown.iter();
-        let mut items = Vec::new();
-        for &k in &kids[fi] {
-            if facts[k].get("w").is_some() {
-                items.push((k, None, at));
-            } else {
-                items.push((k, Some(shown.next().ok_or("the page moved under the read")?), at));
-            }
-        }
-        if shown.next().is_some() {
-            return Err("the page moved under the read");
-        }
-        stack.extend(items.into_iter().rev());
     }
     Ok(out)
+}
+
+/// A delta read's ops ([`JOURNAL_DELTA`]) as [`Snap::patch`] takes them:
+/// `given` are its nodes, `shown` as [`read_facts`] takes it, `doc` the
+/// document they change.
+fn delta_ops(
+    js_ops: &[Value],
+    given: &[Given],
+    shown: &FxMap<i64, Value>,
+    doc: &SnapDoc,
+    listened: &dyn Fn(i64) -> bool,
+) -> std::result::Result<Vec<Op>, &'static str> {
+    // The nodes are listed in the ops' order: each op takes its own.
+    let mut left = given;
+    let read = |op: &Value, left: &mut &[Given]| -> std::result::Result<(i64, Vec<NewNode>), &'static str> {
+        let facts = op.get("f").and_then(Value::as_array).ok_or("facts")?;
+        let (own, rest) = left.split_at_checked(facts.len()).ok_or("fewer nodes than facts")?;
+        *left = rest;
+        Ok((own.first().ok_or("facts")?.id, read_facts(facts, own, shown, listened)?))
+    };
+    let mut index: Option<FxMap<i64, usize>> = None;
+    let mut ops = Vec::with_capacity(js_ops.len());
+    for op in js_ops {
+        match op.get("k").and_then(Value::as_str) {
+            Some("r") => {
+                let (backend, nodes) = read(op, &mut left)?;
+                ops.push(Op::Replace { backend, nodes });
+            }
+            Some("c") => {
+                let backend = left.split_off_first().ok_or("fewer nodes than facts")?.id;
+                let index = index.get_or_insert_with(|| doc.backend.iter().enumerate().map(|(i, &b)| (b, i)).collect());
+                let parent = *index.get(&backend).ok_or("parent not in the snapshot")?;
+                let gone: Option<FxSet<i64>> = op
+                    .get("gone")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|i| i.as_u64().and_then(|i| given.get(i as usize)).map(|g| g.id))
+                    .collect();
+                let gone = gone.ok_or("a node without an id")?;
+                // Its children in the read that are still there, in order
+                // (not its pseudo-elements).
+                let old = doc.dom_children(parent).ok_or("a shadow tree")?;
+                let old: Vec<i64> = old.into_iter().map(|k| doc.backend[k]).filter(|b| !gone.contains(b)).collect();
+                let mut old = old.as_slice();
+                let mut children = Vec::new();
+                for c in op.get("ch").and_then(Value::as_array).into_iter().flatten() {
+                    if let Some(run) = c.as_u64() {
+                        let (kept, rest) = old.split_at_checked(run as usize).ok_or("children moved")?;
+                        children.extend(kept.iter().map(|&b| Child::Keep(b)));
+                        old = rest;
+                        continue;
+                    }
+                    let (id, nodes) = read(c, &mut left)?;
+                    // Whitespace text read again in place of the read's own.
+                    if c.get("own").is_some() && old.split_off_first() != Some(&id) {
+                        return Err("children moved");
+                    }
+                    children.push(Child::New(nodes));
+                }
+                if !old.is_empty() {
+                    return Err("children moved");
+                }
+                ops.push(Op::Children { backend, children });
+            }
+            _ => return Err("op"),
+        }
+    }
+    Ok(ops)
 }
 
 /// The values of `names` among one element's attribute pairs (name,
@@ -9473,10 +9650,8 @@ impl Page {
     fn ax_tree_inner(&self, timeout: Duration, opts: &AxOptions) -> Result<Value> {
         let tree = self.ax_tree_read(timeout, opts);
         // A delta read written ahead that the read did not use (it read
-        // whole, or Chrome's tree): its roots are let go.
-        if self.delta_started.lock().unwrap().take().is_some() {
-            self.post("Runtime.releaseObjectGroup", json!({ "objectGroup": "nv-delta" }));
-        }
+        // whole, or Chrome's tree).
+        *self.delta_started.lock().unwrap() = None;
         let tree = tree?;
         // An engine whose tree leaves shadow roots out (Obscura 0.2.7, see
         // `events::AX_SHADOW_PAGE`): what they hold is listed from the page,
@@ -9830,8 +10005,8 @@ impl Page {
         let id = JOURNAL_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let args = [json!(prior.journal), json!(max), json!(id)];
         if let Some(call) = self.call_fn_start(delta_fn(), &args, false, timeout) {
-            let roots = (0..EARLY_ROOTS).map(|i| self.root_start(i, timeout)).collect();
-            *self.delta_started.lock().unwrap() = Some(DeltaAhead { journal: prior.journal, max, id, call, roots });
+            let nodes = self.delta_nodes(timeout);
+            *self.delta_started.lock().unwrap() = Some(DeltaAhead { journal: prior.journal, max, id, call, nodes });
         }
     }
 
@@ -9899,34 +10074,28 @@ impl Page {
         let id =
             ahead.as_ref().map_or_else(|| JOURNAL_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), |a| a.id);
         let started = std::time::Instant::now();
-        // The first roots it leaves are asked for behind it, in its round
-        // trip (see `describe_roots`); most reads change one or two.
+        // The ids of the nodes it leaves are asked for behind it, in its
+        // round trip.
         let delta_args = [json!(prior.journal), json!(max), json!(id)];
-        let mut early = Vec::new();
-        let call = match ahead {
-            Some(ahead) => {
-                early = ahead.roots;
-                Some(ahead.call)
+        let (call, mut nodes) = match ahead {
+            Some(ahead) => (Some(ahead.call), Some(ahead.nodes)),
+            None => {
+                let call = self.call_fn_start(delta_fn(), &delta_args, false, timeout);
+                let nodes = call.is_some().then(|| self.delta_nodes(timeout));
+                (call, nodes)
             }
-            None => self.call_fn_start(delta_fn(), &delta_args, false, timeout).inspect(|_| {
-                early = (0..EARLY_ROOTS).map(|i| self.root_start(i, timeout)).collect();
-            }),
         };
         let r = match call {
             Some(started) => match self.finish(started) {
                 Err(e) if global_gone(&e) => {
                     self.forget_global();
-                    early.clear();
+                    nodes = None;
                     self.call_fn(delta_fn(), &delta_args, false, timeout)
                 }
                 other => other,
             },
             None => self.call_fn(delta_fn(), &delta_args, false, timeout),
         };
-        if r.is_err() || early.is_empty() {
-            self.post("Runtime.releaseObjectGroup", json!({ "objectGroup": "nv-delta" }));
-            early.clear();
-        }
         crate::timing::record("delta_read", started);
         let v = r.map_err(|e| (format!("{e:#}"), None))?;
         if let Some(details) = v.get("exceptionDetails") {
@@ -9942,106 +10111,12 @@ impl Page {
         }
         let js_ops = d.get("ops").and_then(Value::as_array).ok_or_else(|| fail("no ops".into()))?;
         let started = std::time::Instant::now();
-        let described = self.describe_roots(js_ops, early, timeout).map_err(|e| fail(format!("{e:#}")))?;
-        crate::timing::record("delta_describe", started);
-        let listened_now = |b: i64| listened.contains(&b);
-        let mut index: Option<FxMap<i64, usize>> = None;
-        for op in js_ops {
-            let at = |key: &str| op.get(key).and_then(Value::as_u64).map(|i| i as usize);
-            let desc = |i: usize| described.get(&i).ok_or_else(|| fail("a root not described".into()));
-            match op.get("k").and_then(Value::as_str) {
-                Some("r") => {
-                    let d = desc(at("d").ok_or_else(|| fail("op".into()))?)?;
-                    let facts = op.get("f").and_then(Value::as_array).ok_or_else(|| fail("facts".into()))?;
-                    let nodes = zip_facts(d, facts, &listened_now).map_err(|e| fail(e.into()))?;
-                    let backend = d.get("backendNodeId").and_then(Value::as_i64).ok_or_else(|| fail("id".into()))?;
-                    ops.push(Op::Replace { backend, nodes });
-                }
-                Some("c") => {
-                    let parent = desc(at("d").ok_or_else(|| fail("op".into()))?)?;
-                    let backend =
-                        parent.get("backendNodeId").and_then(Value::as_i64).ok_or_else(|| fail("id".into()))?;
-                    let gone = op.get("gone").and_then(Value::as_u64) == Some(1);
-                    let index =
-                        index.get_or_insert_with(|| doc.backend.iter().enumerate().map(|(i, &b)| (b, i)).collect());
-                    let at_old = *index.get(&backend).ok_or_else(|| fail("parent not in the snapshot".into()))?;
-                    // Its children in the read, in order (not its pseudo-elements).
-                    let old = doc.dom_children(at_old).ok_or_else(|| fail("a shadow tree".into()))?;
-                    let old_at: FxMap<i64, usize> = if gone {
-                        old.iter().enumerate().map(|(k, &o)| (doc.backend[o], k)).collect()
-                    } else {
-                        FxMap::default()
-                    };
-                    // The next old whitespace text with this value, from `pos`.
-                    let old_text = |pos: usize, value: &str| {
-                        (pos..old.len()).find(|&k| doc.ty[old[k]] == 3 && prior.snap.at(doc.value[old[k]]) == value)
-                    };
-                    let shown: &[Value] = parent.get("children").and_then(Value::as_array).map_or(&[], Vec::as_slice);
-                    let mut shown = shown.iter();
-                    let mut pos = 0usize;
-                    let mut children = Vec::new();
-                    for c in op.get("ch").and_then(Value::as_array).into_iter().flatten() {
-                        if let Some(run) = c.as_u64() {
-                            if gone {
-                                return Err(fail("op".into()));
-                            }
-                            for _ in 0..run {
-                                let o = old.get(pos).ok_or_else(|| fail("children moved".into()))?;
-                                children.push(Child::Keep(doc.backend[*o]));
-                                pos += 1;
-                            }
-                        } else if let Some(ws) = c.get("ws").and_then(Value::as_array) {
-                            // Whitespace text read again in place of the read's own.
-                            if let Some(value) = c.get("old").and_then(Value::as_str) {
-                                pos = if gone {
-                                    old_text(pos, value).ok_or_else(|| fail("children moved".into()))? + 1
-                                } else if old.get(pos).is_some_and(|&o| doc.ty[o] == 3) {
-                                    pos + 1
-                                } else {
-                                    return Err(fail("children moved".into()));
-                                };
-                            }
-                            children.push(Child::New(
-                                zip_facts(&Value::Null, ws, &listened_now).map_err(|e| fail(e.into()))?,
-                            ));
-                        } else if let Some(value) = c.get("w").and_then(Value::as_str) {
-                            let k = old_text(pos, value).ok_or_else(|| fail("children moved".into()))?;
-                            children.push(Child::Keep(doc.backend[old[k]]));
-                            pos = k + 1;
-                        } else if let Some(name) = c.as_str() {
-                            let d = shown.next().ok_or_else(|| fail("children".into()))?;
-                            if d.get("nodeName").and_then(Value::as_str) != Some(name) {
-                                return Err(fail("children moved".into()));
-                            }
-                            let b = d.get("backendNodeId").and_then(Value::as_i64).ok_or_else(|| fail("id".into()))?;
-                            let k = *old_at.get(&b).ok_or_else(|| fail("children moved".into()))?;
-                            if k < pos {
-                                return Err(fail("children moved".into()));
-                            }
-                            pos = k + 1;
-                            children.push(Child::Keep(b));
-                        } else {
-                            let root =
-                                desc(c.get("d").and_then(Value::as_u64).ok_or_else(|| fail("op".into()))? as usize)?;
-                            if gone {
-                                let d = shown.next().ok_or_else(|| fail("children".into()))?;
-                                if d.get("backendNodeId") != root.get("backendNodeId") {
-                                    return Err(fail("children moved".into()));
-                                }
-                            }
-                            let facts = c.get("f").and_then(Value::as_array).ok_or_else(|| fail("facts".into()))?;
-                            children
-                                .push(Child::New(zip_facts(root, facts, &listened_now).map_err(|e| fail(e.into()))?));
-                        }
-                    }
-                    if (!gone && pos != old.len()) || shown.next().is_some() {
-                        return Err(fail("children moved".into()));
-                    }
-                    ops.push(Op::Children { backend, children });
-                }
-                _ => return Err(fail("op".into())),
-            }
-        }
+        let nodes = nodes.unwrap_or_else(|| self.delta_nodes(timeout));
+        let nodes = self.finish(nodes).map_err(|e| fail(format!("{e:#}")))?;
+        let given = delta_given(&nodes).map_err(|e| fail(e.into()))?;
+        let shown = self.pseudo_elements(d.get("ps"), &given, timeout).map_err(|e| fail(format!("{e:#}")))?;
+        crate::timing::record("delta_ids", started);
+        ops.extend(delta_ops(js_ops, &given, &shown, doc, &|b| listened.contains(&b)).map_err(|e| fail(e.into()))?);
         let mut read: FxSet<i64> = FxSet::default();
         if !unsure.is_empty() {
             for op in &ops {
@@ -10069,84 +10144,43 @@ impl Page {
         Ok((snap, dirt, armed))
     }
 
-    /// `DOM.describeNode` of each root [`JOURNAL_DELTA`] left in
-    /// `window.__nvDeltaRoots`, by its place there: a parent whose children
-    /// changed one level deep, the rest whole.
-    fn describe_roots(
-        &self,
-        ops: &[Value],
-        early: Vec<Started>,
-        timeout: Duration,
-    ) -> Result<std::collections::HashMap<usize, Value>> {
-        let mut depth: std::collections::HashMap<usize, i64> = std::collections::HashMap::new();
-        for op in ops {
-            let Some(d) = op.get("d").and_then(Value::as_u64) else { continue };
-            let list = op.get("k").and_then(Value::as_str) == Some("c");
-            let gone = op.get("gone").and_then(Value::as_u64) == Some(1);
-            depth.insert(
-                d as usize,
-                if !list {
-                    -1
-                } else if gone {
-                    1
-                } else {
-                    0
+    /// The nodes [`JOURNAL_DELTA`] left, asked for: each with its id and
+    /// attributes, which Chrome gives for a node in a value it serializes
+    /// deep (see [`delta_given`]). Written behind the delta read, in its round trip,
+    /// and let go behind itself.
+    fn delta_nodes(&self, timeout: Duration) -> Started {
+        let nodes = self.start(
+            "Runtime.evaluate",
+            json!({
+                "expression": DELTA_NODES,
+                "objectGroup": "nv-delta",
+                "serializationOptions": {
+                    "serialization": "deep",
+                    "maxDepth": 2,
+                    "additionalParameters": { "maxNodeDepth": 0, "includeShadowTree": "all" },
                 },
-            );
-            for c in op.get("ch").and_then(Value::as_array).into_iter().flatten() {
-                if let Some(d) = c.get("d").and_then(Value::as_u64) {
-                    depth.insert(d as usize, -1);
-                }
-            }
-        }
-        if depth.is_empty() {
-            self.post("Runtime.releaseObjectGroup", json!({ "objectGroup": "nv-delta" }));
-            return Ok(std::collections::HashMap::new());
-        }
-        // Every root is asked for at once (the first ones were, behind the
-        // delta read itself), then every description: one or two round
-        // trips whatever their number (they were one each, after two more
-        // to list them).
-        let roots: Vec<(usize, i64)> = depth.into_iter().collect();
-        let session = Some(self.session_id.as_str());
-        let mut early: Vec<Option<Started>> = early.into_iter().map(Some).collect();
-        let asked: Vec<Started> = roots
-            .iter()
-            .map(|(i, _)| match early.get_mut(*i).and_then(Option::take) {
-                Some(started) => started,
-                None => self.root_start(*i, timeout),
-            })
-            .collect();
-        let result = self.block_on(async {
-            let objects = futures_util::future::join_all(asked).await;
-            let mut asked = Vec::new();
-            for (object, (_, depth)) in objects.into_iter().zip(&roots) {
-                let object = object?;
-                let object = object.pointer("/result/objectId").and_then(Value::as_str).context("a root is gone")?;
-                asked.push(self.client.send(
-                    "DOM.describeNode",
-                    json!({ "objectId": object, "depth": depth, "pierce": true }),
-                    session,
-                    timeout,
-                ));
-            }
-            let mut out = std::collections::HashMap::new();
-            for (node, (i, _)) in futures_util::future::join_all(asked).await.into_iter().zip(&roots) {
-                out.insert(*i, node?.get("node").cloned().context("no node")?);
-            }
-            Ok(out)
-        });
+            }),
+            timeout,
+        );
         self.post("Runtime.releaseObjectGroup", json!({ "objectGroup": "nv-delta" }));
-        result
+        nodes
     }
 
-    /// Root `i` of `window.__nvDeltaRoots`, asked for (see [`Self::start`]).
-    fn root_start(&self, i: usize, timeout: Duration) -> Started {
-        self.start(
-            "Runtime.evaluate",
-            json!({ "expression": format!("window.__nvDeltaRoots[{i}]"), "objectGroup": "nv-delta" }),
-            timeout,
-        )
+    /// `DOM.describeNode` of the nodes a delta read pseudo-elements of (`at`:
+    /// their places among its nodes, `given`), by id: a page's scripts
+    /// can't hold a pseudo-element, so its id comes from here.
+    fn pseudo_elements(&self, at: Option<&Value>, given: &[Given], timeout: Duration) -> Result<FxMap<i64, Value>> {
+        let of = at.and_then(Value::as_array).into_iter().flatten();
+        let of: Vec<i64> = of.filter_map(|i| Some(given.get(i.as_u64()? as usize)?.id)).collect();
+        if of.is_empty() {
+            return Ok(FxMap::default());
+        }
+        let asked: Vec<Started> = of
+            .iter()
+            .map(|b| self.start("DOM.describeNode", json!({ "backendNodeId": b, "depth": 0 }), timeout))
+            .collect();
+        let nodes = self.block_on(futures_util::future::join_all(asked));
+        of.into_iter().zip(nodes).map(|(b, v)| Ok((b, v?.get("node").cloned().context("no node")?))).collect()
     }
 
     /// The page's DOM node count (`Memory.getDOMCounters`), what one full
@@ -10730,5 +10764,241 @@ mod tests {
         // Other classes say something: they stay.
         let details = json!({"exception": {"description": "TypeError: x is undefined\n    at y"}});
         assert_eq!(exception_message(&details), "TypeError: x is undefined");
+    }
+
+    /// One node as Chrome serializes it deep.
+    fn deep(name: &str, id: i64, shadow: Value) -> Value {
+        json!({ "type": "node", "value": { "nodeType": 1, "localName": name, "backendNodeId": id, "shadowRoot": shadow } })
+    }
+
+    fn answer(nodes: Vec<Value>) -> Value {
+        json!({ "result": { "type": "object", "deepSerializedValue": { "type": "array", "value": nodes } } })
+    }
+
+    fn ids(answer: &Value) -> std::result::Result<Vec<i64>, &'static str> {
+        Ok(delta_given(answer)?.iter().map(|g| g.id).collect())
+    }
+
+    /// Nodes as the browser gives them, with these ids, for the facts read:
+    /// each what its fact says, the ones past the facts (or a `Null` one, a
+    /// parent whose children are listed) with the id alone.
+    fn given(facts: &[Value], ids: &[i64]) -> Vec<Value> {
+        let mut root = 0;
+        let node = |(i, &id): (usize, &i64)| {
+            let Some(f) = facts.get(i).filter(|f| !f.is_null()) else { return json!({ "backendNodeId": id }) };
+            if f["p"] == -1 {
+                root = i;
+            }
+            let kids = facts[i..].iter().skip(1).take_while(|k| !k.is_null() && k["p"] != -1);
+            let kids = kids.filter(|k| k["p"] == (i - root) as i64).count();
+            let mut node = json!({ "nodeType": f["t"], "childNodeCount": kids, "backendNodeId": id });
+            if f["t"] == 1 {
+                node["localName"] = json!(f["n"].as_str().map(str::to_lowercase));
+                node["attributes"] = json!({});
+            }
+            node
+        };
+        ids.iter().enumerate().map(node).collect()
+    }
+
+    fn with_ids(nodes: &[Value]) -> Vec<Given<'_>> {
+        nodes.iter().map(|node| Given { id: node["backendNodeId"].as_i64().unwrap(), node }).collect()
+    }
+
+    #[test]
+    fn a_delta_reads_node_ids_come_in_its_order() {
+        let text = json!({ "type": "node", "value": { "nodeType": 3, "nodeValue": "x", "backendNodeId": 7 } });
+        let a = answer(vec![deep("p", 12, Value::Null), text, deep("b", 3, Value::Null)]);
+        assert_eq!(ids(&a), Ok(vec![12, 7, 3]));
+        assert_eq!(ids(&answer(vec![])), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_delta_read_with_a_node_it_cannot_name_fails() {
+        let closed = || json!({ "type": "node", "value": { "nodeType": 11, "mode": "closed" } });
+        // A closed root the page attached; the browser's own in a field is
+        // listed closed too, and is no reason to stop.
+        assert_eq!(ids(&answer(vec![deep("div", 1, closed())])), Err("a shadow root"));
+        assert_eq!(ids(&answer(vec![deep("my-card", 1, closed())])), Err("a shadow root"));
+        assert_eq!(ids(&answer(vec![deep("input", 1, closed()), deep("video", 2, closed())])), Ok(vec![1, 2]));
+        // A second mention of a node, and a list that is no list.
+        let again = json!({ "type": "node", "weakLocalObjectReference": 1 });
+        assert_eq!(ids(&answer(vec![deep("p", 1, Value::Null), again])), Err("a node without an id"));
+        assert_eq!(ids(&json!({ "result": { "type": "undefined" } })), Err("no node ids"));
+    }
+
+    const NO_BOX: [&str; 6] = ["", "", "", "", "", ""];
+
+    #[test]
+    fn facts_keep_their_parents_where_pseudo_elements_come_between() {
+        let facts = [
+            json!({ "t": 1, "n": "P", "p": -1, "l": true, "s": ["block", "", "", "", "", ""], "b": [1, 2, 3, 4],
+                    "ps": [{ "pt": "before", "s": NO_BOX, "lt": "-> " }] }),
+            json!({ "t": 1, "n": "B", "p": 0 }),
+            json!({ "t": 3, "n": "#text", "p": 1, "v": "x", "l": true, "lt": "X", "s": NO_BOX }),
+            json!({ "t": 1, "n": "INPUT", "p": 0, "iv": "v", "ck": 1, "c": true }),
+        ];
+        let shown: FxMap<i64, Value> = [(
+            10,
+            json!({ "pseudoElements": [{ "pseudoType": "before", "nodeName": "::before", "backendNodeId": 99 }] }),
+        )]
+        .into_iter()
+        .collect();
+        let mut nodes = given(&facts, &[10, 11, 12, 13]);
+        nodes[0]["attributes"] = json!({ "id": "a", "class": "" });
+        let ids = with_ids(&nodes);
+        // Listened: the bold element, and a text node's id, which no
+        // listener makes clickable.
+        let out = read_facts(&facts, &ids, &shown, &|b| b == 11 || b == 12).unwrap();
+        let seen: Vec<(i64, usize, &str)> = out.iter().map(|n| (n.backend, n.parent, n.name.as_str())).collect();
+        assert_eq!(
+            seen,
+            [(10, usize::MAX, "P"), (99, 0, "::before"), (11, 0, "B"), (12, 2, "#text"), (13, 0, "INPUT")]
+        );
+        assert_eq!(out[0].attrs, [("class".to_string(), String::new()), ("id".to_string(), "a".to_string())]);
+        assert_eq!(out[1].pseudo.as_deref(), Some("before"));
+        assert_eq!(out[3].value.as_deref(), Some("x"));
+        assert_eq!(out[3].layout.as_ref().unwrap().text.as_deref(), Some("X"));
+        assert_eq!(out.iter().map(|n| n.clickable).collect::<Vec<_>>(), [false, false, true, false, true]);
+        assert!(out[4].checked && out[4].input_value.as_deref() == Some("v"));
+        // Pseudo-elements the page showed and the browser does not name.
+        assert_eq!(read_facts(&facts, &ids, &FxMap::default(), &|_| false).unwrap_err(), "pseudo-elements");
+        let one = json!({ "pseudoType": "before", "nodeName": "::before", "backendNodeId": 99 });
+        let two: FxMap<i64, Value> = [(10, json!({ "pseudoElements": [one, one] }))].into_iter().collect();
+        assert_eq!(read_facts(&facts, &ids, &two, &|_| false).unwrap_err(), "pseudo-elements");
+        // A parent that comes later, or none where one is needed.
+        for p in [1, 2, -1, -2] {
+            let mut wrong = facts.to_vec();
+            wrong[1]["p"] = json!(p);
+            assert_eq!(read_facts(&wrong, &ids, &shown, &|_| false).unwrap_err(), "facts out of order", "{p}");
+        }
+    }
+
+    #[test]
+    fn facts_that_are_not_of_the_browsers_node_fail() {
+        let facts = [json!({ "t": 1, "n": "FORM", "p": -1 }), json!({ "t": 1, "n": "svg:use", "p": 0 })];
+        let nodes = given(&facts, &[1, 2]);
+        let read =
+            |nodes: &[Value]| read_facts(&facts, &with_ids(nodes), &FxMap::default(), &|_| false).map(|n| n.len());
+        let with = |i: usize, key: &str, v: Value| {
+            let mut nodes = nodes.clone();
+            nodes[i][key] = v;
+            read(&nodes)
+        };
+        assert_eq!(read(&nodes), Ok(2));
+        // A prefix is not in the local name.
+        assert_eq!(with(1, "localName", json!("use")), Ok(2));
+        let moved = Err("the page moved under the read");
+        assert_eq!(with(0, "nodeType", json!(3)), moved);
+        // A page's own `childNodes` (a field of that name in a form) hides
+        // one, or shows one too many.
+        assert_eq!(with(0, "childNodeCount", json!(2)), moved);
+        assert_eq!(with(1, "childNodeCount", json!(1)), moved);
+        assert_eq!(with(0, "childNodeCount", Value::Null), moved);
+        assert_eq!(with(0, "localName", json!("div")), moved);
+        assert_eq!(with(0, "localName", json!("a-longer-name")), moved);
+        assert_eq!(with(0, "attributes", json!({ "id": 1 })), Err("attributes"));
+    }
+
+    /// html 2 > body 3 > [div 4 > "x" 5, " " 6, p 7 > "y" 8, b 9].
+    fn small() -> Snap {
+        let snap = json!({
+            "strings": ["#document", "HTML", "BODY", "DIV", "#text", "x", "P", "y", " ", "B"],
+            "documents": [{
+                "documentURL": -1, "baseURL": -1, "title": -1,
+                "nodes": {
+                    "parentIndex": [-1, 0, 1, 2, 3, 2, 2, 6, 2],
+                    "nodeType": [9, 1, 1, 1, 3, 3, 1, 3, 1],
+                    "nodeName": [0, 1, 2, 3, 4, 4, 6, 4, 9],
+                    "nodeValue": [-1, -1, -1, -1, 5, 8, -1, 7, -1],
+                    "backendNodeId": [1, 2, 3, 4, 5, 6, 7, 8, 9],
+                    "attributes": [[], [], [], [], [], [], [], [], []]
+                },
+                "layout": { "nodeIndex": [], "styles": [], "text": [], "bounds": [] }
+            }]
+        });
+        Snap::from_value(&snap).unwrap()
+    }
+
+    /// Ops as `r5[5]` (replaced, the nodes read) and `c3[4 +20,21 7]` (the
+    /// children now: kept, and new with the nodes read).
+    fn ops_text(js: Value, ids: &[i64]) -> std::result::Result<String, &'static str> {
+        let snap = small();
+        let js = js.as_array().unwrap();
+        let mut facts = Vec::new();
+        for op in js {
+            let read = |v: &Value| v["f"].as_array().cloned().unwrap_or_default();
+            facts.extend(read(op));
+            if let Some(ch) = op["ch"].as_array() {
+                facts.push(Value::Null);
+                facts.extend(ch.iter().flat_map(read));
+            }
+        }
+        let nodes = given(&facts, ids);
+        let ops = delta_ops(js, &with_ids(&nodes), &FxMap::default(), &snap.docs[0], &|_| false)?;
+        let read = |nodes: &[NewNode]| nodes.iter().map(|n| n.backend.to_string()).collect::<Vec<_>>().join(",");
+        let ops: Vec<String> = ops
+            .iter()
+            .map(|op| match op {
+                Op::Replace { backend, nodes } => format!("r{backend}[{}]", read(nodes)),
+                Op::Children { backend, children } => {
+                    let children: Vec<String> = children
+                        .iter()
+                        .map(|c| match c {
+                            Child::Keep(b) => b.to_string(),
+                            Child::New(nodes) => format!("+{}", read(nodes)),
+                        })
+                        .collect();
+                    format!("c{backend}[{}]", children.join(" "))
+                }
+                Op::Clickable { backend, on } => format!("l{backend}{on}"),
+            })
+            .collect();
+        Ok(ops.join(" "))
+    }
+
+    #[test]
+    fn delta_ops_take_their_nodes_in_turn() {
+        let text = |p: i64| json!({ "t": 3, "n": "#text", "p": p, "v": "z" });
+        let el = json!({ "t": 1, "n": "I", "p": -1 });
+        // Two nodes read again, then the body's children: the div kept, a
+        // new element with its text, the whitespace read again in place,
+        // the last two kept.
+        let js = json!([
+            { "k": "r", "f": [text(-1)] },
+            { "k": "r", "f": [text(-1)] },
+            { "k": "c", "ch": [1, { "f": [el, text(0)] }, { "f": [text(-1)], "own": 1 }, 2] },
+        ]);
+        assert_eq!(ops_text(js, &[5, 8, 3, 20, 21, 6]).unwrap(), "r5[5] r8[8] c3[4 +20,21 +6 7 9]");
+        // The whitespace and the p taken away: the first named after the
+        // ops' own nodes, the second (its place given) read elsewhere too.
+        let js = json!([{ "k": "c", "ch": [2, { "f": [text(-1)] }], "gone": [2, 3] }]);
+        assert_eq!(ops_text(js, &[3, 20, 6, 7]).unwrap(), "c3[4 9 +20]");
+        // Every child taken away.
+        let js = json!([{ "k": "c", "ch": [], "gone": [1, 2, 3, 4] }]);
+        assert_eq!(ops_text(js, &[3, 4, 6, 7, 9]).unwrap(), "c3[]");
+    }
+
+    #[test]
+    fn delta_ops_that_do_not_fit_the_snapshot_fail() {
+        let text = json!({ "t": 3, "n": "#text", "p": -1, "v": "z" });
+        let c = |ch: Value| json!([{ "k": "c", "ch": ch }]);
+        // More kept than there are, fewer, and none where some are left.
+        for ch in [json!([5]), json!([3]), json!([])] {
+            assert_eq!(ops_text(c(ch.clone()), &[3]), Err("children moved"), "{ch}");
+        }
+        assert_eq!(ops_text(c(json!([4])), &[3]).unwrap(), "c3[4 6 7 9]");
+        // Whitespace read again, but not where the read had it.
+        let own = json!([1, { "f": [text], "own": 1 }, 2]);
+        assert_eq!(ops_text(c(own.clone()), &[3, 6]).unwrap(), "c3[4 +6 7 9]");
+        assert_eq!(ops_text(c(own), &[3, 7]), Err("children moved"));
+        // Taken away by a place the list does not have.
+        assert_eq!(ops_text(json!([{ "k": "c", "ch": [4], "gone": [9] }]), &[3]), Err("a node without an id"));
+        // A parent the snapshot lacks; nodes the list ran out of.
+        assert_eq!(ops_text(c(json!([1])), &[77]), Err("parent not in the snapshot"));
+        assert_eq!(ops_text(c(json!([4])), &[]), Err("fewer nodes than facts"));
+        assert_eq!(ops_text(json!([{ "k": "r", "f": [text, text] }]), &[5]), Err("fewer nodes than facts"));
+        assert_eq!(ops_text(json!([{ "k": "r", "f": [] }]), &[5]), Err("facts"));
+        assert_eq!(ops_text(json!([{ "k": "x" }]), &[5]), Err("op"));
     }
 }

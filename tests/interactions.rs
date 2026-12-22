@@ -201,6 +201,89 @@ fn a_click_leaves_its_element_no_more_clickable_than_it_was() {
     }
 }
 
+/// The watch on style rule writes stays in place from one read to the next
+/// only while it is whole: a page that put the browser's own `setProperty`
+/// back over it, then rewrote a rule through that one alone, has the text
+/// the rule shows in the click's report and in the next read.
+#[test]
+fn a_rule_written_past_a_watch_the_page_took_off_is_read() {
+    if !chrome() {
+        return;
+    }
+    let s = Session::start("rule-watch", &[]);
+    // Large enough that a click's report patches the last read.
+    let rows: String = (0..1500).map(|i| format!("<li>Row <b>{i}</b></li>")).collect();
+    let page = format!(
+        "<title>Rules</title><style id=st>.late{{display:none}}</style><p id=status>idle</p><p class=late>Late text</p>\
+        <nav><button id=back>Back</button><button id=show>Show</button></nav><ul>{rows}</ul>\
+        <script>const P = CSSStyleDeclaration.prototype, own = Object.getOwnPropertyDescriptor(P, 'setProperty');\
+        const held = document.getElementById('st').sheet.cssRules[0].style, say = (t) => document.getElementById('status').textContent = t;\
+        document.querySelector('nav').onclick = (e) => {{\
+        if (e.target.id === 'back') {{ Object.defineProperty(P, 'setProperty', own); say('back'); }} else {{ held.setProperty('display', 'block'); say('shown'); }} }};</script>"
+    );
+    // What an agent reads: a click says what it changed.
+    let compact = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .args(["--session", &s.name])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    compact(&["goto", &format!("data:text/html,{}", page.replace('#', "%23"))]);
+    // Without the page line: its address holds the page's source.
+    let tree = || compact(&["ax"]).lines().skip(1).collect::<Vec<_>>().join("\n");
+    assert!(!tree().contains("Late text"));
+    let back = compact(&["click", "--selector", "#back"]);
+    assert!(back.contains("paragraph: back") && !back.contains("Late text"), "{back}");
+    let shown = compact(&["click", "--selector", "#show"]);
+    assert!(shown.contains("paragraph: shown") && shown.contains("+ paragraph: Late text"), "{shown}");
+    assert!(tree().contains("paragraph: Late text"));
+}
+
+/// A page may replace the functions a patched read would ask it with: what
+/// a click added is read with the browser's own attributes and children, as
+/// a whole read has it, where the page's `getAttribute` says otherwise,
+/// where its `getAttributeNames` leaves names out, and where a form's field
+/// is called `childNodes`.
+#[test]
+fn a_page_with_a_get_attribute_of_its_own_is_read_as_it_is() {
+    if !chrome() {
+        return;
+    }
+    let s = Session::start("own-get-attribute", &[]);
+    // Large enough that a click's report patches the last read.
+    let rows: String = (0..1500).map(|i| format!("<li>Row <b>{i}</b></li>")).collect();
+    let page = format!(
+        "<title>Own</title><div id=slot></div><nav><button id=add>Add</button><button id=form>Form</button></nav><ul>{rows}</ul>\
+        <script>const P = Element.prototype, get = P.getAttribute, names = P.getAttributeNames;\
+        P.getAttribute = function (k) {{ return 'page ' + get.call(this, k); }};\
+        P.getAttributeNames = function () {{ return names.call(this).filter((k) => k !== 'title'); }};\
+        document.querySelector('nav').onclick = (e) => {{ document.getElementById('slot').innerHTML = e.target.id === 'add' ?\
+        '<button aria-label=Added>x</button><a href=%23k title=Tip></a>' :\
+        '<form aria-label=Fields><input name=childNodes aria-label=Kids></form>'; }};</script>"
+    );
+    // What an agent reads: a click says what it changed.
+    let compact = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .args(["--session", &s.name])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    compact(&["goto", &format!("data:text/html,{page}")]);
+    compact(&["ax"]);
+    let added = compact(&["click", "--selector", "#add"]);
+    assert!(added.contains("button \"Added\"") && added.contains("link \"Tip\""), "{added}");
+    let form = compact(&["click", "--selector", "#form"]);
+    assert!(form.contains("form \"Fields\"") && form.contains("textbox \"Kids\""), "{form}");
+}
+
 /// A locator by role and name, or by label, costs one pass over the page:
 /// each candidate's `el.labels` used to scan the document on its first read,
 /// so the first call on 12000 buttons took about 9 s. Timed at two sizes so a
