@@ -74,7 +74,12 @@ All notable changes to this project are documented here. The format follows
   another element then took the listener off, which had the page
   captured whole again instead of patched from the last read. The
   window's listener tells the same; the element has one only inside a
-  closed shadow root, and only until its click.
+  closed shadow root, and only until its click. The benchmark's ops A/B
+  on CI (run [50920818904](https://github.com/andrey-usa/navigera/actions/runs/50920818904), Chrome 158, 12 rounds, against the build
+  before the fix) has a cell for it, `click-other`, a click after a read
+  whose last click was on another button: 19.8 -> 8.5 ms (-10.98
+  [-11.93, -10.61], its A/A -0.10 [-0.49, +0.32]); no other op resolved
+  a change. agent-browser 0.45.0 takes 6.8 ms there.
 - Lightpanda 1.0.10: a page opened with `target=_blank` or `window.open`
   is followed into the one tab again, and closed once followed (1.0.10
   reports it only to a connection that attaches new pages as they open,
