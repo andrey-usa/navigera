@@ -125,6 +125,18 @@ devicePixelRatio, read untimed (the tools' default viewports differ, so
 `screenshot` asserts no single size; `screenshot-720` asserts 1280x720).
 Each screenshot cell records the PNG's size and the dpr it was taken at.
 
+An A/B that decides on a few ops runs only those: `ops_cells`
+(`click-after-read,click-other,click-submit,read-text`) with `ops_rounds`
+as rounds x reps (`24x20`; at most 40x40, and 2,500 reps per arm). The
+other cells read "not run". In the three 12x5 A/B runs of a click change
+(50920823315, 50950710689, 50980003665) the noise of `click-after-read` and
+`click-other` was between the reps of one session (sd 0.8-1.5 ms), little
+between sessions (0-0.4 ms), and the arms of one round hardly moved
+together: more reps on fewer ops lower the smallest change the verdict can
+call, another order of the arms would not. Name ops the change cannot touch
+beside the deciding ones: a control that is called means the run cannot be
+trusted.
+
 The agent tools install at their newest release, except agent-browser,
 pinned to 0.45.0 (`AB_VERSION` in `bench.yml`; the `agent_browser`
 dispatch input takes another version or `latest`). 0.45.1 waits for

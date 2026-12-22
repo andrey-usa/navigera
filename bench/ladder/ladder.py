@@ -226,9 +226,19 @@ OPS_NOT_RANKED = ("screenshot",)
 # minute shifts every tool alike, and the cell is the median of 10.
 # --ops-rounds raises the rounds (alternating order, 5 reps each) for a
 # noisy cell; the bound keeps the stage's time in hand.
+#
+# An A/B narrowed to the cells it decides on (--ops-cells) spends its time
+# there: up to 40 rounds of up to 40 reps (--ops-rounds 24x20). In three
+# A/B runs (50920823315, 50950710689, 50980003665) a click cell's noise was
+# almost all between one session's reps (sd 0.8-1.5 ms; between sessions
+# 0-0.4; the arms of one round hardly moved together), so it takes more
+# reps, not another order of the arms, to see a smaller change. The bound
+# on an arm's reps keeps the stage inside the job.
 OPS_ROUNDS = 2
 OPS_REPS_PER_ROUND = 5
 OPS_ROUNDS_MAX = 12
+OPS_NARROW_MAX = 40
+OPS_ARM_REPS_MAX = 2500
 # A capture answers on Chrome's 60 Hz frame grid: one frame (~17 ms) or two
 # (~31 ms), by the phase the request lands on. ops_agent.py jitters each
 # rest by a seeded offset in [0, 1/60 s), the same for every tool, so every
@@ -253,15 +263,43 @@ def ops_rest_seed() -> int:
     return random.SystemRandom().randrange(2 ** 31)
 
 
-def ops_rounds_arg(text: str) -> int:
-    """--ops-rounds: a whole number of rounds from 1 to OPS_ROUNDS_MAX."""
-    n = int(text) if text.strip().isdigit() else 0
-    if not 1 <= n <= OPS_ROUNDS_MAX:
+def ops_rounds_arg(text: str) -> tuple[int, int]:
+    """--ops-rounds: R or RxN, R rounds of N reps per op (default 5), as
+    whole numbers; ops_size_error bounds them once the cells are known."""
+    m = re.fullmatch(r"([0-9]{1,4})(?:x([0-9]{1,4}))?", text.strip(), re.ASCII)
+    if not m or not int(m[1]) or (m[2] and not int(m[2])):
         raise argparse.ArgumentTypeError(
-            f"{text!r}: give a whole number of rounds from 1 to {OPS_ROUNDS_MAX} "
-            f"({OPS_REPS_PER_ROUND} reps per op each, so n = rounds x {OPS_REPS_PER_ROUND}; "
-            f"default {OPS_ROUNDS})")
-    return n
+            f"{text!r}: give R (rounds of {OPS_REPS_PER_ROUND} reps per op, e.g. 6) or RxN "
+            f"(R rounds of N reps, e.g. 24x20, with --ops-cells); default {OPS_ROUNDS}")
+    return int(m[1]), int(m[2] or OPS_REPS_PER_ROUND)
+
+
+def ops_cells_arg(text: str) -> tuple[str, ...]:
+    """--ops-cells: op names, comma-separated, in the round's own order
+    whatever order they are given in; empty = every op."""
+    want = {x.strip() for x in text.split(",") if x.strip()}
+    unknown = sorted(want - set(OPS))
+    if unknown:
+        raise argparse.ArgumentTypeError(
+            f"no op named {', '.join(unknown)}; the ops are {', '.join(OPS)}")
+    return tuple(op for op in OPS if op in want) or OPS
+
+
+def ops_size_error(rounds: int, reps: int, cells: tuple[str, ...]) -> str | None:
+    """Why this many rounds, reps and cells is too long a stage, and what
+    to change; None when it fits."""
+    if cells == OPS:
+        if reps != OPS_REPS_PER_ROUND or rounds > OPS_ROUNDS_MAX:
+            return (f"--ops-rounds {rounds}x{reps} on every op: at most {OPS_ROUNDS_MAX} rounds of "
+                    f"{OPS_REPS_PER_ROUND} reps; for more, name the ops that decide with --ops-cells")
+    elif rounds > OPS_NARROW_MAX or reps > OPS_NARROW_MAX:
+        return (f"--ops-rounds {rounds}x{reps}: at most {OPS_NARROW_MAX} rounds and "
+                f"{OPS_NARROW_MAX} reps a round")
+    total = rounds * reps * len(cells)
+    if total > OPS_ARM_REPS_MAX:
+        return (f"--ops-rounds {rounds}x{reps} on {len(cells)} ops is {total} reps per arm, more than "
+                f"{OPS_ARM_REPS_MAX}: fewer rounds, reps or --ops-cells")
+    return None
 
 
 def ops_rank_ms(op: str, cell: dict):
@@ -1119,6 +1157,9 @@ def ab_verdict(ops_results: dict, head: str = "navigera",
     out = []
     for i, op in enumerate(OPS):
         cells = [r["cells"].get(op) or {} for r in arms]
+        if any(c.get("not_run") for c in cells):
+            # Left out by --ops-cells: no verdict, and no row for one.
+            continue
         ab, same = round_diffs(cells[0], cells[1]), round_diffs(cells[0], cells[2])
         if len(ab) < 3 or len(same) < 3:
             out.append({"op": op, "verdict": f"not judged ({min(len(ab), len(same))} paired rounds)"})
@@ -1282,25 +1323,27 @@ OPS_ARM_SLUGS = {ops_slug(label) for label in (
 
 def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
               expected: dict, ops_only: set[str] | None = None,
-              rounds: int = OPS_ROUNDS) -> tuple[dict, dict]:
+              rounds: int = OPS_ROUNDS, reps: int = OPS_REPS_PER_ROUND,
+              ops: tuple[str, ...] = OPS) -> tuple[dict, dict]:
     """Matched-operation per-call stage: one call per op, warm
-    session, median of rounds x 5 (default 10) per cell.
+    session, median of rounds x reps (default 2 x 5) per cell.
 
     Rounds are the OUTER loop and tools the inner loop: odd rounds run the
     tools in order, even rounds in REVERSED tool order, so no tool always runs
     first or last and a slow first round cannot bias one tool. Each tool
-    runs contenders/ops_agent.py once per round (5 reps a round); the cell
+    runs contenders/ops_agent.py once per round (`reps` reps); the cell
     merges every round. A tool that is not installed, or whose session will
     not start, is recorded in the skipped map with the reason — never as a
     zero.
 
-    Completeness: a cell is complete only with all rounds x 5
+    Completeness: a cell is complete only with all rounds x reps
     expected reps and no round errors. Partial samples stay in the cell
     (runs_ms, incomplete=true) and are shown as 'incomplete (n/N)' in the
     table, but are left out of rankings, ratios and the losses page.
 
     ops_only (arm slugs from --only, e.g. navigera-firefox): run only those
-    arms; empty runs every arm available.
+    arms; empty runs every arm available. ops (--ops-cells): run only
+    these; the other cells say they were not run.
     """
     import shutil
 
@@ -1364,8 +1407,9 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
         slug = ops_slug(label)
         state[label] = {
             "extra": extra, "slug": slug,
-            "cells": {op: {"runs_ms": [], "calls": 1, "ok": True,
-                           "errors": []} for op in OPS},
+            "cells": {op: {"runs_ms": [], "calls": 1, "ok": True, "errors": [],
+                           **({} if op in ops else {"not_run": "not in --ops-cells"})}
+                      for op in OPS},
             "round_errors": [],
         }
     seed = ops_rest_seed()
@@ -1373,7 +1417,7 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
     # The rounds go with the offsets: rep k's offset is the same whatever
     # the rounds, so a longer run extends a shorter one's sequence.
     OPS_REST.update({"seed": seed, "frame_ms": round(1000 / 60, 3),
-                     "rounds": rounds, "reps_per_round": OPS_REPS_PER_ROUND, "offsets_ms": {}})
+                     "rounds": rounds, "reps_per_round": reps, "offsets_ms": {}})
     print(f"== matched operations: rest offsets seeded {seed}", flush=True)
     for rnd in range(rounds):
         order = list(tools) if rnd % 2 == 0 else list(reversed(list(tools)))
@@ -1387,9 +1431,9 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
             round_dir = out_dir / "ops" / f"r{rnd}"
             round_dir.mkdir(parents=True, exist_ok=True)
             cmd = [sys.executable, str(CONTENDERS / "ops_agent.py"), *st["extra"],
-                   "--reps", str(OPS_REPS_PER_ROUND), "--out", str(round_dir),
+                   "--reps", str(reps), "--ops", ",".join(ops), "--out", str(round_dir),
                    "--tag", slug,
-                   "--rest-seed", str(seed), "--rep-offset", str(rnd * OPS_REPS_PER_ROUND),
+                   "--rest-seed", str(seed), "--rep-offset", str(rnd * reps),
                    "--session", f"ops-{slug}-{rnd}-{os.getpid()}"]
             try:
                 _, _, _, out = run_once(cmd, env, 600, chrome_tag)
@@ -1420,11 +1464,11 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
                 # The same offsets for every tool: the first transcript of
                 # the round records them.
                 offs = OPS_REST["offsets_ms"].setdefault(op, [])
-                if len(offs) == rnd * OPS_REPS_PER_ROUND and cell.get("rest_offsets_ms"):
+                if len(offs) == rnd * reps and cell.get("rest_offsets_ms"):
                     offs.extend(cell["rest_offsets_ms"])
             print(f"  [ops] {label} round {rnd + 1}/{rounds}: done", flush=True)
     results: dict[str, dict] = {}
-    expected_reps = rounds * OPS_REPS_PER_ROUND
+    expected_reps = rounds * reps
     for label, st in state.items():
         cells = st["cells"]
         round_errors = st["round_errors"]
@@ -1732,9 +1776,17 @@ def main() -> int:
                          "e.g. nv-serve,gorod — for fast, narrow CI iterations; "
                          "ops arm slugs (navigera-firefox, vibium-firefox-api, ...) "
                          "narrow the ops stage to those arms")
-    ap.add_argument("--ops-rounds", type=ops_rounds_arg, default=OPS_ROUNDS,
+    ap.add_argument("--ops-rounds", type=ops_rounds_arg, metavar="R[xN]",
+                    default=(OPS_ROUNDS, OPS_REPS_PER_ROUND),
                     help=f"rounds of the ops stage, {OPS_REPS_PER_ROUND} reps per op each "
-                         f"(1-{OPS_ROUNDS_MAX}, default {OPS_ROUNDS}): more for a noisy cell")
+                         f"(1-{OPS_ROUNDS_MAX}, default {OPS_ROUNDS}): more for a noisy cell; "
+                         f"RxN = R rounds of N reps, up to {OPS_NARROW_MAX}x{OPS_NARROW_MAX}, "
+                         "with --ops-cells")
+    ap.add_argument("--ops-cells", type=ops_cells_arg, default=OPS, metavar="OP,OP",
+                    help="run only these ops of the ops stage (default: all), for an A/B "
+                         "that decides on a few cells: " + ", ".join(OPS))
+    ap.add_argument("--check-args", action="store_true",
+                    help="check the options and stop (the bench job does, before its builds)")
     ap.add_argument("--scenarios", default=",".join(OPTIONAL_SCENARIOS),
                     help="optional stages besides the always-on session gate: "
                          + ",".join(OPTIONAL_SCENARIOS))
@@ -1752,6 +1804,11 @@ def main() -> int:
     unknown = scenarios - set(OPTIONAL_SCENARIOS)
     if unknown:
         ap.error(f"unknown scenarios: {sorted(unknown)}")
+    ops_rounds, ops_reps = args.ops_rounds
+    if size_error := ops_size_error(ops_rounds, ops_reps, args.ops_cells):
+        ap.error(size_error)
+    if args.check_args:
+        return 0
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2050,7 +2107,7 @@ def main() -> int:
     ops_results: dict = {}
     if "ops" in scenarios:
         ops_results, _ = bench_ops(contenders, env, out_dir, chrome_tag, expected, ops_only,
-                                   args.ops_rounds)
+                                   ops_rounds, ops_reps, args.ops_cells)
         for engine, head, base, aa in AB_ARMS:
             verdicts = ab_verdict(ops_results, head, base, aa)
             if not verdicts:
@@ -2247,7 +2304,8 @@ def main() -> int:
         ops_cols = [n for n in ops_order if n in ops_results]
         ops_cols += [n for n in ops_results if n not in ops_order]
         rounds = OPS_REST.get("rounds", OPS_ROUNDS)
-        n_reps = rounds * OPS_REPS_PER_ROUND
+        per_round = OPS_REST.get("reps_per_round", OPS_REPS_PER_ROUND)
+        n_reps = rounds * per_round
         rounds_text = {1: "One round", 2: "Two rounds"}.get(rounds, f"{rounds} rounds")
         lines.append(f"### matched operations: one call per op, warm session (median of {n_reps}, mean beside it)")
         lines.append("")
@@ -2283,7 +2341,7 @@ def main() -> int:
                      "fills two fields, clicks submit and reads the status — one call "
                      "for tools with a batch command, four calls otherwise. "
                      "Per-call time includes process start (CLI) or JSON-RPC (MCP) "
-                     f"and the daemon hop. {rounds_text} of {OPS_REPS_PER_ROUND} reps: rounds are the outer "
+                     f"and the daemon hop. {rounds_text} of {per_round} reps: rounds are the outer "
                      "loop and tools the inner loop, with every second round in "
                      "reversed tool order. Each tool runs in its default output "
                      "mode (MCP tools over JSON-RPC, their only interface); no tool "

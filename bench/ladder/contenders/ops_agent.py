@@ -1709,6 +1709,8 @@ def main() -> int:
                                             "pwff-node", "pwff-bun", "ppff", "wdioff", "vibiumff"],
                     required=True)
     ap.add_argument("--reps", type=int, default=10)
+    ap.add_argument("--ops", default="",
+                    help="run only these ops, comma-separated, in the round's own order (default: all)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--session", default=f"ops-{os.getpid()}")
     ap.add_argument("--tag", default="",
@@ -1728,6 +1730,9 @@ def main() -> int:
     ap.add_argument("--rep-offset", type=int, default=0,
                     help="index of this round's first rep in the cell (round 2: 5)")
     args = ap.parse_args()
+    ops = {x for x in args.ops.split(",") if x} or set(OPS)
+    if ops - set(OPS):
+        ap.error(f"--ops: no op named {', '.join(sorted(ops - set(OPS)))}; the ops are {', '.join(OPS)}")
 
     base = os.environ["LADDER_BASE"]
     out_dir = Path(args.out)
@@ -1741,7 +1746,7 @@ def main() -> int:
     error: str | None = None
     try:
         tool.start()
-        for op in OPS:
+        for op in (o for o in OPS if o in ops):
             results[op] = tool.run_op(op, args.reps, args.rest_seed, args.rep_offset)
             if tool.lost_page:
                 raise RuntimeError(tool.lost_page)

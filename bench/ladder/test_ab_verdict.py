@@ -72,6 +72,18 @@ class Verdict(unittest.TestCase):
         no_aa.pop(ladder.AA_LABEL)
         self.assertEqual(ladder.ab_verdict(no_aa), [])
 
+    def test_an_op_left_out_of_the_run_has_no_verdict(self):
+        # --ops-cells: the cells not run get no row, and the others the
+        # verdict they have in a run of every op.
+        r = arms(0, 3, 0)
+        want = {v['op']: v for v in ladder.ab_verdict(r)}
+        for arm in r.values():
+            arm['cells']['goto'] = {'round_ms': [], 'not_run': 'not in --ops-cells'}
+        got = {v['op']: v for v in ladder.ab_verdict(r)}
+        self.assertNotIn('goto', got)
+        want.pop('goto')
+        self.assertEqual(got, want)
+
     def test_the_aa_arm_has_a_file_safe_slug(self):
         # The slug names the arm's transcript file: a '/' there lost the
         # A/A arm's whole transcript.

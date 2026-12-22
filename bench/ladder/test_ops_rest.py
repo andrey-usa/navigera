@@ -97,9 +97,11 @@ class OpsRounds(unittest.TestCase):
         import json
         import tempfile
         offsets = []
+        self.asked = []
 
         def fake_run(cmd, env, timeout, tag):
             dest = Path(cmd[cmd.index('--out') + 1])
+            self.asked.append(cmd[cmd.index('--ops') + 1])
             reps = int(cmd[cmd.index('--reps') + 1])
             first = int(cmd[cmd.index('--rep-offset') + 1])
             offsets.append(first)
@@ -108,7 +110,7 @@ class OpsRounds(unittest.TestCase):
                                 'calls': 1, 'rest_offsets_ms': [
                                     round(x * 1000, 3) for x in
                                     ops_agent.rest_offsets(seed, op, first + reps)[first:]]}
-                           for op in ladder.OPS}}
+                           for op in self.asked[-1].split(',')}}
             (dest / f'ops-{cmd[cmd.index("--tag") + 1]}.json').write_text(json.dumps(doc))
             return 0, 0, 0, b'{}'
         with tempfile.TemporaryDirectory() as d, \
@@ -149,18 +151,86 @@ class OpsRounds(unittest.TestCase):
     def test_rounds_bound(self):
         import argparse
         import subprocess
-        self.assertEqual(ladder.ops_rounds_arg('1'), 1)
-        self.assertEqual(ladder.ops_rounds_arg(str(ladder.OPS_ROUNDS_MAX)), 12)
-        for bad in ('0', '13', '-1', '2.5', 'six', ''):
+        self.assertEqual(ladder.ops_rounds_arg('1'), (1, 5))
+        self.assertEqual(ladder.ops_rounds_arg('24x20'), (24, 20))
+        for bad in ('0', '-1', '2.5', 'six', '', 'x5', '3x', '3x0', '0x5', '1x2x3', '99999'):
             with self.assertRaises(argparse.ArgumentTypeError, msg=bad) as e:
                 ladder.ops_rounds_arg(bad)
-            self.assertIn('from 1 to 12', str(e.exception))
+            self.assertIn('RxN', str(e.exception))
+        few = ('click-after-read', 'click-other')
+        for rounds, reps, cells, why in (
+                (12, 5, ladder.OPS, None), (13, 5, ladder.OPS, 'at most 12 rounds'),
+                (2, 6, ladder.OPS, '--ops-cells'), (24, 20, few, None), (40, 31, few, None),
+                (41, 5, few, 'at most 40 rounds'), (5, 41, few, '40 reps a round'),
+                (40, 32, few, '2560 reps per arm')):
+            got = ladder.ops_size_error(rounds, reps, cells)
+            if why is None:
+                self.assertIsNone(got, (rounds, reps))
+            else:
+                self.assertIn(why, got)
         # The CLI refuses it before it needs a browser or a binary.
         r = subprocess.run([sys.executable, str(HERE / 'ladder.py'), '--out-dir', '/nonexistent',
-                            '--ops-rounds', '13'], capture_output=True, text=True, timeout=60)
+                            '--check-args', '--ops-rounds', '13'],
+                           capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 2)
-        self.assertIn('--ops-rounds', r.stderr)
-        self.assertIn('from 1 to 12', r.stderr)
+        self.assertIn('--ops-rounds 13x5', r.stderr)
+        self.assertIn('at most 12 rounds', r.stderr)
+
+    def test_cells_arg(self):
+        import argparse
+        self.assertEqual(ladder.ops_cells_arg(''), ladder.OPS)
+        # The round's own order, whatever order they are named in.
+        self.assertEqual(ladder.ops_cells_arg('click-other, fill'), ('fill', 'click-other'))
+        with self.assertRaises(argparse.ArgumentTypeError) as e:
+            ladder.ops_cells_arg('fill,clik')
+        self.assertIn('no op named clik', str(e.exception))
+
+    def test_the_two_scripts_name_the_same_ops(self):
+        self.assertEqual(ladder.OPS, ops_agent.OPS)
+
+    def test_a_narrowed_run_measures_only_its_cells(self):
+        cell, offsets, doc = self.bench(rounds=3, reps=20, ops=('goto', 'click-other'))
+        self.assertEqual(self.asked, ['goto,click-other'] * 3)
+        self.assertEqual(offsets, [0, 20, 40])
+        self.assertEqual(cell['reps'], 60)
+        self.assertTrue(cell['complete'])
+        self.assertEqual(len(cell['round_ms']), 3)
+        self.assertEqual(doc['ops_rest']['reps_per_round'], 20)
+        self.assertTrue(doc['ops'][0]['ok'])
+        cells = doc['ops'][0]['cells']
+        self.assertTrue(cells['click-other']['complete'])
+        self.assertEqual(cells['fill']['not_run'], 'not in --ops-cells')
+        self.assertFalse(cells['fill']['complete'])
+        self.assertEqual(cells['fill']['runs_ms'], [])
+        self.assertNotIn('errors', cells['fill'])
+
+    def test_ops_agent_runs_the_named_ops_in_order(self):
+        import json
+        import tempfile
+        ran = []
+
+        def run_op(self, op, reps, seed=0, first=0):
+            ran.append(op)
+            return {'runs_ms': [1.0] * reps, 'median_ms': 1.0, 'calls': 1, 'ok': True}
+        with tempfile.TemporaryDirectory() as d, \
+                patch.dict('os.environ', {'LADDER_BASE': 'http://127.0.0.1:1'}), \
+                patch.object(ops_agent, 'FIXTURES', Path(d)), patch.object(ops_agent, 'preflight'), \
+                patch.object(ops_agent.Tool, 'start'), patch.object(ops_agent.Tool, 'close'), \
+                patch.object(ops_agent.Tool, 'run_op', run_op), patch('builtins.print'):
+            (Path(d) / 'expected.json').write_text('{}')
+            argv = ['ops_agent.py', '--tool', 'nv', '--reps', '3', '--out', d]
+            with patch.object(sys, 'argv', argv + ['--ops', 'click-other,fill']):
+                self.assertEqual(ops_agent.main(), 0)
+            self.assertEqual(ran, ['fill', 'click-other'])
+            doc = json.loads((Path(d) / 'ops-nv.json').read_text())
+            self.assertEqual(sorted(doc['ops']), ['click-other', 'fill'])
+            ran.clear()
+            with patch.object(sys, 'argv', argv):
+                self.assertEqual(ops_agent.main(), 0)
+            self.assertEqual(ran, list(ladder.OPS))
+            with patch.object(sys, 'argv', argv + ['--ops', 'clik']), patch('sys.stderr'), \
+                    self.assertRaises(SystemExit):
+                ops_agent.main()
 
 
 class ClickFirst(unittest.TestCase):
