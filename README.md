@@ -108,22 +108,22 @@ navigera makes against the protocol each browser serves. Details:
 
 One scripted session (goto, evals, fill and click, a screenshot, a second
 tab) driven by each tool against the same headless Chrome, in one CI run
-([bench run 50639590029](https://github.com/andrey-usa/navigera/actions/runs/50639590029), 2026-12-20, GitHub's `ubuntu-24.04, image 20261129.29.1`); each
+([bench run 50994580658](https://github.com/andrey-usa/navigera/actions/runs/50994580658), 2026-12-22, GitHub's `ubuntu-24.04, image 20261129.29.1`); each
 driver's extracted data is checked identical:
 
 | driver | session | cold start | warm eval | its own memory |
 |---|---|---|---|---|
-| navigera (chrome-headless-shell) | 0.22 s | 0.06 s | 0.17 ms | 8 MB |
-| go-rod 0.116.2 (Go, chrome-headless-shell) | 0.31 s | 0.07 s | 0.16 ms | 12 MB |
-| navigera (Chrome) | 0.36 s | 0.17 s | 0.18 ms | 8 MB |
-| go-rod 0.116.2 (Go) | 0.49 s | 0.19 s | 0.18 ms | 19 MB |
-| puppeteer-core 26.3.0 (Node) | 0.57 s | 0.35 s | 0.43 ms | 81 MB |
-| playwright-core 1.66.1 (Bun 1.5.0) | 0.74 s | 0.43 s | 0.67 ms | 99 MB |
-| playwright-core 1.66.1 (Node) | 0.80 s | 0.51 s | 0.76 ms | 140 MB |
+| navigera (chrome-headless-shell) | 0.25 s | 0.08 s | 0.29 ms | 8 MB |
+| go-rod 0.116.2 (Go, chrome-headless-shell) | 0.35 s | 0.09 s | 0.23 ms | 12 MB |
+| navigera (Chrome) | 0.44 s | 0.21 s | 0.34 ms | 8 MB |
+| go-rod 0.116.2 (Go) | 0.55 s | 0.24 s | 0.32 ms | 12 MB |
+| puppeteer-core 26.3.0 (Node) | 0.77 s | 0.45 s | 0.52 ms | 81 MB |
+| playwright-core 1.66.1 (Bun 1.5.0) | 0.89 s | 0.52 s | 0.69 ms | 99 MB |
+| playwright-core 1.66.1 (Node) | 0.98 s | 0.61 s | 0.75 ms | 141 MB |
 
-Through an agent's tool calls, one step takes 17 ms with navigera, 63 ms with agent-browser 0.45.0, 204 ms with Chrome DevTools MCP 1.17.0, 355 ms with Playwright MCP 0.0.88, 627 ms with playwright-cli 0.1.27 (same run).
+Through an agent's tool calls, one step takes 21 ms with navigera, 81 ms with agent-browser 0.45.0, 210 ms with Chrome DevTools MCP 1.17.0, 369 ms with Playwright MCP 0.0.88, 676 ms with playwright-cli 0.1.27 (same run).
 
-Where another tool did better in this run (by more than 2%): warm eval on chrome-headless-shell: go-rod 0.116.2 (Go, chrome-headless-shell) 0.16 ms, navigera 0.17 ms through `serve` from another process (its own round trip 0.13 ms); screenshot-720 per call (mean): Chrome DevTools MCP 1.17.0 19.3 ms (48 KB PNG), navigera 21.5 ms (49 KB PNG); click-after-read per call: agent-browser 0.45.0 6.5 ms, navigera 8.9 ms; goto (first after launch) per call on Firefox: Playwright Firefox Node API 31.7 ms, navigera Firefox 42.7 ms; read-text per call on Firefox: Puppeteer Firefox BiDi API 1.0 ms, navigera Firefox 1.4 ms; screenshot-720 per call on Firefox (mean): Puppeteer Firefox BiDi API 12.4 ms (48 KB PNG), navigera Firefox 13.0 ms (47 KB PNG); goto (first after launch) per call on Firefox: Vibium Firefox API 28.6 ms, navigera Firefox (Vibium build) 49.2 ms; read-text per call on Firefox: Vibium Firefox API 1.1 ms, navigera Firefox (Vibium build) 1.4 ms; snapshot per call on Firefox: Vibium Firefox API 11.0 ms, navigera Firefox (Vibium build) 12.6 ms; snapshot-first per call on Firefox: Vibium Firefox API 11.8 ms, navigera Firefox (Vibium build) 18.8 ms; snapshot-again per call on Firefox: Vibium Firefox API 9.8 ms, navigera Firefox (Vibium build) 12.5 ms.
+Where another tool did better in this run (by more than 2%): warm eval: go-rod 0.116.2 (Go) 0.32 ms, navigera 0.34 ms through `serve` from another process (its own round trip 0.28 ms); warm eval on chrome-headless-shell: go-rod 0.116.2 (Go, chrome-headless-shell) 0.23 ms, navigera 0.29 ms through `serve` from another process (its own round trip 0.22 ms); click-after-read per call: agent-browser 0.45.0 6.2 ms, navigera 8.7 ms; click-other per call: agent-browser 0.45.0 6.7 ms, navigera 8.5 ms; read-text per call on Firefox: Puppeteer Firefox BiDi API 0.9 ms, navigera Firefox 1.5 ms; goto (first after launch) per call on Firefox: Vibium Firefox API 30.0 ms, navigera Firefox (Vibium build) 51.0 ms; read-text per call on Firefox: Vibium Firefox API 1.0 ms, navigera Firefox (Vibium build) 1.8 ms; snapshot-first per call on Firefox: Vibium Firefox API 13.3 ms, navigera Firefox (Vibium build) 21.1 ms; snapshot-again per call on Firefox: Vibium Firefox API 11.1 ms, navigera Firefox (Vibium build) 14.7 ms.
 
 Every table, the method and how to rerun it: [Benchmarks](https://andrey-usa.github.io/navigera/benchmarks/results.html).
 

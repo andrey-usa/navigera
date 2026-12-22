@@ -1,6 +1,6 @@
 # Matched operations (one call per op, warm session, median of 10)
 
-Numbers: [bench run 50639590029](https://github.com/andrey-usa/navigera/actions/runs/50639590029).
+Numbers: [bench run 50994580658](https://github.com/andrey-usa/navigera/actions/runs/50994580658).
 
 One CLI process (or one MCP `tools/call`) per op, against a warm session,
 on the same fixture page. `goto` re-navigates to the listing as the round's
@@ -20,7 +20,10 @@ freshly loaded listing (goto untimed, a URL of its own each rep, so it is never
 the page the last read read), `snapshot-again` the second read of it
 before any action (goto and first read untimed); `click-after-read` is
 click-submit's click after the tool's own snapshot (untimed), an agent's
-read-then-act; `screenshot` writes a PNG at the tool's own default
+read-then-act, and `click-other` a click after a read whose last click was on
+another button (two buttons under one handler on their parent, the same listing
+otherwise);
+`screenshot` writes a PNG at the tool's own default
 viewport (the PNG's size in the cell); `screenshot-720` is the same capture after
 the tool's own resize command set a 1280x720 viewport (untimed, undone after), so
 every tool captures the same pixels; `form-batch` fills two fields,
@@ -37,29 +40,30 @@ rep's time is in publish.json) and its calls where there were more than one. Chr
 capture on its 60 Hz frame grid, in one frame (~17 ms) or two (~31 ms) by the
 moment the request lands, so each rest before a timed call is lengthened by an
 offset in [0, 1/60 s), one seeded sequence that every tool shares
-(seed 50639590029, in publish.json): every tool meets the same moments. A
+(seed 50994580658, in publish.json): every tool meets the same moments. A
 screenshot cell adds its one-frame share (reps under 24 ms), and `screenshot-720`
 is ranked by its mean, the time expected over the frame grid; the other ops by
 the median.
 
 | op | `navigera` (this repo) | `agent-browser` 0.45.0 (Vercel Labs, Rust) | `playwright-cli` 0.1.27 (Microsoft) | Playwright MCP 0.0.88 (Microsoft) | Chrome DevTools MCP 1.17.0 (Google) | `browser-use` 1.0.12 (exec model) | navigera Firefox | navigera Firefox (Vibium build) | Playwright Firefox Node API | Playwright Firefox Bun API | Puppeteer Firefox BiDi API | WebdriverIO Firefox BiDi API | Vibium Firefox API |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `goto` (first after launch) | 20.0 ms | 37.4 ms | 347.4 ms | 91.6 ms | 130.5 ms | 326.7 ms | 42.7 ms | 49.2 ms | 31.7 ms | 32.5 ms | 33.1 ms | 37.2 ms | 28.6 ms |
-| `fill` | 3.9 ms | 6.5 ms | 269.4 ms | 9.9 ms | 226.4 ms | 163.1 ms | 3.7 ms | 3.7 ms | 9.1 ms | 9.2 ms | 24.1 ms | 14.8 ms | 12.2 ms |
-| `click` | 6.6 ms | 6.7 ms | 803.2 ms | 548.1 ms | 238.0 ms | 235.9 ms | 10.0 ms | 10.1 ms | 39.9 ms | 37.2 ms | 38.0 ms | 62.9 ms | 63.3 ms |
-| `click-submit` | 5.2 ms | 5.5 ms | 803.5 ms | 543.6 ms | 232.9 ms | 189.6 ms | 7.5 ms | 7.9 ms | 34.4 ms | 31.8 ms | 23.0 ms | 60.9 ms | 61.1 ms |
-| `read-text` | 1.2 ms | 2.0 ms | 761.3 ms | 503.6 ms | 204.9 ms | 145.6 ms | 1.4 ms | 1.4 ms | 1.2 ms | 1.1 ms | 1.0 ms | 1.8 ms | 1.1 ms |
-| `snapshot` | 5.3 ms | 28.4 ms | 283.8 ms | 22.6 ms | 25.3 ms | 180.7 ms | 11.8 ms | 12.6 ms | 56.4 ms | 54.9 ms | not run: Puppeteer BiDi has no accessibility snapshot API | not run: WebdriverIO has no Firefox accessibility snapshot API | 11.0 ms |
-| `screenshot` | 30.1 ms (1440x813, 57 KB, one frame 2/10) | 30.4 ms (1280x633, 30 KB, one frame 1/10) | 286.5 ms (1280x720, 32 KB, one frame 0/10) | 32.2 ms (1280x720, 32 KB, one frame 1/10) | 48.3 ms (1905x2053, 157 KB, one frame 0/10) | 179.6 ms (780x437/780x493, 21 KB, one frame 0/10) | 11.0 ms (1366x682, 47 KB, one frame 10/10) | 10.9 ms (1366x682, 47 KB, one frame 10/10) | 22.0 ms (1440x900, 62 KB, one frame 8/10) | 21.0 ms (1440x900, 62 KB, one frame 9/10) | 13.6 ms (1440x900, 63 KB, one frame 10/10) | 14.3 ms (1440x814, 56 KB, one frame 10/10) | 12.2 ms (1366x682, 47 KB, one frame 10/10) |
-| `screenshot-720` | 20.2 ms, mean 21.5 (1280x720, 49 KB, one frame 7/10) | 26.5 ms, mean 27.6 (1280x720, 32 KB, one frame 3/10) | 289.3 ms, mean 288.1 (1280x720, 32 KB, one frame 0/10) | 32.9 ms, mean 32.0 (1280x720, 32 KB, one frame 0/10) | 17.9 ms, mean 19.3 (1280x720, 48 KB, one frame 8/10) | 171.9 ms, mean 171.2 (1280x720, 33 KB, one frame 0/10) | 12.3 ms, mean 13.0 (1280x720, 47 KB, one frame 10/10) | 12.5 ms, mean 12.7 (1280x720, 47 KB, one frame 10/10) | 20.6 ms, mean 23.0 (1280x720, 47 KB, one frame 7/10) | 19.9 ms, mean 22.8 (1280x720, 47 KB, one frame 6/10) | 12.4 ms, mean 12.4 (1280x720, 48 KB, one frame 10/10) | 13.4 ms, mean 14.1 (1280x720, 48 KB, one frame 10/10) | 13.9 ms, mean 14.2 (1280x720, 47 KB, one frame 10/10) |
-| `form-batch` | 12.8 ms | 27.7 ms | 2102.0 ms (4 calls) | 1076.9 ms (4 calls) | 873.3 ms (4 calls) | 208.0 ms | 10.4 ms | 11.1 ms | 65.2 ms (4 calls) | 65.7 ms (4 calls) | 63.8 ms (4 calls) | 85.0 ms (4 calls) | 70.8 ms (4 calls) |
-| `click-first` | 8.8 ms | 9.2 ms | 813.3 ms | 556.2 ms | 241.7 ms | 230.1 ms | 10.4 ms | 10.5 ms | 37.3 ms | 36.1 ms | 23.8 ms | 63.0 ms | 63.4 ms |
-| `snapshot-first` | 13.8 ms | 51.0 ms | 299.3 ms | 37.5 ms | 51.3 ms | 229.8 ms | 18.3 ms | 18.8 ms | 107.4 ms | 105.1 ms | not run: Puppeteer BiDi has no accessibility snapshot API | not run: WebdriverIO has no Firefox accessibility snapshot API | 11.8 ms |
-| `snapshot-again` | 5.3 ms | 49.9 ms | 292.9 ms | 31.1 ms | 52.6 ms | 234.5 ms | 12.8 ms | 12.5 ms | 95.9 ms | 93.2 ms | not run: Puppeteer BiDi has no accessibility snapshot API | not run: WebdriverIO has no Firefox accessibility snapshot API | 9.8 ms |
-| `click-after-read` | 8.9 ms | 6.5 ms | 810.1 ms | 549.5 ms | 236.5 ms | 232.2 ms | 7.6 ms | 8.4 ms | 27.7 ms | 27.2 ms | not run: Puppeteer BiDi has no accessibility snapshot API, so no read before the click | not run: WebdriverIO has no Firefox accessibility snapshot API, so no read before the click | 61.6 ms |
-| `click-large` | 47.1 ms | 84.8 ms | 2033.6 ms | 1739.5 ms | 315.4 ms | 14528.1 ms | 10.7 ms | 12.9 ms | 77.7 ms | 82.5 ms | 25.1 ms | 65.8 ms | 65.4 ms |
-| `click-large-first` | 58.9 ms | 85.8 ms | 2216.4 ms | 1837.7 ms | 335.4 ms | 14345.4 ms | 12.3 ms | 14.3 ms | 124.3 ms | 123.6 ms | 35.6 ms | 71.5 ms | 66.9 ms |
-| `goto-later` (later in the session) | 20.8 ms | 33.7 ms | 351.5 ms | 86.2 ms | 129.5 ms | 165.2 ms | 14.8 ms | 15.3 ms | 18.4 ms | 18.1 ms | 19.2 ms | 16.6 ms | 16.1 ms |
+| `goto` (first after launch) | 24.8 ms | 44.2 ms | 391.2 ms | 104.4 ms | 136.1 ms | 173.6 ms | 24.3 ms | 51.0 ms | 43.3 ms | 29.0 ms | 31.8 ms | 37.5 ms | 30.0 ms |
+| `fill` | 3.7 ms | 6.7 ms | 289.2 ms | 9.0 ms | 224.4 ms | 173.1 ms | 7.0 ms | 3.6 ms | 8.4 ms | 8.6 ms | 40.1 ms | 23.7 ms | 8.9 ms |
+| `click` | 6.8 ms | 6.8 ms | 823.7 ms | 551.0 ms | 240.4 ms | 255.1 ms | 8.7 ms | 9.7 ms | 36.0 ms | 41.2 ms | 43.7 ms | 62.0 ms | 62.7 ms |
+| `click-submit` | 5.1 ms | 5.3 ms | 825.4 ms | 542.0 ms | 233.7 ms | 194.5 ms | 6.6 ms | 7.0 ms | 33.5 ms | 33.3 ms | 18.1 ms | 60.7 ms | 59.6 ms |
+| `read-text` | 1.6 ms | 2.6 ms | 784.9 ms | 502.9 ms | 204.4 ms | 152.8 ms | 1.5 ms | 1.8 ms | 0.9 ms | 1.0 ms | 0.9 ms | 1.4 ms | 1.0 ms |
+| `snapshot` | 4.5 ms | 32.4 ms | 310.1 ms | 25.9 ms | 28.0 ms | 193.6 ms | 12.5 ms | 12.7 ms | 65.9 ms | 73.4 ms | not run: Puppeteer BiDi has no accessibility snapshot API | not run: WebdriverIO has no Firefox accessibility snapshot API | 12.7 ms |
+| `screenshot` | 30.7 ms (1440x813, 57 KB, one frame 1/10) | 32.5 ms (1280x633, 30 KB, one frame 0/10) | 308.6 ms (1280x720, 32 KB, one frame 0/10) | 31.1 ms (1280x720, 32 KB, one frame 0/10) | 63.3 ms (1905x2053, 157 KB, one frame 0/10) | 190.8 ms (780x437/780x493, 22 KB, one frame 0/10) | 13.8 ms (1366x682, 47 KB, one frame 9/10) | 13.9 ms (1366x682, 47 KB, one frame 10/10) | 26.1 ms (1440x900, 62 KB, one frame 0/10) | 26.5 ms (1440x900, 62 KB, one frame 0/10) | 17.0 ms (1440x900, 63 KB, one frame 10/10) | 17.0 ms (1440x814, 56 KB, one frame 10/10) | 14.3 ms (1366x682, 47 KB, one frame 10/10) |
+| `screenshot-720` | 20.6 ms, mean 21.2 (1280x720, 49 KB, one frame 7/10) | 32.7 ms, mean 32.2 (1280x720, 32 KB, one frame 1/10) | 317.1 ms, mean 316.9 (1280x720, 32 KB, one frame 0/10) | 33.8 ms, mean 33.1 (1280x720, 32 KB, one frame 0/10) | 23.7 ms, mean 24.5 (1280x720, 48 KB, one frame 5/10) | 182.7 ms, mean 183.3 (1280x720, 33 KB, one frame 0/10) | 14.1 ms, mean 14.2 (1280x720, 47 KB, one frame 10/10) | 14.1 ms, mean 14.2 (1280x720, 47 KB, one frame 10/10) | 22.7 ms, mean 25.1 (1280x720, 47 KB, one frame 6/10) | 22.4 ms, mean 24.5 (1280x720, 47 KB, one frame 6/10) | 14.0 ms, mean 16.1 (1280x720, 48 KB, one frame 9/10) | 14.3 ms, mean 16.5 (1280x720, 48 KB, one frame 9/10) | 15.5 ms, mean 15.8 (1280x720, 47 KB, one frame 10/10) |
+| `form-batch` | 11.2 ms | 28.6 ms | 2202.7 ms (4 calls) | 1079.4 ms (4 calls) | 886.2 ms (4 calls) | 226.2 ms | 9.2 ms | 9.8 ms | 67.7 ms (4 calls) | 70.3 ms (4 calls) | 67.2 ms (4 calls) | 83.3 ms (4 calls) | 69.7 ms (4 calls) |
+| `click-first` | 8.3 ms | 9.5 ms | 847.7 ms | 559.0 ms | 239.9 ms | 253.1 ms | 10.4 ms | 11.3 ms | 38.6 ms | 38.0 ms | 25.9 ms | 62.6 ms | 62.6 ms |
+| `snapshot-first` | 15.3 ms | 58.3 ms | 325.7 ms | 40.5 ms | 62.5 ms | 252.6 ms | 19.6 ms | 21.1 ms | 128.7 ms | 129.3 ms | not run: Puppeteer BiDi has no accessibility snapshot API | not run: WebdriverIO has no Firefox accessibility snapshot API | 13.3 ms |
+| `snapshot-again` | 4.5 ms | 61.1 ms | 326.5 ms | 34.4 ms | 58.3 ms | 256.4 ms | 14.4 ms | 14.7 ms | 111.5 ms | 115.0 ms | not run: Puppeteer BiDi has no accessibility snapshot API | not run: WebdriverIO has no Firefox accessibility snapshot API | 11.1 ms |
+| `click-after-read` | 8.7 ms | 6.2 ms | 840.1 ms | 554.6 ms | 234.3 ms | 256.1 ms | 6.9 ms | 7.6 ms | 26.2 ms | 25.8 ms | not run: Puppeteer BiDi has no accessibility snapshot API, so no read before the click | not run: WebdriverIO has no Firefox accessibility snapshot API, so no read before the click | 59.9 ms |
+| `click-other` | 8.5 ms | 6.7 ms | 841.0 ms | 550.8 ms | 231.4 ms | 254.2 ms | 7.2 ms | 7.2 ms | 26.8 ms | 26.4 ms | not run: Puppeteer BiDi has no accessibility snapshot API, so no read before the click | not run: WebdriverIO has no Firefox accessibility snapshot API, so no read before the click | 60.0 ms |
+| `click-large` | 64.2 ms | 100.5 ms | 2217.5 ms | 1894.4 ms | 338.2 ms | 19130.9 ms | 9.8 ms | 11.5 ms | 79.2 ms | 84.3 ms | 27.9 ms | 64.4 ms | 64.7 ms |
+| `click-large-first` | 78.1 ms | 101.1 ms | 2448.9 ms | 1999.3 ms | 352.6 ms | 19690.5 ms | 12.4 ms | 15.2 ms | 138.7 ms | 136.9 ms | 39.5 ms | 68.6 ms | 67.2 ms |
+| `goto-later` (later in the session) | 27.5 ms | 40.1 ms | 386.8 ms | 94.9 ms | 133.6 ms | 189.3 ms | 18.7 ms | 18.2 ms | 22.8 ms | 21.6 ms | 22.9 ms | 18.6 ms | 20.1 ms |
 
 The KB in a screenshot cell is the median PNG file size over its reps (1 KB =
 1,024 bytes): a tool may trade bytes for time, a faster encoding writing a larger file.
