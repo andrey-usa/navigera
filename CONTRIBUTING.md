@@ -107,7 +107,7 @@ When ops or flags change, update `skills/navigera/SKILL.md` (compiled into the
 binary as `navigera skill`), `docs/navigera.md` and the `OPS` table in
 `src/protocol.rs` together.
 
-The docs site (https://andrey-usa.github.io/navigera/) is written by
+The docs site (https://navigera.dev/) is written by
 `docs-site/build.py` from `docs-site/site.toml`, which says which page comes
 from which source: README sections, `docs/`, the skill, CHANGELOG.md and the
 binary's `--help`. Nothing under `docs-site/src` is edited by hand. The build

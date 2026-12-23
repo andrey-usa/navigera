@@ -546,7 +546,7 @@ if ops:
         ops_page = ["# " + ops_lines[0][4:]] + ops_lines[1:]
         open(ops_path, "w").write("\n".join(ops_page))
         lines += [
-            "Per op: [Matched operations](https://andrey-usa.github.io/navigera/benchmarks/operations.html).",
+            "Per op: [Matched operations](https://navigera.dev/benchmarks/operations.html).",
             "",
         ]
     else:
@@ -810,7 +810,7 @@ if page_path:
     else:
         page += lose
     open(page_path, "w").write("\n".join(page))
-    site = "https://andrey-usa.github.io/navigera/benchmarks/results.html"
+    site = "https://navigera.dev/benchmarks/results.html"
     head = ["## Benchmarks", "",
             f"One scripted session (goto, evals, fill and click, a screenshot, a second",
             f"tab) driven by each tool against the same headless Chrome, in one CI run",

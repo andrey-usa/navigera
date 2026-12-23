@@ -103,7 +103,7 @@ browser-use attaches to a running Chrome, so its start is the bench launching
 one; each step is a Python cell, and its snapshot is the accessibility tree
 printed through its `cdp()` route, as it has no snapshot command.
 
-Per op: [Matched operations](https://andrey-usa.github.io/navigera/benchmarks/operations.html).
+Per op: [Matched operations](https://navigera.dev/benchmarks/operations.html).
 
 ## Parallel agents (memory, same run)
 

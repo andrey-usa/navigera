@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>navigera: a browser you drive from the command line</title>
+<meta name="description" content="navigera drives Chrome from the command line: open pages, click, fill in forms and call APIs. One native binary for AI agents, scripts and people.">
+<link rel="canonical" href="https://navigera.dev/">
+<meta property="og:title" content="navigera: a browser you drive from the command line">
+<meta property="og:description" content="navigera drives Chrome from the command line: open pages, click, fill in forms and call APIs. One native binary for AI agents, scripts and people.">
+<meta property="og:image" content="https://navigera.dev/landing/social-card.png">
+<link rel="icon" href="landing/mark.svg" type="image/svg+xml">
+<link rel="preload" href="landing/poppins-500.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="landing/site.css">
+<script src="landing/site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<header class="hero"><div class="wrap top"><a class="logo" href="index.html"><img class="lite" src="landing/wordmark.svg" alt="navigera" width="453" height="112"><img class="dark" src="landing/wordmark-dark.svg" alt="navigera" width="453" height="112"></a>
+<nav aria-label="Main"><a href="start/quick-start.html">Docs</a><a href="benchmarks/results.html">Benchmarks</a><a href="https://github.com/andrey-usa/navigera">GitHub</a></nav></div></header>
+<main id="main">
+<div class="hero"><div class="wrap">
+<div class="lead"><div><h1>A browser that keeps up.</h1>
+<p>navigera drives Chrome from the command line. Open pages, click, fill in forms and call APIs. Your AI agent, your scripts and you all use the same short commands.</p></div>
+<div><div class="install"><fieldset class="pick"><legend>Install</legend><label><input type="radio" name="i" id="i-sh" checked>macOS, Linux</label><label><input type="radio" name="i" id="i-win">Windows</label><label><input type="radio" name="i" id="i-npm">npm</label><label><input type="radio" name="i" id="i-pip">pip</label><label><input type="radio" name="i" id="i-cargo">Cargo</label><label><input type="radio" name="i" id="i-brew">Homebrew</label><label><input type="radio" name="i" id="i-scoop">Scoop</label></fieldset><div class="copy" data-for="sh"><pre>curl -fsSL https://raw.githubusercontent.com<wbr>/andrey-usa<wbr>/navigera<wbr>/master<wbr>/install.sh | sh</pre><button type="button" aria-label="Copy the install command">Copy</button></div><div class="copy" data-for="win"><pre>irm https://raw.githubusercontent.com<wbr>/andrey-usa<wbr>/navigera<wbr>/master<wbr>/install.ps1 | iex</pre><button type="button" aria-label="Copy the install command">Copy</button></div><div class="copy" data-for="npm"><pre>npm install -g navigera</pre><button type="button" aria-label="Copy the install command">Copy</button></div><div class="copy" data-for="pip"><pre>pip install navigera</pre><button type="button" aria-label="Copy the install command">Copy</button></div><div class="copy" data-for="cargo"><pre>cargo install --locked navigera</pre><button type="button" aria-label="Copy the install command">Copy</button></div><div class="copy" data-for="brew"><pre>brew install andrey-usa<wbr>/tap<wbr>/navigera</pre><button type="button" aria-label="Copy the install command">Copy</button></div><div class="copy" data-for="scoop"><pre>scoop bucket add andrey-usa https://github.com<wbr>/andrey-usa<wbr>/scoop-bucket
+scoop install navigera</pre><button type="button" aria-label="Copy the install command">Copy</button></div></div><div class="cta"><a class="btn go" href="start/quick-start.html">Get started</a><a class="btn" href="https://github.com/andrey-usa/navigera">GitHub</a></div></div></div>
+<div class="after"><figure class="stage">
+<video src="landing/media/home.mp4" width="1920" height="1080" muted loop playsinline preload="metadata" poster="landing/media/home-poster.webp" aria-label="A silent film: navigera orders a mug in a demo shop, calls its API and checks the page on a phone"></video>
+<button class="pause" type="button">Play</button>
+<figcaption>Real runs on a small demo shop. Waits cut.</figcaption></figure>
+<details class="cmds"><summary>Commands in this video</summary><ol><li><code>navigera click --text Moss</code> picks the green glaze on a mug in a small shop.</li><li><code>navigera ax</code> prints the page as an outline.</li><li><code>navigera fill --label Stamp Ada</code> stamps a name on the mug. The answer says the picture changed.</li><li><code>navigera click --text "Place order"</code> places the order. The answer shows the order number.</li><li><code>curl http://localhost:4000<wbr>/api<wbr>/orders</code> asks the API without the session and is refused.</li><li><code>navigera http http://localhost:4000<wbr>/api<wbr>/orders</code> asks as the signed-in user and gets the order.</li><li><code>navigera set device "iPhone 15"</code> shows the page at phone size.</li><li><code>navigera set media dark</code> turns dark mode on.</li><li><code>navigera screenshot --path phone-dark.png</code> saves a picture.</li><li><code>navigera batch order.txt</code> runs the same steps from a file, as a script would.</li></ol></details></div>
+</div></div>
+<div class="wrap course">
+<section class="leg"><div><h2>The page and its API, in one session</h2>
+<p>Sign in once, on the page. Then call the API as the same user with <code>navigera http</code>.</p>
+<p>The cookies stay in the browser. navigera sends them with the request and tells you how many, not what they are.</p>
+<p><a href="reference/commands-state.html">The http command and its options</a></p></div>
+<div class="stack"><pre class="term" tabindex="0" role="region" aria-label="Terminal: sign in on the page, then call the API"><i>$</i> <b>navigera goto localhost:3000<wbr>/login</b>
+{"title":"Sign in — Acme Supply"}
+<i>$</i> <b>navigera batch signin.txt</b>
+{"title":"Your orders — Acme Supply",<wbr>"url":"http://localhost:3000<wbr>/account"}
+<i>$</i> <b>navigera http POST http://localhost:4000<wbr>/v1<wbr>/webhooks --json '{"url":"https://acme.test<wbr>/hook",<wbr>"events":["order.shipped"]}'</b>
+HTTP 201 · 1 ms · application<wbr>/json · sent the browser's 1 cookie(s) for this URL
+{"id": "wh_301", "url": "https://acme.test<wbr>/hook", "events": ["order.shipped"], "created_by": "demo@acme.test"}</pre><p class="note">signin.txt holds three lines: fill in the email, fill in the password, press Enter. The examples on this page name their session once, with <code>export NAVIGERA_SESSION=shop</code>, so each line stays short.</p></div></section>
+<section class="leg wide"><div><h2>Short answers</h2>
+<p>A web page is long. navigera prints it as a compact outline, with a number on everything you can click or fill in.</p>
+<p>Once <code>ax</code> has read the page, each action prints only what it changed. You rarely need to read the page again.</p>
+<p><a href="start/tutorial.html">Take the tour of one session</a></p></div>
+<div class="stage"><div class="demo"><pre class="term" tabindex="0" role="region" aria-label="Terminal: a shop page as an outline, then a click and what it changed"><i>$</i> <b>navigera ax</b>
+page "Shop — Acme Supply" http://localhost:3000<wbr>/shop<wbr>?q=brass+gear
+- banner:
+<i>  … 4 lines cut</i>
+  - link "Cart 0" [ref=39] url=/cart
+<i>  … 1 line cut</i>
+- main:
+  - heading "Shop" [level=1]
+  - searchbox "Search products" [ref=8] value="brass gear"
+<i>  … 2 lines cut</i>
+  - status: Showing 1 of 1 products
+  - article:
+    - heading "Brass Gear" [level=3]: link [ref=112] url=/shop<wbr>/p<wbr>/113
+    - text: Drive · ★ 2.7 $116.09
+    - button "Add Brass Gear to cart" [ref=121]: Add to cart
+<i>$</i> <b>navigera click 121</b>
+<em>~ link "Cart 1" [ref=39] url=/cart</em>
+<em>+ status: Added to cart</em></pre><img class="shot" src="landing/media/shop.webp" width="1170" height="855" alt="The shop page after the click: the cart in the header now shows 1."><span class="route home" aria-hidden="true"></span></div></div></section>
+<section class="leg"><div><h2>See what your users see</h2>
+<p>Check a page the way people meet it, before they do.</p>
+<ul><li>Phone and tablet sizes, dark mode</li><li>Slow networks and slow processors</li><li>Console errors and failed requests</li><li>Accessibility checks, with axe-core built in</li><li>Page speed: the web vitals, and what to fix</li></ul>
+<p><a href="reference/commands-state.html">All the checks and settings</a></p></div>
+<div class="pair"><pre class="term" tabindex="0" role="region" aria-label="Terminal: a sign-up page on a phone in dark mode, with an accessibility check"><i>$</i> <b>navigera set device 'iPhone 17'</b>
+{"device":"iPhone 17",<wbr>"mobile":true,<wbr>"scale":3.0,<wbr>"viewport":[402,<wbr>874]}
+<i>$</i> <b>navigera set media dark</b>
+{"media":"dark"}
+<i>$</i> <b>navigera screenshot phone.png</b>
+{"bytes":124676,<wbr>"path":"phone.png"}
+<i>$</i> <b>navigera a11y</b>
+{"axe":"4.14.0",<wbr>"by_impact":{},<wbr>"rules":[],<wbr>"tags":["wcag2a",<wbr>"wcag2aa",<wbr>"wcag21a",<wbr>"wcag21aa",<wbr>"wcag22aa"],<wbr>"violations":0}</pre><img class="shot" src="landing/media/phone.webp" width="420" height="913" alt="phone.png: the sign-up page on an iPhone 17 in dark mode."></div></section>
+<section class="leg"><div><h2>Step in at any time</h2>
+<p>Some steps are yours: a login, a code from your phone. <code>show</code> puts the browser on your screen, with the same tabs and sign-ins. <code>hide</code> sends it back to work.</p>
+<p><a href="guides/your-browser.html">Use your own browser, already signed in</a></p></div>
+<div><pre class="term" tabindex="0" role="region" aria-label="Terminal: show the browser, wait for the sign-in, hide it"><i>$</i> <b>navigera show</b>
+{"visible":true}
+<i>$</i> <b>navigera wait --url /account --timeout-ms 300000</b>
+{"title":"Your orders — Acme Supply",<wbr>"url":"http://localhost:3000<wbr>/account",<wbr>"waited_ms":6035.0}
+<i>$</i> <b>navigera hide</b>
+{"visible":false}
+<i>$</i> <b>navigera ax --selector 'main p'</b>
+page "Your orders — Acme Supply" http://localhost:3000<wbr>/account
+- paragraph: Signed in as demo@acme.test</pre><p class="note">In this recording, a script did the sign-in.</p></div></section>
+<section class="leg wide"><div><h2>Measured</h2><p>Every number links to the public CI run it came from.</p></div>
+<div class="bars"><div><h3>From nothing running to the first open page</h3><div class="bar us"><span>navigera</span><strong>0.30 s</strong><span style="--w:38.5%"></span></div><div class="bar "><span>agent-browser 0.45.0, the next agent tool</span><strong>0.78 s</strong><span style="--w:100%"></span></div><p class="note"><a href="https://github.com/andrey-usa/navigera/actions/runs/51202741128">Run 51202741128</a>, Chrome on Linux.</p></div>
+<div><h3>Memory with eight agents at once</h3><div class="bar us"><span>navigera, one shared browser</span><strong>636 MB</strong><span style="--w:25.4%"></span></div><div class="bar "><span>Tools that start a browser for each agent</span><strong>2.2 to 2.5 GB</strong><span style="--w:100%"></span></div><p class="note"><a href="https://github.com/andrey-usa/navigera/actions/runs/51202741128">Run 51202741128</a>. Browser and tool together.</p></div></div>
+<div><table><caption>An AI agent on seven web tasks, eight times each. The same model for every tool, DeepSeek V4.1 Flash. Medians.</caption><thead><tr><th scope="col">Tool</th><th scope="col">Solved</th><th scope="col">Turns</th><th scope="col">Tokens</th></tr></thead><tbody><tr><th scope="row">navigera</th><td>56/56</td><td>9</td><td>30.8K</td></tr><tr><th scope="row">playwright-cli 0.1.27</th><td>56/56</td><td>13</td><td>103.0K</td></tr><tr><th scope="row">agent-browser 0.45.1</th><td>55/56</td><td>16</td><td>135.2K</td></tr></tbody></table><p class="note"><a href="https://github.com/andrey-usa/navigera/actions/runs/51189648624">Run 51189648624</a>. <a href="benchmarks/results.html">All benchmarks and how they are run</a></p></div></section>
+<section class="leg"><div><h2>Works with what you use</h2>
+<p>Anything that can run a command can use navigera. Agents without a shell can use its MCP server.</p></div>
+<div><ul><li><strong>Agents:</strong> <a href="agents/skill.html">Claude Code</a>, <a href="agents/mcp.html">Cline</a>, <a href="agents/overview.html">Codex</a>, <a href="agents/mcp.html">Continue</a>, <a href="agents/mcp.html">Cursor</a>, <a href="agents/overview.html">Gemini CLI</a>, <a href="agents/mcp.html">Kilo Code</a>, <a href="agents/mcp.html">Roo Code</a>, <a href="agents/mcp.html">VS Code</a></li>
+<li><strong>Scripts:</strong> a shell command per step, or <a href="guides/programs.html">JSON lines from any language</a></li>
+<li><strong>Browsers:</strong> Chrome, Chromium, Edge, Brave and Electron apps. <a href="concepts/browsers.html">Firefox, Safari and others are experimental</a></li>
+<li><strong>Systems:</strong> Linux, macOS, Windows</li></ul></div></section>
+<section class="leg end"><div><h2>One native binary</h2><p>No Node. No account. No telemetry. Open source under the MIT license.</p>
+<div class="cta"><a class="btn go" href="start/quick-start.html">Get started</a><a class="btn" href="start/install.html">All install options</a></div></div></section>
+</div></main>
+<footer class="foot"><div class="wrap"><a class="logo" href="index.html"><img class="lite" src="landing/wordmark.svg" alt="navigera" width="453" height="112"><img class="dark" src="landing/wordmark-dark.svg" alt="navigera" width="453" height="112"></a>
+<nav aria-label="More"><a href="start/install.html">Install</a><a href="reference/commands.html">Commands</a><a href="agents/mcp.html">MCP server</a><a href="benchmarks/results.html">Benchmarks</a><a href="project/changelog.html">Changelog</a><a href="project/security.html">Security</a><a href="project/privacy.html">Privacy</a><a href="https://github.com/andrey-usa/navigera">GitHub</a></nav>
+<p>MIT license. navigera is an independent open-source project. Product names belong to their owners.</p></div></footer>
+<div id="said" class="sr" role="status"></div>
+</body>
+</html>

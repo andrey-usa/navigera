@@ -25,6 +25,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The docs are at [navigera.dev](https://navigera.dev/), which opens on a
+  start page; the docs' own front page is `docs.html`. Pages keep their
+  paths, and the site also serves `install.sh` and `install.ps1`.
 - A command typed without a session that needs an open page (`fill`,
   `click`, `ax`, `text`, `quit` and all but `goto`, `eval`, `http`, `cdp`,
   `status` and `batch`) is refused at once and told how to start one, with

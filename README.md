@@ -5,7 +5,7 @@
 [![PyPI](https://img.shields.io/pypi/v/navigera.svg)](https://pypi.org/project/navigera/)
 [![npm](https://img.shields.io/npm/v/navigera.svg)](https://www.npmjs.com/package/navigera)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Documentation](https://img.shields.io/badge/documentation-site-blue.svg)](https://andrey-usa.github.io/navigera/)
+[![Documentation](https://img.shields.io/badge/documentation-site-blue.svg)](https://navigera.dev/)
 [![andrey-usa/navigera MCP server](https://glama.ai/mcp/servers/andrey-usa/navigera/badges/score.svg)](https://glama.ai/mcp/servers/andrey-usa/navigera)
 
 **`navigera`** is extremely fast browser automation for AI agents, driven
@@ -50,7 +50,7 @@ navigera install-skill        # -> ./.agents/skills (Gemini CLI, Codex, Cline, K
 ```
 
 Platforms, and which browser navigera picks (for the fastest start,
-`navigera install-browser chrome-headless-shell`): [Install](https://andrey-usa.github.io/navigera/start/install.html).
+`navigera install-browser chrome-headless-shell`): [Install](https://navigera.dev/start/install.html).
 
 ## Quick start
 
@@ -68,7 +68,7 @@ $ navigera -s work quit
 One session, one command per step: `start` keeps a warm browser
 behind a local socket, and each later command talks to it.
 `navigera --help` lists every command.
-A longer tour of the commands, targets and output: [A first session](https://andrey-usa.github.io/navigera/start/tutorial.html).
+A longer tour of the commands, targets and output: [A first session](https://navigera.dev/start/tutorial.html).
 
 ## For AI agents
 
@@ -80,9 +80,9 @@ A longer tour of the commands, targets and output: [A first session](https://and
 - **MCP:** `navigera mcp` is a Model Context Protocol server: add
   `{"command": "navigera", "args": ["mcp"]}`, or
   `{"command": "npx", "args": ["-y", "navigera", "mcp"]}` with nothing
-  installed. Per-client setup is on the [MCP page](https://andrey-usa.github.io/navigera/agents/mcp.html);
+  installed. Per-client setup is on the [MCP page](https://navigera.dev/agents/mcp.html);
   in the MCP Registry it is `io.github.andrey-usa/navigera`.
-- **Docs as markdown:** [llms.txt](https://andrey-usa.github.io/navigera/llms.txt) lists every page of
+- **Docs as markdown:** [llms.txt](https://navigera.dev/llms.txt) lists every page of
   the docs site, each one also served as `.md`.
 
 The loop an agent runs: `start` a session, read the page with `ax`, act on
@@ -102,7 +102,7 @@ end-to-end suite on the current Chrome Stable and the three milestones
 before it, chrome-headless-shell, Chrome Beta, the runner's Chrome on
 Linux, macOS and Windows, Lightpanda and Moli, and checks every CDP call
 navigera makes against the protocol each browser serves. Details:
-[Supported browsers](https://andrey-usa.github.io/navigera/concepts/browsers.html).
+[Supported browsers](https://navigera.dev/concepts/browsers.html).
 
 ## Benchmarks
 
@@ -125,23 +125,23 @@ Through an agent's tool calls, the browser starts and opens its first page in 0.
 
 Where another tool did better in this run (by more than 2%): warm eval: go-rod 0.116.2 (Go) 0.41 ms, navigera 0.48 ms through `serve` from another process (its own round trip 0.37 ms); warm eval on chrome-headless-shell: go-rod 0.116.2 (Go, chrome-headless-shell) 0.41 ms, navigera 0.44 ms through `serve` from another process (its own round trip 0.35 ms); memory with 8 agents open: browser-use 1.0.12 609 MB, navigera 636 MB; click-submit per call: agent-browser 0.45.0 6.0 ms, navigera 6.2 ms; click-after-read per call: agent-browser 0.45.0 6.9 ms, navigera 10.2 ms; click-other per call: agent-browser 0.45.0 7.5 ms, navigera 9.9 ms; goto (first after launch) per call on Firefox: Puppeteer Firefox BiDi API 41.2 ms, navigera Firefox 67.3 ms; read-text per call on Firefox: Puppeteer Firefox BiDi API 1.3 ms, navigera Firefox 2.5 ms; goto (first after launch) per call on Firefox: Vibium Firefox API 45.2 ms, navigera Firefox (Vibium build) 64.4 ms; read-text per call on Firefox: Vibium Firefox API 1.7 ms, navigera Firefox (Vibium build) 2.2 ms; snapshot-first per call on Firefox: Vibium Firefox API 16.4 ms, navigera Firefox (Vibium build) 25.6 ms; snapshot-again per call on Firefox: Vibium Firefox API 13.6 ms, navigera Firefox (Vibium build) 16.7 ms.
 
-Every table, the method and how to rerun it: [Benchmarks](https://andrey-usa.github.io/navigera/benchmarks/results.html).
+Every table, the method and how to rerun it: [Benchmarks](https://navigera.dev/benchmarks/results.html).
 
 ## Documentation
 
 <!-- Written by docs-site/build.py from docs-site/site.toml: edit that, then run it with --write. -->
 
-The docs site, https://andrey-usa.github.io/navigera/, has the same parts for every tool:
+The docs site, https://navigera.dev/, has the same parts for every tool:
 
-- **Start:** [Install](https://andrey-usa.github.io/navigera/start/install.html) · [Quick start](https://andrey-usa.github.io/navigera/start/quick-start.html) · [A first session](https://andrey-usa.github.io/navigera/start/tutorial.html)
-- **Guides:** [Hand the agent your browser](https://andrey-usa.github.io/navigera/guides/your-browser.html) · [Drive a browser from a program](https://andrey-usa.github.io/navigera/guides/programs.html) · [Use a page's own tools (WebMCP)](https://andrey-usa.github.io/navigera/guides/webmcp.html) · [Switch from agent-browser](https://andrey-usa.github.io/navigera/guides/from-agent-browser.html)
-- **Concepts:** [How navigera works](https://andrey-usa.github.io/navigera/concepts/how-it-works.html) · [Supported browsers](https://andrey-usa.github.io/navigera/concepts/browsers.html) · [Lightpanda and your own browser](https://andrey-usa.github.io/navigera/concepts/lightpanda.html) · [Obscura and Moli](https://andrey-usa.github.io/navigera/concepts/obscura-moli.html) · [Electron and natural mode](https://andrey-usa.github.io/navigera/concepts/electron.html)
-- **Reference:** [Commands](https://andrey-usa.github.io/navigera/reference/commands.html) · [Commands: sessions, tabs and the browser](https://andrey-usa.github.io/navigera/reference/commands-sessions.html) · [Commands: read the page](https://andrey-usa.github.io/navigera/reference/commands-read.html) · [Commands: act on the page](https://andrey-usa.github.io/navigera/reference/commands-act.html) · [Commands: state, emulation and audit](https://andrey-usa.github.io/navigera/reference/commands-state.html) · [navigera --help](https://andrey-usa.github.io/navigera/reference/help.html)
-- **Agents:** [For AI agents](https://andrey-usa.github.io/navigera/agents/overview.html) · [Skill](https://andrey-usa.github.io/navigera/agents/skill.html) · [Skill references](https://andrey-usa.github.io/navigera/agents/skill-references.html) · [Skill references: inspecting and sessions](https://andrey-usa.github.io/navigera/agents/skill-references-inspecting.html) · [Skill references: setup and errors](https://andrey-usa.github.io/navigera/agents/skill-references-setup.html) · [MCP server](https://andrey-usa.github.io/navigera/agents/mcp.html)
-- **Benchmarks:** [Results](https://andrey-usa.github.io/navigera/benchmarks/results.html) · [Matched operations](https://andrey-usa.github.io/navigera/benchmarks/operations.html) · [Where navigera is not ahead](https://andrey-usa.github.io/navigera/benchmarks/losses.html) · [Agent eval](https://andrey-usa.github.io/navigera/benchmarks/agent-eval.html)
-- **Project:** [Changelog](https://andrey-usa.github.io/navigera/project/changelog.html) · [Contributing](https://andrey-usa.github.io/navigera/project/contributing.html) · [Source layout](https://andrey-usa.github.io/navigera/project/layout.html) · [Security](https://andrey-usa.github.io/navigera/project/security.html) · [Privacy policy](https://andrey-usa.github.io/navigera/project/privacy.html) · [Terms of use](https://andrey-usa.github.io/navigera/project/terms.html)
+- **Start:** [Install](https://navigera.dev/start/install.html) · [Quick start](https://navigera.dev/start/quick-start.html) · [A first session](https://navigera.dev/start/tutorial.html)
+- **Guides:** [Hand the agent your browser](https://navigera.dev/guides/your-browser.html) · [Drive a browser from a program](https://navigera.dev/guides/programs.html) · [Use a page's own tools (WebMCP)](https://navigera.dev/guides/webmcp.html) · [Switch from agent-browser](https://navigera.dev/guides/from-agent-browser.html)
+- **Concepts:** [How navigera works](https://navigera.dev/concepts/how-it-works.html) · [Supported browsers](https://navigera.dev/concepts/browsers.html) · [Lightpanda and your own browser](https://navigera.dev/concepts/lightpanda.html) · [Obscura and Moli](https://navigera.dev/concepts/obscura-moli.html) · [Electron and natural mode](https://navigera.dev/concepts/electron.html)
+- **Reference:** [Commands](https://navigera.dev/reference/commands.html) · [Commands: sessions, tabs and the browser](https://navigera.dev/reference/commands-sessions.html) · [Commands: read the page](https://navigera.dev/reference/commands-read.html) · [Commands: act on the page](https://navigera.dev/reference/commands-act.html) · [Commands: state, emulation and audit](https://navigera.dev/reference/commands-state.html) · [navigera --help](https://navigera.dev/reference/help.html)
+- **Agents:** [For AI agents](https://navigera.dev/agents/overview.html) · [Skill](https://navigera.dev/agents/skill.html) · [Skill references](https://navigera.dev/agents/skill-references.html) · [Skill references: inspecting and sessions](https://navigera.dev/agents/skill-references-inspecting.html) · [Skill references: setup and errors](https://navigera.dev/agents/skill-references-setup.html) · [MCP server](https://navigera.dev/agents/mcp.html)
+- **Benchmarks:** [Results](https://navigera.dev/benchmarks/results.html) · [Matched operations](https://navigera.dev/benchmarks/operations.html) · [Where navigera is not ahead](https://navigera.dev/benchmarks/losses.html) · [Agent eval](https://navigera.dev/benchmarks/agent-eval.html)
+- **Project:** [Changelog](https://navigera.dev/project/changelog.html) · [Contributing](https://navigera.dev/project/contributing.html) · [Source layout](https://navigera.dev/project/layout.html) · [Security](https://navigera.dev/project/security.html) · [Privacy policy](https://navigera.dev/project/privacy.html) · [Terms of use](https://navigera.dev/project/terms.html)
 
-For agents: [llms.txt](https://andrey-usa.github.io/navigera/llms.txt) lists every page as markdown, and [llms-full.txt](https://andrey-usa.github.io/navigera/llms-full.txt) is the whole site in one file.
+For agents: [llms.txt](https://navigera.dev/llms.txt) lists every page as markdown, and [llms-full.txt](https://navigera.dev/llms-full.txt) is the whole site in one file.
 
 ## Contributing
 
