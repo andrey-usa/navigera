@@ -257,7 +257,7 @@ jobs:
           case "$TOOL" in
             agent-browser*) npm install -g agent-browser@0.45.1 ;;
             playwright-cli) npm install -g @playwright/cli@0.1.27 ;;
-            browser-use) python -m pip install -q browser-use==1.0.12 && python -m pip show browser-use | head -2 ;;
+            browser-use) python -m pip install -q browser-use==1.0.12 && python -m pip show browser-use | sed -n 1,2p ;;
             playwright-mcp) npm install -g @playwright/mcp@0.0.88 ;;
             chrome-devtools-mcp*) npm install -g chrome-devtools-mcp@1.17.0 ;;
           esac

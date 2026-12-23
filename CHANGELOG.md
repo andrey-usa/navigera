@@ -34,11 +34,23 @@ All notable changes to this project are documented here. The format follows
   changed is told without its list of options, lines that are gone are
   counted past ten, and "waited N ms for network quiet" is printed only
   when the wait ran out. `--output raw` and `json`, `expect ax` and MCP
-  print what they did.
+  print what they did. With the shorter skill below, the agent eval's
+  seven tasks, 8 runs each on DeepSeek-V4.1-Flash-1214, took 18% fewer
+  input tokens [11, 29] and 12% fewer turns [6, 18] than the build
+  before, 56 of 56 passed on both (runs
+  [51185324678](https://github.com/andrey-usa/navigera/actions/runs/51185324678)
+  and [51185328941](https://github.com/andrey-usa/navigera/actions/runs/51185328941)).
 - The skill says everything once: 4.1 KB instead of 5.2 KB (the plugin's:
   4.2 KB instead of 5.4 KB), with an example of the tree, one first call,
-  and no turn spent on a version check or on `quit` alone. A test holds
-  both files, and what one session on the test shop prints, to a size.
+  and no turn spent on a version check. A test holds both files, and
+  what one session on the test shop prints, to a size.
+- The skill no longer asks for `quit`: an idle session ends by itself
+  after 10 minutes, and agents spent a whole turn on it however it was
+  worded. It also says to close a consent banner first. Same seven
+  tasks and model: 6% fewer turns [1, 13] and 4.5% fewer new input
+  tokens [0.3, 8.7], 56 of 56 passed on both (runs
+  [51194778704](https://github.com/andrey-usa/navigera/actions/runs/51194778704)
+  and [51194839601](https://github.com/andrey-usa/navigera/actions/runs/51194839601)).
 - What an action changed in a table is told by row: a row that came or
   went is one line with all its cells. Lines were matched by their text
   alone, so the next page of a table said only the cells that no row of
