@@ -1,0 +1,50 @@
+// The page list, in one file rather than in every page: the site's pages, the one
+// you are on, and its sections. In place of mdBook's, which also scrolls the page itself.
+customElements.define("mdbook-sidebar-scrollbox", class extends HTMLElement {
+  connectedCallback() {
+    this.innerHTML = '{{#toc}}{{/toc}}';
+    const here = location.pathname.replace(/\/$/, "/index.html").replace(/(\/[^./]+)$/, "$1.html");
+    for (const a of this.querySelectorAll("a[href]")) {
+      const href = a.getAttribute("href");
+      if (/^(?:[a-z][a-z0-9+.-]*:|#)/i.test(href)) continue;
+      a.href = path_to_root + href;
+      if (a.pathname === here && !this.active) {
+        this.active = a;
+        a.classList.add("active");
+        a.setAttribute("aria-current", "page");
+      }
+    }
+    document.addEventListener("DOMContentLoaded", () => this.active && this.sections());
+  }
+  sections() {
+    const heads = [...document.querySelectorAll("main h2[id]")];
+    if (heads.length) {
+      const list = document.createElement("ol");
+      list.className = "on-this-page";
+      const links = heads.map((h) => {
+        const a = document.createElement("a");
+        a.href = "#" + h.id;
+        a.textContent = h.textContent;
+        const li = document.createElement("li");
+        li.append(a);
+        list.append(li);
+        return a;
+      });
+      this.active.closest("li").append(list);
+      let last = null;
+      const follow = () => {
+        const now = links[heads.findLastIndex((h) => h.getBoundingClientRect().top < 120)] ?? null;
+        if (now === last) return;
+        last?.removeAttribute("aria-current");
+        now?.setAttribute("aria-current", "location");
+        last = now;
+      };
+      follow();
+      addEventListener("scroll", follow, { passive: true });
+    }
+    // The page you are on in sight, moving only the list.
+    const box = this.parentElement;
+    const from = this.active.getBoundingClientRect().top - box.getBoundingClientRect().top;
+    if (from > box.clientHeight * 0.6) box.scrollTop += from - box.clientHeight / 3;
+  }
+});

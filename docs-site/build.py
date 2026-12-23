@@ -586,12 +586,17 @@ def write_site(cfg, pages, linker, binary):
     for page in pages:
         body = re.sub(r"\n{3,}", "\n\n", linker.text(page))
         if page is pages[0]:
-            text = (NOTE.format(src="README.md and docs-site/site.toml") + f"\n\n{page.title_html or '# ' + cfg['name']}\n\n{body}\n\n"
+            title = page.title_html or f"# {cfg['name']}"
+            if HOME.exists():  # the start page has the logo, and badges are for the README
+                title, body = f"# {cfg['name']} docs", for_agents(body)
+            text = (NOTE.format(src="README.md and docs-site/site.toml") + f"\n\n{title}\n\n{body}\n\n"
                     + "\n".join(contents(cfg, pages[1:], "", ".md", True)) + f"\n{build_line(cfg, binary, pages)}\n")
         else:
             made_of = ", ".join(f if f.startswith("`") else
                                 f"[{f}](https://github.com/{cfg['repo']}/blob/{cfg['branch']}/{f})" for f in page.files)
-            text = (NOTE.format(src=", ".join(page.files)) + f"\n\n# {page.title}\n\n{page.about}\n\n{body}\n\n"
+            # As code, a title's `--` stays two hyphens (mdBook makes a dash of them in text).
+            heading = f"`{page.title}`" if "--" in page.title else page.title
+            text = (NOTE.format(src=", ".join(page.files)) + f"\n\n# {heading}\n\n{page.about}\n\n{body}\n\n"
                     f"---\n\n<small>Made from {made_of}.</small>\n")
             words = len(re.findall(r"\S+", body))
             if words > PAGE_WORDS_MAX and not page.long:
@@ -600,7 +605,7 @@ def write_site(cfg, pages, linker, binary):
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(text, encoding="utf-8")
         written[page.path] = for_agents(text)
-    summary = ["# Summary", "", f"[{cfg['name']}]({pages[0].path})", ""]
+    summary = ["# Summary", "", f"[{'Overview' if HOME.exists() else cfg['name']}]({pages[0].path})", ""]
     for part in cfg["part"]:
         summary += [f"# {part['title']}", ""] + [f"- [{p.title}]({p.path})" for p in pages if p.part == part["title"]] + [""]
     (SRC / "SUMMARY.md").write_text("\n".join(summary), encoding="utf-8")

@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The docs pages on [navigera.dev](https://navigera.dev/) look like its start
+  page: the same header, footer, colours, type and terminal blocks, light or
+  dark with the system. They load the start page's one font and no
+  highlighting script.
+
+### Fixed
+
+- The docs page `navigera --help` had a dash for the two hyphens in its title.
+
 ## [0.21.0] - 2026-12-23
 
 ### Security
