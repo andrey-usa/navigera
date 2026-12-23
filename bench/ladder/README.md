@@ -61,6 +61,18 @@ still up (`start warm`). Snapshot sizes are each tool's default output,
 what an agent reads. `navigera (batch)` runs the known steps in `batch`
 calls as navigera's skill tells agents to; `navigera (own browser)` and
 `navigera (baseline)` (with `baseline_ref`) are diagnostics.
+Each time is the median of nine sessions, the tools interleaved. Tools start
+their browser in different calls (navigera in `start`, agent-browser inside
+its first `open`), so the table cuts every session at one point, the first
+page open: `start to first page` up to there, `per step` the mean of the
+eleven steps after it (`agent_steps.py`). Until 2026-12-22 the per-call mean
+left out navigera's `start` but not the others' browser start: run
+50994580658 read 21 ms against agent-browser's 81, and is 20 against 24 by
+this cut. `Chrome DevTools MCP --slim` has three tools (navigate, evaluate,
+screenshot): it fills and clicks by script, reads the page's text where the
+others take a snapshot, and opens the second page in the same tab.
+browser-use attaches to a running Chrome, so its start is the bench
+launching one; its usage data is off, as Chrome DevTools MCP's is.
 
 **Matched operations** (`contenders/ops_agent.py`, scenario `ops`):
 one call per op, warm session, median of 10 with the mean beside it — the
@@ -73,23 +85,34 @@ per op from the run's seed (`LADDER_REST_SEED`, else the run id), the same
 for every tool, recorded in publish.json `ops_rest`. Screenshot cells add the
 one-frame share (reps under 24 ms), and `screenshot-720` ranks by its mean.
 Ops, on the listing page
-unless noted: `goto`, `fill`, `click` (Search, no navigation), `click-submit`
+unless noted: `goto` (the round's first op after the launch), `fill`, `click` (Search, no navigation), `click-submit`
 (the order form's submit, handled by the page script, no navigation),
 `click-large` (a button on `page_c`, ~60,000 elements with 40 open shadow
 roots, no navigation; the page is loaded and clicked once, untimed, before
 the reps), `click-large-first` (the same click as the first action on a
 freshly loaded `page_c`, untimed goto before each rep), `read-text`,
-`snapshot`, `snapshot-first` (the same read as the first of a freshly
-loaded `page_a`, untimed goto before each rep), `snapshot-again` (the second
+`snapshot` (of the page after its status line changed: written untimed
+before each rep, as the page's click handlers write it), `snapshot-first`
+(the same read as the first of a freshly
+loaded `page_a`, untimed goto before each rep, to `page_a.html?first=<rep>`:
+never the page the last read read, which a tool that keeps its last read
+would print again), `snapshot-again` (the second
 read of a freshly loaded `page_a`, before any action: untimed goto and first
 read before each rep), `click-after-read` (`click-submit`'s click after the
 tool's own snapshot, an agent's read-then-act: reset and snapshot untimed
-before each rep), `screenshot` (at the tool's own default viewport),
+before each rep), `click-other` (a click on `page_d`, the
+listing plus two buttons that one handler on their parent serves, no
+navigation: the tool's own click on the other button, a reset and its own
+snapshot untimed before each rep. An agent rarely clicks one element twice
+running, and the other click cells do, so they miss what a tool leaves on
+the element it clicked), `screenshot` (at the tool's own default viewport),
 `screenshot-720` (the same capture after the tool's own resize command set
 a 1280x720 viewport, untimed and undone after the rep: the losses rank this
 row, since the default viewports differ), and `form-batch` (fill two fields, click submit,
 read the status — one call for tools with a batch command, four calls
-otherwise). Tools: navigera (plus `navigera (baseline)` with `baseline_ref`,
+otherwise), and last `goto-later` (`goto`'s call as the round's last op,
+after every other op, with `goto`'s rest offsets: the tables name the two
+"first after launch" and "later in the session"). Tools: navigera (plus `navigera (baseline)` with `baseline_ref`,
 and on Firefox `navigera Firefox (baseline)`; each A/B with its A/A and its
 own verdict table),
 agent-browser, playwright-cli, Playwright MCP, Chrome DevTools MCP, and
@@ -113,6 +136,18 @@ assert its dimensions equal the session's live viewport times its
 devicePixelRatio, read untimed (the tools' default viewports differ, so
 `screenshot` asserts no single size; `screenshot-720` asserts 1280x720).
 Each screenshot cell records the PNG's size and the dpr it was taken at.
+
+An A/B that decides on a few ops runs only those: `ops_cells`
+(`click-after-read,click-other,click-submit,read-text`) with `ops_rounds`
+as rounds x reps (`24x20`; at most 40x40, and 2,500 reps per arm). The
+other cells read "not run". In the three 12x5 A/B runs of a click change
+(50920823315, 50950710689, 50980003665) the noise of `click-after-read` and
+`click-other` was between the reps of one session (sd 0.8-1.5 ms), little
+between sessions (0-0.4 ms), and the arms of one round hardly moved
+together: more reps on fewer ops lower the smallest change the verdict can
+call, another order of the arms would not. Name ops the change cannot touch
+beside the deciding ones: a control that is called means the run cannot be
+trusted.
 
 The agent tools install at their newest release, except agent-browser,
 pinned to 0.45.0 (`AB_VERSION` in `bench.yml`; the `agent_browser`

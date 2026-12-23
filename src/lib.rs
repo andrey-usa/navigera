@@ -20,6 +20,7 @@ pub mod http;
 pub mod install;
 #[doc(hidden)]
 pub mod jsmin;
+mod lean;
 pub mod mcp;
 pub mod passkey;
 pub mod proc;

@@ -37,8 +37,12 @@ through SiliconFlow by default; `OPENAI_BASE_URL`, `SILICONFLOW_API_KEY`), so
 a result can be checked against a second model family.
 
 `--agent claude` runs Claude Code headless, fresh configuration per run,
-each tool as its users get it: navigera's plugin, agent-browser's own
-skill. Web tools are off; the cost is Claude Code's figure. The workflow's
+each tool as its users get it: navigera's plugin, agent-browser's,
+playwright-cli's and browser-use's own skills, and three MCP servers in Claude Code's config
+(`playwright-mcp`, `chrome-devtools-mcp`, and `chrome-devtools-mcp-slim`,
+its own three-tool mode). browser-use attaches to a Chrome the harness
+starts before the clock (the other tools start theirs inside the run), and
+its reports to its vendor are off. Web tools are off; the cost is Claude Code's figure. The workflow's
 `agent: claude` needs `ANTHROPIC_API_KEY` in the main environment (the
 agent's shell never sees it); locally, Claude Code's own sign-in works:
 
@@ -51,7 +55,8 @@ The agent reads navigera's default output, as a user's agent does. Until
 2026-11-11 its shell inherited the harness's own `NAVIGERA_OUTPUT=json`, so
 the runs below that date measured navigera on JSON lines, without the
 report of what an action changed. The report also has a cost table (new
-input, output, and an estimate at list prices): cached input costs a fiftieth of new input, so a token
+input, output, how much text the tools printed, and an estimate at list
+prices): cached input costs a fiftieth of new input, so a token
 total says little about spend. `endpoint: openrouter` with `rates` runs
 the same sessions on a model SiliconFlow does not serve.
 

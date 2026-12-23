@@ -6,6 +6,161 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-23
+
+### Security
+
+- Lightpanda 1.0.9 and later: a page opened with `target=_blank` or
+  `window.open` is a page of its own, whose first request Lightpanda
+  sends before navigera can check it, so `--allow-domains` can't stop
+  that one (Lightpanda issue
+  [#5209](https://github.com/lightpanda-io/browser/issues/5209); CI run [50494098011](https://github.com/andrey-usa/navigera/actions/runs/50494098011):
+  on 1.0.10 the refused host got the popup's request, on 1.0.8 it got
+  none). On 1.0.10, which reports such a popup, navigera now closes it
+  as soon as it starts to navigate where the allowlist refuses: in run
+  [50495300424](https://github.com/andrey-usa/navigera/actions/runs/50495300424)
+  the close came first for 40 of 40 popups (20 by a link, 20 by a
+  script), but it is a race, so the response says the popup's first
+  request may have gone out. Such a popup is never loaded in the tab.
+  1.0.9 reports popups nowhere. The docs say to use Chrome or Lightpanda
+  1.0.8 where popups must stay inside the allowlist.
+
+### Changed
+
+- The docs are at [navigera.dev](https://navigera.dev/), which opens on a
+  start page; the docs' own front page is `docs.html`. Pages keep their
+  paths, and the site also serves `install.sh` and `install.ps1`.
+- A command typed without a session that needs an open page (`fill`,
+  `click`, `ax`, `text`, `quit` and all but `goto`, `eval`, `http`, `cdp`,
+  `status` and `batch`) is refused at once and told how to start one, with
+  exit code 2. It ran in a blank browser of its own: `goto` and then
+  `fill` waited 5 seconds to say "no element", and `text` printed an
+  empty line. Commands with `--electron` run as before.
+- Compact output (the CLI's default, for agents) says the same in fewer
+  tokens. `ax` and `ax --grep` print a table row, a paragraph with links
+  or code in it, and a container of one line on one line, and leave out a
+  picture named as its link is; `start` prints the session's name alone
+  (`status` has its log, pid and socket), and `goto` leaves out the
+  address when the page opened where it was sent. A select whose choice
+  changed is told without its list of options, lines that are gone are
+  counted past ten, and "waited N ms for network quiet" is printed only
+  when the wait ran out. `--output raw` and `json`, `expect ax` and MCP
+  print what they did. With the shorter skill below, the agent eval's
+  seven tasks, 8 runs each on DeepSeek-V4.1-Flash-1214, took 18% fewer
+  input tokens [11, 29] and 12% fewer turns [6, 18] than the build
+  before, 56 of 56 passed on both (runs
+  [51185324678](https://github.com/andrey-usa/navigera/actions/runs/51185324678)
+  and [51185328941](https://github.com/andrey-usa/navigera/actions/runs/51185328941)).
+- The skill, and the plugin's, says everything once and is shorter, with an
+  example of the tree, one first call, and no turn spent on a version
+  check. A test holds both files, and what one session on the test shop
+  prints, to a size.
+- The skill no longer asks for `quit`: an idle session ends by itself
+  after 10 minutes, and agents spent a whole turn on it however it was
+  worded. It also says to close a consent banner first. Same seven
+  tasks and model: 6% fewer turns [1, 13] and 4.5% fewer new input
+  tokens [0.3, 8.7], 56 of 56 passed on both (runs
+  [51194778704](https://github.com/andrey-usa/navigera/actions/runs/51194778704)
+  and [51194839601](https://github.com/andrey-usa/navigera/actions/runs/51194839601)).
+- What an action changed in a table is told by row: a row that came or
+  went is one line with all its cells. Lines were matched by their text
+  alone, so the next page of a table said only the cells that no row of
+  the last page had (`+ cell "A-14"`, without its amount or status).
+- A read of the page patched from the last one asks for what changed in
+  the same round trip as the listener and node counts it checks first:
+  one round trip fewer per read again, and per click, fill or press
+  after a read. The answer is the same. The benchmark's ops A/B on CI
+  (run [50737971171](https://github.com/andrey-usa/navigera/actions/runs/50737971171), Chrome 158, 6 rounds, against the build
+  before): snapshot 5.25 -> 5.06 ms (-0.31 [-0.46, -0.12], its A/A
+  -0.02) and snapshot-again 5.36 -> 5.00 ms (-0.37 [-0.72, -0.06], A/A
+  -0.05); click-after-read 9.87 -> 9.19 ms is not resolved (-0.83
+  [-1.73, +0.82]); no other op resolved a change (form-batch not judged:
+  its A/A differed from itself).
+- A read finds what a user could click, and the `#id` / `.class` / icon
+  hint of each element, with less work: children kept in flat lists,
+  each element's attributes read once, each hint written once. The
+  answer is the same: on 90 saved pages (the benchmark's three and 87
+  of the test sites') the marks match the build before's exactly.
+  Measured with callgrind (the static release build, Chrome 158, the
+  benchmark's page_a, 20 reps): the marks 2.29M -> 1.30M instructions a
+  read. They are made beside the tree's index (1.21M), which now waits
+  about 0.1M on them instead of 1.1M. An `ax` made after a script
+  cleared two fields 7.80M -> 6.81M; that `ax` and the click's change
+  report after it 17.78M -> 15.81M. Too little to resolve in time on CI:
+  the ops A/B (run [50741920600](https://github.com/andrey-usa/navigera/actions/runs/50741920600), Chrome 158, 12 rounds) has snapshot
+  -0.10 ms [-0.13, -0.06], within what its A/A moved (-0.16 [-0.51,
+  +0.02]), and snapshot-again -0.09 [-0.23, +0.00]; no op resolved a
+  change.
+- A read patched from the last one, and the change report of a click,
+  fill or press after a read, do less work around the reading: the
+  elements with a listener are looked up with the same fast hash the
+  snapshot's node ids use (one lookup per element each such read), and
+  the timing and diagnostic switches are read from the environment once
+  instead of on every call (several thousand instructions a call with
+  the static build). The answer is the same. Measured with callgrind
+  (the static release build, Chrome 158, the benchmark's page_a, 20
+  reps): an `ax` made after a script cleared two fields 6.81M -> 6.51M
+  instructions; a click on the order button after a read, with its
+  change report, 7.81M -> 7.48M. No time is claimed: that is below what
+  the ops A/B resolves on CI (its A/A moved snapshot by 0.16 ms in run
+  [50741920600](https://github.com/andrey-usa/navigera/actions/runs/50741920600)).
+- A read of the page patched from the last one brings the ids of what
+  changed in its own round trip, where it asked for each in another; and
+  the record of changes it leaves for the next read takes what this one
+  just checked (the style sheets, the form controls' state, what the
+  state-dependent style rules match) instead of looking again. The
+  answer is the same. The benchmark's ops A/B on CI (run
+  [51075354828](https://github.com/andrey-usa/navigera/actions/runs/51075354828), Chrome 158, Xeon 6973P-C, 24 rounds of 20
+  reps on five ops, against the build before): click-after-read
+  9.37 -> 8.81 ms (-0.54 [-0.60, -0.41], its A/A -0.03 [-0.19, +0.17]),
+  click-other 9.64 -> 9.09 (-0.59 [-0.79, -0.45], A/A +0.04 [-0.16,
+  +0.22]), snapshot 5.25 -> 4.66 (-0.58 [-0.64, -0.54], A/A +0.01
+  [-0.01, +0.06]); click-submit and read-text, which it does not touch,
+  did not move. Two shorter runs of this change, 12 rounds of 5 reps
+  (runs [50950710689](https://github.com/andrey-usa/navigera/actions/runs/50950710689) and [50980003665](https://github.com/andrey-usa/navigera/actions/runs/50980003665)), were too noisy to
+  resolve the clicks; a run of an earlier version of it, which had a
+  defect, did ([50920823315](https://github.com/andrey-usa/navigera/actions/runs/50920823315)). agent-browser 0.45.0 is still ahead on
+  both clicks: 6.2 against 8.7 ms and 6.7 against 8.5 in the full run
+  before this change ([50994580658](https://github.com/andrey-usa/navigera/actions/runs/50994580658)).
+
+### Fixed
+
+- In the default output, an error the page threw once a click's request was
+  answered (a sign-up form whose server answers 400) was mostly never said:
+  not by the click, not by the next command, only by `errors`. The click
+  says it now, and a dialog or a new tab opened that late too. A command
+  that fails says what the page threw, and which dialogs it opened, while
+  it ran.
+- `wait --text` also takes the name of a visible control (`aria-label`,
+  `placeholder`, `alt`, `title`), as `click --text` does: a wait for
+  "Add Gear to cart", read off the tree, ran out beside the button of that
+  name because the button itself reads "Add to cart".
+- Compact output: a click that did nothing itself, on a menu the mouse
+  opens, no longer says that nothing on the page changed above the lines
+  that did.
+- Chrome: a click no longer makes its element `clickable`. The listener
+  navigera puts on the element to tell where the click went stayed there
+  until the next click, or for 10 s, and was read as the page's: a plain
+  `<div>` whose parent handles the click was reported as newly
+  `clickable` by its own click, and by each `ax` after it. A click on
+  another element then took the listener off, which had the page
+  captured whole again instead of patched from the last read. The
+  window's listener tells the same; the element has one only inside a
+  closed shadow root, and only until its click. The benchmark's ops A/B
+  on CI (run [50920818904](https://github.com/andrey-usa/navigera/actions/runs/50920818904), Chrome 158, 12 rounds, against the build
+  before the fix) has a cell for it, `click-other`, a click after a read
+  whose last click was on another button: 19.8 -> 8.5 ms (-10.98
+  [-11.93, -10.61], its A/A -0.10 [-0.49, +0.32]); no other op resolved
+  a change. agent-browser 0.45.0 takes 6.8 ms there.
+- Lightpanda 1.0.10: a page opened with `target=_blank` or `window.open`
+  is followed into the one tab again, and closed once followed (1.0.10
+  reports it only to a connection that attaches new pages as they open,
+  which navigera's Lightpanda session now does; its Lightpanda tests
+  pass on 1.0.8 and 1.0.10 in run
+  [50495300424](https://github.com/andrey-usa/navigera/actions/runs/50495300424)).
+  CI tests 1.0.10 again; 1.0.9, which reports such a page nowhere, stays
+  skipped.
+
 ## [0.20.0] - 2026-12-19
 
 ### Changed

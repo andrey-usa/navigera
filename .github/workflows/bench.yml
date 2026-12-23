@@ -31,9 +31,13 @@ on:
         required: false
         default: 'eval,cold,realworld,browse,agent,parallel,ops'
       ops_rounds:
-        description: 'ops stage: rounds of 5 reps per op (1-12; 6 gives n=30 for a noisy cell). An A/B at 12 rounds fits the job only with only=nv-serve,nv-baseline,navigera,navigera-baseline'
+        description: 'ops stage: rounds of 5 reps per op (1-12; 6 gives n=30 for a noisy cell), or RxN (R rounds of N reps, up to 40x40) with ops_cells. A long A/B fits the job only with only=nv-serve,nv-baseline,navigera,navigera-baseline'
         required: false
         default: '2'
+      ops_cells:
+        description: "ops stage: run only these ops, e.g. click-after-read,click-other,click-submit,read-text (empty = all); with ops_rounds 24x20 an A/B sees a smaller change on them"
+        required: false
+        default: ''
       mem_reps:
         description: 'Browser memory runs per contender (sessions apart from the timed reps)'
         required: false
@@ -71,6 +75,7 @@ jobs:
       REPS: ${{ inputs.reps || '3' }}
       MEM_REPS: ${{ inputs.mem_reps || '5' }}
       OPS_ROUNDS: ${{ inputs.ops_rounds || '2' }}
+      OPS_CELLS: ${{ inputs.ops_cells || '' }}
       LADDER_PSS_MS: ${{ inputs.pss_ms || '50' }}
       # agent-browser is pinned, not @latest: 0.45.1 waits for scrolling to
       # settle after every input command, two frames and 32 ms at least
@@ -80,6 +85,8 @@ jobs:
       # build_contender.py's records; ladder.py measures a compiled
       # contender only from the binary its record describes.
       LADDER_BUILDS: ${{ github.workspace }}/bench/ladder/out/builds
+      # browser-use's usage data off, its version check included.
+      ANONYMIZED_TELEMETRY: 'false'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -96,11 +103,11 @@ jobs:
             echo "::error title=agent_browser::agent_browser must be a version X.Y.Z or latest (empty = the pin); got '${AB_VERSION//[^0-9A-Za-z.+-]/?}'"
             exit 1
           fi
-          case "$OPS_ROUNDS" in
-            [1-9]|1[0-2]) ;;
-            *) echo "::error title=ops_rounds::ops_rounds must be a whole number from 1 to 12 (rounds of 5 reps per op, default 2); got '${OPS_ROUNDS//[^0-9A-Za-z.+-]/?}'"
-               exit 1 ;;
-          esac
+          if ! err=$(python3 bench/ladder/ladder.py --check-args --out-dir . \
+              "--ops-rounds=$OPS_ROUNDS" "--ops-cells=$OPS_CELLS" 2>&1); then
+            echo "::error title=ops stage size::$(printf '%s' "$err" | tail -n 1 | tr -cd '[:alnum:] .,;:()=_-')"
+            exit 1
+          fi
 
       - name: Set up Rust
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
@@ -212,9 +219,9 @@ jobs:
             echo "::notice title=agent-browser pin::measured $AB_VERSION, newest is $newest: check the pin (bench/ladder/README.md, Agent tools)"
           fi
 
-      - name: Install browser-use CLI (ops stage)
-        # Optional: the ops stage drives it via its exec model (one Python
-        # block per op against its own throwaway Chrome). A failed install
+      - name: Install browser-use CLI (agent, parallel and ops stages)
+        # Optional: driven via its exec model (one Python block per step
+        # against its own throwaway Chrome). A failed install
         # shows up under "Skipped" in the table.
         continue-on-error: true
         run: |
@@ -302,6 +309,8 @@ jobs:
           python3 bench/ladder/test_contender_builds.py
           python3 bench/ladder/test_ops_rest.py
           python3 bench/ladder/test_ab_verdict.py
+          python3 bench/ladder/test_cli_timing.py
+          python3 bench/ladder/test_agent_steps.py
           node --check bench/ladder/contenders/firefox_library.mjs
 
       - name: Generate fixtures
@@ -317,22 +326,36 @@ jobs:
           export CHROME_BIN
           mkdir -p bench/ladder/out
           python3 bench/ladder/ladder.py --out-dir bench/ladder/out \
-            --reps "$REPS" --mem-reps "$MEM_REPS" --ops-rounds "$OPS_ROUNDS" --only "$ONLY" \
+            --reps "$REPS" --mem-reps "$MEM_REPS" --ops-rounds "$OPS_ROUNDS" "--ops-cells=$OPS_CELLS" --only "$ONLY" \
             --scenarios "$SCENARIOS" 2>&1 | tee bench/ladder/out/ladder.log
 
       - name: Table as annotations (readable via the checks API)
         if: always()
         run: python3 bench/ladder/annotate.py bench/ladder/out/table.md
 
-      # Two steps: GitHub keeps 10 notices per step and publish.json needs
-      # more than 10 (fetch_publish.py joins `ladder json i/N` across them).
-      - name: Results JSON as annotations (publish.json, 1 of 2)
+      # Five steps: GitHub keeps 10 notices per step, a full run's
+      # publish.json needs 21 (run 50597274932, with goto-later on every
+      # arm) and a long A/B of a few cells (ops_rounds 24x20) more;
+      # fetch_publish.py joins `ladder json i/N` across them.
+      - name: Results JSON as annotations (publish.json, 1 of 5)
         if: success()
-        run: python3 bench/ladder/annotate.py bench/ladder/out/publish.json "ladder json" --step 1/2
+        run: python3 bench/ladder/annotate.py bench/ladder/out/publish.json "ladder json" --step 1/5
 
-      - name: Results JSON as annotations (publish.json, 2 of 2)
+      - name: Results JSON as annotations (publish.json, 2 of 5)
         if: success()
-        run: python3 bench/ladder/annotate.py bench/ladder/out/publish.json "ladder json" --step 2/2
+        run: python3 bench/ladder/annotate.py bench/ladder/out/publish.json "ladder json" --step 2/5
+
+      - name: Results JSON as annotations (publish.json, 3 of 5)
+        if: success()
+        run: python3 bench/ladder/annotate.py bench/ladder/out/publish.json "ladder json" --step 3/5
+
+      - name: Results JSON as annotations (publish.json, 4 of 5)
+        if: success()
+        run: python3 bench/ladder/annotate.py bench/ladder/out/publish.json "ladder json" --step 4/5
+
+      - name: Results JSON as annotations (publish.json, 5 of 5)
+        if: success()
+        run: python3 bench/ladder/annotate.py bench/ladder/out/publish.json "ladder json" --step 5/5
 
       - name: Failure log tail as annotations
         if: failure()
@@ -341,6 +364,9 @@ jobs:
           python3 bench/ladder/annotate.py /tmp/ladder-tail.log "ladder log tail"
 
       - name: Upload results
+        # Also when a step above failed: an annotation limit must not lose a
+        # 50-minute run's numbers.
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ladder-results

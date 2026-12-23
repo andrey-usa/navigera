@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate deterministic fixture pages for the browser-driver ladder.
 
-Three self-contained pages (no external resources — no network weather):
+Four self-contained pages (no external resources — no network weather):
   page_a.html — product listing: 500 `.card` elements, a search box + button
                 that client-side filters cards by title substring, and an
                 order form (#cust, #qty, submit #place) whose submit a script
@@ -15,6 +15,10 @@ Three self-contained pages (no external resources — no network weather):
                 The ops stage times a click on #more, so a tool's cost that
                 grows with the page (a walk of every element, a whole-page
                 query) shows against the others.
+  page_d.html — page_a's listing plus two buttons, #save and #share, that one
+                click handler on their parent serves, as pages that delegate
+                their events do (neither button has a listener of its own).
+                The ops stage clicks one after the other, a read between.
 
 Seeded RNG => byte-identical fixtures on every machine.
 """
@@ -167,11 +171,34 @@ document.getElementById('more').addEventListener('click', () => {{
 """
 
 
+def gen_page_d() -> str:
+    page = gen_page_a()
+    for old, new in (
+        ("<title>Parts listing — 500 results</title>", "<title>Parts list — save or share</title>"),
+        ('<div id="list">\n', '<div id="acts">\n<button id="save" type="button">Save list</button>\n'
+         '<button id="share" type="button">Share list</button>\n</div>\n<div id="list">\n'),
+        ("<script>\n", """<script>
+// One handler for both buttons, on their parent; the status line names the
+// button, and the counter shows a click that arrived twice.
+document.getElementById('acts').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  window.__acts = (window.__acts || 0) + 1;
+  document.getElementById('status').textContent = b.id + ': done';
+});
+"""),
+    ):
+        assert page.count(old) == 1, old
+        page = page.replace(old, new)
+    return page
+
+
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "page_a.html").write_text(gen_page_a(), encoding="utf-8")
     (OUT / "page_b.html").write_text(gen_page_b(), encoding="utf-8")
     (OUT / "page_c.html").write_text(gen_page_c(), encoding="utf-8")
+    (OUT / "page_d.html").write_text(gen_page_d(), encoding="utf-8")
     # Expected values the ladder asserts (computed from the same seed).
     expected = {
         "title_a": "Parts listing — 500 results",
@@ -194,7 +221,7 @@ def main() -> None:
         "mark_row_c": f"r{MARK_ROW}",
     }
     (OUT / "expected.json").write_text(json.dumps(expected, indent=2), encoding="utf-8")
-    for p in ("page_a.html", "page_b.html", "page_c.html"):
+    for p in ("page_a.html", "page_b.html", "page_c.html", "page_d.html"):
         print(f"wrote {OUT / p} ({(OUT / p).stat().st_size} bytes)")
 
 

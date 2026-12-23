@@ -7,7 +7,7 @@ binary. There are three ways to run it:
 |---|---|---|
 | **session** | `navigera -s <name> start`, then one command per process, then `quit` | agents' shell tools, people at a terminal |
 | **serve** | `navigera serve`; JSON commands on stdin, one JSON response per line | programs holding a pipe open |
-| **one-shot** | `navigera <command> …` | a single action (launches and closes a browser) |
+| **one-shot** | `navigera goto`, `eval`, `http`, `cdp`, `status` or `batch …`, with no session | a single action (launches and closes a browser). Any other command needs the page an earlier one opened, so without a session it is refused, with how to start one |
 
 The agent-oriented guide is [the skill](../skills/navigera/SKILL.md),
 also printed by `navigera skill`. This page is the full reference.
@@ -21,7 +21,7 @@ navigera [GLOBAL FLAGS] <command> [ARGS] [GLOBAL FLAGS]
 | global flag | meaning |
 |---|---|
 | `-s, --session <name\|path>` | named session. A bare name lives in a directory only you can enter: `$XDG_RUNTIME_DIR/navigera/<name>.sock`, else `$TMPDIR/navigera-<uid>/<name>.sock` (mode 0700; navigera refuses one that is a symlink, someone else's or open to others), `%TEMP%\navigera\` on Windows; a value with a path separator is used as the path. `$NAVIGERA_SESSION` sets a default for client calls |
-| `--output compact\|raw\|json` | what a command prints. `compact`, the default: an action that moved the page prints only its own fields and what changed (`{"title":"Saved"}`); one that left it on the same document, after an `ax` of it, prints the lines of that tree that changed (`+` new, `-` gone, `~` the same element reading differently; at most 40, then a count), read again the way that `ax` read it, waiting as `ax` does for data the action fetches, and `ok` when no line changed (after a `fill`, the field's own new value is not a change). On a large page (past 2,500 DOM nodes) a text entry (`fill`, `type`, `insert-text`) that changed nothing else is not read again: a journal kept in the page since the last read (its DOM, frames, shadow roots, form values, and the style rules that follow `:focus`, `:hover`, `:invalid`, `:has()` and the like) shows it, and the report is the same `ok`; a `check`, `uncheck` or `select` that moved only checkboxes, radios or single selects reports their lines rewritten as a read prints them; anything it can't watch (a style sheet of another origin) means a read, as before. `$NAVIGERA_CHANGE_JOURNAL=0` reads after every entry; a read prints its value (strings unquoted, the `ax` tree as text). `raw`: the result only, as it is. `json`: one JSON line per command, `{"ok":true,"result":…}` or `{"ok":false,"error":…}`, for programs. Outside `json`, errors go to stderr as `error: …` (exit code 1) and notes as `note: …`. `$NAVIGERA_OUTPUT` sets the mode for every command of a shell; a flag wins. The session remembers the state it last reported. `--compact`: `--output compact`; `--raw`: `--output raw` |
+| `--output compact\|raw\|json` | what a command prints. `compact`, the default: an action that moved the page prints only its own fields and what changed (`{"title":"Saved"}`); one that left it on the same document, after an `ax` of it, prints the lines of that tree that changed (`+` new, `-` gone, `~` the same element reading differently; at most 40, then a count, and of the lines gone at most 10; a table row that came or went is one line, whole), read again the way that `ax` read it, waiting as `ax` does for data the action fetches, and `ok` when no line changed (after a `fill`, the field's own new value is not a change). On a large page (past 2,500 DOM nodes) a text entry (`fill`, `type`, `insert-text`) that changed nothing else is not read again: a journal kept in the page since the last read (its DOM, frames, shadow roots, form values, and the style rules that follow `:focus`, `:hover`, `:invalid`, `:has()` and the like) shows it, and the report is the same `ok`; a `check`, `uncheck` or `select` that moved only checkboxes, radios or single selects reports their lines rewritten as a read prints them; anything it can't watch (a style sheet of another origin) means a read, as before. `$NAVIGERA_CHANGE_JOURNAL=0` reads after every entry; a read prints its value (strings unquoted, the `ax` tree as text, [folded](#behaviour)). `raw`: the result only, as it is. `json`: one JSON line per command, `{"ok":true,"result":…}` or `{"ok":false,"error":…}`, for programs. Outside `json`, errors go to stderr as `error: …` (exit code 1) and notes as `note: …`. `$NAVIGERA_OUTPUT` sets the mode for every command of a shell; a flag wins. The session remembers the state it last reported. `--compact`: `--output compact`; `--raw`: `--output raw` |
 | `--pretty` | pretty-print the JSON |
 | `--timeout-ms <ms>` | before the command: navigation/command timeout (default 35000). After an element command: that op's element wait (default 5000) |
 | `--wait-ms <ms>` | element ops' wait when they name no timeout, and on one `wait` for a condition, its timeout (default 5000; `$NAVIGERA_WAIT_MS`). On `start`/`serve`/`mcp` it holds for the whole session |
@@ -87,7 +87,7 @@ another process are reachable by ref only.
 
 | command | args | result |
 |---|---|---|
-| `start` | (with `-s`) | `{session, socket, log, pid}`; detached server, in a context of its own on the shared browser (started if none runs; see [Browsers and engines](#browsers-and-engines)); `already_running` if it exists |
+| `start` | (with `-s`) | `{session, socket, log, pid}` (compact: `session`); detached server, in a context of its own on the shared browser (started if none runs; see [Browsers and engines](#browsers-and-engines)); `already_running` if it exists |
 | `batch` | `[<file> \| -] [--keep-going]` | several steps in one call, one connection: one command per line as on the command line (without `navigera -s <name>`; `#` comments; quote arguments with spaces as in a shell) or JSON ops as `serve` takes them. Every line is parsed before anything runs. Stops at the first failure (`--keep-going` runs the rest). One response: `{steps, ran, results: [{step, do, result}], state, failed}` where `results` holds only what steps read or said beyond the page state (an `eval`, a `text`, a `select`'s `selected`), `state` is the page once at the end, notes carry their step (`step 3: …`) and `error` names the step and its line. `--raw` prints each result on its own line (the state when no step read anything). In compact output (the command line's default) an action says what it changed, as it does alone, except that actions one right after another report once, at the last of them: what they changed together since the last look (a change one made and the next undid is not one). A step that changed nothing says nothing, a title or URL a step changed comes last, and a batch that changed nothing prints `ok`. Without a session, the steps run on a browser launched for the batch. The shape to use for a multi-step flow: one call, one model turn |
 | `sessions` | `[--clean [--all] [--idle <s>]]` | no session needed: `{sessions: [{name, state, pid, age_s, idle_s, browser, url, memory_mib, parent}], shared_browsers: [{socket, pid, memory_mib}], memory_mib}`. `state` is `ready`, `busy` (a command is running) or `stale` (no server answers). Memory: the session server and its own browser (proportional set size on Linux, resident elsewhere); a shared browser counts once, under `shared_browsers`. `--clean` quits the sessions idle 300 s or more (`--idle <s>`), or all of them (`--all`), removes stale files and closes a shared browser no session uses any more; adds `quit`, `removed` and `freed_mib` |
 | `show` / `hide` | — | the session's browser on screen, or off it, with the same tabs (the active one stays active) and sign-ins: a `--profile` browser restarts on its profile, which keeps everything; one navigera launched is replaced by one carrying its cookies and the open tabs' storage. For a step only a person can do (a login, 2FA, a CAPTCHA). `show` needs a display. In your own browser (`--attach`), `show` brings the session's tab to the front for you and hands it to you (`quit` leaves it open), and `hide` is refused. Not for `--electron`, an app with windows of its own | state + `visible` |
@@ -243,7 +243,7 @@ page "Cart — Acme Supply" http://127.0.0.1:8765/cart (tab 0 of 2)
 | `mouse` | `move <x> <y> [--steps n]`, `down`, `up`, `click <x> <y> [--count n]`, `wheel <dx> <dy>`; `--button left\|right\|middle`; an optional target makes x/y relative to its top-left corner, scrolling it into view when that point is out of it (`down`, `up` and `wheel` with a target go to its center; a target in a cross-origin frame is refused). A `click` at viewport coordinates outside the viewport is refused; a `move` may leave it (a drag out of the window) | state, plus `mouse: {x, y, held}` (viewport CSS pixels, the buttons still held) |
 | `scroll` | `--by <px>` (default 800) or `--to top\|bottom`; the words `down`/`up [<px>]` and `top`/`bottom` mean the same; or a target to scroll into view (`--by` and `--to` scroll inside it: a list that loads more at its end). `--to bottom` at the end already waits up to 2 s for more to load, then goes to the new end | `{scrollY, scrollHeight, viewport}`; with a target `{scrollY, scrollHeight}` of the page, plus the element's `scrollTop` and `elementScrollHeight` when `--by`/`--to` scrolled inside it |
 | `upload` | target, file path(s) (positional or `--file`) | `{files}` |
-| `wait` | any of `--selector <css>` (visible), `--text <t>`, `--url <part>`, `--gone <css>`, `--js <expr>`, `--idle` (no fetch/XHR for 500 ms; also `--load networkidle`), `--download [<glob>]` (the oldest download whose file name matches that no earlier `wait --download` took, once it finishes; a canceled one is an error), `--ms <n>`; `--timeout-ms` | state + `waited_ms` (+ `download`); `--ms` alone: `{waited_ms}` |
+| `wait` | any of `--selector <css>` (visible), `--text <t>` (the page shows it, or it is in a visible element's `aria-label`, `placeholder`, `alt` or `title`), `--url <part>`, `--gone <css>`, `--js <expr>`, `--idle` (no fetch/XHR for 500 ms; also `--load networkidle`), `--download [<glob>]` (the oldest download whose file name matches that no earlier `wait --download` took, once it finishes; a canceled one is an error), `--ms <n>`; `--timeout-ms` | state + `waited_ms` (+ `download`); `--ms` alone: `{waited_ms}` |
 | `downloads` | `--clear`, `--json`, `--dir <path>` | `#n state bytes path (url)` per file the pages downloaded, saved under `--download-dir` with the name the page gave it (`report (2).csv` if taken). With `--attach` the browser keeps its own download folder and `path` is empty. `--dir` saves this session's downloads in `<path>` from now on (created if missing; kept across `reset`), apart from other sessions' and returns `{dir}` |
 | `check` / `uncheck` | target (a ref or a targeting flag) | state + `checked`, `changed`: clicks a checkbox/radio/switch only when its state differs, fails if the click didn't change it. Compact output: `ok` (or the lines it changed) when it flipped the box, `{"changed":false}` when the box was already so |
 | `dblclick` / `focus` | target | state / `{focused}` |
@@ -289,6 +289,18 @@ page "Cart — Acme Supply" http://127.0.0.1:8765/cart (tab 0 of 2)
   data for 200 ms is read about 300 ms later, with the data. A window set
   with `set network-quiet <ms>` holds after actions too. `--no-wait` (on
   `ax`, `screenshot` and `ax --grep`) skips the wait.
+- **Compact output folds the `ax` tree.** What reads the same on one line
+  is on one line: a table row (`row: "A-1042" | "Delivered"`, under
+  `columns: "Order" | "Status"`), a paragraph with links or code in it
+  (`paragraph: Read the link "log" [ref=7] url=/log first.`), a container
+  that holds a single line. A picture named as its link is, and the
+  `(selected)` mark of an option that `value=` already names, are left out.
+  Every ref, name, address and word stays. A row is not folded where that
+  would mislead: when a cell holds several lines, or when it has fewer
+  cells than the table has columns (a cell with nothing in it is not in
+  the tree). Text with `ref=` in it is never joined to another line, so a
+  page can't draw an element it does not have. `--output raw`, `json`,
+  `expect ax` and MCP have the tree unfolded, one node a line.
 - **Clicks** are trusted mouse events at the element's centre after
   scrolling it into view, once the element has stopped moving: CSS
   animations and transitions on it or an ancestor (a dialog sliding in)
@@ -647,9 +659,14 @@ MCP Registry, as `io.github.andrey-usa/navigera`.
   `goto` waits for load as on Chrome. Differences from Chrome:
   - one tab: a page opened with `target=_blank` or `window.open` is loaded in
     the current tab, and the response says so in `notes`; `tab-new` fails.
-    Lightpanda 1.0.9 reports such a page nowhere over CDP, and 1.0.10 as a
-    target of its own, which navigera does not adopt yet: on both it is not
-    followed, and the click answers with the page it was on. Use 1.0.8.
+    Lightpanda 1.0.9 reports such a page nowhere over CDP: there it is not
+    followed, and the click answers with the page it was on. From 1.0.10 it
+    is a page of its own, closed once followed, whose requests navigera
+    can't check: `--allow-domains` can't stop its first one. A popup the
+    allowlist refuses is closed at once, before that request if the close
+    wins the race, and never loaded in the tab; the response says the
+    request may have gone out. Where popups must stay inside the
+    allowlist, use Chrome or Lightpanda 1.0.8.
   - dialogs are answered from a response armed before they open: one per
     dialog, re-armed after each, so a script that opens two dialogs in a row
     gets the policy for the first and a dismissal for the second (`dialogs`

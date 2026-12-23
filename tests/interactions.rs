@@ -179,6 +179,113 @@ fn a_click_whose_click_event_lands_off_the_element_says_so() {
     assert_eq!(s.text(&["text", "--selector", "#out"]), "went");
 }
 
+/// The listener that tells where a click went is navigera's, not the page's:
+/// left on the element, it made a plain one `clickable` in the click's change
+/// report and in every read until the next click.
+#[test]
+fn a_click_leaves_its_element_no_more_clickable_than_it_was() {
+    if !chrome() {
+        return;
+    }
+    let s = Session::start("click-mark", &[]);
+    let page = "<title>Rows</title><p id=status>idle</p><div id=rows><div id=a>Alpha</div><div id=b>Beta</div></div>\
+        <script>let n = 0; document.getElementById('rows').onclick = () => document.getElementById('status').textContent = 'n' + ++n;</script>";
+    s.ok(&["goto", &format!("data:text/html,{}", page.replace('#', "%23"))]);
+    // Without the page line: its address holds the page's source.
+    let tree = || s.text(&["ax"]).lines().skip(1).collect::<Vec<_>>().join("\n");
+    let before = tree();
+    assert!(before.contains("]: Alpha Beta") && before.contains("- paragraph: idle"), "{before}");
+    for (i, id) in ["#a", "#b", "#a"].iter().enumerate() {
+        s.ok(&["click", "--selector", id]);
+        assert_eq!(tree(), before.replace("paragraph: idle", &format!("paragraph: n{}", i + 1)), "after {id}");
+    }
+}
+
+/// The watch on style rule writes stays in place from one read to the next
+/// only while it is whole: a page that put the browser's own `setProperty`
+/// back over it, then rewrote a rule through that one alone, has the text
+/// the rule shows in the click's report and in the next read.
+#[test]
+fn a_rule_written_past_a_watch_the_page_took_off_is_read() {
+    if !chrome() {
+        return;
+    }
+    let s = Session::start("rule-watch", &[]);
+    // Large enough that a click's report patches the last read, and written
+    // by the page: in its address, the rows are past a Windows command line.
+    let rows = "document.querySelector('ul').innerHTML = Array.from({length: 1500}, (_, i) => `<li>Row <b>${i}</b></li>`).join('');";
+    let page = format!(
+        "<title>Rules</title><style id=st>.late{{display:none}}</style><p id=status>idle</p><p class=late>Late text</p>\
+        <nav><button id=back>Back</button><button id=show>Show</button></nav><ul></ul>\
+        <script>{rows} const P = CSSStyleDeclaration.prototype, own = Object.getOwnPropertyDescriptor(P, 'setProperty');\
+        const held = document.getElementById('st').sheet.cssRules[0].style, say = (t) => document.getElementById('status').textContent = t;\
+        document.querySelector('nav').onclick = (e) => {{\
+        if (e.target.id === 'back') {{ Object.defineProperty(P, 'setProperty', own); say('back'); }} else {{ held.setProperty('display', 'block'); say('shown'); }} }};</script>"
+    );
+    // What an agent reads: a click says what it changed.
+    let compact = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .args(["--session", &s.name])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    compact(&["goto", &format!("data:text/html,{}", page.replace('#', "%23"))]);
+    // Without the page line: its address holds the page's source.
+    let tree = || compact(&["ax"]).lines().skip(1).collect::<Vec<_>>().join("\n");
+    assert!(!tree().contains("Late text"));
+    let back = compact(&["click", "--selector", "#back"]);
+    assert!(back.contains("paragraph: back") && !back.contains("Late text"), "{back}");
+    let shown = compact(&["click", "--selector", "#show"]);
+    assert!(shown.contains("paragraph: shown") && shown.contains("+ paragraph: Late text"), "{shown}");
+    assert!(tree().contains("paragraph: Late text"));
+}
+
+/// A page may replace the functions a patched read would ask it with: what
+/// a click added is read with the browser's own attributes and children, as
+/// a whole read has it, where the page's `getAttribute` says otherwise,
+/// where its `getAttributeNames` leaves names out, and where a form's field
+/// is called `childNodes`.
+#[test]
+fn a_page_with_a_get_attribute_of_its_own_is_read_as_it_is() {
+    if !chrome() {
+        return;
+    }
+    let s = Session::start("own-get-attribute", &[]);
+    // Large enough that a click's report patches the last read, and written
+    // by the page: in its address, the rows are past a Windows command line.
+    let rows = "document.querySelector('ul').innerHTML = Array.from({length: 1500}, (_, i) => `<li>Row <b>${i}</b></li>`).join('');";
+    let page = format!(
+        "<title>Own</title><div id=slot></div><nav><button id=add>Add</button><button id=form>Form</button></nav><ul></ul>\
+        <script>{rows} const P = Element.prototype, get = P.getAttribute, names = P.getAttributeNames;\
+        P.getAttribute = function (k) {{ return 'page ' + get.call(this, k); }};\
+        P.getAttributeNames = function () {{ return names.call(this).filter((k) => k !== 'title'); }};\
+        document.querySelector('nav').onclick = (e) => {{ document.getElementById('slot').innerHTML = e.target.id === 'add' ?\
+        '<button aria-label=Added>x</button><a href=%23k title=Tip></a>' :\
+        '<form aria-label=Fields><input name=childNodes aria-label=Kids></form>'; }};</script>"
+    );
+    // What an agent reads: a click says what it changed.
+    let compact = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .args(["--session", &s.name])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    compact(&["goto", &format!("data:text/html,{page}")]);
+    compact(&["ax"]);
+    let added = compact(&["click", "--selector", "#add"]);
+    assert!(added.contains("button \"Added\"") && added.contains("link \"Tip\""), "{added}");
+    let form = compact(&["click", "--selector", "#form"]);
+    assert!(form.contains("form \"Fields\"") && form.contains("textbox \"Kids\""), "{form}");
+}
+
 /// A locator by role and name, or by label, costs one pass over the page:
 /// each candidate's `el.labels` used to scan the document on its first read,
 /// so the first call on 12000 buttons took about 9 s. Timed at two sizes so a
@@ -2315,10 +2422,11 @@ fn a_click_reports_the_request_its_handler_queued_any_way() {
 /// focus, a `:has()` rule. A check, a radio switch and a choice are their
 /// controls' own lines, rewritten; a state a script set after the read is
 /// reported with the next entry. Compared against a session that reads
-/// the page after every entry (`NAVIGERA_CHANGE_JOURNAL=0`), and timed
-/// against it. A plain `ax` after an entry the journal answered is
-/// patched (no `DOMSnapshot.captureSnapshot` in the session's CDP trace)
-/// and says what the other session's says.
+/// the page after every entry (`NAVIGERA_CHANGE_JOURNAL=0`), whose entries
+/// read the page where the journal's read nothing (counted in each
+/// session's CDP trace). A plain `ax` after an entry the journal answered
+/// is patched (no `DOMSnapshot.captureSnapshot` in the trace) and says
+/// what the other session's says.
 #[test]
 fn a_text_entry_that_changes_nothing_else_skips_reading_the_page_again() {
     let _alone = timed_alone();
@@ -2408,7 +2516,7 @@ fn a_text_entry_that_changes_nothing_else_skips_reading_the_page_again() {
     assert!(r[7].contains("Imported tip"), "a style from an @imported sheet: {r:?}");
     assert!(r[8].contains("clicked 1") && !r[8].contains("Lovelace") && !r[8].contains("first note"), "{r:?}");
     assert!(r[9].contains("~ checkbox \"Agree\" [checked, ref="), "{r:?}");
-    assert!(r[10].contains("value=\"Large\"") && r[10].contains("\"Large (selected)\""), "{r:?}");
+    assert!(r[10].starts_with("~ combobox") && r[10].ends_with("value=\"Large\""), "{r:?}");
     assert!(r[11].contains("~ radio \"Ground\" [ref=") && r[11].contains("~ radio \"Air\" [checked, ref="), "{r:?}");
     assert!(r[13].contains("~ checkbox \"Later\" [checked, ref="), "a state a script set after the read: {r:?}");
     assert!(
@@ -2416,22 +2524,40 @@ fn a_text_entry_that_changes_nothing_else_skips_reading_the_page_again() {
         "{r:?}"
     );
     assert!(r[15].contains("closed changed"), "inside a closed shadow root: {r:?}");
-    let best = |name: &str| {
-        (0..3)
-            .map(|i| {
-                compact(name, &["goto", &page]);
-                compact(name, &["ax"]);
-                let t = std::time::Instant::now();
-                assert_eq!(compact(name, &["fill", "--selector", "#name", &format!("v{i}")]), "ok");
-                t.elapsed().as_secs_f64() * 1000.0
-            })
-            .fold(f64::MAX, f64::min)
-    };
-    let (journal, read) = (best(&sessions[0].0), best(&sessions[1].0));
-    assert!(
-        journal < read * 0.75,
-        "an entry with the journal took {journal:.0} ms, reading the page again {read:.0} ms"
-    );
+    // Whether an entry read the page again is counted in the session's CDP
+    // trace, not timed (a wall-clock ratio is decided by the runner's
+    // load): every tree read on Chrome asks for the page's node count
+    // first, a whole read captures the page, a patched one asks for its
+    // listeners. The session without the journal sends them for each
+    // entry, and an `ax` after the journal's entry (a patched read) sends
+    // them too, so the journal's entry that sends none read nothing.
+    const READS: [&str; 3] =
+        ["\"Memory.getDOMCounters\"", "\"DOMSnapshot.captureSnapshot\"", "\"DOMDebugger.getEventListeners\""];
+    let trace = |on: &str| std::fs::read_to_string(trace_of(on)).unwrap_or_default();
+    let reads_after =
+        |on: &str, from: usize| trace(on).lines().skip(from).filter(|l| READS.iter().any(|m| l.contains(m))).count();
+    for (name, on) in &sessions {
+        let mut best = f64::MAX;
+        for i in 0..3 {
+            compact(name, &["goto", &page]);
+            compact(name, &["ax"]);
+            let from = trace(on).lines().count();
+            let t = std::time::Instant::now();
+            assert_eq!(compact(name, &["fill", "--selector", "#name", &format!("v{i}")]), "ok");
+            best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+            let entry = reads_after(on, from);
+            let from = trace(on).lines().count();
+            compact(name, &["ax"]);
+            let look = reads_after(on, from);
+            assert!(look > 0, "journal {on}: the ax after an entry sent none of {READS:?}");
+            if *on == "1" {
+                assert_eq!(entry, 0, "an entry the journal answered read the page again ({entry} read commands)");
+            } else {
+                assert!(entry > 0, "an entry without the journal sent none of {READS:?}");
+            }
+        }
+        eprintln!("an entry with journal {on}: best of 3 {best:.0} ms");
+    }
     // A read after each entry the journal answered.
     let captures = |on: &str| {
         std::fs::read_to_string(trace_of(on))
@@ -2598,7 +2724,7 @@ fn a_click_on_a_large_page_reads_only_what_it_changed() {
     let r = &reports[0];
     assert!(r[0].contains("edited 1"), "{r:?}");
     assert!(r[1].contains("Inserted"), "a row added: {r:?}");
-    assert!(r[2].contains("- cell \"SKU-00004\""), "a row removed: {r:?}");
+    assert_eq!(r[2], "- row: \"SKU-00004\" | \"Item 4\" | \"4.99\"", "a row removed: {r:?}");
     assert!(r[3].contains("Alpha"), "a menu a sibling rule shows: {r:?}");
     assert!(r[4].contains("Hidden section"), "{r:?}");
     assert!(r[5].contains("Dialog text"), "{r:?}");
@@ -3724,4 +3850,54 @@ fn page_functions_are_kept_on_a_store_of_each_document() {
     for call in calls {
         assert!(call["params"]["arguments"][0].get("objectId").is_some(), "the store named first: {call}");
     }
+}
+
+/// What the page did while a click's own report waited for its request (a
+/// handler that throws, or opens a dialog or a tab, once the answer is in) is in the
+/// click's answer: the read that finds what the click changed met it, and
+/// used to drop it, so no command ever said it.
+#[test]
+fn what_the_page_does_once_a_request_is_answered_is_said() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("late-throw", &[]);
+    // As an agent reads it: the answer, and the notes beside it.
+    let compact = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .args(["--session", &s.name])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout)).trim().to_string()
+    };
+    compact(&["goto", &format!("{}/many-rules", site.url)]);
+    let page = "document.body.innerHTML = '<button id=throw>Throw</button><button id=ask>Ask</button><button id=tab>Tab</button>'; \
+        const after = (id, then) => document.getElementById(id).onclick = async () => { await fetch(location.href); then(); }; \
+        after('throw', () => { throw new Error('late') }); after('ask', () => alert('refused')); \
+        after('tab', () => window.open(location.href));";
+    compact(&["eval", page]);
+    compact(&["ax"]);
+    let mut said = Vec::new();
+    for _ in 0..5 {
+        let click = compact(&["click", "--selector", "#throw"]);
+        said.push(format!("{click}\n{}", compact(&["ax"])));
+    }
+    let once = |a: &String| a.matches("note: the page threw Error: late").count() == 1;
+    assert!(said.iter().all(once), "each error is said once, by the click or the read after it: {said:#?}");
+    let ask = format!("{}\n{}", compact(&["click", "--selector", "#ask"]), compact(&["ax"]));
+    assert_eq!(ask.matches("alert dialog \"refused\"").count(), 1, "{ask}");
+    // Unsaid, the next command would read another page than the agent thinks.
+    let tab = format!("{}\n{}", compact(&["click", "--selector", "#tab"]), compact(&["title"]));
+    assert_eq!(tab.matches("opened 1 new tab(s); now on tab 1").count(), 1, "{tab}");
+    // A command that fails says what the page did meanwhile too.
+    compact(&[
+        "eval",
+        "setTimeout(() => { setTimeout(() => { throw new Error('gone wrong') }, 0); alert('sorry') }, 100)",
+    ]);
+    let failed = compact(&["wait", "--text", "Never", "--timeout-ms", "500"]);
+    assert!(
+        failed.contains("not seen within") && failed.contains("Error: gone wrong") && failed.contains("\"sorry\""),
+        "{failed}"
+    );
 }

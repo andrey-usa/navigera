@@ -1,7 +1,7 @@
 blank_issues_enabled: true
 contact_links:
   - name: Documentation
-    url: https://andrey-usa.github.io/navigera/
+    url: https://navigera.dev/
     about: Install, guides, the reference and the benchmarks.
   - name: A security problem
     url: https://github.com/andrey-usa/navigera/security/advisories/new

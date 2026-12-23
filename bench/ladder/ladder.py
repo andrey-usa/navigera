@@ -80,6 +80,9 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from agent_steps import first_page_ms, step_ms  # noqa: E402  (same directory)
+
 # navigera prints compact output by default; this reads its JSON lines.
 os.environ.setdefault("NAVIGERA_OUTPUT", "json")
 
@@ -206,7 +209,19 @@ OPTIONAL_SCENARIOS = ("eval", "cold", "realworld", "browse", "agent", "parallel"
 # Matched-operation per-call stage: one call per op, warm session.
 OPS = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
        "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
-       "snapshot-again", "click-after-read", "click-large", "click-large-first")
+       "snapshot-again", "click-after-read", "click-other", "click-large",
+       "click-large-first", "goto-later")
+# Two cells of one call at two places in the round, named so a reader
+# tells them apart: goto is the round's first op after the launch,
+# goto-later the same goto as the round's last op.
+OP_LABELS = {"goto": "first after launch", "goto-later": "later in the session"}
+
+
+def op_name(op: str) -> str:
+    """An op as the tables name it: `op`, and its OP_LABELS note if any."""
+    return f"`{op}` ({OP_LABELS[op]})" if op in OP_LABELS else f"`{op}`"
+
+
 # The default-viewport screenshot captures each tool's own viewport (different
 # pixel counts), so the losses compare screenshot-720 (one viewport) instead.
 OPS_NOT_RANKED = ("screenshot",)
@@ -214,9 +229,19 @@ OPS_NOT_RANKED = ("screenshot",)
 # minute shifts every tool alike, and the cell is the median of 10.
 # --ops-rounds raises the rounds (alternating order, 5 reps each) for a
 # noisy cell; the bound keeps the stage's time in hand.
+#
+# An A/B narrowed to the cells it decides on (--ops-cells) spends its time
+# there: up to 40 rounds of up to 40 reps (--ops-rounds 24x20). In three
+# A/B runs (50920823315, 50950710689, 50980003665) a click cell's noise was
+# almost all between one session's reps (sd 0.8-1.5 ms; between sessions
+# 0-0.4; the arms of one round hardly moved together), so it takes more
+# reps, not another order of the arms, to see a smaller change. The bound
+# on an arm's reps keeps the stage inside the job.
 OPS_ROUNDS = 2
 OPS_REPS_PER_ROUND = 5
 OPS_ROUNDS_MAX = 12
+OPS_NARROW_MAX = 40
+OPS_ARM_REPS_MAX = 2500
 # A capture answers on Chrome's 60 Hz frame grid: one frame (~17 ms) or two
 # (~31 ms), by the phase the request lands on. ops_agent.py jitters each
 # rest by a seeded offset in [0, 1/60 s), the same for every tool, so every
@@ -241,15 +266,43 @@ def ops_rest_seed() -> int:
     return random.SystemRandom().randrange(2 ** 31)
 
 
-def ops_rounds_arg(text: str) -> int:
-    """--ops-rounds: a whole number of rounds from 1 to OPS_ROUNDS_MAX."""
-    n = int(text) if text.strip().isdigit() else 0
-    if not 1 <= n <= OPS_ROUNDS_MAX:
+def ops_rounds_arg(text: str) -> tuple[int, int]:
+    """--ops-rounds: R or RxN, R rounds of N reps per op (default 5), as
+    whole numbers; ops_size_error bounds them once the cells are known."""
+    m = re.fullmatch(r"([0-9]{1,4})(?:x([0-9]{1,4}))?", text.strip(), re.ASCII)
+    if not m or not int(m[1]) or (m[2] and not int(m[2])):
         raise argparse.ArgumentTypeError(
-            f"{text!r}: give a whole number of rounds from 1 to {OPS_ROUNDS_MAX} "
-            f"({OPS_REPS_PER_ROUND} reps per op each, so n = rounds x {OPS_REPS_PER_ROUND}; "
-            f"default {OPS_ROUNDS})")
-    return n
+            f"{text!r}: give R (rounds of {OPS_REPS_PER_ROUND} reps per op, e.g. 6) or RxN "
+            f"(R rounds of N reps, e.g. 24x20, with --ops-cells); default {OPS_ROUNDS}")
+    return int(m[1]), int(m[2] or OPS_REPS_PER_ROUND)
+
+
+def ops_cells_arg(text: str) -> tuple[str, ...]:
+    """--ops-cells: op names, comma-separated, in the round's own order
+    whatever order they are given in; empty = every op."""
+    want = {x.strip() for x in text.split(",") if x.strip()}
+    unknown = sorted(want - set(OPS))
+    if unknown:
+        raise argparse.ArgumentTypeError(
+            f"no op named {', '.join(unknown)}; the ops are {', '.join(OPS)}")
+    return tuple(op for op in OPS if op in want) or OPS
+
+
+def ops_size_error(rounds: int, reps: int, cells: tuple[str, ...]) -> str | None:
+    """Why this many rounds, reps and cells is too long a stage, and what
+    to change; None when it fits."""
+    if cells == OPS:
+        if reps != OPS_REPS_PER_ROUND or rounds > OPS_ROUNDS_MAX:
+            return (f"--ops-rounds {rounds}x{reps} on every op: at most {OPS_ROUNDS_MAX} rounds of "
+                    f"{OPS_REPS_PER_ROUND} reps; for more, name the ops that decide with --ops-cells")
+    elif rounds > OPS_NARROW_MAX or reps > OPS_NARROW_MAX:
+        return (f"--ops-rounds {rounds}x{reps}: at most {OPS_NARROW_MAX} rounds and "
+                f"{OPS_NARROW_MAX} reps a round")
+    total = rounds * reps * len(cells)
+    if total > OPS_ARM_REPS_MAX:
+        return (f"--ops-rounds {rounds}x{reps} on {len(cells)} ops is {total} reps per arm, more than "
+                f"{OPS_ARM_REPS_MAX}: fewer rounds, reps or --ops-cells")
+    return None
 
 
 def ops_rank_ms(op: str, cell: dict):
@@ -933,9 +986,9 @@ AGENT_DAEMON_MARKERS = (b"agent-browser", b"playwright-cli", b"@playwright/cli",
                         # daemons above.
                         b"browser-host")
 
-# Agent steps outside the canonical session (cli_agent.EXTRA_OPS): reported
-# on their own, left out of the total and the per-step mean.
-AGENT_EXTRA_OPS = ("snapshot b", "start warm", "quit warm")
+# Sessions per agent tool. The tools are within a few ms of each other per
+# step, less than one session varies: medians of these, not the best one.
+AGENT_REPS = 9
 
 
 def kill_agent_daemons() -> None:
@@ -964,11 +1017,11 @@ def kill_agent_daemons() -> None:
 def bench_agent(tools: dict[str, list[str]], env: dict, out_dir: Path,
                 chrome_tag: str, expected: dict, base_extract: str | None) -> dict:
     """Agent-style CLI scenario (contenders/cli_agent.py): every step is its own
-    process against a warm background session. Best of 3 by total wall."""
+    process against a warm background session. Medians of AGENT_REPS runs."""
     # Interleaved like the ladder's reps: each tool's first run, then each
-    # tool's second in the reverse order, then the third.
+    # tool's second in the reverse order, and so on.
     runs_by: dict[str, list] = {name: [] for name in tools}
-    for rep in range(3):
+    for rep in range(AGENT_REPS):
         for name in (list(tools) if rep % 2 == 0 else list(reversed(list(tools)))):
             extra = tools[name]
             runs = runs_by[name]
@@ -981,7 +1034,7 @@ def bench_agent(tools: dict[str, list[str]], env: dict, out_dir: Path,
             try:
                 _, _, _, out = run_once(cmd, env, 300, chrome_tag)
             except RuntimeError as e:
-                print(f"  [agent] {name} rep {rep + 1}/3: FAILED ({e})", flush=True)
+                print(f"  [agent] {name} rep {rep + 1}/{AGENT_REPS}: FAILED ({e})", flush=True)
                 runs.append({"ok": False, "error": " ".join(str(e).split())[-400:]})
                 continue
             doc = json.loads(out.decode().strip().splitlines()[-1])
@@ -991,22 +1044,34 @@ def bench_agent(tools: dict[str, list[str]], env: dict, out_dir: Path,
                    "title_b": expected["title_b"], "rows_b": expected["rows_b"]}
             ok = counts == exp and (base_extract is None
                                     or normalized_extract(str(extract)) == base_extract)
-            ops = [s["ms"] for s in doc["steps"]
-                   if s["op"] not in ("start", "close", "exit") + AGENT_EXTRA_OPS]
+            first, step = first_page_ms(doc["steps"]), step_ms(doc["steps"])
             runs.append({"ok": ok, "wall_s": doc["wall_s"], "steps": doc["steps"],
                          "total_wall_s": doc.get("total_wall_s"), "calls": doc.get("calls"),
-                         "op_mean_ms": sum(ops) / len(ops),
+                         "first_page_ms": first, "step_ms": step,
                          "snapshot_bytes": doc["snapshot_bytes"],
                          "snapshot_b_bytes": doc.get("snapshot_b_bytes"), "counts": counts})
-            print(f"  [agent] {name} rep {rep + 1}/3: wall {doc['wall_s']:.2f}s "
-                  f"op mean {sum(ops) / len(ops):.1f} ms ok={ok}", flush=True)
+            print(f"  [agent] {name} rep {rep + 1}/{AGENT_REPS}: wall {doc['wall_s']:.2f}s"
+                  + (f" first page {first:.0f} ms, step {step:.1f} ms" if step else "") + f" ok={ok}", flush=True)
     kill_agent_daemons()
     results = {}
     for name, runs in runs_by.items():
         good = [r for r in runs if r.get("ok")]
-        best = min(good, key=lambda r: r["wall_s"]) if good else (runs[0] if runs else {})
-        results[name] = {"runs": runs, "best": best}
+        results[name] = {"runs": runs, "mid": agent_medians(good) if good else (runs[0] if runs else {})}
     return results
+
+
+def agent_medians(good: list[dict]) -> dict:
+    """One tool's sessions as one: every time the median over them (each
+    step's too), the rest (counts, sizes, calls) as in the last, which the
+    gate holds equal."""
+    out = dict(good[-1])
+    for key in ("wall_s", "total_wall_s", "first_page_ms", "step_ms"):
+        have = [r[key] for r in good if r.get(key) is not None]
+        out[key] = statistics.median(have) if have else None
+    by_op = [{s["op"]: s["ms"] for s in r["steps"]} for r in good]
+    out["steps"] = [{"op": s["op"], "ms": round(statistics.median(m[s["op"]] for m in by_op if s["op"] in m), 2)}
+                    for s in good[-1]["steps"]]
+    return out
 
 
 def bench_parallel(tools: dict[str, str], env: dict, chrome_tag: str) -> dict:
@@ -1107,6 +1172,9 @@ def ab_verdict(ops_results: dict, head: str = "navigera",
     out = []
     for i, op in enumerate(OPS):
         cells = [r["cells"].get(op) or {} for r in arms]
+        if any(c.get("not_run") for c in cells):
+            # Left out by --ops-cells: no verdict, and no row for one.
+            continue
         ab, same = round_diffs(cells[0], cells[1]), round_diffs(cells[0], cells[2])
         if len(ab) < 3 or len(same) < 3:
             out.append({"op": op, "verdict": f"not judged ({min(len(ab), len(same))} paired rounds)"})
@@ -1147,10 +1215,10 @@ def ab_verdict_lines(verdicts_by_engine: dict) -> list[str]:
             if "ab_ms" in v:
                 d, lo, hi = v["ab_ms"]
                 a, alo, ahi = v["aa_ms"]
-                lines.append(f"| `{v['op']}` | {v['verdict']} | {d:+.2f} [{lo:+.2f}, {hi:+.2f}] | "
+                lines.append(f"| {op_name(v['op'])} | {v['verdict']} | {d:+.2f} [{lo:+.2f}, {hi:+.2f}] | "
                              f"{a:+.2f} [{alo:+.2f}, {ahi:+.2f}] | {v['rounds']} |")
             else:
-                lines.append(f"| `{v['op']}` | {v['verdict']} | — | — | — |")
+                lines.append(f"| {op_name(v['op'])} | {v['verdict']} | — | — | — |")
         lines.append("")
     return lines
 
@@ -1179,7 +1247,7 @@ def ops_loss_lines(ops_results: dict, ops_cols: list[str]) -> list[str]:
                 cell = ops_results[other]["cells"][op]
                 stat = "mean " if op in OPS_MEAN_RANKED else ""
                 if cell.get("complete") and ops_rank_ms(op, cell) < ops_rank_ms(op, own):
-                    losses.append(f"{op}: {other} {stat}{ops_rank_ms(op, cell):.1f} ms "
+                    losses.append(f"{op_name(op)}: {other} {stat}{ops_rank_ms(op, cell):.1f} ms "
                                   f"vs {ops_rank_ms(op, own):.1f} ms")
         lines.append(f"Losses for `{baseline}` (complete cells only; "
                      "screenshot at one viewport, `screenshot-720`):")
@@ -1270,25 +1338,27 @@ OPS_ARM_SLUGS = {ops_slug(label) for label in (
 
 def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
               expected: dict, ops_only: set[str] | None = None,
-              rounds: int = OPS_ROUNDS) -> tuple[dict, dict]:
+              rounds: int = OPS_ROUNDS, reps: int = OPS_REPS_PER_ROUND,
+              ops: tuple[str, ...] = OPS) -> tuple[dict, dict]:
     """Matched-operation per-call stage: one call per op, warm
-    session, median of rounds x 5 (default 10) per cell.
+    session, median of rounds x reps (default 2 x 5) per cell.
 
     Rounds are the OUTER loop and tools the inner loop: odd rounds run the
     tools in order, even rounds in REVERSED tool order, so no tool always runs
     first or last and a slow first round cannot bias one tool. Each tool
-    runs contenders/ops_agent.py once per round (5 reps a round); the cell
+    runs contenders/ops_agent.py once per round (`reps` reps); the cell
     merges every round. A tool that is not installed, or whose session will
     not start, is recorded in the skipped map with the reason — never as a
     zero.
 
-    Completeness: a cell is complete only with all rounds x 5
+    Completeness: a cell is complete only with all rounds x reps
     expected reps and no round errors. Partial samples stay in the cell
     (runs_ms, incomplete=true) and are shown as 'incomplete (n/N)' in the
     table, but are left out of rankings, ratios and the losses page.
 
     ops_only (arm slugs from --only, e.g. navigera-firefox): run only those
-    arms; empty runs every arm available.
+    arms; empty runs every arm available. ops (--ops-cells): run only
+    these; the other cells say they were not run.
     """
     import shutil
 
@@ -1352,8 +1422,9 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
         slug = ops_slug(label)
         state[label] = {
             "extra": extra, "slug": slug,
-            "cells": {op: {"runs_ms": [], "calls": 1, "ok": True,
-                           "errors": []} for op in OPS},
+            "cells": {op: {"runs_ms": [], "calls": 1, "ok": True, "errors": [],
+                           **({} if op in ops else {"not_run": "not in --ops-cells"})}
+                      for op in OPS},
             "round_errors": [],
         }
     seed = ops_rest_seed()
@@ -1361,7 +1432,7 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
     # The rounds go with the offsets: rep k's offset is the same whatever
     # the rounds, so a longer run extends a shorter one's sequence.
     OPS_REST.update({"seed": seed, "frame_ms": round(1000 / 60, 3),
-                     "rounds": rounds, "reps_per_round": OPS_REPS_PER_ROUND, "offsets_ms": {}})
+                     "rounds": rounds, "reps_per_round": reps, "offsets_ms": {}})
     print(f"== matched operations: rest offsets seeded {seed}", flush=True)
     for rnd in range(rounds):
         order = list(tools) if rnd % 2 == 0 else list(reversed(list(tools)))
@@ -1375,9 +1446,9 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
             round_dir = out_dir / "ops" / f"r{rnd}"
             round_dir.mkdir(parents=True, exist_ok=True)
             cmd = [sys.executable, str(CONTENDERS / "ops_agent.py"), *st["extra"],
-                   "--reps", str(OPS_REPS_PER_ROUND), "--out", str(round_dir),
+                   "--reps", str(reps), "--ops", ",".join(ops), "--out", str(round_dir),
                    "--tag", slug,
-                   "--rest-seed", str(seed), "--rep-offset", str(rnd * OPS_REPS_PER_ROUND),
+                   "--rest-seed", str(seed), "--rep-offset", str(rnd * reps),
                    "--session", f"ops-{slug}-{rnd}-{os.getpid()}"]
             try:
                 _, _, _, out = run_once(cmd, env, 600, chrome_tag)
@@ -1408,11 +1479,11 @@ def bench_ops(contenders: dict, env: dict, out_dir: Path, chrome_tag: str,
                 # The same offsets for every tool: the first transcript of
                 # the round records them.
                 offs = OPS_REST["offsets_ms"].setdefault(op, [])
-                if len(offs) == rnd * OPS_REPS_PER_ROUND and cell.get("rest_offsets_ms"):
+                if len(offs) == rnd * reps and cell.get("rest_offsets_ms"):
                     offs.extend(cell["rest_offsets_ms"])
             print(f"  [ops] {label} round {rnd + 1}/{rounds}: done", flush=True)
     results: dict[str, dict] = {}
-    expected_reps = rounds * OPS_REPS_PER_ROUND
+    expected_reps = rounds * reps
     for label, st in state.items():
         cells = st["cells"]
         round_errors = st["round_errors"]
@@ -1647,21 +1718,24 @@ def write_publish_json(out_dir: Path, results: dict, contenders: dict,
         "notes": NOTES,
         "skipped": SKIPPED,
         "build_failed": BUILD_FAILED,
-        **({"ops_rest": OPS_REST} if OPS_REST else {}),
+        **({"ops_rest": OPS_REST, "op_labels": OP_LABELS} if OPS_REST else {}),
         # Browser memory: separate runs of the session, PSS swept this often.
         "mem_reps": mem_reps,
         "pss_ms": PSS_MS,
+        "agent_reps": AGENT_REPS,
         "agent_cli": [
             {"name": name,
-             "ok": bool(r["best"].get("ok")),
-             "wall_s": r3(r["best"].get("wall_s")),
+             "ok": bool(r["mid"].get("ok")) and all(x.get("ok") for x in r["runs"]),
+             "wall_s": r3(r["mid"].get("wall_s")),
              "runs_wall_s": [r3(x.get("wall_s")) for x in r["runs"]],
-             "op_mean_ms": r3(r["best"].get("op_mean_ms")),
-             "total_wall_s": r3(r["best"].get("total_wall_s")),
-             "calls": r["best"].get("calls"),
-             "snapshot_bytes": r["best"].get("snapshot_bytes"),
-             "snapshot_b_bytes": r["best"].get("snapshot_b_bytes"),
-             "steps": r["best"].get("steps"),
+             "first_page_ms": r3(r["mid"].get("first_page_ms")),
+             "step_ms": r3(r["mid"].get("step_ms")),
+             "runs_step_ms": [r3(x.get("step_ms")) for x in r["runs"]],
+             "total_wall_s": r3(r["mid"].get("total_wall_s")),
+             "calls": r["mid"].get("calls"),
+             "snapshot_bytes": r["mid"].get("snapshot_bytes"),
+             "snapshot_b_bytes": r["mid"].get("snapshot_b_bytes"),
+             "steps": r["mid"].get("steps"),
              **({"errors": [x["error"] for x in r["runs"] if x.get("error")]}
                 if any(x.get("error") for x in r["runs"]) else {})}
             for name, r in (agent_results or {}).items()
@@ -1720,9 +1794,17 @@ def main() -> int:
                          "e.g. nv-serve,gorod — for fast, narrow CI iterations; "
                          "ops arm slugs (navigera-firefox, vibium-firefox-api, ...) "
                          "narrow the ops stage to those arms")
-    ap.add_argument("--ops-rounds", type=ops_rounds_arg, default=OPS_ROUNDS,
+    ap.add_argument("--ops-rounds", type=ops_rounds_arg, metavar="R[xN]",
+                    default=(OPS_ROUNDS, OPS_REPS_PER_ROUND),
                     help=f"rounds of the ops stage, {OPS_REPS_PER_ROUND} reps per op each "
-                         f"(1-{OPS_ROUNDS_MAX}, default {OPS_ROUNDS}): more for a noisy cell")
+                         f"(1-{OPS_ROUNDS_MAX}, default {OPS_ROUNDS}): more for a noisy cell; "
+                         f"RxN = R rounds of N reps, up to {OPS_NARROW_MAX}x{OPS_NARROW_MAX}, "
+                         "with --ops-cells")
+    ap.add_argument("--ops-cells", type=ops_cells_arg, default=OPS, metavar="OP,OP",
+                    help="run only these ops of the ops stage (default: all), for an A/B "
+                         "that decides on a few cells: " + ", ".join(OPS))
+    ap.add_argument("--check-args", action="store_true",
+                    help="check the options and stop (the bench job does, before its builds)")
     ap.add_argument("--scenarios", default=",".join(OPTIONAL_SCENARIOS),
                     help="optional stages besides the always-on session gate: "
                          + ",".join(OPTIONAL_SCENARIOS))
@@ -1740,6 +1822,11 @@ def main() -> int:
     unknown = scenarios - set(OPTIONAL_SCENARIOS)
     if unknown:
         ap.error(f"unknown scenarios: {sorted(unknown)}")
+    ops_rounds, ops_reps = args.ops_rounds
+    if size_error := ops_size_error(ops_rounds, ops_reps, args.ops_cells):
+        ap.error(size_error)
+    if args.check_args:
+        return 0
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2002,6 +2089,9 @@ def main() -> int:
             ("Playwright MCP", "pwmcp", "PLAYWRIGHT_MCP", "playwright-mcp", "npm i -g @playwright/mcp"),
             ("Chrome DevTools MCP", "cdmcp", "CHROME_DEVTOOLS_MCP", "chrome-devtools-mcp",
              "npm i -g chrome-devtools-mcp"),
+            ("Chrome DevTools MCP --slim", "cdslim", "CHROME_DEVTOOLS_MCP", "chrome-devtools-mcp",
+             "npm i -g chrome-devtools-mcp"),
+            ("browser-use", "bu", "BROWSER_USE", "browser-use", "pip install 'browser-use[cli]'"),
         ]:
             found = os.environ.get(env_var) or shutil.which(binary)
             if found:
@@ -2027,6 +2117,8 @@ def main() -> int:
             ("playwright-cli", "pw", "PLAYWRIGHT_CLI", "playwright-cli"),
             ("Playwright MCP", "pwmcp", "PLAYWRIGHT_MCP", "playwright-mcp"),
             ("Chrome DevTools MCP", "cdmcp", "CHROME_DEVTOOLS_MCP", "chrome-devtools-mcp"),
+            ("Chrome DevTools MCP --slim", "cdslim", "CHROME_DEVTOOLS_MCP", "chrome-devtools-mcp"),
+            ("browser-use", "bu", "BROWSER_USE", "browser-use"),
         ]:
             found = os.environ.get(env_var) or shutil.which(binary)
             if found:
@@ -2038,7 +2130,7 @@ def main() -> int:
     ops_results: dict = {}
     if "ops" in scenarios:
         ops_results, _ = bench_ops(contenders, env, out_dir, chrome_tag, expected, ops_only,
-                                   args.ops_rounds)
+                                   ops_rounds, ops_reps, args.ops_cells)
         for engine, head, base, aa in AB_ARMS:
             verdicts = ab_verdict(ops_results, head, base, aa)
             if not verdicts:
@@ -2200,31 +2292,34 @@ def main() -> int:
         lines.extend(build_failed_rows(failed_builds, 5))
         lines.append("")
     if agent_results:
-        lines.append("### agent tools: one CLI process (or one MCP tools/call) per step, warm session (best of 3)")
+        lines.append("### agent tools: one CLI process (or one MCP tools/call) per step, warm session "
+                     f"(medians of {AGENT_REPS})")
         lines.append("")
-        lines.append("| tool | kind | calls | total wall | mean per call | snapshot | snapshot output | "
-                     "1000-row snapshot | its output | 2nd session start | gate |")
-        lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
+        lines.append("| tool | kind | calls | total wall | start to first page | mean per step after | snapshot | "
+                     "snapshot output | 1000-row snapshot | its output | 2nd session start | gate |")
+        lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
         for name, r in agent_results.items():
-            b = r["best"]
+            b = r["mid"]
             kind = "MCP" if "MCP" in name else "CLI"
             if not b.get("wall_s"):
                 err = next((x.get("error", "") for x in r["runs"] if x.get("error")), "")
-                lines.append(f"| `{name}` | {kind} | — | failed | — | — | — | — | — | — | ✗ {err[-160:].replace('|', '/')} |")
+                lines.append(f"| `{name}` | {kind} | — | failed | — | — | — | — | — | — | — | ✗ {err[-160:].replace('|', '/')} |")
                 continue
-            step_ms = {st["op"]: st["ms"] for st in b.get("steps") or []}
-            snap_b = step_ms.get("snapshot b")
-            warm = step_ms.get("start warm")
-            lines.append(f"| `{name}` | {kind} | {b.get('calls') or '—'} | {b['wall_s']:.2f}s | {b['op_mean_ms']:.1f} ms | "
-                         f"{step_ms.get('snapshot', 0):.0f} ms | {b['snapshot_bytes'] / 1024:.1f} KB | "
+            op_ms = {st["op"]: st["ms"] for st in b.get("steps") or []}
+            snap_b = op_ms.get("snapshot b")
+            warm = op_ms.get("start warm")
+            lines.append(f"| `{name}` | {kind} | {b.get('calls') or '—'} | {b['wall_s']:.2f}s | "
+                         + (f"{b['first_page_ms']:.0f} ms | {b['step_ms']:.1f} ms | " if b.get("step_ms") else "— | — | ")
+                         + f"{op_ms.get('snapshot', 0):.0f} ms | {b['snapshot_bytes'] / 1024:.1f} KB | "
                          + (f"{snap_b:.0f} ms | {(b.get('snapshot_b_bytes') or 0) / 1024:.1f} KB | "
                             if snap_b is not None else "— | — | ")
                          + (f"{warm:.0f} ms | " if warm is not None else "— | ")
                          + f"{'✓' if b['ok'] else '✗'} |")
         lines.append("")
-        lines.append("Snapshot output is each tool's default (what an agent reads). The 1000-row snapshot "
-                     "and the 2nd session start are extra steps, outside the total. `navigera (batch)` puts "
-                     "the known steps in three `batch` calls (per step = per call).")
+        lines.append("Start to first page: from nothing running to the listing page open. Snapshot output is each "
+                     "tool's default (what an agent reads); `--slim` has no snapshot, so its row reads the page's "
+                     "text. The 1000-row snapshot and the 2nd session start are extra steps, outside the total. "
+                     "`navigera (batch)` puts the known steps in three `batch` calls, so it has no time per step.")
         lines.append("")
     if ops_results:
         # Fixed column order: navigera first, then the baseline A/B build,
@@ -2235,13 +2330,16 @@ def main() -> int:
         ops_cols = [n for n in ops_order if n in ops_results]
         ops_cols += [n for n in ops_results if n not in ops_order]
         rounds = OPS_REST.get("rounds", OPS_ROUNDS)
-        n_reps = rounds * OPS_REPS_PER_ROUND
+        per_round = OPS_REST.get("reps_per_round", OPS_REPS_PER_ROUND)
+        n_reps = rounds * per_round
         rounds_text = {1: "One round", 2: "Two rounds"}.get(rounds, f"{rounds} rounds")
         lines.append(f"### matched operations: one call per op, warm session (median of {n_reps}, mean beside it)")
         lines.append("")
         lines.append("One CLI process (or one MCP `tools/call`) per op, against a warm "
                      "session, on the same fixture page. `goto` re-navigates to the "
-                     "listing; `fill` fills the search box; `click` clicks Search "
+                     "listing as the round's first op after the launch, and `goto-later` "
+                     "is the same goto as the round's last op, after every other op "
+                     "(the same rest offsets as `goto`); `fill` fills the search box; `click` clicks Search "
                      "(client-side filter, no navigation); `click-first` is the same "
                      "click as the first click on a freshly loaded listing, after the "
                      "tool's own fill (untimed); `click-submit` clicks the "
@@ -2252,11 +2350,16 @@ def main() -> int:
                      "as the first action on the freshly loaded page, so a cost that "
                      "grows with the page shows; "
                      "`read-text` reads the heading; `snapshot` is each tool's default "
-                     "accessibility output, and `snapshot-first` the same read as the "
-                     "first on a freshly loaded listing (goto untimed), `snapshot-again` the "
+                     "accessibility output, of the page after its status line changed "
+                     "(written untimed before each rep), and `snapshot-first` the same read as the "
+                     "first on a freshly loaded listing (goto untimed, a URL of its own each rep, "
+                     "so it is never the page the last read read), `snapshot-again` the "
                      "second read of it before any action (goto and first read untimed); "
                      "`click-after-read` is click-submit's click after the tool's own "
-                     "snapshot (untimed), an agent's read-then-act; "
+                     "snapshot (untimed), an agent's read-then-act, and "
+                     "`click-other` a click after a read whose last click was on another "
+                     "button (two buttons under one handler on their parent, the same "
+                     "listing otherwise); "
                      "`screenshot` writes a PNG at the tool's "
                      "own default viewport (its size in the cell); `screenshot-720` "
                      "is the same capture after the tool's own resize command set "
@@ -2264,7 +2367,7 @@ def main() -> int:
                      "fills two fields, clicks submit and reads the status — one call "
                      "for tools with a batch command, four calls otherwise. "
                      "Per-call time includes process start (CLI) or JSON-RPC (MCP) "
-                     f"and the daemon hop. {rounds_text} of {OPS_REPS_PER_ROUND} reps: rounds are the outer "
+                     f"and the daemon hop. {rounds_text} of {per_round} reps: rounds are the outer "
                      "loop and tools the inner loop, with every second round in "
                      "reversed tool order. Each tool runs in its default output "
                      "mode (MCP tools over JSON-RPC, their only interface); no tool "
@@ -2282,7 +2385,7 @@ def main() -> int:
         lines.append("| op | " + " | ".join(f"`{n}`" for n in ops_cols) + " |")
         lines.append("|---|" + "---|" * len(ops_cols))
         for op in OPS:
-            row = [f"`{op}`"]
+            row = [op_name(op)]
             for name in ops_cols:
                 cell = ops_results[name]["cells"][op]
                 size = (", " + "/".join(cell["png"])) if cell.get("png") else ""

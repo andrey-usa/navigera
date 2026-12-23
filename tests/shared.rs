@@ -133,6 +133,10 @@ fn processes() -> Vec<(u32, String)> {
         .collect()
 }
 
+/// A crash this soon after a relaunch ends the session (`CRASH_LOOP` in
+/// src/protocol.rs).
+const CRASH_LOOP: Duration = Duration::from_secs(10);
+
 fn kill(pid: u32) {
     if cfg!(windows) {
         let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
@@ -157,6 +161,14 @@ impl Session {
         let value = serde_json::from_str(stdout.trim())
             .unwrap_or_else(|_| panic!("{args:?}: not JSON: {stdout} / {}", String::from_utf8_lossy(&out.stderr)));
         (out.status.success(), value)
+    }
+
+    /// The last `n` lines of the session's own log (beside its socket), so a
+    /// failure CI cannot reproduce says why.
+    fn log_tail(&self, n: usize) -> String {
+        let log = std::fs::read_to_string(std::path::Path::new(&self.sock).with_extension("log")).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        format!("session log, last lines:\n{}", lines[lines.len().saturating_sub(n)..].join("\n"))
     }
 
     fn run(&self, args: &[&str]) -> (bool, Value) {
@@ -201,6 +213,16 @@ fn after_crash(s: &Session, args: &[&str]) -> (bool, Value) {
         return s.run(args);
     }
     (success, r)
+}
+
+/// The session's status, if its last storage snapshot was taken after `done`.
+/// The time since is read before the call: read after it, a slow `status`
+/// (a loaded Windows runner) let a snapshot from before `done` count.
+fn snapshot_since(done: Instant, s: &Session) -> Option<Value> {
+    let since = done.elapsed().as_millis();
+    let status = s.ok(&["status"]);
+    let age = status["storage_snapshot_ms"].as_u64()?;
+    (u128::from(age) < since).then_some(status)
 }
 
 /// Wait until `f` holds, or fail with `what`.
@@ -351,8 +373,7 @@ fn a_killed_shared_browser_is_relaunched_and_sessions_carry_on() {
     // wait for one newer than each session's last command.
     for (s, done) in [(&a, a_done), (&b, b_done)] {
         eventually("a storage snapshot after the last command", Duration::from_secs(20), || {
-            let age = s.ok(&["status"])["storage_snapshot_ms"].as_u64();
-            age.is_some_and(|ms| u128::from(ms) < done.elapsed().as_millis())
+            snapshot_since(done, s).is_some()
         });
     }
     let pids = browser.wait_browsers(1, Duration::from_secs(5));
@@ -433,8 +454,7 @@ fn a_tab_the_storage_snapshot_cannot_read_keeps_its_last_localstorage() {
     a.ok(&["tab-new", &format!("{}/download", site.url)]);
     let snapshot_after = |done: Instant| {
         eventually("a storage snapshot after the last command", Duration::from_secs(20), || {
-            let age = a.ok(&["status"])["storage_snapshot_ms"].as_u64();
-            age.is_some_and(|ms| u128::from(ms) < done.elapsed().as_millis())
+            snapshot_since(done, &a).is_some()
         });
     };
     snapshot_after(Instant::now());
@@ -470,10 +490,7 @@ fn a_cleared_origin_no_tab_shows_is_not_restored() {
     a.ok(&["eval", "localStorage.setItem('token', 't'); 1"]);
     let snapshot_after = |done: Instant| {
         eventually("a storage snapshot of every tab after that", Duration::from_secs(20), || {
-            let status = a.ok(&["status"]);
-            let age = status["storage_snapshot_ms"].as_u64();
-            age.is_some_and(|ms| u128::from(ms) < done.elapsed().as_millis())
-                && status["storage_snapshot_missed_tabs"] == 0
+            snapshot_since(done, &a).is_some_and(|status| status["storage_snapshot_missed_tabs"] == 0)
         });
     };
     snapshot_after(Instant::now());
@@ -505,10 +522,7 @@ fn a_storage_snapshot_that_missed_a_tab_is_tried_again() {
     a.ok(&["tab-new", &format!("{}/download", site.url)]);
     a.ok(&["eval", "localStorage.setItem('gone', 'yes'); 1"]);
     let snapshot_after = |done: Instant| {
-        eventually("a storage snapshot after that", Duration::from_secs(20), || {
-            let age = a.ok(&["status"])["storage_snapshot_ms"].as_u64();
-            age.is_some_and(|ms| u128::from(ms) < done.elapsed().as_millis())
-        });
+        eventually("a storage snapshot after that", Duration::from_secs(20), || snapshot_since(done, &a).is_some());
     };
     snapshot_after(Instant::now());
     // Tab 1's origin now holds nothing; tab 0 writes a new value and is
@@ -526,9 +540,7 @@ fn a_storage_snapshot_that_missed_a_tab_is_tried_again() {
     // A snapshot taken while tab 0 was busy says it missed a tab; wait for
     // one that read every tab (a try that came after the script ended).
     eventually("a storage snapshot of every tab after that", Duration::from_secs(20), || {
-        let status = a.ok(&["status"]);
-        let age = status["storage_snapshot_ms"].as_u64();
-        age.is_some_and(|ms| u128::from(ms) < done.elapsed().as_millis()) && status["storage_snapshot_missed_tabs"] == 0
+        snapshot_since(done, &a).is_some_and(|status| status["storage_snapshot_missed_tabs"] == 0)
     });
     let pids = browser.wait_browsers(1, Duration::from_secs(5));
     kill(pids[0]);
@@ -655,13 +667,37 @@ fn second_crash_ends_the_session(name: &str, pause: Duration) {
     a.ok(&["goto", &format!("{}/download", site.url)]);
     kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
     std::thread::sleep(Duration::from_millis(300));
+    let mut asked = Instant::now();
     let (success, r) = after_crash(&a, &["eval", "1"]);
+    let mut answered = Instant::now();
     assert!(success && r["recovered"]["browser"] == "relaunched", "{r}");
-    kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
-    std::thread::sleep(pause);
-    let (_, r) = after_crash(&a, &["eval", "1"]);
-    let err = r["error"].as_str().unwrap_or_default().to_string();
-    assert!(err.contains("crashed again") && err.contains("start"), "{err}");
+    // A crash is a second one only within CRASH_LOOP of the relaunch, and
+    // finding the relaunched browser's process can take longer than that
+    // (a process listing takes seconds on a busy Windows runner): a crash
+    // after it is recovered from again, as it should be, and proves nothing
+    // about the loop. Crash again until one lands inside it.
+    let mut late = Vec::new();
+    let r = loop {
+        kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
+        std::thread::sleep(pause);
+        let sent = Instant::now();
+        let (_, r) = after_crash(&a, &["eval", "1"]);
+        // Bounds of the session's time from its relaunch to this crash.
+        let (least, most) = (sent - answered, asked.elapsed());
+        if r["error"].as_str().is_some_and(|e| e.contains("crashed again")) {
+            assert!(least < CRASH_LOOP, "a crash {least:?} after the relaunch is not a second one: {r}");
+            break r;
+        }
+        late.push(most);
+        assert!(
+            most >= CRASH_LOOP && r["recovered"]["browser"] == "relaunched" && late.len() < 3,
+            "the crashes {late:?} after a relaunch did not end the session: {r}\n{}",
+            a.log_tail(15)
+        );
+        (asked, answered) = (sent, Instant::now());
+    };
+    let err = r["error"].as_str().unwrap_or_default();
+    assert!(err.contains("start"), "{r}\n{}", a.log_tail(15));
     // Gone before that answer: the `start` below makes a new session instead
     // of finding this one on its way out (which said "already running").
     assert!(!std::path::Path::new(&a.sock).exists(), "the ended session's socket is still there");

@@ -766,6 +766,7 @@ impl<'a> Server<'a> {
         // the call asked for the full state with `state: true`.
         driver.report_state(&command, &mut result, !full_state && crate::protocol::reports_page_change(&command));
         outcome.result = result.unwrap_or_default();
+        driver.take_aside(false).put_with(&mut outcome);
         Ok(outcome)
     }
 

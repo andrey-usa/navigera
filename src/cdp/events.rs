@@ -252,9 +252,17 @@ pub struct Shared {
     pub engine: std::sync::OnceLock<&'static str>,
     /// session id -> the dialog response armed there (Lightpanda).
     pub armed: Mutex<HashMap<String, DialogPolicy>>,
-    /// Top-level frames a page opened that are not targets (Lightpanda's
+    /// Top-level frames a page opened that are not tabs (Lightpanda's
     /// `target=_blank` / `window.open`), in order: (frame id, url).
     pub popups: Mutex<Vec<(String, String)>>,
+    /// Lightpanda 1.0.10+: the popups attached as they opened, until they
+    /// go (closed when one is followed in the tab): (target, session,
+    /// opener target).
+    pub popup_targets: Mutex<Vec<(String, String, String)>>,
+    /// Of those, the urls of the ones whose navigation the opener's
+    /// `--allow-domains` refuses: Lightpanda sent their first request
+    /// itself, outside the tab's interception (see [`note_popup`]).
+    pub popups_refused: Mutex<Vec<String>>,
     /// Frames announced by `Page.frameAttached` (iframes): not popups.
     pub child_frames: Mutex<std::collections::HashSet<String>>,
     /// Events the watcher has handled (see [`Shared::caught_up`]).
@@ -1466,14 +1474,41 @@ fn page_dialog(payload: &Value) -> Option<Value> {
     Some(json!({ "type": kind, "message": message, "accepted": accepted }))
 }
 
-/// Lightpanda opens `target=_blank` / `window.open` pages as top-level
-/// frames inside the opener's session, not as targets. Such a frame starts
-/// navigating (before the response of the click that opened it) without
-/// ever being attached as a child frame, which is what tells it apart from
-/// an iframe.
-fn note_popup(shared: &Shared, method: &str, params: &Value, session: &str) {
+/// Lightpanda 1.0.8 opens `target=_blank` / `window.open` pages as
+/// top-level frames inside the opener's session, not as targets. Such a
+/// frame starts navigating (before the response of the click that opened
+/// it) without ever being attached as a child frame, which is what tells
+/// it apart from an iframe. 1.0.10 makes such a page a target of its own
+/// and attaches it as it opens (the session auto-attaches): its main
+/// frame's navigation comes on the popup's own session, which is no tab's,
+/// so it reads the same way.
+///
+/// Such a popup's requests are checked by its own target's interception
+/// only, and its first one goes out as it opens, before navigera could
+/// enable any: the tab's `--allow-domains` can't stop it. Returns the
+/// target of a popup whose navigation the opener's allowlist refuses, to
+/// close at once, so that first request is all that goes out.
+fn note_popup(shared: &Shared, method: &str, params: &Value, session: &str) -> Option<String> {
     let frame = || params.get("frameId").or_else(|| params.pointer("/frame/id")).and_then(Value::as_str);
     match method {
+        "Target.attachedToTarget" => {
+            let info = params.get("targetInfo").unwrap_or(&Value::Null);
+            let opener = info.get("openerId").and_then(Value::as_str).unwrap_or("");
+            let id = info.get("targetId").and_then(Value::as_str);
+            let popup_session = params.get("sessionId").and_then(Value::as_str);
+            if let (Some(id), Some(popup_session), false) = (id, popup_session, opener.is_empty()) {
+                shared.popup_targets.lock().unwrap().push((
+                    id.to_string(),
+                    popup_session.to_string(),
+                    opener.to_string(),
+                ));
+            }
+        }
+        "Target.targetDestroyed" | "Target.detachedFromTarget" => {
+            if let Some(id) = params.get("targetId").and_then(Value::as_str) {
+                shared.popup_targets.lock().unwrap().retain(|(t, _, _)| t != id);
+            }
+        }
         "Page.frameAttached" => {
             if let Some(id) = frame() {
                 shared.child_frames.lock().unwrap().insert(id.to_string());
@@ -1483,23 +1518,43 @@ fn note_popup(shared: &Shared, method: &str, params: &Value, session: &str) {
             let (Some(id), Some(url)) =
                 (frame(), params.get("url").or_else(|| params.pointer("/frame/url")).and_then(Value::as_str))
             else {
-                return;
+                return None;
             };
             let main = shared.sessions.lock().unwrap().get(session).cloned();
             if main.as_deref() == Some(id)
                 || params.pointer("/frame/parentId").is_some()
                 || shared.child_frames.lock().unwrap().contains(id)
             {
-                return;
+                return None;
             }
-            let mut popups = shared.popups.lock().unwrap();
-            match popups.iter_mut().find(|(f, _)| f == id) {
-                Some(entry) => entry.1 = url.to_string(),
-                None => popups.push((id.to_string(), url.to_string())),
+            {
+                let mut popups = shared.popups.lock().unwrap();
+                match popups.iter_mut().find(|(f, _)| f == id) {
+                    Some(entry) => entry.1 = url.to_string(),
+                    None => popups.push((id.to_string(), url.to_string())),
+                }
+            }
+            // A popup of its own target: is it going where the opener's
+            // allowlist refuses?
+            let opener = shared
+                .popup_targets
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(_, s, _)| s == session)
+                .map(|(t, _, o)| (t.clone(), o.clone()));
+            let (target, opener) = opener?;
+            let opener_session =
+                shared.sessions.lock().unwrap().iter().find(|(_, t)| **t == opener).map(|(s, _)| s.clone());
+            let scope = opener_session.map(|s| shared.scope_of(&s)).unwrap_or_default();
+            if shared.allow_policy(&scope).is_some_and(|p| !p.allows_url(url)) {
+                shared.popups_refused.lock().unwrap().push(url.to_string());
+                return Some(target);
             }
         }
         _ => {}
     }
+    None
 }
 
 /// Spawn the watcher on the engine runtime. It lives as long as the runtime.
@@ -1612,7 +1667,17 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
     let params = event.get("params").cloned().unwrap_or(Value::Null);
     let session = event.get("sessionId").and_then(Value::as_str).unwrap_or("");
     if shared.is_single_target() {
-        note_popup(shared, method, &params, session);
+        if let Some(target) = note_popup(shared, method, &params, session) {
+            let client = client.clone();
+            tokio::spawn(async move {
+                if let Err(e) = client
+                    .send("Target.closeTarget", json!({ "targetId": target }), None, Duration::from_secs(10))
+                    .await
+                {
+                    crate::timing::log(&format!("[events] closing a popup outside the allowlist: {e:#}"));
+                }
+            });
+        }
     }
     shared.logs.lock().unwrap().on_event(method, &params, session);
     // Subframes, with the scope of the tab they are in.
@@ -2192,6 +2257,50 @@ mod tests {
         assert!(browser_verdict(&shared, "https://evil.org/", "pop", "Document").is_some());
         assert_eq!(browser_verdict(&shared, "https://evil.org/i.png", "pop", "Image"), None);
         assert_eq!(browser_verdict(&shared, "https://evil.org/", "sub", "Document"), None);
+    }
+
+    #[test]
+    fn a_lightpanda_popup_is_followed_from_either_kind_and_closed_when_the_allowlist_refuses_it() {
+        let shared = Shared::default();
+        shared.single_target.store(true, Ordering::Relaxed);
+        shared.register("tab-s", "tab", "");
+        let nav = |session: &str, frame: &str, url: &str| {
+            note_popup(&shared, "Page.frameStartedNavigating", &json!({ "frameId": frame, "url": url }), session)
+        };
+        let attach = |target: &str, session: &str, opener: &str| {
+            let info = json!({ "targetId": target, "type": "page", "url": "about:blank", "openerId": opener });
+            note_popup(&shared, "Target.attachedToTarget", &json!({ "sessionId": session, "targetInfo": info }), "")
+        };
+        // 1.0.8: a top-level frame in the tab's own session, not a child.
+        assert_eq!(nav("tab-s", "tab", "http://a.test/self"), None, "the tab's own navigation");
+        assert_eq!(nav("tab-s", "f1", "http://a.test/one"), None);
+        assert_eq!(shared.take_popups(), vec!["http://a.test/one".to_string()]);
+        // 1.0.10: a target of its own, attached as it opens; its main frame
+        // navigates on its session. No allowlist: followed, not closed.
+        assert_eq!(attach("p1", "p1-s", "tab"), None);
+        assert_eq!(nav("p1-s", "p1", "http://b.test/two"), None);
+        assert_eq!(shared.take_popups(), vec!["http://b.test/two".to_string()]);
+        // A target opened by no page (none here, but not a popup either).
+        assert_eq!(attach("t2", "t2-s", ""), None);
+        assert_eq!(shared.popup_targets.lock().unwrap().len(), 1);
+        // With the tab's allowlist: an allowed popup stays until followed,
+        // a refused one is closed at once and remembered as refused.
+        allowlist(&shared, "", "a.test", false);
+        assert_eq!(attach("p2", "p2-s", "tab"), None);
+        assert_eq!(nav("p2-s", "p2", "http://a.test/ok"), None);
+        assert_eq!(attach("p3", "p3-s", "tab"), None);
+        assert_eq!(nav("p3-s", "p3", "http://evil.test/?q=secret"), Some("p3".to_string()));
+        assert_eq!(*shared.popups_refused.lock().unwrap(), vec!["http://evil.test/?q=secret".to_string()]);
+        // Both are still followed: the refused one is refused in the tab.
+        assert_eq!(
+            shared.take_popups(),
+            vec!["http://a.test/ok".to_string(), "http://evil.test/?q=secret".to_string()]
+        );
+        // The engine's word that a popup went drops it from the list.
+        note_popup(&shared, "Target.targetDestroyed", &json!({ "targetId": "p1" }), "");
+        note_popup(&shared, "Target.detachedFromTarget", &json!({ "targetId": "p3", "sessionId": "p3-s" }), "");
+        let left: Vec<String> = shared.popup_targets.lock().unwrap().iter().map(|(t, _, _)| t.clone()).collect();
+        assert_eq!(left, vec!["p2".to_string()]);
     }
 
     #[test]

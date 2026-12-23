@@ -5,14 +5,17 @@
 //! WebSocket connect, first page, close) instead of guessed; the benchmark
 //! ladder records these lines for every navigera run.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 static PHASES: Mutex<Vec<(&'static str, f64)>> = Mutex::new(Vec::new());
 
-/// True when `NAVIGERA_TIMINGS` is set.
+/// True when `NAVIGERA_TIMINGS` is set. Read once: a process keeps the
+/// environment it started with, and a read of it costs thousands of
+/// instructions a call where this is asked several times an action.
 pub fn enabled() -> bool {
-    std::env::var_os("NAVIGERA_TIMINGS").is_some()
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NAVIGERA_TIMINGS").is_some())
 }
 
 /// Record `name` as the time elapsed since `since`.
@@ -39,7 +42,8 @@ pub fn report() {
 /// Diagnostic line on stderr, only with `NAVIGERA_VERBOSE` set (or `NAVIGERA_TIMINGS`):
 /// agents read stderr too, so routine launch chatter costs them tokens.
 pub fn log(line: &str) {
-    if std::env::var_os("NAVIGERA_VERBOSE").is_some() || enabled() {
+    static VERBOSE: OnceLock<bool> = OnceLock::new();
+    if *VERBOSE.get_or_init(|| std::env::var_os("NAVIGERA_VERBOSE").is_some()) || enabled() {
         eprintln!("{line}");
     }
 }

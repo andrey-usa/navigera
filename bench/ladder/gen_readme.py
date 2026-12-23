@@ -12,12 +12,16 @@ measures where another tool beat navigera in the run to a section closing
 it, or to the page --losses names (docs/losses.md), and the matched-operations
 table to the page --ops names (docs/operations.md: the results page stays
 under the site's 1,500 words); README.md's `## Benchmarks` gets the headline: one table of
-the main drivers, the per-call time of the agent tools, the same list of
+the main drivers, the agent tools' time to a first page and per step, the same list of
 losses, and a link to the page. Without it, every table goes to README.md
 (how runs before the docs site were written)."""
 import json
+import os
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from agent_steps import first_page_ms, step_ms  # noqa: E402  (same directory)
 
 args = sys.argv[1:]
 opts = {}
@@ -143,6 +147,21 @@ def png_kb(cell, sep=""):
 # two modes and their median jumps: these ops rank by the mean. Runs from
 # before means were recorded rank by the median.
 MEAN_RANKED = ("screenshot-720",)
+# The ops in table order; goto and goto-later are one call at two places
+# in a round, named apart (publish.json's op_labels, else these).
+OP_NAMES = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
+            "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
+            "snapshot-again", "click-after-read", "click-other", "click-large",
+            "click-large-first", "goto-later")
+OP_LABELS = doc.get("op_labels") or {"goto": "first after launch",
+                                     "goto-later": "later in the session"}
+
+
+def op_name(op, code=True):
+    """An op as the pages name it, with its OP_LABELS note if any."""
+    name = f"`{op}`" if code else op
+    return f"{name} ({OP_LABELS[op]})" if op in OP_LABELS else name
+
 
 
 def calls_note(cell):
@@ -315,49 +334,86 @@ label = {
     "playwright-cli": f"`playwright-cli` {ver('@playwright/cli', '')} (Microsoft)".replace("  ", " "),
     "Playwright MCP": f"Playwright MCP {ver('@playwright/mcp', '')} (Microsoft)".replace("  ", " "),
     "Chrome DevTools MCP": f"Chrome DevTools MCP {ver('chrome-devtools-mcp', '')} (Google)".replace("  ", " "),
+    "Chrome DevTools MCP --slim": f"Chrome DevTools MCP {ver('chrome-devtools-mcp', '')} `--slim` (Google)".replace("  ", " "),
+    "browser-use": f"`browser-use` {ver('browser-use', '')}".replace("  ", " "),
 }
 # Diagnostic agent rows (the A/B baseline build, a browser of its own) stay
 # out of the README.
 agent = [a for a in doc.get("agent_cli") or []
          if a["name"] not in ("navigera (baseline)", "navigera (own browser)")]
+
+def first_of(a):
+    """An agent tool's start to first page, ms: the run's own median, or for
+    runs from before it was published, from the session's steps."""
+    return a.get("first_page_ms") or first_page_ms(a.get("steps"))
+
+
+def step_of(a):
+    """Its mean time per step after that, ms, found the same way."""
+    return a.get("step_ms") or step_ms(a.get("steps"))
+
+
+# Runs from before `agent_reps` published each tool's best session of three.
+agent_of = f"medians of {doc['agent_reps']}" if doc.get("agent_reps") else "best of 3"
 if agent:
     lines += [
-        "### Agent tools (scripted, warm session, best of 3)",
+        f"### Agent tools (scripted, warm session, {agent_of})",
         "",
         "The same canonical session plus one page snapshot, driven as an agent's",
         "tool calls: CLI tools run one process per step, MCP servers get one",
         "`tools/call` per step over a persistent connection.",
+        "Tools start their browser in different calls, so its start is a column of",
+        "its own: from nothing running to the first page open. `per step` is the mean",
+        "of the eleven steps after that, the same ones for every tool.",
         "Snapshot sizes are each tool's default output, what the agent reads.",
         "Outside the session's total, each tool also snapshots the 1000-row page,",
         "and navigera starts a second agent's session while the first one's browser",
         "is up.",
         "",
-        "| tool | kind | calls | total wall | per call | snapshot | its size | 1000-row snapshot | its size | 2nd session start | gate |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| tool | kind | calls | total wall | start to first page | per step | snapshot | its size | 1000-row snapshot | its size | 2nd session start | gate |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for a in agent:
         kind = "MCP" if "MCP" in a["name"] else "CLI"
         if not a.get("wall_s"):
-            lines.append(f"| {label.get(a['name'], a['name'])} | {kind} | — | failed | — | — | — | — | — | — | ✗ |")
+            lines.append(f"| {label.get(a['name'], a['name'])} | {kind} | — | failed | — | — | — | — | — | — | — | ✗ |")
             continue
         steps = {s_['op']: s_['ms'] for s_ in a.get("steps") or []}
         big = steps.get("snapshot b")
         warm = steps.get("start warm")
+        first, step = first_of(a), step_of(a)
         lines.append(
             f"| {label.get(a['name'], a['name'])} | {kind} | {a.get('calls') or '—'} | {a['wall_s']:.2f}s | "
-            f"{a['op_mean_ms']:.0f} ms | {steps.get('snapshot', 0):.0f} ms | {a['snapshot_bytes'] / 1024:.0f} KB | "
+            + (f"{first:.0f} ms | {step:.0f} ms | " if step else "— | — | ")
+            + f"{steps.get('snapshot', 0):.0f} ms | {a['snapshot_bytes'] / 1024:.0f} KB | "
             + (f"{big:.0f} ms | {(a.get('snapshot_b_bytes') or 0) / 1024:.0f} KB | " if big is not None else "— | — | ")
             + (f"{warm:.0f} ms | " if warm is not None else "— | ")
             + f"{'✓' if a['ok'] else '✗'} |")
     lines += [
         "",
-        "Per-call time includes process start (CLI) or JSON-RPC (MCP), the hop to",
+        "A step's time includes process start (CLI) or JSON-RPC (MCP), the hop to",
         "the daemon, and the CDP work. Playwright's tool backend, shared by",
         "playwright-cli and Playwright MCP, waits a fixed 500 ms after every action;",
         "playwright-cli also starts a Node process per step. `batch` saves calls, an",
-        "agent's turns, not time.",
+        "agent's turns, not time; its calls hold several steps each, so it has no",
+        "time per step.",
         "",
     ]
+    names = {a["name"] for a in agent}
+    if "Chrome DevTools MCP --slim" in names:
+        lines += [
+            "`--slim` has three tools (navigate, evaluate, screenshot): it fills and clicks",
+            "by script, not with real mouse and keyboard events, opens the second page in",
+            "the same tab, and its `snapshot` is the page's text, with nothing to act on.",
+            "",
+        ]
+    if "browser-use" in names:
+        lines += [
+            "browser-use attaches to a running Chrome, so its start is the bench launching",
+            "one; each step is a Python cell, and its snapshot is the accessibility tree",
+            "printed through its `cdp()` route, as it has no snapshot command.",
+            "",
+        ]
 ops = doc.get("ops") or []
 if ops:
     ops_order = ["navigera", "navigera (baseline)", "navigera (A/A)", "agent-browser",
@@ -366,9 +422,7 @@ if ops:
     ops_cols = [o for o in ops if o["name"] in ops_order]
     ops_cols.sort(key=lambda o: ops_order.index(o["name"]))
     ops_cols += [o for o in ops if o["name"] not in ops_order]
-    op_names = ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
-                "screenshot", "screenshot-720", "form-batch", "click-first", "snapshot-first",
-                "snapshot-again", "click-after-read", "click-large", "click-large-first")
+    op_names = OP_NAMES
     ops_label = {**label,
                  "navigera (baseline)": "`navigera` (baseline build)",
                  "navigera (A/A)": "`navigera` (this build again)",
@@ -382,8 +436,9 @@ if ops:
         numbers + ".",
         "",
         "One CLI process (or one MCP `tools/call`) per op, against a warm session,",
-        "on the same fixture page. `goto` re-navigates to the listing; `fill` fills",
-        "the search box; `click` clicks Search (client-side filter, no navigation);",
+        "on the same fixture page. `goto` re-navigates to the listing as the round's",
+        "first op after the launch, and `goto-later` is the same goto as the round's",
+        "last op, after every other op (the same rest offsets); `fill` fills the search box; `click` clicks Search (client-side filter, no navigation);",
         "`click-first` is the same click as the first click on a freshly loaded listing,",
         "after the tool's own fill (untimed);",
         "`click-submit` clicks the order form's submit, which a script handles (no",
@@ -392,11 +447,16 @@ if ops:
         "(untimed), and `click-large-first` is the same click as the first action on the",
         "freshly loaded page: a cost that grows with the page shows there;",
         "`read-text` reads the heading; `snapshot` is each tool's default",
-        "accessibility output, and `snapshot-first` the same read as the first on a",
-        "freshly loaded listing (goto untimed), `snapshot-again` the second read of it",
+        "accessibility output, of the page after its status line changed (written",
+        "untimed before each rep), and `snapshot-first` the same read as the first on a",
+        "freshly loaded listing (goto untimed, a URL of its own each rep, so it is never",
+        "the page the last read read), `snapshot-again` the second read of it",
         "before any action (goto and first read untimed); `click-after-read` is",
         "click-submit's click after the tool's own snapshot (untimed), an agent's",
-        "read-then-act; `screenshot` writes a PNG at the tool's own default",
+        "read-then-act, and `click-other` a click after a read whose last click was on",
+        "another button (two buttons under one handler on their parent, the same listing",
+        "otherwise);",
+        "`screenshot` writes a PNG at the tool's own default",
         "viewport (the PNG's size in the cell); `screenshot-720` is the same capture after",
         "the tool's own resize command set a 1280x720 viewport (untimed, undone after), so",
         "every tool captures the same pixels; `form-batch` fills two fields,",
@@ -427,7 +487,7 @@ if ops:
         # A run from before an op existed has no row for it.
         if not any(op in (o.get("cells") or {}) for o in ops_cols):
             continue
-        row = [f"`{op}`"]
+        row = [op_name(op)]
         for o in ops_cols:
             cell = (o.get("cells") or {}).get(op) or {}
             size = (", " + "/".join(cell["png"])) if cell.get("png") else ""
@@ -486,7 +546,7 @@ if ops:
         ops_page = ["# " + ops_lines[0][4:]] + ops_lines[1:]
         open(ops_path, "w").write("\n".join(ops_page))
         lines += [
-            "Per op: [Matched operations](https://andrey-usa.github.io/navigera/benchmarks/operations.html).",
+            "Per op: [Matched operations](https://navigera.dev/benchmarks/operations.html).",
             "",
         ]
     else:
@@ -501,11 +561,14 @@ if par:
         "",
         "N agents, each with a session of its own, all open at once on the listing",
         "after a snapshot. Memory is every process the tool started (browsers,",
-        "daemons, servers), summed as PSS."
+        "daemons, servers), summed as PSS.",
         "",
         "| tool | " + " | ".join(f"{n} agent{'s' if n > 1 else ''}" for n in ns) + " | per extra agent |",
         "|---|" + "---|" * (len(ns) + 1),
     ]
+    if any(p_["name"] == "browser-use" for p_ in par):
+        lines[-3:-3] = ["browser-use's agents share one Chrome and its cookies, a tab each; navigera's",
+                        "share one Chrome with cookies of their own; the others start one each."]
     for p_ in par:
         ok = [r_ for r_ in p_["runs"] if "pss_mb" in r_]
         cells = [f"{r_['pss_mb']:.0f} MB" if "pss_mb" in r_ else "failed" for r_ in p_["runs"]]
@@ -555,6 +618,19 @@ if serve:
     ]
     # Driver CPU is left out: the kernel counts it in 10 ms ticks, so every
     # native driver's tens of milliseconds are a tie.
+
+
+def own_trip(what, row):
+    """navigera's warm eval is timed by a client in another process, one JSON
+    line each way over `serve`'s stdin and stdout; every library times its
+    eval inside its own process. Where the run has navigera's own round trip
+    (`engine_mean_ms`, timed inside `serve`), the loss line says both. The
+    compared number stays the client's: it is what a `serve` client gets."""
+    own = (row.get("eval") or {}).get("engine_mean_ms") if what == "warm eval" else None
+    return f" through `serve` from another process (its own round trip {own:.2f} ms)" if own else ""
+
+
+if serve:
     for what, get, fmt in measures:
         mine = get(serve)
         rivals = [(get(r), r) for r in others if get(r) is not None]
@@ -562,29 +638,42 @@ if serve:
             continue
         v, r = min(rivals, key=lambda t: t[0])
         if v < mine * (1 - TIE):
-            losses.append(f"{what}: {short(r)} {fmt(v)}, navigera {fmt(mine)}")
+            losses.append(f"{what}: {short(r)} {fmt(v)}, navigera {fmt(mine)}{own_trip(what, serve)}")
 # The same measures on chrome-headless-shell: navigera against go-rod there.
 if shell and gorod_shell:
     for what, get, fmt in measures:
         mine, v = get(shell), get(gorod_shell)
         if mine is not None and v is not None and v < mine * (1 - TIE):
-            losses.append(f"{what} on chrome-headless-shell: {short(gorod_shell)} {fmt(v)}, navigera {fmt(mine)}")
+            losses.append(f"{what} on chrome-headless-shell: {short(gorod_shell)} {fmt(v)}, "
+                          f"navigera {fmt(mine)}{own_trip(what, shell)}")
 nav_agent = next((a for a in agent if a["name"] == "navigera" and a.get("wall_s")), None)
 if nav_agent:
     def kb(key):
         return lambda a: (a.get(key) or 0) / 1024 or None
     for what, get, fmt in [
-        ("time per agent tool call", lambda a: a.get("op_mean_ms"), lambda v: f"{v:.0f} ms"),
+        ("agent session, start to first page", first_of, lambda v: f"{v:.0f} ms"),
+        ("agent session, time per step once the first page is open", step_of, lambda v: f"{v:.1f} ms"),
         ("snapshot size", kb("snapshot_bytes"), lambda v: f"{v:.0f} KB"),
         ("1000-row snapshot size", kb("snapshot_b_bytes"), lambda v: f"{v:.0f} KB"),
     ]:
         mine = get(nav_agent)
-        rivals = [(get(a), a) for a in agent if not a["name"].startswith("navigera") and a.get("wall_s") and get(a)]
+        # `--slim` reads page text, not a snapshot: no size to compare.
+        rivals = [(get(a), a) for a in agent if not a["name"].startswith("navigera") and a.get("wall_s") and get(a)
+                  and not ("snapshot" in what and a["name"].endswith("--slim"))]
         if mine is None or not rivals:
             continue
         v, a = min(rivals, key=lambda t: t[0])
         if v < mine * (1 - TIE):
             losses.append(f"{what}: {tool(a)} {fmt(v)}, navigera {fmt(mine)}")
+# Memory of the most agents open at once: navigera as it runs by default.
+held = {p_["name"]: next((r_["pss_mb"] for r_ in reversed(p_["runs"]) if "pss_mb" in r_), None) for p_ in par}
+if par and held.get("navigera"):
+    v, name = min(((v, n) for n, v in held.items() if v and not n.startswith("navigera")), default=(None, None))
+    if v and v < held["navigera"] * (1 - TIE):
+        losses.append(f"memory with {par[0]['runs'][-1]['n']} agents open: {tool({'name': name})} {v:.0f} MB, "
+                      f"navigera {held['navigera']:.0f} MB")
+
+
 def ops_engine(o):
     """The browser an ops arm drives: the Firefox arms say so in their name."""
     return "Firefox" if "Firefox" in o["name"] else "Chrome"
@@ -633,9 +722,7 @@ nav_arms = [o for o in ops if o["name"].startswith("navigera")
             and not o["name"].endswith(("(baseline)", "(A/A)"))]
 for nav_ops in nav_arms:
     engine = ops_engine(nav_ops)
-    for op in ("goto", "fill", "click", "click-submit", "read-text", "snapshot",
-               "screenshot-720", "form-batch", "click-first", "snapshot-first",
-               "snapshot-again", "click-after-read", "click-large", "click-large-first"):
+    for op in (o for o in OP_NAMES if o != "screenshot"):
         mine = (nav_ops.get("cells") or {}).get(op) or {}
         mine_ms, mine_calls = rank_ms(op, mine), mine.get("calls")
         if mine_ms is None or mine.get("incomplete"):
@@ -656,7 +743,7 @@ for nav_ops in nav_arms:
             on = "" if engine == "Chrome" else f" on {engine}"
             # A screenshot loss names both PNG sizes: the faster file can be the larger.
             stat = " (mean)" if op in MEAN_RANKED and mine.get("mean_ms") is not None else ""
-            losses.append(f"{op} per call{on}{stat}: {tool(o)} {v:.1f} ms{png_note(o['cells'][op])}, "
+            losses.append(f"{op_name(op, code=False)} per call{on}{stat}: {tool(o)} {v:.1f} ms{png_note(o['cells'][op])}, "
                           f"{nav_ops['name']} {mine_ms:.1f} ms{png_note(mine)}")
 loss_text = ("Where another tool did better in this run (by more than 2%): " + "; ".join(losses) + "."
              if losses else "No other tool did better than navigera by more than 2% on any measure in this run.")
@@ -675,12 +762,55 @@ if page_path:
             "ticks, so every native driver ties.", ""]
     lose += [f"- {x[0].upper() + x[1:]}." for x in losses] or ["- None in this run."]
     lose.append("")
+    if any(x.startswith("snapshot") and " on Firefox" in x.split(":")[0] for x in losses):
+        # Measured apart from the bench, so the runs are named here.
+        lose += ["Why a Firefox snapshot is slower: navigera's read of a Firefox page",
+                 "takes in more than Vibium's `a11yTree`, which lists elements only: text",
+                 "nodes, computed styles, boxes and every attribute, for the page's text,",
+                 "what is hidden and what can be clicked. With one Firefox binary for",
+                 "both (run [50119714535](https://github.com/andrey-usa/navigera/actions/runs/50119714535),",
+                 "page_a), a fresh read took navigera 19.1 ms and Vibium's API 13.3 ms:",
+                 "navigera's work in the page was about twice Vibium's (18.7 against 9.4",
+                 "ms, profiled), and its 146 KB answer cost about 3.4 ms more outside the",
+                 "page than an eval that returns a number. Since 0.20.0 a read of a page",
+                 "unchanged since the last whole-page read prints that read again.", ""]
+    if any(x.split(":")[0].split(" ")[0] == "goto" and " on Firefox" in x.split(":")[0] for x in losses):
+        # Measured apart from the bench (gototimeline probes, 15 gotos per
+        # fresh session), so the runs are named here; the later goto is
+        # this run's own cell.
+        gh = "https://github.com/andrey-usa/navigera/actions/runs/"
+        lose += ["Why a Firefox goto right after launch is slower: navigera's goto answer",
+                 "says what the page is once it has loaded (its url, title and document",
+                 "status, read in one script call, then the tab list), and Firefox",
+                 "answers that read slowly in its first seconds: 8.6 ms on the first",
+                 f"gotos of a session, 1.5 ms later (run [50551609620]({gh}50551609620)).",
+                 "How far behind those first gotos are depends on the runner's CPU:",
+                 "15.1 ms behind Puppeteer's (median of the paired differences) on a",
+                 f"Xeon 6975P-C (run [50548776917]({gh}50548776917)),",
+                 f"not resolved on an AMD EPYC 7763 (run [50550778343]({gh}50550778343)).",
+                 "From a session's 11th goto on, navigera's were 20 to 28 ms faster",
+                 "than Puppeteer's in each of those runs."]
+        plain = next((n for n in nav_arms if n["name"] == "navigera Firefox"), None)
+        mine = ((plain or {}).get("cells") or {}).get("goto-later") or {}
+        later = []
+        for o in ops:
+            cell = (o.get("cells") or {}).get("goto-later") or {}
+            if (plain and not o["name"].startswith("navigera") and ops_engine(o) == "Firefox"
+                    and nav_partner(o, nav_arms) is plain and cell.get("median_ms") is not None
+                    and not cell.get("incomplete") and cell.get("calls") == mine.get("calls")):
+                later.append((cell["median_ms"], o))
+        if mine.get("median_ms") is not None and not mine.get("incomplete") and later:
+            v, o = min(later, key=lambda t: t[0])
+            lose[-1] += (f" In this run, later in each round (`goto-later`), navigera Firefox"
+                         f" took {mine['median_ms']:.1f} ms and the fastest other Firefox tool,"
+                         f" {tool(o)}, {v:.1f} ms.")
+        lose.append("")
     if losses_path:
         open(losses_path, "w").write("\n".join(lose))
     else:
         page += lose
     open(page_path, "w").write("\n".join(page))
-    site = "https://andrey-usa.github.io/navigera/benchmarks/results.html"
+    site = "https://navigera.dev/benchmarks/results.html"
     head = ["## Benchmarks", "",
             f"One scripted session (goto, evals, fill and click, a screenshot, a second",
             f"tab) driven by each tool against the same headless Chrome, in one CI run",
@@ -696,11 +826,14 @@ if page_path:
                     + (f"{ev:.2f} ms" if ev is not None else "—") + f" | {r['session']['driver_rss_mb']:.0f} MB |")
     head.append("")
     calls = [a for a in agent if a.get("wall_s") and a["name"] in
-             ("navigera", "agent-browser", "Playwright MCP", "Chrome DevTools MCP", "playwright-cli")]
+             ("navigera", "agent-browser", "Playwright MCP", "Chrome DevTools MCP", "Chrome DevTools MCP --slim",
+              "playwright-cli", "browser-use") and step_of(a)]
     if calls:
-        calls.sort(key=lambda a: a["op_mean_ms"])
-        head += ["Through an agent's tool calls, one step takes "
-                 + ", ".join(f"{a['op_mean_ms']:.0f} ms with {tool(a)}" for a in calls) + " (same run).", ""]
+        def ranked(get, fmt):
+            return ", ".join(f"{fmt(get(a))} with {tool(a)}" for a in sorted(calls, key=get))
+        head += ["Through an agent's tool calls, the browser starts and opens its first page in "
+                 + ranked(first_of, lambda v: f"{v / 1000:.2f} s") + ". Each step after that takes "
+                 + ranked(step_of, lambda v: f"{v:.0f} ms") + " (same run).", ""]
     head += [loss_text, "",
              f"Every table, the method and how to rerun it: [Benchmarks]({site}).", ""]
     lines = head

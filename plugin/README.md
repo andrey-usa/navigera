@@ -48,8 +48,7 @@ is faster are published with every release:
 
 ## Install
 
-Install the plugin from the Claude plugin directory, or from the
-project's own marketplace in Claude Code:
+In Claude Code:
 
 ```
 /plugin install navigera --marketplace andrey-usa/navigera

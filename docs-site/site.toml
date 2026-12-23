@@ -4,8 +4,12 @@
 
 name = "navigera"
 repo = "andrey-usa/navigera"
+site = "https://navigera.dev/"
 branch = "master"
 binary = "navigera"
+# docs-site/home/ is the start page; the docs' own front page is docs.html.
+home = "docs.md"
+serve = ["install.sh", "install.ps1"]
 summary = """
 navigera is browser automation for AI agents from the shell: one native binary
 (Rust, no Node) that drives Chrome over the DevTools Protocol, one command per

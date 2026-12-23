@@ -11,7 +11,7 @@ build-dir = "book"
 create-missing = false
 
 [output.html]
-site-url = "/navigera/"
+site-url = "/"
 git-repository-url = "https://github.com/andrey-usa/navigera"
 no-section-label = true
 additional-css = ["theme/brand.css"]

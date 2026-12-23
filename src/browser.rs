@@ -2495,12 +2495,30 @@ impl BrowserSession {
         let urls: Vec<String> =
             shared.take_popups().into_iter().filter(|u| !u.is_empty() && u != "about:blank").collect();
         let Some(url) = urls.last() else { return Vec::new() };
-        let note = match self.goto_wait(url, "load", timeout_ms) {
+        // Lightpanda 1.0.10+: the popups are pages of their own, which
+        // nothing reads once the tab has left the page that opened them:
+        // closed before the tab loads the page, so they stop loading and
+        // running, and give back their place among the engine's pages.
+        let targets = std::mem::take(&mut *shared.popup_targets.lock().unwrap());
+        for (target, _, _) in &targets {
+            if let Err(e) = self.browser.close_target(target) {
+                crate::timing::log(&format!("[browser] closing popup target {target}: {e:#}"));
+            }
+        }
+        let refused = std::mem::take(&mut *shared.popups_refused.lock().unwrap());
+        let mut note = match self.goto_wait(url, "load", timeout_ms) {
             Ok(()) => {
                 format!("the page opened {url} in a new tab; the lightpanda engine has one tab, so it was loaded here")
             }
             Err(e) => format!("the page opened {url} in a new tab; loading it here failed: {e:#}"),
         };
+        if refused.iter().any(|u| u == url) {
+            note.push_str(
+                "; Lightpanda may have sent the new tab's own first request before navigera closed that tab: \
+                 --allow-domains can't check a popup's requests there; use --engine chrome where a page's \
+                 popups must stay inside the allowlist",
+            );
+        }
         // The navigation we just made is not a popup.
         shared.take_popups();
         vec![note]
@@ -3358,8 +3376,10 @@ impl BrowserSession {
 
     /// The allowlist's pause at the browser, for the requests no tab's own
     /// interception sees: a popup's first ones (window.open, target=_blank),
-    /// before navigera has attached to it. Lightpanda opens popups as frames
-    /// of the tab, which its interception already covers.
+    /// before navigera has attached to it. Lightpanda has no such pause:
+    /// 1.0.8 opens popups as frames of the tab, which its interception
+    /// covers; from 1.0.9 a popup is a page of its own, whose first request
+    /// goes out unchecked (the watcher closes one the allowlist refuses).
     fn intercept_popups(&self) -> Result<()> {
         if self.browser.shared().is_single_target() {
             return Ok(());
