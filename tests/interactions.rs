@@ -3851,3 +3851,53 @@ fn page_functions_are_kept_on_a_store_of_each_document() {
         assert!(call["params"]["arguments"][0].get("objectId").is_some(), "the store named first: {call}");
     }
 }
+
+/// What the page did while a click's own report waited for its request (a
+/// handler that throws, or opens a dialog or a tab, once the answer is in) is in the
+/// click's answer: the read that finds what the click changed met it, and
+/// used to drop it, so no command ever said it.
+#[test]
+fn what_the_page_does_once_a_request_is_answered_is_said() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("late-throw", &[]);
+    // As an agent reads it: the answer, and the notes beside it.
+    let compact = |args: &[&str]| {
+        let out = Command::new(tool_exe())
+            .env_remove("NAVIGERA_OUTPUT")
+            .args(["--session", &s.name])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run navigera");
+        format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout)).trim().to_string()
+    };
+    compact(&["goto", &format!("{}/many-rules", site.url)]);
+    let page = "document.body.innerHTML = '<button id=throw>Throw</button><button id=ask>Ask</button><button id=tab>Tab</button>'; \
+        const after = (id, then) => document.getElementById(id).onclick = async () => { await fetch(location.href); then(); }; \
+        after('throw', () => { throw new Error('late') }); after('ask', () => alert('refused')); \
+        after('tab', () => window.open(location.href));";
+    compact(&["eval", page]);
+    compact(&["ax"]);
+    let mut said = Vec::new();
+    for _ in 0..5 {
+        let click = compact(&["click", "--selector", "#throw"]);
+        said.push(format!("{click}\n{}", compact(&["ax"])));
+    }
+    let once = |a: &String| a.matches("note: the page threw Error: late").count() == 1;
+    assert!(said.iter().all(once), "each error is said once, by the click or the read after it: {said:#?}");
+    let ask = format!("{}\n{}", compact(&["click", "--selector", "#ask"]), compact(&["ax"]));
+    assert_eq!(ask.matches("alert dialog \"refused\"").count(), 1, "{ask}");
+    // Unsaid, the next command would read another page than the agent thinks.
+    let tab = format!("{}\n{}", compact(&["click", "--selector", "#tab"]), compact(&["title"]));
+    assert_eq!(tab.matches("opened 1 new tab(s); now on tab 1").count(), 1, "{tab}");
+    // A command that fails says what the page did meanwhile too.
+    compact(&[
+        "eval",
+        "setTimeout(() => { setTimeout(() => { throw new Error('gone wrong') }, 0); alert('sorry') }, 100)",
+    ]);
+    let failed = compact(&["wait", "--text", "Never", "--timeout-ms", "500"]);
+    assert!(
+        failed.contains("not seen within") && failed.contains("Error: gone wrong") && failed.contains("\"sorry\""),
+        "{failed}"
+    );
+}

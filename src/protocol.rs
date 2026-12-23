@@ -3416,6 +3416,9 @@ pub struct Driver {
     /// next report is read from the page (no shortcut through the change
     /// journal, which judges one entry at a time) and covers it too.
     owed: Option<(Value, Command, Value)>,
+    /// What the page did during a read of navigera's own (see
+    /// [`Driver::read_for`]), for the answer of the command it was for.
+    aside: Aside,
     /// What the page says ([`PAGE_SAYS`]), read with the URL and title of
     /// a recorded command's state, for its history entry: `None` inside
     /// while the command recorded asks for it and no state was read yet.
@@ -3642,6 +3645,15 @@ impl Engine {
     pub(crate) fn report_state(&mut self, command: &Command, result: &mut Option<Value>, compact: bool) {
         if let Self::Chrome(d) = self {
             d.report_state(command, result, compact);
+        }
+    }
+
+    /// See [`Driver::take_aside`].
+    pub(crate) fn take_aside(&mut self, failed: bool) -> Aside {
+        match self {
+            Self::Chrome(d) => d.take_aside(failed),
+            Self::WebDriver(_) if failed => Aside { dialogs: self.take_dialogs(), ..Aside::default() },
+            Self::WebDriver(_) => Aside::default(),
         }
     }
 
@@ -4234,6 +4246,40 @@ pub struct Outcome {
     pub recovered: Option<Value>,
 }
 
+/// What the page did that an answer says besides its result, met by a read
+/// the agent did not ask for (an action's change report) or left by a
+/// command that failed.
+#[derive(Default)]
+pub(crate) struct Aside {
+    dialogs: Vec<Value>,
+    new_tabs: Vec<usize>,
+    notes: Vec<String>,
+}
+
+impl Aside {
+    /// Say it in `response`, after what that says already.
+    fn put_in(self, response: &mut Response) {
+        fn add<T>(to: &mut Option<Vec<T>>, more: Vec<T>) {
+            if !more.is_empty() {
+                to.get_or_insert_with(Vec::new).extend(more);
+            }
+        }
+        add(&mut response.dialogs, self.dialogs);
+        add(&mut response.new_tabs, self.new_tabs);
+        add(&mut response.notes, self.notes);
+    }
+
+    /// Say it with `outcome` (the MCP server's answer).
+    pub(crate) fn put_with(self, outcome: &mut Outcome) {
+        outcome.dialogs.extend(self.dialogs);
+        outcome.new_tabs.extend(self.new_tabs);
+        outcome.notes.extend(self.notes);
+    }
+}
+
+/// How the note of an uncaught exception starts.
+const THREW: &str = "the page threw ";
+
 impl Driver {
     /// Install the session's domain allowlist, if one is configured. A
     /// browser that cannot enforce it fails the launch rather than
@@ -4268,6 +4314,7 @@ impl Driver {
                 look: None,
                 defer: None,
                 owed: None,
+                aside: Aside::default(),
                 said: Default::default(),
                 turn_wanted: Default::default(),
                 doc_seen: Default::default(),
@@ -4296,6 +4343,7 @@ impl Driver {
                 look: None,
                 defer: None,
                 owed: None,
+                aside: Aside::default(),
                 said: Default::default(),
                 turn_wanted: Default::default(),
                 doc_seen: Default::default(),
@@ -4331,6 +4379,7 @@ impl Driver {
             look: None,
             defer: None,
             owed: None,
+            aside: Aside::default(),
             said: Default::default(),
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
@@ -4368,6 +4417,7 @@ impl Driver {
             look: None,
             defer: None,
             owed: None,
+            aside: Aside::default(),
             said: Default::default(),
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
@@ -4420,6 +4470,7 @@ impl Driver {
             look: None,
             defer: None,
             owed: None,
+            aside: Aside::default(),
             said: Default::default(),
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
@@ -4920,12 +4971,44 @@ impl Driver {
         if let Command::Ax { limit, .. } = &mut whole {
             *limit = None;
         }
-        self.look = match self.run_op_inner(&whole) {
-            Ok(Outcome { result: Value::String(tree), .. }) => {
-                Some(Look::new(whole, tree, self.session.page_identity(), self.session.journal_id()))
-            }
+        self.look = self
+            .read_for(&whole)
+            .map(|tree| Look::new(whole, tree, self.session.page_identity(), self.session.journal_id()));
+    }
+
+    /// The tree an `ax` of navigera's own reads for the command that runs.
+    /// Its notes are about a read the agent did not ask for and go; what the
+    /// page did meanwhile (an exception, a dialog, a new tab) is said once,
+    /// so it is kept for that command's answer.
+    fn read_for(&mut self, ax: &Command) -> Option<String> {
+        let read = self.run_op_inner(ax).ok()?;
+        self.aside.dialogs.extend(read.dialogs);
+        self.aside.new_tabs.extend(read.new_tabs);
+        self.aside.notes.extend(read.notes.into_iter().filter(|n| n.starts_with(THREW)));
+        match read.result {
+            Value::String(tree) => Some(tree),
             _ => None,
-        };
+        }
+    }
+
+    /// What the page did that no answer has said yet and the running
+    /// command's should; after one that failed, what happened during it too.
+    pub(crate) fn take_aside(&mut self, failed: bool) -> Aside {
+        let mut aside = std::mem::take(&mut self.aside);
+        if failed {
+            aside.dialogs.extend(self.session.take_dialogs());
+            aside.notes.extend(self.thrown_note());
+        }
+        aside
+    }
+
+    /// Uncaught exceptions since the last note (a handler that crashed is
+    /// why a click "did nothing"): one line, `errors` has the rest.
+    fn thrown_note(&self) -> Option<String> {
+        let thrown = self.session.take_exceptions();
+        let first: String = thrown.first()?.chars().take(160).collect();
+        let more = if thrown.len() > 1 { format!(" (+{} more)", thrown.len() - 1) } else { String::new() };
+        Some(format!("{THREW}{first}{more}; `errors` lists them"))
     }
 
     /// What an action changed on a page it did not leave: the lines of the
@@ -5006,11 +5089,7 @@ impl Driver {
                 return Some(Value::String(with_change(command, short, change?)));
             }
         }
-        let read = |me: &mut Self| match me.run_op_inner(&look.command) {
-            Ok(Outcome { result: Value::String(tree), .. }) => Some(tree),
-            _ => None,
-        };
-        let mut tree = read(self)?;
+        let mut tree = self.read_for(&look.command)?;
         let mut change = tree_change(&look.tree, &tree, &entered);
         // The page is between states: the action put up a placeholder
         // ("Loading…", a progress bar) for work it starts a moment later (a
@@ -5024,7 +5103,7 @@ impl Driver {
                 loop {
                     // Read once more after counting starts: a change that came
                     // just before it would otherwise go unseen until the deadline.
-                    tree = read(self)?;
+                    tree = self.read_for(&look.command)?;
                     change = tree_change(&look.tree, &tree, &entered);
                     let left = deadline.saturating_duration_since(std::time::Instant::now());
                     if !change.as_deref().is_some_and(shows_transition) || left.is_zero() {
@@ -5701,15 +5780,10 @@ impl Driver {
                 }
             }
         }
-        // Uncaught exceptions while this op ran (a handler that crashed is
-        // why a click "did nothing"): one line, `errors` has the rest.
-        if !matches!(command, Command::Console { .. } | Command::Errors { .. }) {
-            let thrown = self.session.take_exceptions();
-            if let Some(first) = thrown.first() {
-                let more = if thrown.len() > 1 { format!(" (+{} more)", thrown.len() - 1) } else { String::new() };
-                let first: String = first.chars().take(160).collect();
-                notes.push(format!("the page threw {first}{more}; `errors` lists them"));
-            }
+        // Uncaught exceptions while this op ran. A failed one has no notes
+        // of its own: they are left for its answer (`take_aside`).
+        if result.is_ok() && !matches!(command, Command::Console { .. } | Command::Errors { .. }) {
+            notes.extend(self.thrown_note());
         }
         let opened = self.session.sync_tabs();
         if !opened.is_empty() {
@@ -5736,7 +5810,7 @@ impl Driver {
         {
             notes.push(format!("this click closed its tab; tab {} is active now", self.session.active_page()));
         }
-        let dialogs = self.session.take_dialogs();
+        let dialogs = if result.is_ok() { self.session.take_dialogs() } else { Vec::new() };
         let mut result = match (result, new_tabs.is_empty() && notes.is_empty()) {
             // A click that opened a tab: report the state of the new tab.
             (Ok(r), false) if r.get("tab").is_some() => Ok(self.state_json()),
@@ -7281,16 +7355,10 @@ fn handle_value(driver: &mut Engine, value: Value) -> (Response, bool) {
     let is_quit = matches!(command, Command::Quit { .. });
     let mut response = match driver.run_op(&command) {
         Ok(outcome) => outcome_response(id, outcome, started),
-        Err(e) => {
-            let mut r = err_response(id, format!("{e:#}"), started);
-            let dialogs = driver.take_dialogs();
-            if !dialogs.is_empty() {
-                r.dialogs = Some(dialogs);
-            }
-            r
-        }
+        Err(e) => err_response(id, format!("{e:#}"), started),
     };
     driver.report_state(&command, &mut response.result, compact);
+    driver.take_aside(!response.ok).put_in(&mut response);
     (response, is_quit)
 }
 
@@ -7862,6 +7930,7 @@ pub fn oneshot(config: &SessionConfig, command: &Command, output: &mut dyn Write
         Err(e) => err_response(Value::Null, format!("{e:#}"), started),
     };
     driver.report_state(command, &mut response.result, config.compact);
+    driver.take_aside(!response.ok).put_in(&mut response);
     driver.close();
     crate::timing::report();
     let value = serde_json::to_value(&response).unwrap_or(Value::Null);
@@ -8996,6 +9065,7 @@ fn run_batch(source: Option<&str>, keep_going: bool, config: &SessionConfig, out
             Err(e) => err_response(id.clone(), format!("{e:#}"), t),
         };
         driver.report_state(&step.command, &mut response.result, config.compact);
+        driver.take_aside(!response.ok).put_in(&mut response);
         let response = serde_json::to_value(&response).unwrap_or(Value::Null);
         let failed = response["ok"] != true;
         responses.push(response);

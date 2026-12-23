@@ -123,6 +123,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- In the default output, an error the page threw once a click's request was
+  answered was never said: not by the click, not by the next command (70 of
+  72 clicks on a sign-up form whose server answers 400), only by `errors`.
+  The click says it now, and a dialog or a new tab opened that late too. A
+  command that fails says what the page threw, and which dialogs it
+  opened, while it ran.
 - `wait --text` also takes the name of a visible control (`aria-label`,
   `placeholder`, `alt`, `title`), as `click --text` does: a wait for
   "Add Gear to cart", read off the tree, ran out beside the button of that
