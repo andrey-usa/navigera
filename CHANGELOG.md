@@ -25,6 +25,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- A command typed without a session that needs an open page (`fill`,
+  `click`, `ax`, `text`, `quit` and all but `goto`, `eval`, `http`, `cdp`,
+  `status` and `batch`) is refused at once and told how to start one, with
+  exit code 2. It ran in a blank browser of its own: `goto` and then
+  `fill` waited 5 seconds to say "no element", and `text` printed an
+  empty line. Commands with `--electron` run as before.
 - Compact output (the CLI's default, for agents) says the same in fewer
   tokens. `ax` and `ax --grep` print a table row, a paragraph with links
   or code in it, and a container of one line on one line, and leave out a

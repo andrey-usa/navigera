@@ -1401,3 +1401,49 @@ fn an_unchanged_page_with_form_buttons_is_read_again_patched() {
     drop(a);
     let _ = std::fs::remove_file(&trace);
 }
+
+/// Without a session a command that needs an open page is refused before a
+/// browser starts, and told how to keep one; `goto` and `eval` work alone.
+#[test]
+fn a_command_that_needs_a_page_asks_for_a_session() {
+    let run = |args: &[&str], browser: Option<&str>| {
+        let mut cmd = Command::new(tool_exe());
+        cmd.env_remove("NAVIGERA_OUTPUT").env_remove("NAVIGERA_SESSION");
+        if let Some(path) = browser {
+            cmd.args(["--chromium", path]);
+        }
+        let out = cmd.args(args).stdin(Stdio::null()).output().expect("run navigera");
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    // A browser that isn't there: a launch would fail with another message.
+    let none = Some("no-such-browser");
+    for args in [
+        &["fill", "--label", "Email", "a@b.c"][..],
+        &["click", "--text", "Sign up"],
+        &["check", "--label", "News"],
+        &["ax"],
+        &["text"],
+        &["text", "--grep", "thanks"],
+        &["title"],
+        &["screenshot"],
+        &["wait", "--text", "Thanks"],
+        &["cookies"],
+        &["set", "viewport", "800", "600"],
+        &["quit"],
+    ] {
+        let (code, out, err) = run(args, none);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}: {err}");
+        assert!(
+            err.starts_with("error: this needs a session") && err.contains("navigera -s me start"),
+            "{args:?}: {err}"
+        );
+    }
+    let (code, _, err) = run(&["goto", "about:blank"], none);
+    assert!(code == Some(1) && !err.contains("needs a session"), "{err}");
+    let chrome = engines().into_iter().find(|(engine, _)| *engine == "chrome").expect("chrome").1;
+    let chrome = chrome.as_ref().map(|p| p.to_str().expect("a UTF-8 path"));
+    assert_eq!(run(&["eval", "1 + 1"], chrome).1, "2");
+    let (code, out, err) = run(&["goto", "data:text/html,<title>Shop</title>"], chrome);
+    assert_eq!((code, out.as_str()), (Some(0), "{\"title\":\"Shop\"}"), "{err}");
+}

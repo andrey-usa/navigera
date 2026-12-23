@@ -1577,7 +1577,7 @@ pub fn usage_full(program: &str) -> String {
     out.push('\n');
     for paragraph in [
         "Output: one JSON object per command, {\"ok\":true,\"result\":…} or {\"ok\":false,\"error\":…}; exit 1 on error.".to_string(),
-        "Without --session each command launches and closes its own browser (one-shot).".to_string(),
+        "Without --session, `goto`, `eval`, `http`, `cdp`, `status` and `batch` run in a browser of their own that closes after (one-shot); any other command needs a session.".to_string(),
         format!("Programs: `{program} serve` reads JSON commands on stdin, e.g. {{\"id\":1,\"op\":\"goto\",\"url\":\"…\"}}."),
         format!("More: `{program} help <command>`, `{program} skill`."),
     ] {
@@ -3155,8 +3155,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
         "status" => Command::Status {},
         "locate" => Command::Locate { target: target_args(&mut args, true)?, timeout_ms },
         "history" => Command::History { clear: extract_present(&mut args, "--clear") },
-        // Mostly for sessions (`--session s quit` stops the server); as a
-        // one-shot it just launches and closes.
+        // For sessions (`--session s quit` stops the server) and `serve`.
         "quit" | "close" => Command::Quit {
             close_browser: extract_present(&mut args, "--close-browser"),
             keep_tabs: extract_present(&mut args, "--keep-tabs"),
@@ -7127,6 +7126,20 @@ impl Command {
             )
     }
 
+    /// Has an answer in a browser of its own that closes right after. Any
+    /// other command would act on a blank page, or set what the close loses.
+    fn works_alone(&self) -> bool {
+        matches!(
+            self,
+            Command::Open { .. }
+                | Command::Goto { .. }
+                | Command::Eval { .. }
+                | Command::Http { .. }
+                | Command::Cdp { .. }
+                | Command::Status {}
+        )
+    }
+
     fn no_wait(&self) -> bool {
         match self {
             Command::Grep { no_wait, .. } => *no_wait,
@@ -7806,6 +7819,12 @@ pub fn serve<R: BufRead + Send + 'static>(config: &SessionConfig, input: R, outp
     ExitCode::SUCCESS
 }
 
+/// The answer to a command that needs the page an earlier one opened, typed
+/// without a session.
+const NEEDS_SESSION: &str = "this needs a session: on its own, a command gets a blank browser that closes with it. \
+     Open one with `navigera -s me start`, then put `-s me` before each command (or set NAVIGERA_SESSION=me); \
+     `navigera sessions` lists the open ones";
+
 /// One-shot mode: launch the browser, run one command, close, write response.
 pub fn oneshot(config: &SessionConfig, command: &Command, output: &mut dyn Write) -> ExitCode {
     let started = Instant::now();
@@ -7824,6 +7843,11 @@ pub fn oneshot(config: &SessionConfig, command: &Command, output: &mut dyn Write
              e.g. `navigera -s me start {start}` then `navigera -s me <command>`"
         );
         print_cli_response(output, &json!({ "id": null, "ok": false, "error": error }), config);
+        return ExitCode::from(2);
+    }
+    // An Electron app opens a page of its own, so any command has one there.
+    if config.electron.is_none() && !command.works_alone() {
+        print_cli_response(output, &json!({ "id": null, "ok": false, "error": NEEDS_SESSION }), config);
         return ExitCode::from(2);
     }
     let mut driver = match Engine::launch(config) {

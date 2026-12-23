@@ -7,7 +7,7 @@ binary. There are three ways to run it:
 |---|---|---|
 | **session** | `navigera -s <name> start`, then one command per process, then `quit` | agents' shell tools, people at a terminal |
 | **serve** | `navigera serve`; JSON commands on stdin, one JSON response per line | programs holding a pipe open |
-| **one-shot** | `navigera <command> …` | a single action (launches and closes a browser) |
+| **one-shot** | `navigera goto`, `eval`, `http`, `cdp`, `status` or `batch …`, with no session | a single action (launches and closes a browser). Any other command needs the page an earlier one opened, so without a session it is refused, with how to start one |
 
 The agent-oriented guide is [the skill](../skills/navigera/SKILL.md),
 also printed by `navigera skill`. This page is the full reference.
