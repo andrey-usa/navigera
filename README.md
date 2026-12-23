@@ -1,24 +1,38 @@
 <h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/andrey-usa/navigera/master/assets/brand/wordmark-dark.svg"><img alt="navigera" src="https://raw.githubusercontent.com/andrey-usa/navigera/master/assets/brand/wordmark.svg" width="360"></picture></h1>
 
+**A browser that keeps up.** navigera drives Chrome from the command line.
+Open pages, click, fill in forms and call APIs. Your AI agent, your scripts
+and you all use the same short commands.
+
+```console
+$ navigera -s shop click 116
+~ link "Cart 1" [ref=35] url=/cart
++ status: Added to cart
+```
+
+- **Short answers.** A page comes back as a compact outline, with a number
+  on everything you can click or fill in. Once `ax` has read the page, each
+  action prints only what it changed.
+- **The page and its API, in one session.** Sign in once on the page, then
+  call the API as the same user with `navigera http`. The cookies stay in
+  the browser.
+- **What your users see.** Phone sizes, dark mode, slow networks, console
+  errors, accessibility checks and page speed.
+- **Step in at any time.** `show` puts the browser on your screen for a
+  login or a code; `hide` sends it back to work.
+- **Measured.** First page open in 0.30 s; the next agent tool takes 0.78 s
+  ([run](https://github.com/andrey-usa/navigera/actions/runs/51202741128)).
+  An agent's median session: 30.8K tokens, against 103.0K with playwright-cli
+  and 135.2K with agent-browser
+  ([run](https://github.com/andrey-usa/navigera/actions/runs/51189648624)).
+- **One native binary.** No Node, no account, no telemetry. MIT license.
+
+> Less memory, less compute, less energy. More done.
+
 [![CI](https://github.com/andrey-usa/navigera/actions/workflows/ci.yml/badge.svg)](https://github.com/andrey-usa/navigera/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/navigera.svg)](https://crates.io/crates/navigera)
-[![PyPI](https://img.shields.io/pypi/v/navigera.svg)](https://pypi.org/project/navigera/)
 [![npm](https://img.shields.io/npm/v/navigera.svg)](https://www.npmjs.com/package/navigera)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Documentation](https://img.shields.io/badge/documentation-site-blue.svg)](https://navigera.dev/)
-[![andrey-usa/navigera MCP server](https://glama.ai/mcp/servers/andrey-usa/navigera/badges/score.svg)](https://glama.ai/mcp/servers/andrey-usa/navigera)
-
-**`navigera`** is extremely fast browser automation for AI agents, driven
-from the shell, one command per step. It is a single native binary (Rust,
-no Node) that speaks the Chrome DevTools Protocol directly:
-
-- Pages come back as a compact accessibility tree with `[ref=N]` handles.
-- Actions use real mouse and keyboard events.
-- A named session keeps a warm browser alive between shell calls.
-- New tabs, iframes, shadow DOM and `alert`/`confirm` dialogs work the
-  same way.
-
-> Faster software for a better planet — less energy, less compute, more time for life.
+[![PyPI](https://img.shields.io/pypi/v/navigera.svg)](https://pypi.org/project/navigera/)
 
 ## Install
 
@@ -82,6 +96,7 @@ A longer tour of the commands, targets and output: [A first session](https://nav
   `{"command": "npx", "args": ["-y", "navigera", "mcp"]}` with nothing
   installed. Per-client setup is on the [MCP page](https://navigera.dev/agents/mcp.html);
   in the MCP Registry it is `io.github.andrey-usa/navigera`.
+  [![navigera on Glama](https://glama.ai/mcp/servers/andrey-usa/navigera/badges/score.svg)](https://glama.ai/mcp/servers/andrey-usa/navigera)
 - **Docs as markdown:** [llms.txt](https://navigera.dev/llms.txt) lists every page of
   the docs site, each one also served as `.md`.
 
