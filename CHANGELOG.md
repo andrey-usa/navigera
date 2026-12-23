@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-23
+
 ### Security
 
 - Lightpanda 1.0.9 and later: a page opened with `target=_blank` or
@@ -49,10 +51,10 @@ All notable changes to this project are documented here. The format follows
   before, 56 of 56 passed on both (runs
   [51185324678](https://github.com/andrey-usa/navigera/actions/runs/51185324678)
   and [51185328941](https://github.com/andrey-usa/navigera/actions/runs/51185328941)).
-- The skill says everything once: 4.1 KB instead of 5.2 KB (the plugin's:
-  4.2 KB instead of 5.4 KB), with an example of the tree, one first call,
-  and no turn spent on a version check. A test holds both files, and
-  what one session on the test shop prints, to a size.
+- The skill, and the plugin's, says everything once and is shorter, with an
+  example of the tree, one first call, and no turn spent on a version
+  check. A test holds both files, and what one session on the test shop
+  prints, to a size.
 - The skill no longer asks for `quit`: an idle session ends by itself
   after 10 minutes, and agents spent a whole turn on it however it was
   worded. It also says to close a consent banner first. Same seven
@@ -124,11 +126,11 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - In the default output, an error the page threw once a click's request was
-  answered was never said: not by the click, not by the next command (70 of
-  72 clicks on a sign-up form whose server answers 400), only by `errors`.
-  The click says it now, and a dialog or a new tab opened that late too. A
-  command that fails says what the page threw, and which dialogs it
-  opened, while it ran.
+  answered (a sign-up form whose server answers 400) was mostly never said:
+  not by the click, not by the next command, only by `errors`. The click
+  says it now, and a dialog or a new tab opened that late too. A command
+  that fails says what the page threw, and which dialogs it opened, while
+  it ran.
 - `wait --text` also takes the name of a visible control (`aria-label`,
   `placeholder`, `alt`, `title`), as `click --text` does: a wait for
   "Add Gear to cart", read off the tree, ran out beside the button of that
