@@ -1,6 +1,6 @@
 # Where navigera is not ahead
 
-Numbers: [bench run 50994580658](https://github.com/andrey-usa/navigera/actions/runs/50994580658).
+Numbers: [bench run 51202741128](https://github.com/andrey-usa/navigera/actions/runs/51202741128).
 
 Each measure of the benchmarks on which another tool beat navigera in this
 run by more than 2%, from its publish.json: navigera on Chrome against every
@@ -12,15 +12,18 @@ when the run has navigera on it). Closer
 than 2% is a tie. Driver CPU is left out: the kernel counts it in 10 ms
 ticks, so every native driver ties.
 
-- Warm eval: go-rod 0.116.2 (Go) 0.32 ms, navigera 0.34 ms through `serve` from another process (its own round trip 0.28 ms).
-- Warm eval on chrome-headless-shell: go-rod 0.116.2 (Go, chrome-headless-shell) 0.23 ms, navigera 0.29 ms through `serve` from another process (its own round trip 0.22 ms).
-- Click-after-read per call: agent-browser 0.45.0 6.2 ms, navigera 8.7 ms.
-- Click-other per call: agent-browser 0.45.0 6.7 ms, navigera 8.5 ms.
-- Read-text per call on Firefox: Puppeteer Firefox BiDi API 0.9 ms, navigera Firefox 1.5 ms.
-- Goto (first after launch) per call on Firefox: Vibium Firefox API 30.0 ms, navigera Firefox (Vibium build) 51.0 ms.
-- Read-text per call on Firefox: Vibium Firefox API 1.0 ms, navigera Firefox (Vibium build) 1.8 ms.
-- Snapshot-first per call on Firefox: Vibium Firefox API 13.3 ms, navigera Firefox (Vibium build) 21.1 ms.
-- Snapshot-again per call on Firefox: Vibium Firefox API 11.1 ms, navigera Firefox (Vibium build) 14.7 ms.
+- Warm eval: go-rod 0.116.2 (Go) 0.41 ms, navigera 0.48 ms through `serve` from another process (its own round trip 0.37 ms).
+- Warm eval on chrome-headless-shell: go-rod 0.116.2 (Go, chrome-headless-shell) 0.41 ms, navigera 0.44 ms through `serve` from another process (its own round trip 0.35 ms).
+- Memory with 8 agents open: browser-use 1.0.12 609 MB, navigera 636 MB.
+- Click-submit per call: agent-browser 0.45.0 6.0 ms, navigera 6.2 ms.
+- Click-after-read per call: agent-browser 0.45.0 6.9 ms, navigera 10.2 ms.
+- Click-other per call: agent-browser 0.45.0 7.5 ms, navigera 9.9 ms.
+- Goto (first after launch) per call on Firefox: Puppeteer Firefox BiDi API 41.2 ms, navigera Firefox 67.3 ms.
+- Read-text per call on Firefox: Puppeteer Firefox BiDi API 1.3 ms, navigera Firefox 2.5 ms.
+- Goto (first after launch) per call on Firefox: Vibium Firefox API 45.2 ms, navigera Firefox (Vibium build) 64.4 ms.
+- Read-text per call on Firefox: Vibium Firefox API 1.7 ms, navigera Firefox (Vibium build) 2.2 ms.
+- Snapshot-first per call on Firefox: Vibium Firefox API 16.4 ms, navigera Firefox (Vibium build) 25.6 ms.
+- Snapshot-again per call on Firefox: Vibium Firefox API 13.6 ms, navigera Firefox (Vibium build) 16.7 ms.
 
 Why a Firefox snapshot is slower: navigera's read of a Firefox page
 takes in more than Vibium's `a11yTree`, which lists elements only: text
@@ -43,4 +46,4 @@ How far behind those first gotos are depends on the runner's CPU:
 Xeon 6975P-C (run [50548776917](https://github.com/andrey-usa/navigera/actions/runs/50548776917)),
 not resolved on an AMD EPYC 7763 (run [50550778343](https://github.com/andrey-usa/navigera/actions/runs/50550778343)).
 From a session's 11th goto on, navigera's were 20 to 28 ms faster
-than Puppeteer's in each of those runs. In this run, later in each round (`goto-later`), navigera Firefox took 18.7 ms and the fastest other Firefox tool, WebdriverIO Firefox BiDi API, 18.6 ms.
+than Puppeteer's in each of those runs. In this run, later in each round (`goto-later`), navigera Firefox took 23.8 ms and the fastest other Firefox tool, Playwright Firefox Bun API, 29.6 ms.
