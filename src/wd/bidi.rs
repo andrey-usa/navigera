@@ -328,7 +328,7 @@ fn request_kind(request: &Value) -> &'static str {
 fn timed_end(request: &Value, started: f64) -> Option<f64> {
     let timings = &request["timings"];
     let (from, to) = (timings["requestTime"].as_f64()?, timings["responseEnd"].as_f64()?);
-    (to > 0.0 && to >= from).then(|| started + (to - from) / 1000.0)
+    (to > 0.0 && to >= from).then_some(started + (to - from) / 1000.0)
 }
 
 /// One `network.*` event into the request log, as Chrome's would be: each
