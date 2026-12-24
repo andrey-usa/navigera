@@ -12,16 +12,24 @@ All notable changes to this project are documented here. The format follows
   page: the same header, footer, colours, type and terminal blocks, light or
   dark with the system. They load the start page's one font and no
   highlighting script.
-
 - Comments in the docs' and the skill's command examples stand on their own
   line above the command when they are long. On the site a long one beside
   its command wrapped, and its end looked like a second command.
+- The README and the start page say what Chrome, Lightpanda and Moli are each
+  good for, and name the other browsers navigera drives. "Experimental" now
+  says what it means: navigera's support for a browser, not the browser.
+- The benchmark pages compare tools on the same browser, and no longer set one
+  browser's numbers beside another's.
 
 ### Fixed
 
 - `--engine lightpanda`, `moli` and `obscura` start sooner: navigera looked
   for the engine's server every 100 ms, and each one listens well before the
-  first of those. It now looks after 1 ms and then at growing intervals.
+  first of those. It now looks after 1 ms and then at growing intervals. A
+  cold start on Lightpanda 1.0.10 took 0.03 s
+  ([run 51485704073](https://github.com/andrey-usa/navigera/actions/runs/51485704073)),
+  before 0.11 s ([run 51202741128](https://github.com/andrey-usa/navigera/actions/runs/51202741128)),
+  on the same machine type.
 - The install page said navigera looks for a browser in Playwright's and
   Puppeteer's caches. It doesn't; the page now gives the order it does use.
 - The docs page `navigera --help` had a dash for the two hyphens in its title.
