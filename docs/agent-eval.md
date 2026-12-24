@@ -146,10 +146,11 @@ the tree instead of three.
 **0.5.0 (2026-10-22)**, skilled, the six tasks twice per tool:
 
 - DeepSeek-V4.1-Flash (run 39699303497): navigera passed 12/12 at a median
-  50K tokens and 9 model turns, and 12/12 on Lightpanda (121K);
-  playwright-cli 11/12 (96K), agent-browser 12/12 (153K).
-- Gemini 3.5 Flash-Lite (run 39691538974): navigera 12/12 at 127K, and
-  12/12 on Lightpanda (167K).
+  50K tokens and 9 model turns; playwright-cli 11/12 (96K),
+  agent-browser 12/12 (153K).
+- Gemini 3.5 Flash-Lite (run 39691538974): navigera 12/12 at 127K.
+- On Lightpanda, in the same two runs, navigera passed 12/12 with each model
+  (121K and 167K tokens).
 
 **0.4.1 (2026-10-14)**, Gemini 3.5 Flash-Lite, skilled: navigera passed 10/10
 runs of the five tasks (2 each), median 7 model turns and 103K tokens.

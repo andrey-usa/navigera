@@ -1,5 +1,13 @@
 # Supported browsers
 
+Chrome is full-featured, and every navigera command works in it. Chromium,
+Edge and Brave are built on the same code. chrome-headless-shell is Chrome's
+own build without a window. Lightpanda is light and works without drawing the
+page. Moli is compact, lays pages out and takes screenshots. Firefox and
+Safari show your site the way their users see it.
+
+On this page, "experimental" describes navigera's support, not the browser.
+
 CI runs the full end-to-end suite on:
 
 - the current **Chrome Stable** and **the three milestones before it**
@@ -10,11 +18,8 @@ CI runs the full end-to-end suite on:
 - the runner's own Chrome, on Linux, **macOS** and **Windows**.
 
 The suite runs on every push and weekly, so a new Chrome release is caught
-before agents hit it. Its first runs caught two bugs the runner's Chrome
-alone missed, both fixed: Chrome 151 segfaulted with one of the automation
-flags (`--disable-features=OptimizationHints`, bisected with
-`chrome-bisect.yml`), and on Chrome 153 an Enter-submitted form returned
-before its redirect landed.
+before agents meet it. Its first runs found two problems that a single
+Chrome version had not shown, and both are fixed.
 
 Each run also checks **CDP protocol correctness**: navigera records every
 command it sends (`NAVIGERA_CDP_TRACE`), and
@@ -60,14 +65,14 @@ chromedriver over both protocols.
 
 **Lightpanda** 1.0 (`--engine lightpanda`) runs its own end-to-end tests and
 its leg of the commands suite in CI on every push, on its newest stable
-release (never the nightly). A different engine (one tab, no layout), it
-gets from navigera what its CDP leaves out: shadow roots and password
-fields in `ax`, `confirm()`/`prompt()` answers, navigations a click starts.
-The differences that remain are in
+release (never the nightly). It is made for reading and acting on pages, so
+it has one tab and no layout. navigera adds what agents also need there:
+shadow roots and password fields in `ax`, `confirm()`/`prompt()` answers,
+navigations a click starts. The differences that remain are in
 [docs/navigera.md](navigera.md#lightpanda-and-your-own-browser).
 
-**Obscura** (`--engine obscura`) and **Moli** (`--engine moli`), both
-experimental, are newer headless engines that are their own CDP server,
+**Moli** (`--engine moli`) and **Obscura** (`--engine obscura`), both
+experimental, are newer headless browsers that are their own CDP server,
 like Lightpanda (navigera starts each as `<engine> serve`), but open tabs
 and lay pages out, so they take Chrome's paths.
 [`tests/cdp_servers.rs`](../tests/cdp_servers.rs) checks each one:
@@ -77,8 +82,8 @@ click, a select, tabs, a screenshot, and the engine's server gone after
 `quit`. CI runs it on Moli's newest stable release on every push; on
 Obscura it last ran on 0.2.7
 ([run 45312041662](https://github.com/andrey-usa/navigera/actions/runs/45312041662)).
-With either as the default engine (`NAVIGERA_ENGINE`), the rest of the
-suite shows how far each is from Chrome. The differences agents meet are in
+With either as the default (`NAVIGERA_ENGINE`), the rest of the suite shows
+which commands work on each. The differences agents meet are in
 [docs/navigera.md](navigera.md#obscura-and-moli): Moli keeps its layout
 current from 1.1.28 (`--realtime`; older Moli gets a 1x1 screenshot before
 reads), and the rest is mostly surface (large node ids as refs, a

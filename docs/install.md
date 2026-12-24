@@ -19,14 +19,14 @@ navigera uses the first of these it finds:
 3. the Chrome, Chromium or Edge installed on the system;
 4. a full Chrome that `navigera install-browser chrome` downloaded.
 
-Headless sessions start faster on
+For servers and CI there is
 [chrome-headless-shell](https://developer.chrome.com/blog/chrome-headless-shell),
-which is Chrome without its browser UI:
+Chrome's own build without the browser UI:
 
 ```sh
 # Download it from Google's Chrome for Testing. Headless sessions then use it.
 navigera install-browser chrome-headless-shell
 ```
 
-The [benchmarks](benchmarks.md) time both: `nv-shell` is navigera on
-chrome-headless-shell, `nv-serve` is navigera on Chrome.
+In the [benchmarks](benchmarks.md) `nv-serve` is navigera on Chrome and
+`nv-shell` is navigera on chrome-headless-shell.
