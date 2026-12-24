@@ -123,10 +123,9 @@ pub struct NetState {
     pub pending: HashMap<String, Sent>,
     /// Methods and URLs (without the query) whose requests are background
     /// traffic: one was a long poll or a stream (open past
-    /// [`ACTION_LONG_REQUEST`], or its body still coming when a read gave up
-    /// on it), or the server answered 202/204, no content (an analytics
-    /// beacon). Their requests neither hold a snapshot nor move the quiet
-    /// clock.
+    /// [`ACTION_LONG_REQUEST`]), or the server answered 202/204, no content
+    /// (an analytics beacon). Their requests neither hold a snapshot nor
+    /// move the quiet clock.
     pub background: HashSet<String>,
     /// Methods and URLs one of whose requests, sent by the page itself, was
     /// open past [`LONG_REQUEST`]: a long poll or slow data, not known
@@ -171,6 +170,9 @@ pub struct NetState {
     /// When the last of the action's own requests ended: one that follows
     /// at once is its own too (see [`ACTION_CHAIN`]).
     pub action_request_ended: Option<std::time::Instant>,
+    /// Methods and URLs of this document's own requests a read has said it
+    /// gave up on: a refresh on a timer is not said again.
+    pub told: HashSet<String>,
 }
 
 impl NetState {
@@ -236,6 +238,7 @@ impl NetState {
         self.synced_seq = None;
         self.action_at = None;
         self.action_request_ended = None;
+        self.told.clear();
     }
 }
 
@@ -1087,14 +1090,15 @@ impl Shared {
         net.get(session_id).is_some_and(|n| n.pending.values().chain(n.background_pending.values()).any(Sent::arriving))
     }
 
-    /// The requests a read has given up on, said once each: (method and URL
-    /// without the query, how long it has been open), oldest first.
+    /// The requests a read has given up on: (method and URL without the
+    /// query, how long it has been open), oldest first. An action's is said
+    /// once, the page's own once per URL and document.
     /// The page's own to a URL that was slow before count, as no read waited
     /// for them; an action's to a long poll's URL only while the page shows a
     /// `placeholder`.
     pub fn given_up(&self, session_id: &str, placeholder: bool) -> Vec<(String, Duration)> {
         let mut net = self.net.lock().unwrap();
-        let Some(NetState { pending, background_pending, background, slow, .. }) = net.get_mut(session_id) else {
+        let Some(NetState { pending, background_pending, background, slow, told, .. }) = net.get_mut(session_id) else {
             return Vec::new();
         };
         let awaited =
@@ -1104,6 +1108,7 @@ impl Shared {
             .filter(|s| s.long())
             .chain(background_pending.values_mut().filter(|s| awaited(s)))
             .filter(|s| !s.told && !s.target.is_empty() && !s.arriving())
+            .filter(|s| s.by_action || told.insert(s.target.clone()))
             .map(|s| {
                 s.told = true;
                 (s.target.clone(), s.started.elapsed())
@@ -2322,6 +2327,21 @@ mod tests {
         assert_eq!(open.len(), 2, "{open:?}");
         assert!(open[0].1 > open[1].1);
         assert!(shared.given_up("s", false).is_empty());
+        // The page asks there again (a refresh on a timer): said already. In
+        // a new document it is said anew, and an action's own always is.
+        let again = |by_action| {
+            let mut net = shared.net.lock().unwrap();
+            let state = net.get_mut("s").unwrap();
+            state.background.clear();
+            state.pending.insert("d".into(), aged(Duration::from_millis(3200), by_action));
+        };
+        again(false);
+        assert!(shared.given_up("s", false).is_empty());
+        again(true);
+        assert_eq!(shared.given_up("s", false).len(), 1);
+        shared.net.lock().unwrap().get_mut("s").unwrap().new_document();
+        again(false);
+        assert_eq!(shared.given_up("s", false).len(), 1);
     }
 
     #[test]

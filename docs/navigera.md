@@ -293,8 +293,9 @@ page "Cart — Acme Supply" http://127.0.0.1:8765/cart (tab 0 of 2)
     data, and one that loads for 2 s about 2 s later. A click that opens a
     long poll holds one snapshot for 3 s, and no later one on that URL. A
     body still coming 1 s after its response began (a stream) is let go.
-  - A snapshot that stopped waiting for a request says which, once: ``still
-    open after 3.0 s: GET /api/orders; if something is missing, `ax` again``.
+  - A snapshot that stopped waiting for a request says which, once per
+    address and page: ``still open after 3.0 s: GET /api/orders; if something
+    is missing, `ax` again``.
   - A window set with `set network-quiet <ms>` holds after actions too.
     `--no-wait` (on `ax`, `screenshot` and `ax --grep`) skips the wait.
 - **Compact output folds the `ax` tree.** What reads the same on one line
