@@ -30,7 +30,8 @@ Only what you, or the agent you run, direct:
 - **The browser itself** (Chrome, Edge, Firefox, Safari) makes its own
   requests, such as updates and safe-browsing checks, under its maker's
   policy. navigera turns several of Chrome's start-up requests off, not all
-  of them (see the [changelog](../CHANGELOG.md)).
+  of them (the [changelog](../CHANGELOG.md) names them under 0.13.1 and
+  0.13.0).
 - **Downloads you start:** `navigera install-browser` fetches Chrome for
   Testing from Google; the installers and the plugin's first-run step fetch
   navigera's release from GitHub, or from npm, PyPI, Homebrew or Scoop if
