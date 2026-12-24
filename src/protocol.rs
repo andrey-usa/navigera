@@ -1200,6 +1200,12 @@ impl SessionConfig {
         }
     }
 
+    /// The list a session is closed to at the network too: a strict one
+    /// (`--allow-domains-docs-only` limits only the pages it opens).
+    pub fn strict_list(&self) -> Result<Option<crate::domains::DomainPolicy>, String> {
+        Ok(self.allow_policy()?.filter(|list| !list.docs_only))
+    }
+
     /// The browser to connect to instead of launching one, if any.
     pub fn attach_target(&self) -> Option<crate::browser::AttachTarget> {
         if let Some(spec) = &self.attach {
@@ -1311,7 +1317,10 @@ pub enum Local {
         env: String,
     },
     /// The shared browser's host (spawned by sessions; see `crate::shared`).
-    BrowserHost,
+    BrowserHost {
+        /// For sessions with a list (`--allow-domains`).
+        listed: bool,
+    },
     /// List the named sessions (and shared browsers), or quit the idle
     /// ones (`--clean`) or all of them (`--clean --all`).
     Sessions {
@@ -1345,7 +1354,7 @@ pub struct ParsedArgs {
 
 /// One op's CLI documentation: (name, synopsis, what it does).
 const OPS: &[(&str, &str, &str)] = &[
-    ("start", "[--attach [<where>] [--tab current] | --auto-connect | --profile <name> [--from <browser> [--from-profile <p>]] [--headless] | --electron <app> [--electron-arg <arg>]...] [--natural] [--download-dir <dir>] [--own-browser] [--idle <s>] [--parent <pid>] [--allow-domains <list>] [--allow-domains-docs-only]", "spawn a detached session server (needs --session); sessions share one headless browser, each in a context of its own (cookies, storage, tabs apart; --own-browser: a browser of its own); --attach/--profile use a browser that stays open (--auto-connect, a bare --attach: your running browser, whichever serves remote debugging; $NAVIGERA_AUTO_CONNECT=1 for every start; --attach wss://… a browser in the cloud, $NAVIGERA_ATTACH to keep its key off the command line; --tab current: in the tab you are on, not a window of its own); --from seeds the profile with a copy of your browser's sign-ins; --electron launches an Electron app and drives its windows as tabs; --allow-domains <list> (comma-separated hostnames, `*.example.com` globs; also $NAVIGERA_ALLOW_DOMAINS, and `mcp --allow-domains`) refuses navigation and requests to other hosts at the Fetch request stage, before any route rule, naming the denied host; --allow-domains-docs-only checks top-level navigation only, a navigation restriction, not exfiltration protection"),
+    ("start", "[--attach [<where>] [--tab current] | --auto-connect | --profile <name> [--from <browser> [--from-profile <p>]] [--headless] | --electron <app> [--electron-arg <arg>]...] [--natural] [--download-dir <dir>] [--own-browser] [--idle <s>] [--parent <pid>] [--allow-domains <list>] [--allow-domains-docs-only]", "spawn a detached session server (needs --session); sessions share one headless browser, each in a context of its own (cookies, storage, tabs apart; --own-browser: a browser of its own); --attach/--profile use a browser that stays open (--auto-connect, a bare --attach: your running browser, whichever serves remote debugging; $NAVIGERA_AUTO_CONNECT=1 for every start; --attach wss://… a browser in the cloud, $NAVIGERA_ATTACH to keep its key off the command line; --tab current: in the tab you are on, not a window of its own); --from seeds the profile with a copy of your browser's sign-ins; --electron launches an Electron app and drives its windows as tabs; --allow-domains <list> (comma-separated hostnames, `*.example.com` globs; also $NAVIGERA_ALLOW_DOMAINS, and `mcp --allow-domains`) keeps the session to these hosts: requests to others are refused, before any route rule, and `denied` names them; in a Chrome that navigera starts, WebSockets, WebRTC and pages loaded ahead stay in too (where they don't, `start` says so); --allow-domains-docs-only checks top-level navigation only, a navigation restriction, not exfiltration protection"),
     ("goto", "<url> [--wait load|domcontentloaded|commit]", "navigate the active tab (default: wait for load)"),
     ("ax", "[<ref> | --selector <css> | --text <text> | <locator>] [--limit <lines>] [--max-depth <n>] [--all] [--refs all] [--format json] [--no-wait] | [--selector <css>] --grep <words> [--limit <lines>]", "accessibility snapshot, taken once fetches/XHRs the page started have gone quiet (up to 3 s; steady polls ignored; --no-wait skips that): indented tree, [ref=N] on actionable nodes (element commands take N, @N, eN or ref=N); a target scopes it to that element (any locator: --role/--name, --label, --testid, …). --grep: only the lines that mention the words (letter case aside; `a|b` for either), under the containers they sit in, a short table row or list item whole, with their refs, in the target's part when one is given; the first 30"),
     ("click", "<ref> | --selector <css> | --text <visible text> [--frame <css>] [--button left|right|middle] [--force] [--until-gone [--max <n>]]", "a real mouse click once the element stops moving; refuses an element covered by another (--force clicks it anyway, without the mouse); waits for any navigation it starts. --until-gone: clicks again (a \"Load more\" button) while the element is there and enabled and each click changes the page, letting what each click loads land, at most 50 clicks (--max); says how many and why it stopped"),
@@ -2405,7 +2414,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
         }
         "skill" => return parsed(config, None, false, Some(Local::Skill)),
         // Not in the help: sessions start it.
-        "browser-host" => return parsed(config, None, false, Some(Local::BrowserHost)),
+        "browser-host" => {
+            let listed = extract_present(&mut args, "--listed");
+            return parsed(config, None, false, Some(Local::BrowserHost { listed }));
+        }
         "sessions" => {
             let clean = extract_present(&mut args, "--clean");
             let all = extract_present(&mut args, "--all");
@@ -4188,6 +4200,8 @@ struct Crash {
     tabs_fingerprint: Vec<(String, u64)>,
     active: usize,
     storage: Option<Value>,
+    /// The origins `storage` was read from, those that held nothing too.
+    storage_read: Vec<String>,
     /// When `storage` was taken.
     storage_at: Option<Instant>,
     /// When a snapshot was last tried, taken or not.
@@ -4215,6 +4229,7 @@ impl Default for Crash {
             tabs_fingerprint: Vec::new(),
             active: 0,
             storage: None,
+            storage_read: Vec::new(),
             storage_at: None,
             storage_tried: None,
             storage_missed: 0,
@@ -4300,9 +4315,10 @@ impl Aside {
 const THREW: &str = "the page threw ";
 
 impl Driver {
-    /// Install the session's domain allowlist, if one is configured. A
-    /// browser that cannot enforce it fails the launch rather than
-    /// running unenforced.
+    /// Install the check of the session's requests against its domain
+    /// allowlist, if one is configured (the launch closed the network to
+    /// it already, where it could). A browser that cannot enforce it fails
+    /// the launch rather than running unenforced.
     fn apply_allow_policy(session: &mut BrowserSession, config: &SessionConfig) -> anyhow::Result<()> {
         if let Some(policy) = config.allow_policy().map_err(|e| anyhow::anyhow!(e))? {
             session.set_allow_domains(policy).map_err(|e| e.context("could not install --allow-domains"))?;
@@ -4385,6 +4401,7 @@ impl Driver {
             config.chromium.as_deref(),
             config.timeout_ms,
             config.transport.as_deref(),
+            config.strict_list().map_err(|e| anyhow::anyhow!(e))?.as_ref(),
         )
         .map_err(|e| {
             e.context(format!("browser launch failed (engine={}, headed={})", config.engine, config.headed))
@@ -4425,8 +4442,10 @@ impl Driver {
             return Self::launch(config);
         }
         Self::apply_settings(config);
-        let mut session = BrowserSession::launch_shared(!config.headed, config.chromium.as_deref(), config.timeout_ms)
-            .map_err(|e| e.context(format!("browser launch failed (shared browser, headed={})", config.headed)))?;
+        let only = config.strict_list().map_err(|e| anyhow::anyhow!(e))?;
+        let mut session =
+            BrowserSession::launch_shared(!config.headed, config.chromium.as_deref(), config.timeout_ms, only.as_ref())
+                .map_err(|e| e.context(format!("browser launch failed (shared browser, headed={})", config.headed)))?;
         Self::apply_allow_policy(&mut session, config)?;
         let crash = Crash { headless: !config.headed, ..Crash::default() };
         Ok(Self {
@@ -4712,7 +4731,9 @@ impl Driver {
     /// A `--profile` browser restarts on its own profile, which keeps
     /// everything; a browser navigera launched is replaced by one carrying its
     /// cookies and the open tabs' storage (`state save` / `load`). Either way
-    /// the tabs reopen at their pages and the active one stays active.
+    /// the tabs reopen at their pages, the active one stays active, and what
+    /// the session had set (its list, its routes, `set …`) holds in the new
+    /// browser before anything is opened there.
     fn relaunch(&mut self, visible: bool) -> anyhow::Result<Value> {
         let what = if visible { "show" } else { "hide" };
         if self.session.is_lightpanda() {
@@ -4737,6 +4758,16 @@ impl Driver {
         let active = self.session.active_page();
         let exe = self.session.profile_executable().unwrap_or(self.session.executable()).to_string();
         let timeout_ms = self.session.timeout_ms();
+        let list = self.session.allow_policy();
+        let only = list.as_ref().filter(|l| !l.docs_only);
+        let state = match self.session.profile_dir() {
+            Some(_) => None,
+            None => {
+                let read = self.session.storage_read_within(self.session.nav_timeout())?;
+                self.session.forget_stored(&read.read);
+                Some(read.state)
+            }
+        };
         let new = match self.session.profile_dir() {
             Some(dir) => {
                 if !self.session.close_browser()? {
@@ -4755,29 +4786,21 @@ impl Driver {
                 };
                 BrowserSession::attach(&target, timeout_ms)
             }
-            None if self.session.is_shared() => {
-                let state = self.session.storage_state()?;
-                let mut new = BrowserSession::launch_shared(!visible, Some(&exe), timeout_ms);
-                if let Ok(new) = &mut new {
-                    new.load_storage_state(&state)?;
-                }
-                new
-            }
-            None => {
-                let state = self.session.storage_state()?;
-                let mut new = BrowserSession::launch_with("chrome", !visible, Some(&exe), timeout_ms, None);
-                if let Ok(new) = &mut new {
-                    new.load_storage_state(&state)?;
-                }
-                new
-            }
-        }
-        .map_err(|e| {
+            None if self.session.is_shared() => BrowserSession::launch_shared(!visible, Some(&exe), timeout_ms, only),
+            None => BrowserSession::launch_with("chrome", !visible, Some(&exe), timeout_ms, None, only),
+        };
+        let mut new = new.and_then(|new| new.with_allow_domains(list.as_ref())).map_err(|e| {
             anyhow::anyhow!(
                 "{what}: could not start the browser {}: {e:#}",
                 if visible { "on screen (is there a display?)" } else { "headless" }
             )
         })?;
+        new.inherit_settings(&self.session);
+        // The page's own size, before a `set viewport`, was the old window's.
+        self.viewport_own = None;
+        if let Some(state) = &state {
+            new.load_storage_state(state)?;
+        }
         let old = std::mem::replace(&mut self.session, new);
         if !old.is_attached() {
             old.close();
@@ -5374,6 +5397,7 @@ impl Driver {
                     }
                 }
                 self.crash.storage = Some(state);
+                self.crash.storage_read = read.read;
                 self.crash.storage_at = Some(Instant::now());
                 self.crash.storage_missed = read.unread.len();
                 if read.unread.is_empty() {
@@ -5417,13 +5441,19 @@ impl Driver {
         // moment (joining it gets never-reached refusals), and a fresh
         // browser takes its time on a loaded box: try for ~3 s before
         // giving up.
-        let mut launched = BrowserSession::launch_shared(self.crash.headless, Some(&exe), self.session.timeout_ms());
+        let list = self.session.allow_policy();
+        let launch = || {
+            let only = list.as_ref().filter(|l| !l.docs_only);
+            BrowserSession::launch_shared(self.crash.headless, Some(&exe), self.session.timeout_ms(), only)
+                .and_then(|new| new.with_allow_domains(list.as_ref()))
+        };
+        let mut launched = launch();
         for _ in 0..9 {
             if launched.is_ok() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(300));
-            launched = BrowserSession::launch_shared(self.crash.headless, Some(&exe), self.session.timeout_ms());
+            launched = launch();
         }
         let mut new = match launched {
             Ok(new) => new,
@@ -5432,6 +5462,7 @@ impl Driver {
                 anyhow::bail!("the shared browser is gone and could not be relaunched ({e:#}); this session has ended: run `start` again");
             }
         };
+        self.session.forget_stored(&self.crash.storage_read);
         new.inherit_settings(&self.session);
         let (mut cookies, mut origins) = (0, 0);
         let mut stale_ms = None;
@@ -5491,11 +5522,16 @@ impl Driver {
             "storage_age_ms": stale_ms,
             "lost": lost,
         });
+        let restored = match stale_ms {
+            Some(ms) => format!(
+                "{cookies} cookie(s) and the localStorage of {origins} origin(s) restored from a snapshot {ms} ms old"
+            ),
+            None => "no cookies or localStorage restored, as no snapshot had been taken yet".to_string(),
+        };
         let mut note = format!(
-            "the shared browser crashed or was killed and was relaunched ({} ms): {reopened} of {} tab(s) reopened at their last URLs, {cookies} cookie(s) and the localStorage of {origins} origin(s) restored from a snapshot {} ms old; lost: {}",
+            "the shared browser crashed or was killed and was relaunched ({} ms): {reopened} of {} tab(s) reopened at their last URLs, {restored}; lost: {}",
             started.elapsed().as_millis(),
             tabs.len(),
-            stale_ms.map_or("none was taken".to_string(), |m| m.to_string()),
             lost.join(", ")
         );
         if !as_get.is_empty() {
@@ -6976,6 +7012,9 @@ impl Driver {
                     None => "own".to_string(),
                 });
                 state["version"] = json!(env!("CARGO_PKG_VERSION"));
+                if let Some(why) = self.session.list_covers_requests_only() {
+                    state["allow_domains"]["covers"] = json!(format!("page requests only: {why}"));
+                }
                 // What a crash of the shared browser would restore from.
                 if let Some(at) = self.crash.storage_at.filter(|_| self.crash.storage.is_some()) {
                     state["storage_snapshot_ms"] = json!(at.elapsed().as_millis() as u64);
@@ -9167,7 +9206,7 @@ pub fn run_local(local: &Local, config: &SessionConfig, output: &mut dyn Write) 
             let _ = write!(output, "{SKILL_MD}");
             ExitCode::SUCCESS
         }
-        Local::BrowserHost => crate::shared::serve_host(config),
+        Local::BrowserHost { listed } => crate::shared::serve_host(config, *listed),
         Local::Sessions { clean, all, idle_s } => crate::session::sessions(config, *clean, *all, *idle_s, output),
         Local::Batch { source, keep_going } => run_batch(source.as_deref(), *keep_going, config, output),
         Local::Totp { env } => {

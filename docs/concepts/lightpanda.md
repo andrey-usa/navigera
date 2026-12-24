@@ -66,7 +66,7 @@ Three commands need a page drawn in full, so they stop with an error here: `a11y
 
 ## With an allowlist
 
-A page that a link opens in a new tab can send its first request before navigera can check it against [`--allow-domains`](../guides/allow-domains.md). navigera closes such a page at once, never loads it in your tab, and tells you that the request may have gone out.
+A page that a link opens in a new tab can send its first request before navigera can check it against [`--allow-domains`](../guides/allow-domains.md). navigera closes such a page at once, never loads it in your tab, and tells you that the request may have gone out. WebSockets aren't checked at all.
 
 If nothing at all may leave the list, use Chrome.
 

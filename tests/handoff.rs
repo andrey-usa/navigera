@@ -10,6 +10,9 @@ use std::process::{Child, Command, Stdio};
 
 use serde_json::Value;
 
+mod elsewhere;
+use elsewhere::Elsewhere;
+
 fn tool_exe() -> String {
     env!("CARGO_BIN_EXE_navigera").to_string()
 }
@@ -229,4 +232,74 @@ fn show_and_hide_keep_the_tabs_and_the_sign_in() {
         let who: Value = serde_json::from_str(ok(&s.name, &["title"]).as_str().unwrap()).unwrap();
         assert!(who["cookie"].as_str().unwrap().contains("seen=1") && who["user"] == "ada", "{label}: {who}");
     }
+}
+
+/// The browser that `show` and `hide` start keeps the session's list
+/// (`--allow-domains`): for what it opens, and for every way out of a page.
+#[test]
+fn show_and_hide_keep_the_list() {
+    if chrome().is_none() || (cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_none()) {
+        return;
+    }
+    let Some(site) = site() else {
+        return;
+    };
+    let by_name = site.url.replace("127.0.0.1", "localhost");
+    let (away, listed) = (Elsewhere::at("localhost"), Elsewhere::at("127.0.0.1"));
+    for own in [false, true] {
+        let s = Session { name: session_name(&format!("list-{own}")), close_browser: false };
+        let start: &[&str] = &["start", "--allow-domains", "127.0.0.1", "--own-browser"];
+        ok(&s.name, if own { start } else { &start[..3] });
+        ok(&s.name, &["goto", &format!("{}/whoami", site.url)]);
+        for to in ["show", "hide"] {
+            ok(&s.name, &[to]);
+            let (opened, r) = run(&s.name, &["goto", &format!("{by_name}/whoami")]);
+            assert!(!opened && r["error"].as_str().unwrap().contains("refused by --allow-domains"), "{to}: {r}");
+            ok(&s.name, &["goto", &format!("{}/whoami", site.url)]);
+            ok(&s.name, &["eval", away.script()]);
+            assert_eq!(away.arrivals(), Vec::<&str>::new(), "after {to} (own browser: {own})");
+            ok(&s.name, &["eval", listed.script()]);
+            listed.arrivals_with(&["websocket", "webrtc turn", "shared worker"]);
+        }
+    }
+}
+
+/// What the session had set holds in the browser `show` and `hide` start:
+/// a mocked answer stays mocked. What the person did there comes back with
+/// `hide`: a sign-in, and a sign-out too.
+#[test]
+fn show_and_hide_keep_what_the_session_had_set() {
+    if chrome().is_none() || (cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_none()) {
+        return;
+    }
+    let Some(site) = site() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("state.json").display().to_string();
+    let state = serde_json::json!({ "cookies": [], "origins": [
+        { "origin": site.url, "localStorage": [{ "name": "user", "value": "guest" }, { "name": "tour", "value": "seen" }] },
+    ] });
+    std::fs::write(&file, state.to_string()).unwrap();
+    let s = Session { name: session_name("settings"), close_browser: false };
+    ok(&s.name, &["start"]);
+    ok(&s.name, &["state", "load", &file]);
+    ok(&s.name, &["route", "**/api/*", "--body", "mocked"]);
+    ok(&s.name, &["dialog", "--accept", "--prompt-text", "Ada"]);
+    ok(&s.name, &["set", "timezone", "Asia/Tokyo"]);
+    ok(&s.name, &["init-script", "window.mine = 1"]);
+    ok(&s.name, &["goto", &format!("{}/whoami", site.url)]);
+    let now = "(async () => [await (await fetch('/api/x')).text(), prompt('who?'), \
+               Intl.DateTimeFormat().resolvedOptions().timeZone, window.mine, localStorage.user, localStorage.tour])()";
+    let expected = |user: &str| serde_json::json!(["mocked", "Ada", "Asia/Tokyo", 1, user, "seen"]);
+    assert_eq!(ok(&s.name, &["eval", now]), expected("guest"));
+    ok(&s.name, &["show"]);
+    assert_eq!(ok(&s.name, &["eval", now]), expected("guest"), "on screen");
+    ok(&s.name, &["eval", "localStorage.user = 'ada'; 1"]);
+    ok(&s.name, &["hide"]);
+    assert_eq!(ok(&s.name, &["eval", now]), expected("ada"), "the sign-in came back");
+    ok(&s.name, &["show"]);
+    ok(&s.name, &["eval", "localStorage.clear(); 1"]);
+    ok(&s.name, &["hide"]);
+    assert_eq!(ok(&s.name, &["eval", "localStorage.length"]), 0, "and the sign-out");
 }

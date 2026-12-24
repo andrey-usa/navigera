@@ -9,7 +9,8 @@ form of `/other`, and `/popup`, whose link and button open the `localhost`
 form of `/sink…` in a new tab. Requests for `/sink…` are counted per Host
 header and `/hits` answers how many reached the `localhost` name: a
 refused request must never arrive (but for the first one of a Lightpanda
-1.0.9+ popup, which its tab's interception can't see).
+1.0.9+ popup, which its tab's interception can't see). `/sw.js?fetch=<url>`
+is a service worker that fetches that URL (tests/elsewhere/mod.rs).
 """
 
 import functools
@@ -42,6 +43,17 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", f"http://localhost:{self.server.server_port}/other")
             self.end_headers()
+            return
+        if self.path.startswith("/sw.js"):
+            body = (
+                b"const url = new URL(location).searchParams.get('fetch');"
+                b"addEventListener('install', (e) => e.waitUntil(fetch(url).catch(() => 0)));"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         if self.path == "/data":
             body = b"DATA-OK"

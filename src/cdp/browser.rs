@@ -760,9 +760,11 @@ impl Browser {
     }
 
     /// A new browser context: its own cookies, storage and cache, as a
-    /// fresh incognito profile has.
-    pub fn create_context(&self) -> Result<String> {
-        let r = self.block_on(self.client.send("Target.createBrowserContext", json!({}), None, CMD_TIMEOUT))?;
+    /// fresh incognito profile has. `only`: its network is closed to
+    /// everything but this list ([`crate::domains`]).
+    pub fn create_context(&self, only: Option<&crate::domains::DomainPolicy>) -> Result<String> {
+        let params = only.map_or_else(|| json!({}), |list| list.context_params());
+        let r = self.block_on(self.client.send("Target.createBrowserContext", params, None, CMD_TIMEOUT))?;
         r.get("browserContextId")
             .and_then(Value::as_str)
             .map(str::to_string)

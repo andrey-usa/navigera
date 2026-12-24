@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+mod elsewhere;
+use elsewhere::Elsewhere;
+
 fn tool_exe() -> String {
     env!("CARGO_BIN_EXE_navigera").to_string()
 }
@@ -756,4 +759,107 @@ fn a_host_nobody_can_reach_closes_and_leaves_the_next_hosts_files() {
     let c = start("c");
     assert_eq!(c.sessions_on_browser(), "shared (2 sessions)");
     assert_eq!(browser.browsers().len(), 1, "one browser for b and c");
+}
+
+/// What a session had set is still set after a crash: its routes, or a test
+/// with a mocked API would go on against the live one, its credentials and
+/// its answer to dialogs. Stored state comes back as the page last had it,
+/// not as `state load` first gave it: newer, or cleared by a sign-out. A
+/// site not opened yet gets its own.
+#[test]
+fn a_crash_keeps_what_the_session_had_set() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let browser = Browser::new("settings", 5);
+    let s = browser.start("s", &[]);
+    let page = format!("{}/effects", site.url);
+    let second = page.replace("127.0.0.1", "localhost");
+    let signed_out = page.replace("127.0.0.1", "third.localhost");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("state.json").display().to_string();
+    let origin = |url: &str| url.trim_end_matches("/effects").to_string();
+    let item = |value: &str| serde_json::json!([{ "name": "token", "value": value }]);
+    let state = serde_json::json!({ "cookies": [], "origins": [
+        { "origin": origin(&page), "localStorage": item("first") },
+        { "origin": origin(&second), "localStorage": item("second site") },
+        { "origin": origin(&signed_out), "localStorage": item("signed in") },
+    ] });
+    std::fs::write(&file, state.to_string()).unwrap();
+    s.ok(&["state", "load", &file]);
+    s.ok(&["route", "**/api/*", "--body", "mocked"]);
+    s.ok(&["dialog", "--accept", "--prompt-text", "Ada"]);
+    s.ok(&["set", "timezone", "Asia/Tokyo"]);
+    s.ok(&["goto", &page]);
+    assert_eq!(s.ok(&["init-script"]), "(no init scripts)", "stored state is not the user's script");
+    s.ok(&["eval", "localStorage.token = 'newest'; 1"]);
+    s.ok(&["tab-new", &signed_out]);
+    assert_eq!(s.ok(&["eval", "localStorage.token"]), "signed in");
+    s.ok(&["eval", "localStorage.clear(); 1"]);
+    s.ok(&["tab-select", "0"]);
+    let done = Instant::now();
+    eventually("a storage snapshot after the last command", Duration::from_secs(20), || {
+        snapshot_since(done, &s).is_some()
+    });
+    kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
+    std::thread::sleep(Duration::from_millis(300));
+    let (success, r) = after_crash(&s, &["eval", "localStorage.token"]);
+    assert!(success && r["recovered"].is_object(), "{r}");
+    assert_eq!(r["result"], "newest", "{r}");
+    let now = "(async () => [await (await fetch('/api/x')).text(), prompt('who?'), \
+               Intl.DateTimeFormat().resolvedOptions().timeZone])()";
+    assert_eq!(s.ok(&["eval", now]), serde_json::json!(["mocked", "Ada", "Asia/Tokyo"]));
+    s.ok(&["tab-select", "1"]);
+    assert_eq!(s.ok(&["eval", "localStorage.token ?? 'none'"]), "none", "the sign-out holds");
+    s.ok(&["tab-close"]);
+    s.ok(&["goto", &second]);
+    assert_eq!(s.ok(&["eval", "localStorage.token"]), "second site");
+    // A clean slate has none of it left, and keeps the settings.
+    s.ok(&["reset"]);
+    s.ok(&["goto", &page]);
+    assert_eq!(s.ok(&["eval", "localStorage.token ?? 'none'"]), "none");
+    assert_eq!(s.ok(&["eval", now]), serde_json::json!(["mocked", "Ada", "Asia/Tokyo"]));
+}
+
+/// Sessions with a list (`--allow-domains`) share a browser of theirs, each
+/// kept to its own list by every way out of a page, and a crash of that
+/// browser changes nothing about it.
+#[test]
+fn sessions_with_lists_keep_to_them_side_by_side_and_after_a_crash() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let browser = Browser::new("lists", 5);
+    let a = browser.start("a", &["--allow-domains", "127.0.0.1"]);
+    let b = browser.start("b", &["--allow-domains", "localhost"]);
+    let plain = browser.start("plain", &[]);
+    let (page, by_name) = (format!("{}/effects", site.url), site.url.replace("127.0.0.1", "localhost") + "/effects");
+    let each_keeps_to_its_list = |when: &str| {
+        for (s, home, theirs, away) in [(&a, &page, "127.0.0.1", "localhost"), (&b, &by_name, "localhost", "127.0.0.1")]
+        {
+            // Listeners of their own for each: what one session may send
+            // comes late too (QUIC repeats itself).
+            let (theirs, away) = (Elsewhere::at(theirs), Elsewhere::at(away));
+            s.ok(&["goto", home]);
+            s.ok(&["eval", away.script()]);
+            s.ok(&["eval", theirs.script()]);
+            theirs.arrivals_with(&["websocket", "webrtc turn", "shared worker"]);
+            assert_eq!(away.arrivals(), Vec::<&str>::new(), "{when}: {home}");
+        }
+        assert!(a.fails(&["goto", &by_name]).contains("refused by --allow-domains"), "{when}");
+    };
+    each_keeps_to_its_list("side by side");
+    // The control: a session without a list does reach another site.
+    let anywhere = Elsewhere::at("127.0.0.1");
+    plain.ok(&["goto", &by_name]);
+    plain.ok(&["eval", anywhere.script()]);
+    anywhere.arrivals_with(&["websocket", "webrtc stun", "webrtc turn", "webtransport", "shared worker"]);
+
+    assert_eq!(browser.wait_browsers(2, Duration::from_secs(5)).len(), 2, "one for the lists, one for the rest");
+    let listed = processes().into_iter().find(|(_, cmd)| {
+        cmd.contains(&browser.marker) && !cmd.contains("--type=") && cmd.contains("--webrtc-ip-handling-policy=")
+    });
+    kill(listed.expect("the browser of the sessions with lists").0);
+    std::thread::sleep(Duration::from_millis(300));
+    for s in [&a, &b] {
+        let (success, r) = after_crash(s, &["eval", "1"]);
+        assert!(success && r["recovered"].is_object(), "{r}");
+    }
+    each_keeps_to_its_list("after the crash");
 }

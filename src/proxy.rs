@@ -5,8 +5,12 @@
 //! use the same rules. Credentials in the proxy's URL
 //! (`http://user:password@host:port`, percent-encoded) are sent as Basic
 //! auth and never shown: messages name the proxy by host and port.
+//!
+//! And whether Chrome itself goes through a proxy here ([`of_browser`]).
 
 use anyhow::{anyhow, bail, Result};
+
+use crate::domains::DomainPolicy;
 
 /// The proxy curl would use for `host` over https (`secure`) or http, by
 /// the variable that set it: `(variable, url)`.
@@ -60,6 +64,137 @@ fn in_range(ip: std::net::IpAddr, net: std::net::IpAddr, bits: u32) -> bool {
         }
         _ => false,
     }
+}
+
+/// What sends a Chrome launched with `flags` through a proxy to the sites on
+/// `list`, if anything does: a flag, the environment (on Linux, as
+/// Chromium's `proxy_config_service_linux.cc` reads it) or the system's
+/// settings. A browser context closed to a list ([`crate::domains`]) goes
+/// straight to the listed names; where the network is only reached through a
+/// proxy that would cut it off, so there the list is held at the requests.
+///
+/// Not seen: a proxy the network announces (WPAD), and one an administrator
+/// sets by Chrome policy. `--proxy-server` in `NAVIGERA_EXTRA_FLAGS` names
+/// either, and a failed `goto` says so.
+pub fn of_browser(flags: &[String], list: &DomainPolicy) -> Option<String> {
+    let given = |name: &&str| {
+        flags.iter().any(|f| f.strip_prefix(*name).is_some_and(|rest| rest.is_empty() || rest.starts_with('=')))
+    };
+    if given(&"--no-proxy-server") {
+        return None;
+    }
+    if let Some(flag) = ["--proxy-server", "--proxy-pac-url", "--proxy-auto-detect"].iter().find(|f| given(f)) {
+        return Some(format!("the browser has {flag}"));
+    }
+    if list.never_proxied("") {
+        return None;
+    }
+    system_proxy(list)
+}
+
+/// The environment's proxy, or the desktop's.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn system_proxy(list: &DomainPolicy) -> Option<String> {
+    let set = |name: &str| {
+        [name.to_string(), name.to_ascii_uppercase()]
+            .into_iter()
+            .find(|n| std::env::var(n).is_ok_and(|v| !v.trim().is_empty()))
+    };
+    let named = ["all_proxy", "https_proxy", "http_proxy", "auto_proxy", "socks_server"].iter().find_map(|n| set(n));
+    let skip = set("no_proxy").and_then(|n| std::env::var(n).ok()).unwrap_or_default();
+    match desktop_proxy() {
+        Some(on) => on.then(|| "the desktop's settings name a proxy".to_string()),
+        None => named.filter(|_| !list.never_proxied(&skip)).map(|name| format!("${name} names a proxy")),
+    }
+}
+
+/// Whether GNOME's or KDE's own settings name a proxy: Chrome follows them
+/// there, and the environment only where they say nothing.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn desktop_proxy() -> Option<bool> {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_lowercase();
+    let on = |names: &[&str]| desktop.split(':').any(|d| names.contains(&d));
+    if on(&["gnome", "unity", "x-cinnamon", "pantheon", "deepin", "ukui"]) {
+        let asked = std::process::Command::new("gsettings").args(["get", "org.gnome.system.proxy", "mode"]).output();
+        let mode = String::from_utf8_lossy(&asked.ok()?.stdout).trim().trim_matches('\'').to_string();
+        return (!mode.is_empty()).then_some(mode != "none");
+    }
+    if !on(&["kde"]) {
+        return None;
+    }
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".config")));
+    kde_proxy(&std::fs::read_to_string(config?.join("kioslaverc")).ok()?)
+}
+
+/// Whether KDE's `kioslaverc` turns a proxy on (0: none), if it says.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn kde_proxy(settings: &str) -> Option<bool> {
+    settings.lines().find_map(|l| l.trim().strip_prefix("ProxyType=")).map(|kind| kind.trim() != "0")
+}
+
+#[cfg(target_os = "macos")]
+fn system_proxy(_list: &DomainPolicy) -> Option<String> {
+    let out = std::process::Command::new("/usr/sbin/scutil").arg("--proxy").output().ok()?;
+    scutil_proxy(&String::from_utf8_lossy(&out.stdout)).then(|| "the system's settings name a proxy".to_string())
+}
+
+/// Whether `scutil --proxy` lists a proxy that is on.
+#[cfg(any(test, target_os = "macos"))]
+fn scutil_proxy(settings: &str) -> bool {
+    settings.lines().filter_map(|l| l.split_once(" : ")).any(|(name, value)| {
+        matches!(
+            name.trim(),
+            "HTTPEnable" | "HTTPSEnable" | "SOCKSEnable" | "ProxyAutoConfigEnable" | "ProxyAutoDiscoveryEnable"
+        ) && value.trim() == "1"
+    })
+}
+
+/// The user's internet settings, asked as Chrome asks for them. "Detect
+/// settings automatically" alone doesn't count: Windows has it on for
+/// everyone, and most networks announce nothing.
+#[cfg(windows)]
+fn system_proxy(_list: &DomainPolicy) -> Option<String> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Settings {
+        auto_detect: i32,
+        auto_config_url: *mut u16,
+        proxy: *mut u16,
+        bypass: *mut u16,
+    }
+    #[link(name = "winhttp")]
+    extern "system" {
+        fn WinHttpGetIEProxyConfigForCurrentUser(settings: *mut Settings) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalFree(memory: *mut c_void) -> *mut c_void;
+    }
+    let none = std::ptr::null_mut();
+    let mut settings = Settings { auto_detect: 0, auto_config_url: none, proxy: none, bypass: none };
+    // SAFETY: `settings` is the structure the call fills in, alive for its
+    // duration; each string it returns is freed once, as its page asks, and
+    // not used after.
+    let named = unsafe {
+        if WinHttpGetIEProxyConfigForCurrentUser(&mut settings) == 0 {
+            return None;
+        }
+        let named = !settings.auto_config_url.is_null() || !settings.proxy.is_null();
+        for text in [settings.auto_config_url, settings.proxy, settings.bypass] {
+            if !text.is_null() {
+                GlobalFree(text.cast());
+            }
+        }
+        named
+    };
+    named.then(|| "the system's settings name a proxy".to_string())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn system_proxy(_list: &DomainPolicy) -> Option<String> {
+    None
 }
 
 /// An HTTP proxy that tunnels with CONNECT.
@@ -214,6 +349,33 @@ mod tests {
         assert!(no_proxy(list, "10.1.2.3") && !no_proxy(list, "11.0.0.1"));
         assert!(no_proxy(list, "[::1]") && no_proxy(list, "fd12::1") && !no_proxy(list, "fe80::1"));
         assert!(no_proxy("*", "anything.test") && !no_proxy("", "h"));
+    }
+
+    #[test]
+    fn the_browsers_proxy_is_seen_where_it_is_set() {
+        let flags = |f: &str| f.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        let own = DomainPolicy::parse("localhost,*.localhost,127.0.0.1,::1", false).unwrap();
+        // A proxy the user named is used for their own names too.
+        for f in ["--proxy-server=h:3128", "--proxy-pac-url=http://h/p.pac", "--proxy-auto-detect"] {
+            let name = f.split('=').next().unwrap();
+            assert_eq!(of_browser(&flags(f), &own), Some(format!("the browser has {name}")), "{f}");
+        }
+        assert_eq!(of_browser(&flags("--proxy-server=h:3128 --no-proxy-server"), &own), None);
+        assert_eq!(of_browser(&flags("--proxy-serverless"), &own), None);
+        // Nothing sends this computer's own names to the system's proxy.
+        assert_eq!(of_browser(&[], &own), None);
+        let list = DomainPolicy::parse("localhost,api.example.com,*.corp.test", false).unwrap();
+        assert!(!list.never_proxied("") && !list.never_proxied("example.com"));
+        assert!(list.never_proxied("example.com,.corp.test") && list.never_proxied("*"));
+
+        assert_eq!(kde_proxy("[Proxy Settings]\nProxyType=1\n"), Some(true));
+        assert_eq!(kde_proxy("[Proxy Settings]\nProxyType=0\n"), Some(false));
+        assert_eq!(kde_proxy("[KDE]\n"), None);
+        let off =
+            "<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n  }\n  FTPPassive : 1\n  HTTPEnable : 0\n}";
+        assert!(!scutil_proxy(off));
+        assert!(scutil_proxy(&off.replace("HTTPEnable : 0", "HTTPEnable : 1\n  HTTPPort : 8888")));
+        assert!(scutil_proxy("  ProxyAutoConfigEnable : 1"));
     }
 
     #[test]

@@ -15,16 +15,44 @@
 //! protection: subresources, beacons and script requests to other hosts
 //! still go out.
 //!
+//! Chrome does not pause everything at the Fetch stage: a WebSocket, a
+//! WebTransport, WebRTC, a page loaded ahead by speculation rules and a
+//! shared worker's requests go out without it, and a navigation it does
+//! pause has already opened a connection (0.21.0 let them all through). So
+//! in a browser navigera starts, the list is held at the network as well
+//! ([`Hold::Network`]): the session's browser context gets a proxy that
+//! does not exist, and only the listed names go around it
+//! ([`DomainPolicy::context_params`]). What the Fetch stage never sees then
+//! has nowhere to go, whatever API a page finds for it, and a name that is
+//! not listed is not even looked up. The Fetch check stays for the names:
+//! it says which host was refused. WebRTC chooses its own connections and
+//! asks no proxy: the browser is launched with its UDP off
+//! (`browser::LISTED_FLAGS`).
+//!
 //! What this deliberately does not cover: non-network URL schemes
 //! (`about:`, `blob:`, `data:`) carry no host to check and pass through,
 //! and `file:` URLs are outside this policy (local file access is a
-//! separate concern). WebSockets handshake through Fetch, WebRTC, DNS and
-//! browser-origin background traffic are not proven covered by Fetch
-//! interception; they are recorded as limits in the docs, not claimed.
+//! separate concern).
 //! Non-ASCII hostnames are rejected: entries must be ASCII (no IDNA
 //! mapping is done, so a Unicode entry could not be matched reliably).
 
 use std::net::IpAddr;
+
+use serde_json::{json, Value};
+
+/// Where a browser context sends what is not on its list: the discard
+/// port, where nothing answers. (Where a discard service does run, it
+/// throws away what it gets.)
+const NOWHERE: &str = "http://127.0.0.1:9";
+
+/// How far a session's list reaches.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hold {
+    /// The browser context reaches nothing else (see the module's text).
+    Network,
+    /// The requests Chrome shows navigera; and why not all of the network.
+    Requests(String),
+}
 
 /// One allowlist entry: an exact hostname/IP, or a wildcard subdomain
 /// suffix (the part after `*.`).
@@ -62,6 +90,9 @@ impl DomainEntry {
 pub struct DomainPolicy {
     pub entries: Vec<DomainEntry>,
     pub docs_only: bool,
+    /// The session's browser context is closed to it ([`Hold::Network`]):
+    /// what Chrome does not pause fails too, and counts as refused.
+    pub closed: bool,
 }
 
 impl DomainPolicy {
@@ -80,7 +111,7 @@ impl DomainPolicy {
         if entries.is_empty() {
             return Err("--allow-domains needs at least one hostname, got an empty list".to_string());
         }
-        Ok(DomainPolicy { entries, docs_only })
+        Ok(DomainPolicy { entries, docs_only, closed: false })
     }
 
     /// Does this hostname pass the policy?
@@ -105,6 +136,73 @@ impl DomainPolicy {
     pub fn display_entries(&self) -> Vec<String> {
         self.entries.iter().map(DomainEntry::display).collect()
     }
+
+    /// The list as the network settings of a browser context
+    /// (`Target.createBrowserContext`): everything goes to a proxy that
+    /// does not exist, and the listed names go around it. Chrome's bypass
+    /// patterns mean what the entries mean: a name is that host alone,
+    /// `*.name` its subdomains alone, with any scheme and port.
+    /// `<-loopback>` first: without it Chrome sends `localhost` and
+    /// 127.0.0.0/8 around every proxy. Each name also with the trailing
+    /// dot of a fully qualified one, which `matches` allows.
+    pub fn context_params(&self) -> Value {
+        let mut bypass = String::from("<-loopback>");
+        for entry in &self.entries {
+            let name = match entry {
+                DomainEntry::Exact(host) if host.contains(':') => format!("[{host}]"),
+                other => other.display(),
+            };
+            bypass.push_str(&format!(";{name}"));
+            if !name.ends_with(']') && name.parse::<IpAddr>().is_err() {
+                bypass.push_str(&format!(";{name}."));
+            }
+        }
+        json!({ "proxyServer": NOWHERE, "proxyBypassList": bypass })
+    }
+
+    /// What to try when a listed site fails to open (`failed` says how) in
+    /// a context closed to its list, where the list itself can be the cause.
+    pub fn hint(&self, url: &str, failed: &str) -> Option<&'static str> {
+        // No proxy is used: a network that needs one, and says so nowhere
+        // navigera looks, fails just like that.
+        const NO_WAY: &[&str] = &[
+            "ERR_NAME_NOT_RESOLVED",
+            "ERR_CONNECTION_REFUSED",
+            "ERR_CONNECTION_RESET",
+            "ERR_CONNECTION_TIMED_OUT",
+            "ERR_TIMED_OUT",
+            "ERR_ADDRESS_UNREACHABLE",
+            "ERR_INTERNET_DISCONNECTED",
+        ];
+        if !self.closed || !self.allows_url(url) || of_this_computer(&refusal_host(url)) {
+            return None;
+        }
+        if failed.contains("ERR_CERT_AUTHORITY_INVALID") {
+            return Some(
+                "if it opens without --allow-domains, its server leaves out an intermediate certificate, which \
+                 Chrome then fetches from the certificate's issuer: add the issuer's host to the list",
+            );
+        }
+        NO_WAY.iter().any(|code| failed.contains(code)).then_some(
+            "a session with --allow-domains uses no proxy: if this network needs one, start the session with \
+             NAVIGERA_EXTRA_FLAGS=--proxy-server=<host>:<port>",
+        )
+    }
+
+    /// Whether every listed name goes around the proxies this machine may
+    /// have: this computer's own names, which Chrome never sends to one,
+    /// and those `no_proxy` exempts.
+    pub fn never_proxied(&self, no_proxy: &str) -> bool {
+        self.entries.iter().all(|entry| {
+            let (DomainEntry::Exact(name) | DomainEntry::Wildcard(name)) = entry;
+            of_this_computer(name) || crate::proxy::no_proxy(no_proxy, name)
+        })
+    }
+}
+
+/// Whether this is a name of this computer's own (`localhost`, 127.0.0.1).
+pub fn of_this_computer(host: &str) -> bool {
+    host == "localhost" || host.ends_with(".localhost") || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 enum Host {
@@ -234,6 +332,31 @@ mod tests {
 
     fn policy(list: &str) -> DomainPolicy {
         DomainPolicy::parse(list, false).unwrap()
+    }
+
+    /// A listed site that fails to open gets the hint its error calls for,
+    /// where the list can be the cause.
+    #[test]
+    fn a_listed_site_that_fails_to_open_gets_a_hint() {
+        let mut list = policy("shop.test, localhost");
+        let (cert, refused) = ("x (net::ERR_CERT_AUTHORITY_INVALID)", "x (net::ERR_CONNECTION_REFUSED)");
+        assert_eq!(list.hint("https://shop.test/", cert), None, "a list for the requests alone changes neither");
+        list.closed = true;
+        assert!(list.hint("https://shop.test/", cert).unwrap().contains("intermediate certificate"));
+        assert!(list.hint("https://shop.test/", refused).unwrap().contains("--proxy-server"));
+        assert_eq!(list.hint("https://shop.test/", "x (net::ERR_ABORTED)"), None);
+        assert_eq!(list.hint("http://localhost:3000/", refused), None, "no proxy leads to this computer");
+        assert_eq!(list.hint("https://other.test/", refused), None, "the list says so itself");
+    }
+
+    #[test]
+    fn a_context_sends_all_but_the_list_nowhere() {
+        let params = policy("Example.com, *.cdn.test 10.0.0.1 ::1").context_params();
+        assert_eq!(params["proxyServer"], "http://127.0.0.1:9");
+        assert_eq!(
+            params["proxyBypassList"],
+            "<-loopback>;example.com;example.com.;*.cdn.test;*.cdn.test.;10.0.0.1;[::1]"
+        );
     }
 
     #[test]

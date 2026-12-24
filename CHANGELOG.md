@@ -4,7 +4,12 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
-The docs are written anew, and reads wait better for slow pages.
+The docs are written anew, reads wait better for slow pages, and `--allow-domains` holds everything a page sends.
+
+### Security
+
+- `--allow-domains` now covers every way a page has to reach another site: WebSocket, WebRTC, WebTransport, shared and service workers, and pages that Chrome loads ahead of time. Until now it checked only what a page opened and loaded, and Chrome still looked up the names of refused sites. [Where it covers less](https://navigera.dev/guides/allow-domains.html#where-it-covers-less), `start` and `status` say so.
+- `show`, `hide` and a browser crash dropped the list, so the session could then go anywhere. It keeps the list now.
 
 ### Changed
 
@@ -24,9 +29,13 @@ The docs are written anew, and reads wait better for slow pages.
 - `a11y` and `pdf` wait for the page's data, as `ax` and `screenshot` do. `a11y` could report no problems because it had checked a page that was still loading.
 - `url` and `get url` always print the address. They said `ok` when the page hadn't moved.
 - `wait --gone` that gives up says what is still there.
+- `show` and `hide` keep the session's settings: mocks, device, time zone, dark mode, init scripts, the page's clock, the answer to dialogs, and `set credentials`. A browser crash keeps them all too. It lost the mocks, the answer to dialogs and the credentials.
+- After a crash, an old `localStorage` value could replace a newer one, and values from `state load` came back after `reset`. Neither happens now.
+- `init-script` listed the `localStorage` values that `state load` had put back, sign-in tokens included.
+- `network` says `not on --allow-domains` for a request the list refused. It said `route`.
 - `network` over chromedriver's BiDi with Chrome 159 could leave out a request that had just been answered.
 - On Obscura 0.2.9, `ax` printed a page with a frame inside itself, again and again.
-- The docs were wrong on four points: where navigera looks for a browser, how long a read waited (1 s, not 5), `Runtime.enable`, which navigera does send, to hear a page's console and errors, and [what `--allow-domains` doesn't stop](https://navigera.dev/guides/allow-domains.html#what-it-doesnt-stop).
+- The docs were wrong on four points: where navigera looks for a browser, how long a read waited (1 s, not 5), `Runtime.enable`, which navigera does send, to hear a page's console and errors, and what `--allow-domains` stopped.
 - The privacy policy said that navigera never takes a password from the command line, and hides it in what it prints. `navigera history` does list what you typed, until the session ends. The policy says so now.
 
 ## [0.21.0] - 2026-12-23

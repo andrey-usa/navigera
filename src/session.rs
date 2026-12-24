@@ -1030,6 +1030,22 @@ pub fn start(config: &SessionConfig, name: &str, output: &mut dyn Write) -> Exit
                     }
                 }
             }
+            // A list that holds for less than it says: said before anything
+            // relies on it.
+            if config.allow_domains.is_some() && !config.allow_domains_docs_only {
+                if let Probe::Ready(status) = probe(&path) {
+                    if let Some(covers) = status["allow_domains"]["covers"].as_str() {
+                        let ways = match status["engine"].as_str() {
+                            Some("chrome") => "by WebSocket, by WebRTC or by a page loaded ahead of time",
+                            Some("moli") => "by WebSocket, in a new tab or from a worker",
+                            _ => "by WebSocket",
+                        };
+                        let note =
+                            format!("--allow-domains covers {covers}; a page can still reach other sites {ways}");
+                        add_note(&mut response, note);
+                    }
+                }
+            }
             // Compact: `status` has where the server's files are.
             if let (true, Value::Object(started)) = (config.compact, &mut response["result"]) {
                 started.retain(|k, _| !matches!(k.as_str(), "socket" | "log" | "pid"));

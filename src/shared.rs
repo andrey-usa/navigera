@@ -32,7 +32,8 @@
 //! - Which browser: one per launch key (navigera's version, the executable,
 //!   headless or not, natural mode, the launch flags including
 //!   `NAVIGERA_EXTRA_FLAGS`, `NAVIGERA_DROP_FLAGS` and
-//!   `NAVIGERA_NO_SANDBOX`), per OS user (the session directory is the
+//!   `NAVIGERA_NO_SANDBOX`; sessions with a list, `--allow-domains`, share
+//!   one of theirs, without WebRTC's UDP), per OS user (the session directory is the
 //!   user's own). A file lock around find-or-launch makes two sessions
 //!   starting at once share one browser, and keeps the host from closing
 //!   the browser while a session is joining it.
@@ -119,6 +120,8 @@ pub struct Spec {
     pub exe: String,
     pub headless: bool,
     pub natural: bool,
+    /// For sessions with a list ([`crate::domains`]).
+    pub listed: bool,
 }
 
 impl Spec {
@@ -130,7 +133,7 @@ impl Spec {
         if cfg!(unix) && crate::browser::pipe_codec() == Codec::Json {
             text.push_str("json\n");
         }
-        for flag in crate::browser::launch_flags(self.headless) {
+        for flag in crate::browser::launch_flags(self.headless, self.listed) {
             text.push_str(&flag);
             text.push('\n');
         }
@@ -221,7 +224,11 @@ fn spawn_host(spec: &Spec, socket: &Path, log: &Path) -> Result<std::process::Ch
     if spec.natural {
         cmd.arg("--natural");
     }
-    cmd.arg("browser-host").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(log));
+    cmd.arg("browser-host");
+    if spec.listed {
+        cmd.arg("--listed");
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(log));
     crate::proc::spawn_detached(&mut cmd).context("spawn the shared browser's host")
 }
 
@@ -926,8 +933,9 @@ impl Router {
 }
 
 /// The host: launch the browser, serve sessions until it has been unused
-/// for the grace period or dies. `config.session` is the socket path.
-pub fn serve_host(config: &SessionConfig) -> ExitCode {
+/// for the grace period or dies. `config.session` is the socket path;
+/// `listed` as in [`Spec`].
+pub fn serve_host(config: &SessionConfig, listed: bool) -> ExitCode {
     let Some(socket) = config.session.as_deref().map(PathBuf::from) else {
         eprintln!("navigera: browser-host needs --session <socket path>");
         return ExitCode::from(2);
@@ -937,7 +945,7 @@ pub fn serve_host(config: &SessionConfig) -> ExitCode {
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map_or(Duration::from_secs(DEFAULT_GRACE_S), Duration::from_secs);
-    let (runtime, browser) = match crate::browser::launch_host(!config.headed, config.chromium.as_deref()) {
+    let (runtime, browser) = match crate::browser::launch_host(!config.headed, listed, config.chromium.as_deref()) {
         Ok(launched) => launched,
         Err(e) => {
             eprintln!("navigera: browser launch failed: {e:#}");
@@ -1320,12 +1328,13 @@ mod tests {
 
     #[test]
     fn the_launch_key_follows_what_makes_browsers_differ() {
-        let spec = |exe: &str, headless, natural| Spec { exe: exe.into(), headless, natural };
+        let spec = |exe: &str, headless, natural| Spec { exe: exe.into(), headless, natural, listed: false };
         let a = spec("/usr/bin/chrome", true, false).key();
         assert_eq!(a, spec("/usr/bin/chrome", true, false).key());
         assert_ne!(a, spec("/usr/bin/chrome", false, false).key());
         assert_ne!(a, spec("/usr/bin/chrome", true, true).key());
         assert_ne!(a, spec("/opt/chrome", true, false).key());
+        assert_ne!(a, Spec { listed: true, ..spec("/usr/bin/chrome", true, false) }.key());
         assert_eq!(a.len(), 16);
     }
 

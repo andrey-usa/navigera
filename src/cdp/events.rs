@@ -751,6 +751,18 @@ fn record_denial(shared: &Shared, scope: Scope, host: &str) {
     }
 }
 
+/// A WebSocket or a WebTransport: Chrome announces it and never pauses it.
+/// Where the session's context is closed to its list ([`crate::domains`]),
+/// one to another host fails there, and counts as refused, so that `denied`
+/// names what to add for the page to work.
+fn note_unpaused(shared: &Shared, params: &Value, session: &str) {
+    let url = params.get("url").and_then(Value::as_str).unwrap_or("");
+    let scope = shared.scope_of(session);
+    if shared.allow_policy(&scope).is_some_and(|list| list.closed && !list.allows_url(url)) {
+        record_denial(shared, scope, &crate::domains::refusal_host(url));
+    }
+}
+
 /// The answer to a paused request. `at_response`: paused at the response
 /// stage (only `Modify` rules ask for that).
 // The paused request's fields, not a bundle worth naming: the callers are
@@ -927,16 +939,6 @@ impl Shared {
         };
     }
 
-    /// A crash-recovered session takes over its predecessor's allowlist:
-    /// the recovered tabs keep the Fetch override, so they must keep the
-    /// policy with it, or the override would run with no policy at all.
-    pub fn copy_allow_policy(&self, from: &str, to: &str) {
-        let policy = self.allow.lock().unwrap().get(from).cloned();
-        if let Some(p) = policy {
-            self.allow.lock().unwrap().insert(to.to_string(), p);
-        }
-    }
-
     /// The host most recently refused for `scope` at or after `since`,
     /// for naming a failed navigation (a redirect's denial names the
     /// redirect target, not the URL the navigation started from). A denial
@@ -964,6 +966,21 @@ impl Shared {
             .collect();
         out.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
         out
+    }
+
+    /// A session goes on in another browser (a crash, `show`, `hide`): its
+    /// routes, credentials and dialog answer come along from `old`, what
+    /// was known on the connection to the one before.
+    pub fn take_settings(&self, old: &Shared, from: &str, to: &str) {
+        fn copy<T: Clone>(map: &Mutex<HashMap<Scope, T>>, old: &Mutex<HashMap<Scope, T>>, from: &str, to: &str) {
+            let value = old.lock().unwrap().get(from).cloned();
+            if let Some(value) = value {
+                map.lock().unwrap().insert(to.to_string(), value);
+            }
+        }
+        copy(&self.routes, &old.routes, from, to);
+        copy(&self.credentials, &old.credentials, from, to);
+        copy(&self.policy, &old.policy, from, to);
     }
 
     /// A session moved to a new browser context (`reset`): its routes,
@@ -1829,6 +1846,11 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
         }
     }
     shared.logs.lock().unwrap().on_event(method, &params, session);
+    if method == "Network.loadingFailed" {
+        if let Some(list) = shared.allow_policy(&shared.scope_of(session)) {
+            shared.logs.lock().unwrap().refused_by(&list, &params, session);
+        }
+    }
     // Subframes, with the scope of the tab they are in.
     match method {
         "Page.frameAttached" => {
@@ -2052,6 +2074,7 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
         | "Network.loadingFailed" => {
             note_network(shared, method, &params, session);
         }
+        "Network.webSocketCreated" | "Network.webTransportCreated" => note_unpaused(shared, &params, session),
         "Target.targetCreated" => {
             let info = params.get("targetInfo").cloned().unwrap_or(Value::Null);
             let kind = info.get("type").and_then(Value::as_str);
@@ -2450,6 +2473,25 @@ mod tests {
             "",
             "Script"
         )));
+    }
+
+    /// A WebSocket to a host that is not on the list counts as refused where
+    /// the context is closed to the list, and only there: elsewhere it got
+    /// through, and saying otherwise would hide that.
+    #[test]
+    fn a_websocket_the_closed_context_fails_is_named() {
+        let shared = Shared::default();
+        shared.register("s", "t", "ctx");
+        let opened = |url: &str| note_unpaused(&shared, &json!({ "requestId": "1", "url": url }), "s");
+        allowlist(&shared, "ctx", "example.com", false);
+        opened("wss://chat.example.org/live");
+        assert!(shared.denied_summary("ctx").is_empty(), "it was not refused");
+        let mut list = crate::domains::DomainPolicy::parse("example.com", false).unwrap();
+        list.closed = true;
+        shared.set_allow_policy("ctx", Some(list));
+        opened("wss://example.com/live");
+        opened("wss://chat.example.org/live?token=secret");
+        assert_eq!(shared.denied_summary("ctx"), [("chat.example.org".to_string(), 1)]);
     }
 
     #[test]

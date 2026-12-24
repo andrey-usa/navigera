@@ -40,6 +40,8 @@ A page's outline reads a little differently:
 - A dropdown shows the value its form sends (`featured`) and marks the chosen option `(selected)`.
 - A file field is called `file`, where Chrome says `button`.
 
+With [`--allow-domains`](../guides/allow-domains.md), Moli's WebSockets, shared and service workers, and pages that a link opens in a new tab aren't checked. If nothing may leave the list, use Chrome.
+
 Use Moli 1.1.28 or later. With an older release navigera has to ask for a tiny screenshot before each read, which takes longer on big pages.
 
 CI tests Moli's newest stable release on every push.
@@ -66,5 +68,6 @@ What to know before you pick it:
 - `alert`, `confirm` and `prompt` are answered and reported as on Chrome, but only for the page itself. Inside a frame, Obscura answers them on its own.
 - A click inside a web component comes from the page's side, so a page that checks `isTrusted` can tell.
 - `select --add` (several options at once) and the page's `Clipboard` API are missing.
+- It takes no [list of sites](../guides/allow-domains.md): `start --allow-domains` stops with an error.
 
 CI doesn't test Obscura. Its last CI run was on 0.2.7 ([run 45312041662](https://github.com/andrey-usa/navigera/actions/runs/45312041662)), and the same tests passed on 0.2.9 on a Linux machine in December 2026.
