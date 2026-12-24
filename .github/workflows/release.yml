@@ -186,6 +186,26 @@ jobs:
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber "${files[@]}"
           echo "::notice title=release::$TAG published with $(ls dist | wc -l) files: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
 
+  # The site says which release its docs are ahead of, by the newest tag. The
+  # push that brought this version to the default branch built it before the
+  # tag was there, so it is built again.
+  site:
+    needs: [plan, publish]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if ! gh workflow run pages.yml -R "$GITHUB_REPOSITORY" --ref "$BRANCH"; then
+            echo "::error title=docs site::not rebuilt, so it still names the last release: run the pages workflow on $BRANCH (Actions, Run workflow)"
+            exit 1
+          fi
+
   packages:
     needs: [plan, build]
     runs-on: ubuntu-24.04
