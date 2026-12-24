@@ -185,7 +185,7 @@ $ navigera -s shop tab-new localhost:3000/docs
 {"active":1,"tabs":[{"active":false,"index":0,"target":"…","title":"Shop — Acme Supply","url":"http://localhost:3000/shop"},{"active":true,"index":1,"target":"…","title":"Docs — Acme Supply","url":"http://localhost:3000/docs"}],"url":"http://localhost:3000/docs"}
 ```
 
-A page that opens a tab by itself adds it here too, and the output says so.
+A pop-up, or a link that opens a new tab, becomes a tab here too, and the output says so.
 
 ## tab-list
 

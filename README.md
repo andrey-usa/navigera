@@ -160,17 +160,15 @@ Other tools did better on 7 measures on Chrome and 9 on Firefox. [Which ones, an
 
 <!-- Written by docs-site/build.py from docs-site/site.toml: edit that, then run it with --write. -->
 
-The docs site, https://navigera.dev/, has the same parts for every tool:
+All of it is at [navigera.dev/docs.html](https://navigera.dev/docs.html):
 
-- **Start:** [Install](https://navigera.dev/start/install.html) · [Quick start](https://navigera.dev/start/quick-start.html) · [Your first session](https://navigera.dev/start/tutorial.html)
-- **Guides:** [Hand the agent your browser](https://navigera.dev/guides/your-browser.html) · [Sign in once, stay signed in](https://navigera.dev/guides/sign-in.html) · [Run several agents](https://navigera.dev/guides/parallel.html) · [See a page as your users do](https://navigera.dev/guides/check-a-page.html) · [Mock the server](https://navigera.dev/guides/mock.html) · [Limit where a session can go](https://navigera.dev/guides/allow-domains.html) · [Drive a browser from a program](https://navigera.dev/guides/programs.html) · [Use a page's own tools](https://navigera.dev/guides/webmcp.html) · [Switch from agent-browser](https://navigera.dev/guides/from-agent-browser.html)
-- **Concepts:** [How navigera works](https://navigera.dev/concepts/how-it-works.html) · [The page outline](https://navigera.dev/concepts/outline.html) · [Clicks and waits](https://navigera.dev/concepts/clicks-and-waits.html) · [Supported browsers](https://navigera.dev/concepts/browsers.html) · [Lightpanda](https://navigera.dev/concepts/lightpanda.html) · [Moli and Obscura](https://navigera.dev/concepts/obscura-moli.html) · [Firefox and Safari](https://navigera.dev/concepts/webdriver.html) · [Electron apps](https://navigera.dev/concepts/electron.html) · [Natural mode](https://navigera.dev/concepts/natural-mode.html) · [Under the hood](https://navigera.dev/concepts/internals.html)
-- **Reference:** [Commands](https://navigera.dev/reference/commands.html) · [Sessions and tabs](https://navigera.dev/reference/commands-sessions.html) · [Read the page](https://navigera.dev/reference/commands-read.html) · [Act on the page](https://navigera.dev/reference/commands-act.html) · [Pictures and files](https://navigera.dev/reference/commands-files.html) · [Sign-ins and requests](https://navigera.dev/reference/commands-state.html) · [Emulate and check](https://navigera.dev/reference/commands-emulate.html) · [Name an element](https://navigera.dev/reference/targets.html) · [Output and exit codes](https://navigera.dev/reference/output.html) · [Options and environment variables](https://navigera.dev/reference/flags.html) · [Errors](https://navigera.dev/reference/errors.html) · [navigera --help](https://navigera.dev/reference/help.html)
-- **Agents:** [For AI agents](https://navigera.dev/agents/overview.html) · [The skill](https://navigera.dev/agents/skill.html) · [The MCP server](https://navigera.dev/agents/mcp.html)
-- **Benchmarks:** [Benchmark results](https://navigera.dev/benchmarks/results.html) · [Time per call](https://navigera.dev/benchmarks/operations.html) · [Where other tools do better](https://navigera.dev/benchmarks/losses.html) · [Real tasks with an AI model](https://navigera.dev/benchmarks/agent-eval.html)
-- **Project:** [Changelog](https://navigera.dev/project/changelog.html) · [Contributing](https://navigera.dev/project/contributing.html) · [Source layout](https://navigera.dev/project/layout.html) · [Security](https://navigera.dev/project/security.html) · [Privacy policy](https://navigera.dev/project/privacy.html) · [Terms of use](https://navigera.dev/project/terms.html)
-
-For agents: [llms.txt](https://navigera.dev/llms.txt) lists every page as markdown, and [llms-full.txt](https://navigera.dev/llms-full.txt) is the whole site in one file.
+- [Start](https://navigera.dev/docs.html#start): install it, and order something in a practice shop.
+- [Guides](https://navigera.dev/docs.html#guides): one for each task, such as your own browser, sign-ins, several agents or a mocked server.
+- [Concepts](https://navigera.dev/docs.html#concepts): how navigera works, what it waits for, and what each browser is good for.
+- [Reference](https://navigera.dev/docs.html#reference): every command, option and error message.
+- [Agents](https://navigera.dev/docs.html#agents): the skill and the MCP server, and which one fits your agent.
+- [Benchmarks](https://navigera.dev/docs.html#benchmarks): speed, memory and tokens, and where other tools do better.
+- [Project](https://navigera.dev/docs.html#project): the changelog, how to contribute, security and privacy.
 
 ## Contributing
 

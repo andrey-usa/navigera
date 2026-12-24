@@ -27,7 +27,7 @@ If something covers the element, or the click changes nothing, the output says s
 
 | Option | What it does |
 |---|---|
-| `--button right` | Another button: `left`, `right` or `middle` |
+| `--button right` | A right click. `middle` is the third button |
 | `--force` | Sends the click to the element even when something covers it |
 | `--until-gone` | Clicks again until the element is gone. For a "Load more" button |
 | `--max <n>` | With `--until-gone`: at most this many clicks (50) |
@@ -49,6 +49,8 @@ $ navigera -s shop press Enter
 ```
 
 With `--selector`, the text can go in `--value`: `fill --selector "#q" --value "hinge"`.
+
+A date field takes `2026-12-24` and a time field `14:30`, however the page shows them.
 
 | Option | What it does |
 |---|---|
@@ -95,18 +97,18 @@ navigera -s shop keyup Shift
 
 ## select
 
-Chooses an option in a drop-down, by what it says or by its value.
+Chooses an option in a dropdown, by what it says or by its value.
 
 ```console
 $ navigera -s shop select --label "Sort by" "Price: low to high"
 {"selected":["Price: low to high"],"url":"http://localhost:3000/shop?q=hinge&sort=price-asc"}
 ```
 
-It also works on drop-downs that a page builds itself, such as react-select: it opens the list, types to find the option when it isn't in sight, and clicks it.
+It also works on dropdowns that a page builds itself, such as react-select: it opens the list, types to find the option when it isn't in sight, and clicks it.
 
 | Option | What it does |
 |---|---|
-| `--value <option>` | The option, when you name the drop-down with `--selector`. Repeat it for several |
+| `--value <option>` | The option, when you name the dropdown with `--selector`. Repeat it for several |
 | `--add` | Keeps what is already chosen in a list that takes several |
 
 ## check and uncheck
@@ -125,7 +127,7 @@ ok
 
 ## hover
 
-Moves the mouse over an element, for a menu that opens on hover.
+Moves the mouse over an element, for a menu or a tooltip that opens on hover.
 
 <!-- run: navigera -s shop ax -->
 ```console
@@ -139,7 +141,7 @@ Puts the cursor in an element without clicking it: `focus --label Email`.
 
 ## drag
 
-Drags one element to another. It works for elements the page made draggable, for sliders and for lists you sort by hand.
+Drags one element and drops it on another. It works for elements the page made draggable, for sliders and for lists you sort by hand.
 
 ```sh
 navigera -s board drag --from-text "Write docs" --to-text "Done"
@@ -170,7 +172,7 @@ $ navigera -s shop mouse click 200 150
 | `mouse down`, `mouse up` | Presses and lets go, for a drag you steer yourself |
 | `mouse click <x> <y>` | Clicks there. `--count 2` is a double click |
 | `mouse wheel <dx> <dy>` | Turns the wheel |
-| `--button right` | Another button, for `down`, `up` and `click` |
+| `--button right` | The right button, for `down`, `up` and `click`. Also `middle` |
 
 The numbers are pixels from the top left of the window. With a target, they are counted from that element's corner.
 
@@ -188,7 +190,7 @@ $ navigera -s shop scroll --to bottom
 |---|---|
 | `scroll down`, `scroll up` | 800 pixels. Add a number for more or less |
 | `scroll --by <px>` | The same, by that many pixels |
-| `scroll --to top`, `scroll --to bottom` | To the end. At the bottom it waits for more to load |
+| `scroll --to top`, `scroll --to bottom` | To the end. Where the page scrolls on forever, `bottom` waits for more to load |
 | `scroll <target>` | Until the element is in view |
 | `scroll <target> --to bottom` | Inside that element |
 

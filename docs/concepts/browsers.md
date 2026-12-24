@@ -57,7 +57,7 @@ The download comes from Google's [Chrome for Testing](https://googlechromelabs.g
 Chrome for Testing has no build for Linux on ARM. There, install Chromium from your distribution.
 
 > [!TIP]
-> Chrome needs a sandbox that some containers can't give it. navigera notices, starts Chrome without the sandbox and warns you once. `NAVIGERA_NO_SANDBOX=1` does the same without the warning.
+> Chrome needs a sandbox that some containers, often Docker's, can't give it. navigera notices, starts Chrome without the sandbox and warns you once. `NAVIGERA_NO_SANDBOX=1` does the same without the warning.
 
 ## What CI tests
 

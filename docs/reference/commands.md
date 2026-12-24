@@ -52,7 +52,7 @@ navigera -s <session> <command> [what it acts on] [options]
 | [`click`](commands-act.md#click), [`dblclick`](commands-act.md#dblclick), [`hover`](commands-act.md#hover) | The mouse |
 | [`fill`](commands-act.md#fill), [`type`](commands-act.md#type), [`insert-text`](commands-act.md#insert-text) | Text in a field |
 | [`press`](commands-act.md#press), [`keydown`, `keyup`](commands-act.md#keydown-and-keyup) | Keys |
-| [`select`](commands-act.md#select), [`check`, `uncheck`](commands-act.md#check-and-uncheck) | Drop-downs and checkboxes |
+| [`select`](commands-act.md#select), [`check`, `uncheck`](commands-act.md#check-and-uncheck) | Dropdowns and checkboxes |
 | [`scroll`](commands-act.md#scroll), [`drag`](commands-act.md#drag), [`mouse`](commands-act.md#mouse), [`focus`](commands-act.md#focus) | Everything else a hand does |
 | [`wait`](commands-act.md#wait) | Waits for something to be true |
 | [`dialog`](commands-sessions.md#dialog) | How to answer the page's dialogs |

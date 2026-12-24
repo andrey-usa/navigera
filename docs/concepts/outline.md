@@ -42,13 +42,13 @@ Take this line from a sign-in form:
 
 | Part | What it tells you |
 |---|---|
-| `textbox` | What it is: `button`, `link`, `heading`, `checkbox`, `combobox` (a drop-down) and so on |
+| `textbox` | What it is: `button`, `link`, `heading`, `checkbox`, `combobox` (a dropdown) and so on |
 | `"Email"` | Its name, as people see or hear it |
 | `[required]` | Its state. Others are `checked`, `selected`, `disabled`, `expanded`, `collapsed`, `invalid` |
 | `ref=38` | The number to act on: `fill 38 "ada@example.com"` |
 | `value=` | What the field holds now |
 
-Links show where they go in `url=`, and a drop-down lists its `options:`. Something the page made clickable without saying what it is prints as `clickable`.
+Links show where they go in `url=`, and a dropdown lists its `options:`. Something the page made clickable without saying what it is prints as `clickable`.
 
 What is closed isn't in the outline: a menu that opens on hover, a folded section, the next page of a list. Open it, and the next read has it.
 

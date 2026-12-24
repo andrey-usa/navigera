@@ -65,7 +65,7 @@ error: get text selector "#nothing": no element matches selector "#nothing" with
 |---|---|
 | 0 | It worked |
 | 1 | The step failed |
-| 2 | The command line is wrong: an unknown command or option, or a missing part |
+| 2 | The command line is wrong, for example an unknown command or option |
 
 ## JSON for programs
 
@@ -79,6 +79,13 @@ $ navigera -s shop --output json get text --selector "#nothing" --timeout-ms 100
 ```
 
 A result can also hold `dialogs`, for the dialogs the page opened, and `new_tabs`.
+
+In a script, `jq` takes the part you need:
+
+```console
+$ navigera -s shop --output json title | jq -r .result
+Cart — Acme Supply
+```
 
 | Option | What you get |
 |---|---|

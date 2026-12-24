@@ -71,6 +71,13 @@ $ navigera -s shop set network fast-3g
 {"down_kbps":1440.0,"latency_ms":562.5,"network":"fast-3g","up_kbps":675.0}
 $ navigera -s shop goto localhost:3000/shop
 ok
+```
+
+Then read the values:
+
+<!-- run: navigera -s shop wait --selector "#cookie" -->
+<!-- run: navigera -s shop wait --ms 1000 -->
+```console
 $ navigera -s shop --pretty vitals
 {
 …

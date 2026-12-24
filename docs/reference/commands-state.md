@@ -130,7 +130,7 @@ navigera -s shop http POST https://api.example.com/hooks --json '{"url": "https:
 | `--json <body>` | Sends JSON |
 | `--form <name=value>` | Sends a form field. Repeat it for more |
 | `--body <text>` | Sends the text as it is |
-| `--header 'Name: value'` | Adds a header. Repeat it for more |
+| `--header 'Name: value'` | Adds a header, such as an API key. Repeat it for more |
 | `--max <bytes>` | How much of the answer to print (16,384) |
 | `--as-json` | Prints status, address, body and cookie names as JSON |
 | `--insecure` | Accepts any certificate |

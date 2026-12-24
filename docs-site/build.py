@@ -619,13 +619,19 @@ def llms_txt(cfg, pages):
     return "\n".join(head + contents(cfg, pages[1:], url, ".md", True)).rstrip("\n") + "\n"
 
 
-def readme_section(cfg, pages):
+def readme_section(cfg, pages, readme):
+    """The README's list of the docs: the parts, each with its `about` line, or without those every page."""
     url = site_url(cfg)
-    return "\n".join(["## Documentation", "", README_NOTE, "",
-                      f"The docs site, {url}, has the same parts for every tool:", ""]
-                     + contents(cfg, pages[1:], url, ".html", False)
-                     + ["", f"For agents: [llms.txt]({url}llms.txt) lists every page as markdown, and "
-                            f"[llms-full.txt]({url}llms-full.txt) is the whole site in one file.", ""])
+    if all("about" in part for part in cfg["part"]):
+        front = f"{url}{pages[0].path[:-3]}.html"
+        what = [f"All of it is at [{SCHEME.sub('', front).lstrip('/')}]({front}):", ""]
+        what += [f"- [{part['title']}]({front}#{part['title'].lower()}): {part['about']}" for part in cfg["part"]]
+    else:
+        what = [f"All of it is at {url}:", ""] + contents(cfg, pages[1:], url, ".html", False)
+    if "llms.txt" not in splice_readme(readme, ""):  # said elsewhere in the README
+        what += ["", f"For agents: [llms.txt]({url}llms.txt) lists every page as markdown, and "
+                     f"[llms-full.txt]({url}llms-full.txt) is the whole site in one file."]
+    return "\n".join(["## Documentation", "", README_NOTE, "", *what, ""])
 
 
 def splice_readme(text, section):
@@ -907,7 +913,7 @@ def main():
 
     readme_path, llms_path = ROOT / "README.md", ROOT / "llms.txt"
     readme = readme_path.read_text(encoding="utf-8")
-    new_readme = splice_readme(readme, readme_section(cfg, pages))
+    new_readme = splice_readme(readme, readme_section(cfg, pages, readme))
     url = site_url(cfg)
     known = {p.path[:-3] for p in pages} | {"llms", "llms-full", ""}
     for link in re.findall(r"\]\((" + re.escape(url) + r"[^)\s]*)\)", new_readme):
@@ -919,7 +925,8 @@ def main():
             fail(f"README.md links {link}, a page the site does not have (pages: site.toml)")
         if anchor:
             page = next((p for p in pages if p.path[:-3] == stem), None)
-            if page is not None and anchor not in page.ids:
+            parts = {part["title"].lower() for part in cfg["part"]} if page is pages[0] else set()  # its tiles
+            if page is not None and anchor not in page.ids and anchor not in parts:
                 fail(f"README.md links {link}: that page has no heading with id '{anchor}'")
     stale = [name for name, ok in (("README.md's Documentation section", new_readme == readme),
                                    ("llms.txt", llms_path.exists() and llms_path.read_text(encoding="utf-8") == llms))

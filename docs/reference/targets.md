@@ -48,7 +48,7 @@ $ navigera -s shop click --role button --name "Add" --near "Copper Widget"
 
 ## Frames and web components
 
-A form in a frame, or a button in a web component, is found without any extra word. Two options help when you need to be exact:
+A form in a frame (an iframe), or a button in a web component, is found without any extra word. Two options help when you need to be exact:
 
 - `--frame "#billing"` looks only inside that frame. For a frame in a frame, write `--frame "#outer >> #inner"`.
 - `>>>` in a CSS selector steps into a web component: `--selector "acme-coupon >>> button"`.

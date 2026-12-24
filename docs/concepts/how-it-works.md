@@ -46,7 +46,7 @@ Agents that take their tools over MCP use `navigera mcp`, which offers the same 
 
 ## Many sessions, one browser
 
-Ten sessions don't need ten browsers. Sessions share one browser, and each has its own private space in it: tabs, cookies, storage, cache, downloads, permissions and settings. No session can see or close another's pages.
+Ten sessions don't need ten browsers. Sessions share one browser, and each has its own private space in it, like an incognito window: tabs, cookies, storage, cache, downloads, permissions and settings. No session can see or close another's pages.
 
 The browser closes 30 seconds after the last session ends. If it ever crashes, the next command starts it again, opens your tabs where they were, puts back your cookies and storage, and tells you what was lost.
 

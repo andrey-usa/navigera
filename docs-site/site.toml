@@ -1,6 +1,7 @@
 # The docs site: its parts, its pages, and where each page's text comes from.
 # docs-site/build.py writes every page from this (python3 docs-site/build.py --help).
 # The parts and their order are the same for every tool; the pages in them differ.
+# A part's `about` is its line in the README.
 
 name = "navigera"
 repo = "andrey-usa/navigera"
@@ -32,6 +33,7 @@ examples = ["Guides", "Concepts", "Reference"]
 
 [[part]]
 title = "Start"
+about = "install it, and order something in a practice shop."
 
 [[part.page]]
 title = "Install"
@@ -52,6 +54,7 @@ source = "docs/tutorial.md"
 
 [[part]]
 title = "Guides"
+about = "one for each task, such as your own browser, sign-ins, several agents or a mocked server."
 
 [[part.page]]
 path = "guides/your-browser.md"
@@ -100,6 +103,7 @@ source = "docs/guides/from-agent-browser.md"
 
 [[part]]
 title = "Concepts"
+about = "how navigera works, what it waits for, and what each browser is good for."
 
 [[part.page]]
 path = "concepts/how-it-works.md"
@@ -157,6 +161,7 @@ source = "docs/concepts/internals.md"
 
 [[part]]
 title = "Reference"
+about = "every command, option and error message."
 
 [[part.page]]
 path = "reference/commands.md"
@@ -227,6 +232,7 @@ source = { run = ["--help"] }
 
 [[part]]
 title = "Agents"
+about = "the skill and the MCP server, and which one fits your agent."
 
 [[part.page]]
 path = "agents/overview.md"
@@ -245,6 +251,7 @@ source = "docs/agents/mcp.md"
 
 [[part]]
 title = "Benchmarks"
+about = "speed, memory and tokens, and where other tools do better."
 
 [[part.page]]
 path = "benchmarks/results.md"
@@ -268,6 +275,7 @@ source = "docs/agent-eval.md"
 
 [[part]]
 title = "Project"
+about = "the changelog, how to contribute, security and privacy."
 
 [[part.page]]
 path = "project/changelog.md"

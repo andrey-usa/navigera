@@ -54,7 +54,7 @@ The session keeps its tabs and sign-ins through both. An agent that uses the [MC
 
 ## Enter a two-factor code
 
-If the site uses an authenticator app, navigera can make the code itself. Give it the key the site shows beside its QR code, in a variable:
+If the site uses an authenticator app (2FA), navigera can make the code itself. Give it the key the site shows beside its QR code, in a variable:
 
 ```sh
 export SHOP_TOTP="JBSWY3DPEHPK3PXP"

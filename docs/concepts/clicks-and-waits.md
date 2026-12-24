@@ -28,7 +28,7 @@ A page that asks its server for news every few seconds doesn't hold you up: navi
 
 ## Something covers the element
 
-A click lands on whatever is in front. If a box covers your button, navigera first scrolls to see if the button comes free. If it doesn't, the command stops and names the cover and the buttons on it.
+A click lands on whatever is in front. If a cookie banner or another box covers your button, navigera first scrolls to see if the button comes free. If it doesn't, the command stops and names the cover and the buttons on it.
 
 Say a newsletter box has opened over the page:
 

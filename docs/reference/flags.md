@@ -49,7 +49,7 @@ These go with `start`, `serve` and `mcp`.
 | `--webdriver <url>` | [A WebDriver server](../concepts/webdriver.md#any-webdriver-server) | `NAVIGERA_WEBDRIVER` |
 | `--transport ws` | A DevTools port, where a pipe is the default | `NAVIGERA_CDP_TRANSPORT` |
 
-An option on the command line wins over its variable.
+An option on the command line wins over its variable. There is no config file.
 
 ## Browsers
 
@@ -57,7 +57,7 @@ An option on the command line wins over its variable.
 |---|---|
 | `LIGHTPANDA_BIN`, `MOLI_BIN`, `OBSCURA_BIN`, `NAVIGERA_FIREFOX` | Where these browsers are, if they aren't on your `PATH` |
 | `NAVIGERA_BROWSERS` | Where `install-browser` keeps its downloads |
-| `NAVIGERA_EXTRA_FLAGS` | More flags for Chrome, with spaces between them |
+| `NAVIGERA_EXTRA_FLAGS` | More flags for Chrome, with spaces between them. For a proxy: `--proxy-server=host:3128` |
 | `NAVIGERA_DROP_FLAGS` | Flags of navigera's own to leave out, with commas between them |
 | `NAVIGERA_NO_SANDBOX=1` | Starts Chrome without its sandbox, and without the warning |
 | `NAVIGERA_PROFILE_DIR` | Where temporary profiles go |

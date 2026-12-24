@@ -1,6 +1,6 @@
 # Privacy policy
 
-Last updated: 17 November 2026.
+Last updated: 24 December 2026.
 
 This policy covers navigera: the command-line tool, its MCP server, and the
 navigera plugin for Claude Code (the skill in this repository). It is
@@ -50,9 +50,13 @@ may not share with your provider.
 
 ## Credentials
 
-navigera takes credentials from environment variables or files, never from
-its command line, and masks them in what it prints and writes (see
-[Security](../SECURITY.md)).
+A password you write in a command stays in your shell's history. Keep it in an
+environment variable instead ([how](guides/sign-in.md)). navigera reads a
+two-factor key only from there, and hides the key in a cloud browser's address
+wherever it prints that address.
+
+`navigera history` lists what was typed into the page, passwords included. It
+is kept in memory and gone when the session ends.
 
 ## Children
 

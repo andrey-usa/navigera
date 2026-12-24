@@ -75,7 +75,7 @@ A picture is taken each time the page changes, so a page that stands still adds 
 
 ## upload
 
-Puts files into a file field.
+Puts files into a file input, as the file picker would.
 
 ```console
 $ echo "Order 1042 arrived broken" > note.txt

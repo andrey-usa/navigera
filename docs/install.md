@@ -37,7 +37,7 @@ A server often has no browser. This downloads the one Google builds for headless
 navigera install-browser
 ```
 
-Sessions without a window use it from then on. [Supported browsers](concepts/browsers.md) lists the others, and says which one navigera picks.
+Sessions without a window use it from then on. The machines of GitHub Actions have Chrome already, so a workflow there can skip this. [Supported browsers](concepts/browsers.md) lists the others, and says which one navigera picks.
 
 ## Update or remove
 

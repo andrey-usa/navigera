@@ -37,7 +37,7 @@ Tabs, dialogs, pop-ups and screenshots work as on Chrome. In the benchmark sessi
 A page's outline reads a little differently:
 
 - Refs are long numbers. Use them as they are: `click 2000000124`.
-- A drop-down shows the value its form sends (`featured`) and marks the chosen option `(selected)`.
+- A dropdown shows the value its form sends (`featured`) and marks the chosen option `(selected)`.
 - A file field is called `file`, where Chrome says `button`.
 
 Use Moli 1.1.28 or later. With an older release navigera has to ask for a tiny screenshot before each read, which takes longer on big pages.
