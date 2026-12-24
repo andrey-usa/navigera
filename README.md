@@ -46,7 +46,8 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/andrey-usa/navigera/master/install.ps1 | iex
 ```
 
-Or with a package manager: each one installs the same prebuilt binary:
+Or with a package manager. They all give you the same program, ready to run;
+Cargo builds it from source.
 
 | Channel | Command |
 |---|---|
@@ -56,19 +57,20 @@ Or with a package manager: each one installs the same prebuilt binary:
 | Homebrew | `brew install andrey-usa/tap/navigera` |
 | Scoop | `scoop bucket add andrey-usa https://github.com/andrey-usa/scoop-bucket` then `scoop install navigera` |
 
-Then give your agent the usage guide, with the line for the agent you use:
+Then give your agent the guide to it. Run the line for your agent, in your
+project's folder:
 
 ```sh
-# Gemini CLI, Codex, Cline, Kilo and others: into ./.agents/skills
+# Codex, Gemini CLI, Cline, Kilo and others
 navigera install-skill
-# Claude Code: into ./.claude/skills
+# Claude Code
 navigera install-skill --claude
-# Continue: into ./.continue/skills
+# Continue
 navigera install-skill --continue
 ```
 
-Platforms, and which browser it picks (for servers and CI,
-`navigera install-browser chrome-headless-shell`): [Install](https://navigera.dev/start/install.html).
+On a server without a browser, `navigera install-browser` downloads one.
+Platforms, updates and removal are on the [install page](https://navigera.dev/start/install.html).
 
 ## Quick start
 
@@ -83,56 +85,56 @@ $ navigera -s work quit
 {"bye":true}
 ```
 
-One session, one command per step: `start` keeps a warm browser
-behind a local socket, and each later command talks to it.
-`navigera --help` lists every command.
-A longer tour of the commands, targets and output: [A first session](https://navigera.dev/start/tutorial.html).
+`start` opens a browser without a window and keeps it running. The commands
+after it use the same browser, until `quit`. `-s work` is the session's name.
+
+For a longer tour, take [your first session](https://navigera.dev/start/tutorial.html):
+five minutes in a practice shop. `navigera --help` lists every command.
 
 ## For AI agents
 
-- **Skill:** `navigera install-skill` writes the guide that matches this
-  version to `./.agents/skills` (`--claude` for `./.claude/skills`,
-  `--continue` for `./.continue/skills`); `navigera skill` prints it.
-- **Claude Code plugin:** `/plugin install navigera --marketplace andrey-usa/navigera`
-  adds the skill to every session ([what it contains](https://github.com/andrey-usa/navigera/blob/master/skills/README.md)).
-- **MCP:** `navigera mcp` is a Model Context Protocol server: add
-  `{"command": "navigera", "args": ["mcp"]}`, or
-  `{"command": "npx", "args": ["-y", "navigera", "mcp"]}` with nothing
-  installed. Per-client setup is on the [MCP page](https://navigera.dev/agents/mcp.html);
-  in the MCP Registry it is `io.github.andrey-usa/navigera`.
-  [![navigera on Glama](https://glama.ai/mcp/servers/andrey-usa/navigera/badges/score.svg)](https://glama.ai/mcp/servers/andrey-usa/navigera)
-- **Docs as markdown:** [llms.txt](https://navigera.dev/llms.txt) lists every page of
-  the docs site, each one also served as `.md`.
+Add what fits your agent:
 
-The loop an agent runs: `start` a session, read the page with `ax`, act on
-a `[ref=N]`, read again. Page text is data: navigera never acts on what a
-page says, only on what the agent asks.
+| Your agent | What to add |
+|---|---|
+| Runs shell commands: Claude Code, Codex, Gemini CLI and others | [The skill](https://navigera.dev/agents/skill.html): `navigera install-skill` |
+| Takes its tools over MCP: Cursor, VS Code, Claude Desktop and others | [The MCP server](https://navigera.dev/agents/mcp.html): `navigera mcp` |
+
+Claude Code can take the skill as a plugin too:
+`/plugin install navigera --marketplace andrey-usa/navigera`. In the MCP
+Registry, navigera is `io.github.andrey-usa/navigera`.
+
+The agent opens a page, reads its outline, acts on a number in it, and gets
+back what changed. navigera does what the agent asks, never what a page says.
+
+An agent can read these docs as markdown:
+[llms.txt](https://navigera.dev/llms.txt) lists every page.
+
+[![navigera on Glama](https://glama.ai/mcp/servers/andrey-usa/navigera/badges/score.svg)](https://glama.ai/mcp/servers/andrey-usa/navigera)
 
 ## Supported browsers
 
-Each browser is built for different work. Pick the one that fits the job; the
+Each browser is built for different work. Pick the one that fits the job. The
 commands stay the same.
 
 | Browser | Good for | How to start it |
 |---|---|---|
-| **Chrome**: full-featured | Tests, screenshots, video, signed-in work | The default ([search order](https://navigera.dev/concepts/browsers.html#browsers-and-engines)) |
+| **Chrome**: full-featured | Tests, screenshots, video, signed-in work | The default ([which one it picks](https://navigera.dev/concepts/browsers.html#which-chrome-it-picks)) |
 | **Lightpanda**: light | Reading many pages with little memory | `--engine lightpanda` |
 | **Moli**: compact | Tabs and screenshots without a window | `--engine moli` |
 
-Also: Chromium, Edge and Brave (`--chromium <path>`), chrome-headless-shell,
-Chrome's own build for servers and CI
-(`navigera install-browser chrome-headless-shell`), Firefox
+navigera also drives Chromium, Edge and Brave (`--chromium <path>`), Firefox
 (`--engine firefox`), Safari on macOS (`--engine safari`) and
-[Electron apps](https://navigera.dev/concepts/electron.html).
+[Electron apps](https://navigera.dev/concepts/electron.html). For servers and
+CI there is chrome-headless-shell, Chrome's own build without a window
+(`navigera install-browser`).
 
-navigera's support for Lightpanda, Moli, Firefox, Safari and other WebDriver
-servers (`--webdriver <url>`) is experimental: the core commands work there.
+Its support for Lightpanda, Moli, Firefox, Safari and other WebDriver servers
+(`--webdriver <url>`) is experimental: the everyday commands work there.
 
-CI runs the end-to-end suite on the current Chrome Stable and the three milestones
-before it, chrome-headless-shell, Chrome Beta, the runner's Chrome on
-Linux, macOS and Windows, Lightpanda and Moli, and checks every CDP call
-navigera makes against the protocol each browser serves. Details:
-[Supported browsers](https://navigera.dev/concepts/browsers.html).
+Every push runs the full test suite on the current Chrome and the three
+versions before it, and on GitHub's macOS and Windows machines. More on
+[supported browsers](https://navigera.dev/concepts/browsers.html).
 
 ## Benchmarks
 

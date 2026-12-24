@@ -27,7 +27,7 @@ if (toc && heads.length > 1) {
   });
   toc.append(list);
   toc.hidden = false;
-  const wide = matchMedia("(min-width:1180px)");
+  const wide = matchMedia("(min-width:1240px)");
   const opening = document.querySelector("main h1 + p") ?? document.querySelector("main h1");
   const place = () => {
     toc.open = wide.matches;
@@ -53,11 +53,12 @@ if (toc && heads.length > 1) {
 }
 
 // A terminal block, marked as the start page's are: the prompt and comments
-// dimmed, a typed command bold, the lines an action changed coloured.
+// dimmed, a typed command bold, the lines an action changed coloured. Each line
+// is a box of its own, so that one too long for the block goes on under its text.
 const SHELL = /language-(?:sh|bash|console|powershell)/;
 function mark(code) {
-  const lines = code.textContent.replace(/\n$/, "").split("\n");
-  const out = document.createDocumentFragment();
+  const rows = document.createDocumentFragment();
+  let out;
   const add = (tag, text) => {
     if (!text) return;
     const to = tag ? out.appendChild(document.createElement(tag)) : out;
@@ -67,7 +68,11 @@ function mark(code) {
       to.append(part);
     });
   };
-  lines.forEach((line, i) => {
+  for (const line of code.textContent.replace(/\n$/, "").split("\n")) {
+    out = rows.appendChild(document.createElement("span"));
+    out.className = "ln";
+    const indent = line.search(/\S/);
+    if (indent > 0) out.style.setProperty("--in", Math.min(indent, 8) + 2);
     const comment = line.match(/(?:^|\s{1,})#(?:\s|!).*$/);
     const quoted = comment && (line.slice(0, comment.index).split(/["']/).length - 1) % 2;
     const end = comment && !quoted ? comment.index : line.length;
@@ -78,9 +83,8 @@ function mark(code) {
       add(/^[+~] /.test(line) ? "em" : "", line.slice(0, end));
     }
     add("i", line.slice(end));
-    if (i < lines.length - 1) add("", "\n");
-  });
-  code.replaceChildren(out);
+  }
+  code.replaceChildren(rows);
 }
 
 // What Copy takes: of a block that shows commands and their answers, the commands alone.

@@ -54,18 +54,19 @@ navigera -s <session> <command> [what it acts on] [options]
 | [`press`](commands-act.md#press), [`keydown`, `keyup`](commands-act.md#keydown-and-keyup) | Keys |
 | [`select`](commands-act.md#select), [`check`, `uncheck`](commands-act.md#check-and-uncheck) | Drop-downs and checkboxes |
 | [`scroll`](commands-act.md#scroll), [`drag`](commands-act.md#drag), [`mouse`](commands-act.md#mouse), [`focus`](commands-act.md#focus) | Everything else a hand does |
-| [`upload`](commands-act.md#upload), [`downloads`](commands-act.md#downloads) | Files |
 | [`wait`](commands-act.md#wait) | Waits for something to be true |
 | [`dialog`](commands-sessions.md#dialog) | How to answer the page's dialogs |
 | [`webmcp-list`, `webmcp-call`](commands-state.md#webmcp-list-and-webmcp-call) | The tools a page offers to agents |
 
-## Pictures
+## Pictures and files
 
 | Command | What it does |
 |---|---|
-| [`screenshot`](commands-act.md#screenshot) | A picture of the page, or of one element |
-| [`pdf`](commands-act.md#pdf) | The page as a PDF |
-| [`screencast`](commands-act.md#screencast) | A recording you can play |
+| [`screenshot`](commands-files.md#screenshot) | A picture of the page, or of one element |
+| [`pdf`](commands-files.md#pdf) | The page as a PDF |
+| [`screencast`](commands-files.md#screencast) | A recording you can play |
+| [`upload`](commands-files.md#upload) | Puts a file into the page |
+| [`downloads`](commands-files.md#downloads) | What the page saved, and where |
 
 ## Sign-ins and requests
 
@@ -100,4 +101,19 @@ navigera -s <session> <command> [what it acts on] [options]
 
 ## Other names
 
-If you know another tool, its names may work here: `navigate` for `goto`, `snapshot` for `ax`, `evaluate` for `eval`, `close` for `quit`, `close-page` for `tab-close`, `drag-drop` for `drag`, `cookie` for `cookies`, `emulate` for `set`, `addinitscript` for `init-script`, `webauthn` for `passkey`, `accessibility` or `audit` for `a11y`, `web-vitals` for `vitals`.
+If you know these commands from another tool, its name for them works here too:
+
+| You type | It runs |
+|---|---|
+| `navigate` | `goto` |
+| `snapshot` | `ax` |
+| `evaluate` | `eval` |
+| `close` | `quit` |
+| `close-page` | `tab-close` |
+| `drag-drop` | `drag` |
+| `cookie` | `cookies` |
+| `emulate` | `set` |
+| `addinitscript` | `init-script` |
+| `webauthn` | `passkey` |
+| `accessibility`, `audit` | `a11y` |
+| `web-vitals` | `vitals` |

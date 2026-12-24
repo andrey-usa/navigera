@@ -4929,10 +4929,8 @@ impl Page {
         self.handle.block_on(fut)
     }
 
-    /// Page events only. `Runtime.enable` is deliberately not sent: nothing
-    /// here needs execution-context or console events, it costs a round
-    /// trip per tab plus a stream of events, and it is the best-known
-    /// automation fingerprint anti-bot scripts probe for.
+    /// Ask the tab for the events navigera reads: the page's own, console
+    /// calls and uncaught errors, log entries, and requests.
     pub async fn enable(&self) -> Result<()> {
         let session = Some(self.session_id.as_str());
         let send = |method: &'static str| self.client.send(method, json!({}), session, CMD_TIMEOUT);

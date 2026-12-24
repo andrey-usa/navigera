@@ -5,7 +5,7 @@ costs ~3 ms more than a pipe, a wrapper costs model turns to write and debug,
 and a script that starts its own `serve` relaunches the browser (losing its
 cookies) on every run. Data from many elements: one `eval` returning JSON.
 The same commands over a list of URLs: a shell loop. `navigera serve` (JSON
-lines on stdin, docs/navigera.md) is for hundreds of steps with no decision
+lines on stdin: https://navigera.dev/guides/programs.md) is for hundreds of steps with no decision
 between them, from a program you are already writing. If a command fails,
 read its error and fix the command.
 

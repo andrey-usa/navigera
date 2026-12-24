@@ -16,12 +16,15 @@ page, for agents), llms-full.txt (every page in one file) and the README's
 file or a heading that does not exist, when a section of a source is on no
 page, or when llms.txt outgrows its budget.
 
-A page opens with a sentence on what it is for: its source's first paragraph,
-or `about` in site.toml where the source has none. site.toml's [reading]
-table sets how long a paragraph, a list item, a table cell, a sentence and a
-stretch without a heading or an example may be: a page over it is a warning,
-and with --check an error. `reading = false` leaves a page out (a changelog,
-a text written for agents).
+A page has its source's title and opens with its first paragraph; where the
+source has none, `title` and `about` in site.toml are used. `about` is also
+the page's line in every list: the docs' front page, llms.txt, a search
+result. `under = true` lists a page under the one before it.
+
+site.toml's [reading] table sets how long a paragraph, a list item, a table
+cell, a sentence and a stretch without a heading or an example may be: a page
+over it is a warning, and with --check an error. `reading = false` leaves a
+page out (a changelog, a text written for agents).
 
 A product with a start page of its own keeps it in docs-site/home/ (its
 index.html and what that loads), copied over the built book; site.toml then
@@ -208,7 +211,8 @@ class Page:
         self.ids = set()
         self.long = False
         self.reading = True  # held to site.toml's [reading] limits
-        self.opens = False  # the source's own first paragraph is the page's opening
+        self.under = False  # listed under the page before it, as part of the same subject
+        self.opens = False  # its source has an opening paragraph of its own
         self.title_html = None  # the index: the README's title, when it is drawn
 
     @property
@@ -293,20 +297,27 @@ def build_pages(cfg, binary, sources):
     pages = [index]
     for part in cfg["part"]:
         for pc in part.get("page", []):
-            for key in ("title", "path", "source"):
+            for key in ("path", "source"):
                 if key not in pc:
                     fail(f"site.toml: a page in '{part['title']}' has no `{key}`")
             if not pc["path"].endswith(".md") or any(p.path == pc["path"] for p in pages):
                 fail(f"site.toml: page path {pc['path']} is not a new .md path")
-            page = Page(pc["path"], pc["title"], " ".join(pc.get("about", "").split()), part["title"])
+            specs = pc["source"] if isinstance(pc["source"], list) else [pc["source"]]
+            specs = [{"file": x} if isinstance(x, str) else x for x in specs]
+            title = pc.get("title")
+            if title is None:
+                h = get(specs[0]["file"]).headings.get(0, (0,)) if set(specs[0]) == {"file"} else (0,)
+                if h[0] != 1:
+                    fail(f"site.toml: page {pc['path']} has no `title`, and its source doesn't open with one")
+                title = h[1]
+            page = Page(pc["path"], title, " ".join(pc.get("about", "").split()), part["title"])
             page.long = pc.get("long", False)  # a changelog: long by nature, read by search
             page.reading = pc.get("reading", True)
-            specs = pc["source"] if isinstance(pc["source"], list) else [pc["source"]]
+            page.under = pc.get("under", False)
+            own = opening(get(specs[0]["file"])) if set(specs[0]) == {"file"} else ""
+            page.opens, page.about = bool(own), page.about or own
             if not page.about:
-                if set(specs[0]) == {"file"}:
-                    page.about, page.opens = opening(get(specs[0]["file"])), True
-                if not page.about:
-                    fail(f"site.toml: page {page.path} has no `about`, and its source doesn't open with a paragraph")
+                fail(f"site.toml: page {page.path} has no `about`, and its source doesn't open with a paragraph")
             for n, spec in enumerate(specs):
                 if "intro" in spec:
                     page.lines += [Line(x) for x in spec["intro"].strip().split("\n")] + [Line("")]
@@ -679,7 +690,8 @@ def write_site(cfg, pages, linker, binary):
         shutil.copy(file, SRC / "img" / name)
     summary = ["# Summary", "", f"[{'Overview' if HOME.exists() else cfg['name']}]({pages[0].path})", ""]
     for part in cfg["part"]:
-        summary += [f"# {part['title']}", ""] + [f"- [{p.title}]({p.path})" for p in pages if p.part == part["title"]] + [""]
+        summary += [f"# {part['title']}", ""]
+        summary += [f"{'  ' * p.under}- [{p.title}]({p.path})" for p in pages if p.part == part["title"]] + [""]
     (SRC / "SUMMARY.md").write_text("\n".join(summary), encoding="utf-8")
     llms = llms_txt(cfg, pages)
     if len(llms.encode()) > LLMS_MAX:
@@ -717,7 +729,7 @@ def hard_to_read(cfg, page, body):
             found.append(f"{READING[what]} of {n} words, over {limits[what]}: \"{start}...\"")
 
     def sentences(text):
-        for one in re.split(r"(?<=[.!?:])\s+(?=[A-Z\"(])", text):
+        for one in re.split(r"(?<=[.!?:])\s+", text):  # the next may open with a name in lower case
             over("sentence", words(one), one)
 
     def close():
@@ -849,9 +861,10 @@ def main():
 
     readme_path, llms_path = ROOT / "README.md", ROOT / "llms.txt"
     readme = readme_path.read_text(encoding="utf-8")
+    new_readme = splice_readme(readme, readme_section(cfg, pages))
     url = site_url(cfg)
     known = {p.path[:-3] for p in pages} | {"llms", "llms-full", ""}
-    for link in re.findall(r"\]\((" + re.escape(url) + r"[^)\s]*)\)", readme):
+    for link in re.findall(r"\]\((" + re.escape(url) + r"[^)\s]*)\)", new_readme):
         path, _, anchor = link[len(url):].partition("#")
         stem = re.sub(r"\.(html|md|txt)$", "", path)
         if stem.endswith("/index") or stem == "index":
@@ -862,7 +875,6 @@ def main():
             page = next((p for p in pages if p.path[:-3] == stem), None)
             if page is not None and anchor not in page.ids:
                 fail(f"README.md links {link}: that page has no heading with id '{anchor}'")
-    new_readme = splice_readme(readme, readme_section(cfg, pages))
     stale = [name for name, ok in (("README.md's Documentation section", new_readme == readme),
                                    ("llms.txt", llms_path.exists() and llms_path.read_text(encoding="utf-8") == llms))
              if not ok]

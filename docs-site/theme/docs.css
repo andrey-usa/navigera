@@ -3,6 +3,7 @@
 .docs{--ui:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
 --note:light-dark(#eaf4f4,#10313a);--warn:light-dark(#fdf0e9,#37231a);--warn-edge:light-dark(#d9541f,#f08a62)}
 .docs .hidden,.docs [hidden]{display:none}
+.docs .wrap{max-width:1400px}
 .docs .top nav{margin-left:0}
 .find{order:1;min-height:44px;padding:0 14px;border:1.5px solid var(--line);border-radius:6px;background:var(--paper);color:var(--soft);font:16px var(--ui);cursor:pointer}
 .top nav{order:2}.find:hover{border-color:var(--teal);color:var(--ink)}
@@ -22,7 +23,7 @@ kbd{font:.82em/1 var(--mono);padding:3px 7px;border:1px solid var(--line);border
 mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
 
 /* three columns: the page list, the text, the page's sections */
-.shell{display:grid;grid-template-columns:216px minmax(0,1fr) 190px;gap:0 48px;align-items:start}
+.shell{display:grid;grid-template-columns:232px minmax(0,1fr) 196px;gap:0 54px;align-items:start}
 #pages-toggle{display:none}
 #mdbook-content{padding-block:42px clamp(48px,6vw,88px);max-width:760px}
 :is(#mdbook-sidebar,.shell>#toc){position:sticky;top:0;max-height:100vh;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
@@ -30,6 +31,7 @@ mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
 #mdbook-sidebar ol,#toc ol{list-style:none;margin:0;padding:0}
 #mdbook-sidebar a{display:block;position:relative;padding:6px 0 6px 20px;color:var(--soft);text-decoration:none}
 #mdbook-sidebar a:hover{color:var(--ink);text-decoration:underline}
+#mdbook-sidebar ol ol ol a{padding-left:36px}
 #mdbook-sidebar summary{display:flex;align-items:center;gap:9px;padding:9px 0;font:500 16px/1.3 Poppins,var(--ui);cursor:pointer;list-style:none}
 #mdbook-sidebar summary::-webkit-details-marker,#toc summary::-webkit-details-marker{display:none}
 #mdbook-sidebar summary::before{content:"";flex:none;width:7px;height:7px;margin:0 2px;border:solid var(--soft);border-width:0 2px 2px 0;transform:rotate(-45deg);transition:transform .12s}
@@ -68,7 +70,7 @@ mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
 .docs main img{border-radius:8px}.docs main img.plain{border-radius:0}
 .docs main figure{margin-inline:0}
 /* where to change this page */
-.source{margin-top:52px;padding-top:16px;border-top:1px solid var(--line);color:var(--soft);font-size:15px}
+.source{max-width:none;margin-top:52px;padding-top:16px;border-top:1px solid var(--line);color:var(--soft);font-size:15px}
 
 /* callouts: > [!NOTE], [!TIP], [!IMPORTANT], [!WARNING] */
 .docs main blockquote{margin-inline:0;padding:4px 0 4px 18px;border-left:3px solid var(--teal)}
@@ -80,10 +82,13 @@ mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
 .docs main :is(.blockquote-tag-warning,.blockquote-tag-caution) .blockquote-tag-title{color:light-dark(#a83c10,#f5a282)}
 .docs main .blockquote-tag code{background:light-dark(rgb(255 255 255/.75),rgb(255 255 255/.08))}
 
-/* code: the start page's terminal, its copy button in the corner */
+/* code: the start page's terminal, its copy button in the corner. The first line leaves
+   room for the button; the rest of a line too long for the block is set in under it. */
 .docs main :is(pre,.copy){margin-top:18px}.docs main .copy pre{margin:0}
 .docs main pre{background:var(--term);color:var(--term-ink);border-radius:8px;padding:15px 18px;font:14px/1.65 var(--mono);white-space:pre-wrap;overflow-wrap:break-word}
 .docs main pre code{font:inherit;overflow-wrap:inherit}
+.js .docs main .copy code::before{content:"";float:right;width:62px;height:22px}
+.docs main .copy .ln{display:block;min-height:1lh;padding-left:calc(var(--in,2)*1ch);text-indent:calc(var(--in,2)*-1ch)}
 .docs main .copy{position:relative;display:block}
 .docs main .copy.wide pre{white-space:pre;overflow-wrap:normal;overflow-x:auto;scrollbar-width:thin;scrollbar-color:#3d5c61 transparent}
 .docs main pre b{color:#fff;font-weight:600}.docs main pre i{font-style:normal;color:var(--term-soft)}.docs main pre em{font-style:normal;color:var(--term-new)}
@@ -108,10 +113,10 @@ mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
 [data-page="docs.md"] main>ul:has(>li>p+p){display:grid;grid-template-columns:repeat(auto-fill,minmax(258px,1fr));gap:12px;padding:0;max-width:none;list-style:none}
 [data-page="docs.md"] main>ul>li:has(>p+p){position:relative;margin:0;padding:14px 16px 15px;border:1.5px solid var(--line);border-radius:8px}
 [data-page="docs.md"] main>ul>li:has(>p+p):is(:hover,:focus-within){border-color:var(--teal)}
-[data-page="docs.md"] main>ul>li>p{margin:0}
+.docs[data-page="docs.md"] main>ul>li>p{margin:0}
 [data-page="docs.md"] main>ul>li>p:first-child a{font-weight:600;text-decoration:none}
 [data-page="docs.md"] main>ul>li>p:first-child a::after{content:"";position:absolute;inset:0}
-[data-page="docs.md"] main>ul>li>p+p{margin-top:3px;color:var(--soft);font-size:15px;line-height:1.45}
+.docs[data-page="docs.md"] main>ul>li>p+p{margin-top:3px;color:var(--soft);font-size:15px;line-height:1.45}
 
 /* the way on */
 .turn{display:flex;flex-wrap:wrap;gap:12px;margin-top:40px}
@@ -119,7 +124,7 @@ mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
 .turn a:hover{border-color:var(--teal);text-decoration:underline}.turn a[rel=next]{margin-left:auto;text-align:right}
 .turn span{display:block;color:var(--soft);font-size:15px;font-weight:400}
 
-@media(max-width:1179px){.shell{grid-template-columns:216px minmax(0,1fr);gap:0 40px}
+@media(max-width:1239px){.shell{grid-template-columns:216px minmax(0,1fr);gap:0 40px}
 .docs main #toc{margin-top:20px;border:1.5px solid var(--line);border-radius:8px;font-size:16px}
 .docs main #toc summary{display:flex;justify-content:space-between;align-items:center;min-height:46px;padding:0 16px;cursor:pointer}
 .docs main #toc summary::after{content:"";width:8px;height:8px;margin-right:4px;border:solid var(--teal);border-width:0 2px 2px 0;transform:translateY(-2px) rotate(45deg)}
@@ -139,7 +144,6 @@ html:not(.js) #mdbook-sidebar{display:block}#mdbook-sidebar a{padding-block:10px
 .docs main .table-wrapper:not(:has([style*=right])) td+td{margin-top:3px}
 .docs main td[data-name]::before{content:attr(data-name) ": ";color:var(--soft);font-size:.92em}
 .docs main .table-wrapper:has([style*=right]) td::before{content:none}}
-@media(max-width:560px){.find kbd{display:none}.docs .top nav{flex-basis:100%}.docs main pre{font-size:13px;padding:13px 13px}.docs main table{font-size:15.5px}.turn a{max-width:none;flex-basis:100%}
-.docs main .copy pre{padding-top:44px}}
+@media(max-width:560px){.find kbd{display:none}.docs .top nav{flex-basis:100%}.docs main pre{font-size:13px;padding:13px 13px}.docs main table{font-size:15.5px}.turn a{max-width:none;flex-basis:100%}}
 @media(prefers-reduced-motion:reduce){#mdbook-sidebar summary::before{transition:none}}
 @media print{.docs>:is(header,footer),.shell>:not(#mdbook-content),#toc,.turn,.copy button{display:none}.shell{display:block}.docs main pre{background:none;color:#000;border:1px solid #bbb}.docs main pre :is(b,i,em){color:inherit}}

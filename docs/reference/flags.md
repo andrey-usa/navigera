@@ -17,7 +17,16 @@ You can write these before or after the command.
 | `-h`, `--help`, `help <command>` | Help | |
 | `-V`, `--version` | The version | |
 
-With `NAVIGERA_SESSION=shop` you can leave out `-s shop`.
+A variable saves you from repeating an option:
+
+<!-- run -->
+```console
+$ export NAVIGERA_SESSION=shop
+$ navigera start
+{"session":"shop"}
+$ navigera goto localhost:3000/shop
+{"title":"Shop — Acme Supply"}
+```
 
 ## When a session starts
 

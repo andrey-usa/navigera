@@ -1,4 +1,4 @@
-# Check a page as your users see it
+# See a page as your users do
 
 Look at your page on a phone, in dark mode and on a slow network, and find its errors, its accessibility problems and what makes it slow.
 

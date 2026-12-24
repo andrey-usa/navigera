@@ -5,7 +5,7 @@
 //! screenshot, and cleanup: after `quit` the engine's CDP server is gone.
 //! The pages are rendered by the server, so the pass does not lean on what
 //! an engine does with content its scripts add later (the differences
-//! that remain are listed in docs/navigera.md).
+//! that remain are listed in docs/concepts/obscura-moli.md).
 //!
 //! Each engine runs when `$OBSCURA_BIN` / `$MOLI_BIN` or the binary on PATH
 //! is found; with `NAVIGERA_REQUIRE_OBSCURA=1` / `NAVIGERA_REQUIRE_MOLI=1`

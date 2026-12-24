@@ -10,8 +10,6 @@ On Windows it uses a DevTools WebSocket on the local machine, and Chrome runs in
 
 On the pipe, messages are in Chrome's binary form (CBOR), which takes Chrome less work to write than JSON. You notice it on very large pages: with 60,000 elements the first `ax` took 527 ms, and 790 ms with JSON ([run 47196876508](https://github.com/andrey-usa/navigera/actions/runs/47196876508)).
 
-navigera doesn't send `Runtime.enable`, the command sites most often look for to spot automation.
-
 ## The shared browser
 
 The first session starts a small host process, `navigera … browser-host`, which launches the browser and keeps it. Sessions reach the host through a socket in your private session folder, never through a DevTools port.
@@ -54,6 +52,16 @@ On Windows the server drops any client that doesn't open with the token, so a we
 Beside the socket is a log. When a session has stopped, the next command quotes the end of it, so you see why: idle too long, a crash, or `quit`.
 
 ## Switches for debugging
+
+These variables make navigera tell you more. One of them records what it sends to the browser:
+
+<!-- run -->
+```console
+$ NAVIGERA_CDP_TRACE=trace.jsonl navigera goto localhost:3000/shop
+{"title":"Shop — Acme Supply"}
+$ grep navigate trace.jsonl
+{"method":"Page.navigate","params":{"url":"http://localhost:3000/shop"}}
+```
 
 | Variable | What it does |
 |---|---|
