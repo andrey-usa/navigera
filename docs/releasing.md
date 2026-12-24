@@ -39,6 +39,31 @@ account and trusted publisher exist:
 Re-running the workflow for a version that already exists rebuilds its files
 and publishes it to any registry that doesn't have it yet.
 
+## Update the benchmark pages
+
+Every number on them comes from one run, never typed by hand:
+
+```sh
+python3 bench/ladder/fetch_publish.py <run id> /tmp/publish.json
+python3 bench/ladder/gen_readme.py /tmp/publish.json
+python3 docs-site/build.py --write --mdbook <path to mdbook>
+```
+
+The run has to be a full one: Actions → bench → Run workflow with its default
+settings, or the weekly run. `gen_readme.py` writes the README's Benchmarks
+section, `docs/benchmarks.md`, `docs/operations.md`, `docs/losses.md`, and the
+one sentence of figures on the Lightpanda and Moli pages. To change what the
+pages say, edit the script. `docs/agent-eval.md` is written by hand, with the
+number of the run behind each table.
+
+## When a test fails on one Chrome version
+
+Actions → chrome-bisect runs one test many times against the Chrome milestone
+you name, under several settings, and shows the results as one table. A branch
+where the workflow can't be started by hand runs it by committing
+`.github/bisect.env`. The comments in `chrome-bisect.yml` name every line of
+that file; don't merge it.
+
 ## Glama
 
 Glama ([glama.ai/mcp/servers/andrey-usa/navigera](https://glama.ai/mcp/servers/andrey-usa/navigera))

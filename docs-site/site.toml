@@ -247,28 +247,24 @@ source = "docs/agents/mcp.md"
 title = "Benchmarks"
 
 [[part.page]]
-title = "Results"
 path = "benchmarks/results.md"
-about = "Every driver and agent tool on the same scripted session, from one CI run, with how each number is taken."
-source = { file = "docs/benchmarks.md" }
+about = "Speed and memory, next to other tools."
+source = "docs/benchmarks.md"
 
 [[part.page]]
-title = "Matched operations"
 path = "benchmarks/operations.md"
-about = "One call per op, warm session, median of 10: navigera against agent-browser, playwright-cli, Playwright MCP, Chrome DevTools MCP and browser-use, each in its default output."
-source = { file = "docs/operations.md" }
+about = "A click, a fill and a read, in every tool."
+source = "docs/operations.md"
 
 [[part.page]]
-title = "Where navigera is not ahead"
 path = "benchmarks/losses.md"
-about = "Each measure on which another tool beat navigera in the same run."
-source = { file = "docs/losses.md" }
+about = "Every measure another tool won."
+source = "docs/losses.md"
 
 [[part.page]]
-title = "Agent eval"
 path = "benchmarks/agent-eval.md"
-about = "A generic coding agent, given only the tool and its docs, finishing real tasks: navigera, Playwright, agent-browser."
-source = { file = "docs/agent-eval.md" }
+about = "Seven tasks in a web shop, solved with each tool."
+source = "docs/agent-eval.md"
 
 [[part]]
 title = "Project"

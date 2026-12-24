@@ -632,13 +632,15 @@ IMAGE_ONLY = re.compile(r"\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)|!\[[^\]]*\]\([^)]*\)
 
 def for_agents(text):
     """The page as agents read it (llms-full.txt, each page's .md): without
-    lines that are only images (the logo, badges), which say nothing in text;
-    a title drawn as an image becomes its alt text."""
+    lines that say nothing in text, which are images alone (the logo, badges)
+    and comments; a title drawn as an image becomes its alt text."""
     out, fence = [], None
     for line in text.split("\n"):
         m = re.match(r"\s*(```+|~~~+)", line)
         if m:
             fence = None if fence and m.group(1)[0] == fence[0] else (fence or m.group(1))
+        elif not fence and re.fullmatch(r"\s*<!--.*-->\s*", line):
+            continue
         elif not fence and ("![" in line or "<img" in line) and not IMAGE_ONLY.sub("", line).strip():
             alt = IMG_ALT.search(line) if HTML_H1.match(line) else None
             if alt:
@@ -779,6 +781,37 @@ def hard_to_read(cfg, page, body):
 # ------------------------------------------------------------------ the built pages
 
 
+CELL_NUMBER = re.compile(r"(\$?)([\d,]+(?:\.\d+)?)\s?(\S*)")
+
+
+def data_bars(table, name):
+    """A table under `<!-- bars -->`: each column of numbers in one unit gets a bar
+    in every cell, as long as its number beside the column's largest. `name`'s
+    rows are marked, for the theme to draw apart from the others'."""
+    rows = re.findall(r"<tr>.*?</tr>", table, re.S)
+    grid = [re.findall(r"<td[^>]*>(.*?)</td>", row, re.S) for row in rows]
+    widths = {}
+    for col in range(1, max(map(len, grid), default=0)):
+        found = {i: CELL_NUMBER.fullmatch(plain(row[col])) for i, row in enumerate(grid) if len(row) > col}
+        found = {i: m for i, m in found.items() if m}
+        if len(found) < 2 or len({(m.group(1), m.group(3)) for m in found.values()}) != 1:
+            continue
+        values = {i: float(m.group(2).replace(",", "")) for i, m in found.items()}
+        for i, v in values.items():
+            widths[i, col] = 100 * v / (max(values.values()) or 1)
+    for i, row in enumerate(rows):
+        col = iter(range(len(grid[i])))
+
+        def drawn(m):
+            at = widths.get((i, next(col)))
+            return m.group(0) if at is None else f'<td class="amount" style="--w:{at:.1f}%">'
+        new = re.sub(r"<td[^>]*>", drawn, row)
+        if grid[i] and plain(grid[i][0]).split()[:1] == [name]:
+            new = new.replace("<tr>", '<tr class="own">', 1)
+        table = table.replace(row, new, 1)
+    return table.replace('class="table-wrapper"', 'class="table-wrapper drawn"', 1)
+
+
 def finish_html(cfg, pages):
     """What only this build knows of a page, put where the theme asks for it: its part
     of the docs, where to change it, its own description; short code never breaks."""
@@ -794,6 +827,8 @@ def finish_html(cfg, pages):
             links.append(f'<a href="{pathlib.PurePosixPath(page.path).name}">Read it as markdown</a>')
             text = text.replace("<!--source-->", f'<p class="source">{" · ".join(links)}</p>', 1)
         text = text.replace("<!--part-->", f'<p class="part">{html.escape(page.part)}</p>' if page.part else "", 1)
+        text = re.sub(r'<!-- bars -->\s*(<div class="table-wrapper">.*?</table>)', lambda m: data_bars(m.group(1), cfg["name"]),
+                      text, flags=re.S)
         if page.about:
             about = html.escape(first_sentence(plain(page.about.replace("`", ""))), quote=True)
             text = re.sub(r'(<meta (?:name|property)="(?:og:)?description" content=")[^"]*', lambda m: m.group(1) + about, text)

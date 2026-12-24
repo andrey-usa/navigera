@@ -138,24 +138,21 @@ versions before it, and on GitHub's macOS and Windows machines. More on
 
 ## Benchmarks
 
-One scripted session (goto, evals, fill and click, a screenshot, a second
-tab) driven by each tool against the same headless Chrome, in one CI run
-([bench run 51485704073](https://github.com/andrey-usa/navigera/actions/runs/51485704073), 2026-12-24, GitHub's `ubuntu-24.04, image 20261129.29.1`); each
-driver's extracted data is checked identical:
+The same steps in every tool, one call at a time, as an agent takes them ([run 51485704073](https://github.com/andrey-usa/navigera/actions/runs/51485704073), 2026-12-24):
 
-| driver | session | cold start | warm eval | its own memory |
-|---|---|---|---|---|
-| navigera (Chrome) | 0.54 s | 0.26 s | 0.46 ms | 8 MB |
-| go-rod 0.116.2 (Go) | 0.68 s | 0.30 s | 0.43 ms | 12 MB |
-| puppeteer-core 26.3.0 (Node) | 0.90 s | 0.56 s | 0.63 ms | 81 MB |
-| playwright-core 1.66.1 (Bun 1.5.0) | 1.10 s | 0.65 s | 0.91 ms | 98 MB |
-| playwright-core 1.66.1 (Node) | 1.23 s | 0.76 s | 0.99 ms | 141 MB |
+| Tool | First page open | Each step after | Memory with eight agents |
+|---|---:|---:|---:|
+| navigera | 0.31 s | 25 ms | 636 MB |
+| agent-browser 0.45.0 | 0.73 s | 35 ms | 2,227 MB |
+| Chrome DevTools MCP 1.17.0 `--slim` | 0.92 s | 26 ms | 2,338 MB |
+| Playwright MCP 0.0.88 | 0.93 s | 375 ms | 2,292 MB |
+| Chrome DevTools MCP 1.17.0 | 1.07 s | 194 ms | 2,462 MB |
+| playwright-cli 0.1.27 | 1.28 s | 749 ms | 2,285 MB |
+| browser-use 1.0.12 | 1.30 s | 355 ms | 608 MB |
 
-Through an agent's tool calls, the browser starts and opens its first page in 0.31 s with navigera, 0.73 s with agent-browser 0.45.0, 0.92 s with Chrome DevTools MCP 1.17.0 --slim, 0.93 s with Playwright MCP 0.0.88, 1.07 s with Chrome DevTools MCP 1.17.0, 1.28 s with playwright-cli 0.1.27, 1.30 s with browser-use 1.0.12. Each step after that takes 25 ms with navigera, 26 ms with Chrome DevTools MCP 1.17.0 --slim, 35 ms with agent-browser 0.45.0, 194 ms with Chrome DevTools MCP 1.17.0, 355 ms with browser-use 1.0.12, 375 ms with Playwright MCP 0.0.88, 749 ms with playwright-cli 0.1.27 (same run).
+From your own program, a whole session takes 0.55 s with navigera and 0.70 s with go-rod, the fastest library here.
 
-Where another tool did better in this run (by more than 2%): warm eval: go-rod 0.116.2 (Go) 0.43 ms, navigera 0.46 ms through `serve` from another process (its own round trip 0.38 ms); warm eval on chrome-headless-shell: go-rod 0.116.2 (Go, chrome-headless-shell) 0.39 ms, navigera 0.43 ms through `serve` from another process (its own round trip 0.35 ms); memory with 8 agents open: browser-use 1.0.12 608 MB, navigera 636 MB; click per call: agent-browser 0.45.0 7.8 ms, navigera 8.1 ms; click-after-read per call: agent-browser 0.45.0 7.2 ms, navigera 9.9 ms; click-other per call: agent-browser 0.45.0 7.4 ms, navigera 9.5 ms; goto (first after launch) per call on Firefox: Puppeteer Firefox BiDi API 40.0 ms, navigera Firefox 81.8 ms; read-text per call on Firefox: Playwright Firefox Bun API 1.2 ms, navigera Firefox 2.4 ms; screenshot-720 per call on Firefox (mean): Puppeteer Firefox BiDi API 16.1 ms (48 KB PNG), navigera Firefox 16.9 ms (47 KB PNG); goto-later (later in the session) per call on Firefox: WebdriverIO Firefox BiDi API 24.5 ms, navigera Firefox 28.7 ms; goto (first after launch) per call on Firefox: Vibium Firefox API 37.0 ms, navigera Firefox (Vibium build) 54.3 ms; read-text per call on Firefox: Vibium Firefox API 1.7 ms, navigera Firefox (Vibium build) 2.2 ms; snapshot-first per call on Firefox: Vibium Firefox API 16.4 ms, navigera Firefox (Vibium build) 23.6 ms; snapshot-again per call on Firefox: Vibium Firefox API 13.9 ms, navigera Firefox (Vibium build) 17.8 ms; goto-later (later in the session) per call on Firefox: Vibium Firefox API 23.6 ms, navigera Firefox (Vibium build) 33.9 ms.
-
-Every table, the method and how to rerun it: [Benchmarks](https://navigera.dev/benchmarks/results.html).
+Other tools did better on 7 measures on Chrome and 9 on Firefox. [Which ones, and why](https://navigera.dev/benchmarks/losses.html) · [All results, and how they are measured](https://navigera.dev/benchmarks/results.html)
 
 ## Documentation
 

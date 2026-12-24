@@ -104,8 +104,14 @@ mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
 .docs main thead th{padding-block:0 8px;border:0;vertical-align:bottom;font-size:14.5px;line-height:1.35}
 .docs main tbody tr:first-child :is(th,td){font-weight:400;color:inherit}
 .docs main tbody tr:last-child :is(th,td){border-bottom:1px solid var(--line)}
-.docs main :is(th,td)[style*=right]{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.docs main :is(th,td)[style*=right]{text-align:right;font-variant-numeric:tabular-nums}.docs main td[style*=right]{white-space:nowrap}
+.docs main .table-wrapper:has([style*=right]) :is(th,td):first-child{min-width:11.5em}
 .docs main td:first-child>code{background:none;padding:0;font-weight:600;font-size:.86em}
+/* a bar under each number, as long as the number beside the largest in its column */
+.docs main .drawn :is(th,td):not(:first-child){text-align:left!important;min-width:84px}.docs main .drawn td.amount{white-space:nowrap}
+.docs main .drawn .amount{padding-block:9px 10px;font-variant-numeric:tabular-nums}
+.drawn .amount::after{content:"";display:block;width:var(--w);min-width:2px;height:5px;margin-top:4px;border-radius:0 2px 2px 0;background:color-mix(in oklab,var(--soft) 42%,transparent)}
+.docs main .drawn .own td{font-weight:600}.drawn .own .amount::after{background:var(--teal)}
 
 /* the docs' front page: each page a tile, its name over what it is for */
 [data-page="docs.md"] #mdbook-content{max-width:none;grid-column:2/-1}
@@ -143,7 +149,8 @@ html:not(.js) #mdbook-sidebar{display:block}#mdbook-sidebar a{padding-block:10px
 .docs main .table-wrapper:not(:has([style*=right])) td{padding:0;border:0!important}
 .docs main .table-wrapper:not(:has([style*=right])) td+td{margin-top:3px}
 .docs main td[data-name]::before{content:attr(data-name) ": ";color:var(--soft);font-size:.92em}
-.docs main .table-wrapper:has([style*=right]) td::before{content:none}}
+.docs main .table-wrapper:has([style*=right]) td::before{content:none}
+.docs main .table-wrapper:has([style*=right]) :is(th,td):first-child{position:sticky;left:0;z-index:1;min-width:8em;padding-right:12px;background:var(--paper)}}
 @media(max-width:560px){.find kbd{display:none}.docs .top nav{flex-basis:100%}.docs main pre{font-size:13px;padding:13px 13px}.docs main table{font-size:15.5px}.turn a{max-width:none;flex-basis:100%}}
 @media(prefers-reduced-motion:reduce){#mdbook-sidebar summary::before{transition:none}}
 @media print{.docs>:is(header,footer),.shell>:not(#mdbook-content),#toc,.turn,.copy button{display:none}.shell{display:block}.docs main pre{background:none;color:#000;border:1px solid #bbb}.docs main pre :is(b,i,em){color:inherit}}

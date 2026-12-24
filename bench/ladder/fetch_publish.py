@@ -5,8 +5,8 @@ Usage: fetch_publish.py RUN_ID [out.json] [--repo owner/name]
 
 annotate.py prints publish.json as notices, so a run's numbers can be read
 through the checks API with no token and no artifact download. This joins
-them back; `gen_readme.py README.md out.json` then rewrites the README's
-Benchmarks from that run."""
+them back; `gen_readme.py out.json` then writes the benchmark pages and the
+README's Benchmarks section from that run."""
 import json
 import re
 import sys
