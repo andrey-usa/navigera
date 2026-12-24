@@ -102,7 +102,7 @@ another process are reachable by ref only.
 | `dialog` | `--accept [--prompt-text t]` or `--dismiss` | `{dialogs: "accept"\|"dismiss"}` |
 | `quit` (`close`) | `--close-browser`, `--keep-tabs` | `{bye: true}`; a session server exits with its browser context (a browser of its own: with its browser). `--close-browser` on a shared browser closes it with this session unless other sessions use it, and says which. Attached (`--attach`, `--profile`): `browser: "left open"`, and the tabs navigera opened close (`closed_tabs: n`) while yours stay (`user_tabs_left: n`), never the browser's last tab; `--keep-tabs` leaves navigera's open too |
 | `skill` | — | prints the agent guide (SKILL.md) |
-| `install-browser` | `[chrome-headless-shell \| chrome] [--channel stable\|beta\|dev\|canary] [--where]` | downloads that Chrome from Google's Chrome for Testing into navigera's cache, used from then on (see Browsers and engines): `{installed, version}`; `--where` prints the directory |
+| `install-browser` | `[chrome-headless-shell \| chrome] [--channel stable\|beta\|dev\|canary] [--where]` | downloads the channel's latest build from Google's Chrome for Testing into navigera's cache (Browsers and engines says when navigera uses it): `{installed, version}`; `--where` prints the directory |
 | `install-skill` | `[--dir <skills dir>] [--claude \| --continue] [--global]` | writes `<dir>/navigera/SKILL.md` with its `references/` (default `./.agents/skills`, read by Cline and Kilo; `--claude`: `.claude/skills`; `--continue`: `.continue/skills`; `--global`: under your home directory) |
 
 Other names the parser takes, for agents used to other tools' names: `navigate`

@@ -16,11 +16,14 @@ own. The browser, its tabs and its cookies persist between commands
 of a session.
 
 ```bash
-navigera -s work start                  # navigera's own browser, fresh profile
-navigera -s work start --profile work   # a persistent profile of navigera's own: sign in to the site under test once, it stays between sessions
+# Start navigera's own browser with a fresh profile
+navigera -s work start
+# Or with a profile of navigera's own that is kept: sign in to the site under
+# test once, and later sessions are signed in
+navigera -s work start --profile work
 navigera -s work tab-list               # the session's tabs
-navigera -s work tab-select 0           # work in another of the session's tabs
-navigera -s work show                   # bring the browser window on screen
+navigera -s work tab-select 0           # work in another of them
+navigera -s work show                   # put the browser window on screen
 navigera -s work quit                   # end the session
 ```
 

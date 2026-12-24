@@ -56,11 +56,15 @@ Or with a package manager: each one installs the same prebuilt binary:
 | Homebrew | `brew install andrey-usa/tap/navigera` |
 | Scoop | `scoop bucket add andrey-usa https://github.com/andrey-usa/scoop-bucket` then `scoop install navigera` |
 
-Then give your agent the usage guide:
+Then give your agent the usage guide, with the line for the agent you use:
 
 ```sh
-navigera install-skill        # -> ./.agents/skills (Gemini CLI, Codex, Cline, Kilo, …)
-                              #    --claude -> ./.claude/skills, --continue -> ./.continue/skills
+# Gemini CLI, Codex, Cline, Kilo and others: into ./.agents/skills
+navigera install-skill
+# Claude Code: into ./.claude/skills
+navigera install-skill --claude
+# Continue: into ./.continue/skills
+navigera install-skill --continue
 ```
 
 Platforms, and which browser navigera picks (for the fastest start,

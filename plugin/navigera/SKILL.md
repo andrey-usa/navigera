@@ -31,8 +31,8 @@ page "Orders" https://shop.test/orders
 ```
 
 ```bash
-navigera -s work click 31           # prints what it changed on the page
-navigera -s work batch <<'EOF'      # known steps in one call; stops at the first that fails
+navigera -s work click 31        # prints what it changed on the page
+navigera -s work batch <<'EOF'   # known steps in one call; stops at a failure
 fill --label Email "ada@example.com"
 check --label "I accept the terms"
 click --role button --name Save

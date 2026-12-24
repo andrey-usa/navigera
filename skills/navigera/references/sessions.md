@@ -12,15 +12,29 @@ read its error and fix the command.
 ## The user's own browser (their logins and settings)
 
 ```bash
-navigera profiles                     # the user's browsers and profiles that can be handed over
-navigera -s me start --auto-connect   # their running browser (Chrome 144+: they turn on chrome://inspect/#remote-debugging once, then click Allow); same as --attach
-navigera -s me tab-list               # your tabs, then theirs under user_tabs ("current": true is the one they are on)
-navigera -s me tab-select current     # work in the tab they are on (or a target id from user_tabs)
-navigera -s me start --auto-connect --tab current   # start in their tab, with no window of your own
-navigera -s me start --profile agent --from chrome   # a browser of your own, starting with a copy of their sign-ins
-navigera -s me start --profile work   # a separate persistent browser: sign in once, it stays open between sessions
-navigera -s me show                   # bring your tab to the front for them: it is theirs now, and quit leaves it open
-navigera -s me quit                   # closes your own tabs, leaves theirs (--keep-tabs leaves yours too; --close-browser closes the browser)
+# List the user's browsers and profiles that can be handed over
+navigera profiles
+
+# Start in one of four ways:
+# 1. Their running browser, the same as --attach. In Chrome 144+ they turn on
+#    chrome://inspect/#remote-debugging once, then click Allow.
+navigera -s me start --auto-connect
+# 2. The tab they are on, with no window of your own
+navigera -s me start --auto-connect --tab current
+# 3. A browser of your own that starts with a copy of their sign-ins
+navigera -s me start --profile agent --from chrome
+# 4. A separate browser: sign in once, it stays open between sessions
+navigera -s me start --profile work
+
+# List your tabs, then theirs under user_tabs ("current": true: they are on it)
+navigera -s me tab-list
+# Work in the tab they are on, or give a target id from user_tabs
+navigera -s me tab-select current
+# Bring your tab to the front for them. It is theirs now: quit leaves it open.
+navigera -s me show
+# Close your own tabs and leave theirs. --keep-tabs leaves yours open too;
+# --close-browser closes the browser.
+navigera -s me quit
 ```
 
 In their browser navigera opens a window of its own behind theirs, and
