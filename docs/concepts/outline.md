@@ -92,7 +92,7 @@ page "Shop — Acme Supply" http://localhost:3000/shop
 
 For prose, such as an article or a help page, `text --grep` prints the passages that mention your words.
 
-`--limit <lines>` cuts the outline after so many lines. The default is 2,000.
+`--limit <lines>` says how long the outline may get. The default is 2,000 lines. A table's cells count as lines of their own, so a table with three columns stops after about 500 rows.
 
 ## Long texts are cut
 

@@ -56,16 +56,28 @@ if (toc && heads.length > 1) {
 // dimmed, a typed command bold, the lines an action changed coloured. Each line
 // is a box of its own, so that one too long for the block goes on under its text.
 const SHELL = /language-(?:sh|bash|console|powershell)/;
+// Text and JSON wrap the same way. In Python or YAML a wrapped line would read as another one: those scroll.
+const WRAPS = /language-(?:text|json)/;
+// Where a long line may break: a long address at its slashes, JSON after a comma, and never inside an option.
+const BREAKS = /(?<=:\/\/\S*[^\s/])(?=\/[^\s/])|(?<=[\]}"\w],)(?=["{[])/;
+const OPTION = /((?<![\w-])--?[A-Za-z][\w-]{0,30}(?![\w-]))/;
 function mark(code) {
   const rows = document.createDocumentFragment();
   let out;
   const add = (tag, text) => {
     if (!text) return;
     const to = tag ? out.appendChild(document.createElement(tag)) : out;
-    // A long address breaks at its slashes.
-    text.split(/(?<=:\/\/\S*[^\s/])(?=\/[^\s/])/).forEach((part, i) => {
+    text.split(BREAKS).forEach((part, i) => {
       if (i) to.append(document.createElement("wbr"));
-      to.append(part);
+      part.split(OPTION).forEach((piece, j) => {
+        if (j % 2 && piece.includes("-", 1)) {
+          const whole = to.appendChild(document.createElement("span"));
+          whole.className = "nb";
+          whole.textContent = piece;
+        } else if (piece) {
+          to.append(piece);
+        }
+      });
     });
   };
   for (const line of code.textContent.replace(/\n$/, "").split("\n")) {
@@ -109,10 +121,10 @@ for (const pre of document.querySelectorAll("main pre")) {
   const code = pre.querySelector("code");
   if (!code) continue;
   const text = commands(code.textContent);
-  const shell = SHELL.test(code.className);
-  if (shell) mark(code);
+  const shell = SHELL.test(code.className), wraps = shell || WRAPS.test(code.className);
+  if (wraps) mark(code);
   const box = document.createElement("div");
-  box.className = shell ? "copy" : "copy wide";
+  box.className = wraps ? "copy" : "copy wide";
   const button = document.createElement("button");
   button.type = "button";
   button.textContent = "Copy";

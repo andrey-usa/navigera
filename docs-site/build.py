@@ -75,7 +75,8 @@ IMG_ALT = re.compile(r"<img\b[^>]*\balt=\"([^\"]*)\"")
 FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 INLINE_LINK = re.compile(r"(!?)\[((?:[^\]\\]|\\.)*)\]\(<?([^)\s>]+)>?((?:\s+\"[^\"]*\")?)\)")
 REF_DEF = re.compile(r"^([ \t]{0,3}\[[^\]]+\]:[ \t]*)<?(\S+?)>?(\s.*)?$")
-HTML_ATTR = re.compile(r"""(\s(href|src)=)(["'])([^"']+)\3""")
+HTML_ATTR = re.compile(r"""(\s(href|src|srcset)=)(["'])([^"'\s]+)\3""")
+OPTION = re.compile(r"(?<![\w-])--?[A-Za-z][\w-]{1,30}(?![\w-])")  # in long code, never broken in two
 INCLUDE = re.compile(r"\{\{#(include|rustdoc_include)\s+([^}\s:]+)([^}]*)\}\}")
 CODE_SPAN = re.compile(r"(`+)(?:(?!\1).)+?\1")
 SCHEME = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//)", re.I)
@@ -509,7 +510,7 @@ class Linker:
             (rd.group(1) + self.resolve(page, src, rd.group(2), False) + (rd.group(3) or "")) if rd else line
             for line, rd in ((x, REF_DEF.match(x)) for x in text.split("\n")))
         text = HTML_ATTR.sub(lambda m: m.group(1) + m.group(3) + self.resolve(
-            page, src, m.group(4), m.group(2) == "src") + m.group(3), text)
+            page, src, m.group(4), m.group(2) != "href") + m.group(3), text)
         return re.sub("\x00(\\d+)\x00", lambda m: spans[int(m.group(1))], text)
 
     def text(self, page):
@@ -564,24 +565,21 @@ def git(*args):
 
 
 def build_line(cfg, binary, pages):
-    """What the site was built from: the commit, and what the binary says it is."""
+    """What the pages describe: the version the binary says it is, and the commit it was built from."""
     version = run_binary(binary, ["--version"]).splitlines()[0] if binary else ""
     if not version:
         m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', (ROOT / "Cargo.toml").read_text(encoding="utf-8"))
         version = f"{cfg['name']} {m.group(1)}" if m else cfg["name"]
     commit, date = git("rev-parse", "--short=7", "HEAD"), git("log", "-1", "--format=%cs")
-    m = re.match(r"(v[\d.]+)-(\d+)-g", git("describe", "--tags", "--match", "v*"))
-    ahead = f", {m.group(2)} commits after {m.group(1)}" if m else ""
     if not commit:
-        return f"Built from an uncommitted tree; `{cfg['binary']} --version` says `{version}`."
-    link = f"[{commit}](https://github.com/{cfg['repo']}/commit/{commit})"
-    line = f"Built from commit {link}{ahead}, of {date}; `{cfg['binary']} --version` says `{version}`."
+        return f"These pages describe {version}."
+    line = (f"These pages describe {version}, built from commit"
+            f" [{commit}](https://github.com/{cfg['repo']}/commit/{commit}) of {date}.")
+    m = re.match(r"v([\d.]+)-\d+-g", git("describe", "--tags", "--match", "v*"))
     if m:
         log = next((p for p in pages if "CHANGELOG.md" in p.files), None)
         what = f"[changelog]({log.path}#unreleased)" if log else "changelog"
-        tag = m.group(1).lstrip("v")
-        line += (f" These docs are ahead of the {tag} release: what the {what} lists under"
-                 f" Unreleased is not in {tag} yet.")
+        line += f" They are ahead of release {m.group(1)}, which lacks what the {what} lists as unreleased."
     return line
 
 
@@ -598,7 +596,7 @@ def contents(cfg, pages, base, ext, about):
     return out
 
 
-def plain(title):
+def hyphens(title):
     """A title in a page's text, where mdBook would make one dash of `--`."""
     return title.replace("--", r"\-\-")
 
@@ -610,7 +608,7 @@ def tiles(cfg, pages):
         out += [f"## {part['title']}", ""]
         for p in pages:
             if p.part == part["title"]:
-                out += [f"- [{plain(p.title)}]({p.path})", "", f"  {first_sentence(p.about)}", ""]
+                out += [f"- [{hyphens(p.title)}]({p.path})", "", f"  {first_sentence(p.about)}", ""]
     return out
 
 
@@ -845,6 +843,7 @@ def finish_html(cfg, pages):
             about = html.escape(first_sentence(plain(page.about.replace("`", ""))), quote=True)
             text = re.sub(r'(<meta (?:name|property)="(?:og:)?description" content=")[^"]*', lambda m: m.group(1) + about, text)
         text = re.sub(r"<code>([^<\n]{1,34})</code>", r'<code class="nb">\1</code>', text)
+        text = re.sub(r"<code>([^<\n]{35,})</code>", lambda m: OPTION.sub(r'<span class="nb">\g<0></span>', m.group(0)), text)
         file.write_text(text, encoding="utf-8")
 
 

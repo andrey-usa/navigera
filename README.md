@@ -36,18 +36,20 @@ $ navigera -s shop click 116
 
 ## Install
 
+On macOS and Linux:
+
 ```sh
-curl -fsSL https://raw.githubusercontent.com/andrey-usa/navigera/master/install.sh | sh
+curl -fsSL https://navigera.dev/install.sh | sh
 ```
 
-Windows (PowerShell):
+On Windows, in PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/andrey-usa/navigera/master/install.ps1 | iex
+irm https://navigera.dev/install.ps1 | iex
 ```
 
-Or with a package manager. They all give you the same program, ready to run;
-Cargo builds it from source.
+Or with a package manager. Cargo builds navigera from source; the others bring
+the finished program.
 
 | Channel | Command |
 |---|---|
@@ -57,8 +59,8 @@ Cargo builds it from source.
 | Homebrew | `brew install andrey-usa/tap/navigera` |
 | Scoop | `scoop bucket add andrey-usa https://github.com/andrey-usa/scoop-bucket` then `scoop install navigera` |
 
-Then give your agent the guide to it. Run the line for your agent, in your
-project's folder:
+Then teach your agent to use it. Run the line for yours, in your project's
+folder:
 
 ```sh
 # Codex, Gemini CLI, Cline, Kilo and others
@@ -172,8 +174,9 @@ For agents: [llms.txt](https://navigera.dev/llms.txt) lists every page as markdo
 
 ## Contributing
 
-Building, the test suites, reading CI results, A/B benchmarks and
-releasing: [CONTRIBUTING.md](https://github.com/andrey-usa/navigera/blob/master/CONTRIBUTING.md).
+Bug reports and pull requests are welcome.
+[CONTRIBUTING.md](https://github.com/andrey-usa/navigera/blob/master/CONTRIBUTING.md)
+shows how to build navigera, test it and measure a change.
 
 ## License
 

@@ -98,4 +98,4 @@ A `wait` stops as soon as the condition holds. See [`wait`](../reference/command
 | `--wait-ms` | 5 s | The same, for every command of a session when given to `start` |
 | `--timeout-ms`, before the command | 35 s | Opening a page |
 | `--no-wait`, with `ax` or `screenshot` | off | Reads at once, without waiting for data |
-| `set network-quiet <ms>` | 500 ms | How long the network has to be quiet |
+| `set network-quiet <ms>` | 0.5 s | How long the network has to be quiet |

@@ -329,6 +329,9 @@ def main():
         if not a.pages:
             sys.exit(1 if bad else 0)
     pages = [pathlib.Path(p).resolve() for p in a.pages] or sorted(DOCS.rglob("*.md"))
+    for page in pages:
+        if not page.is_file():
+            ap.error(f"there is no page {page}; name it from here, like docs/guides/mock.md")
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
         results = list(pool.map(lambda page: run_page(page, binary, a.write), pages))
     for page, done in zip(pages, results):

@@ -2,7 +2,7 @@
 
 You type one command, it does one thing in a real browser, and it prints what you need to know next. This page shows what happens in between.
 
-<img class="plain" src="../img/session.svg" width="720" alt="Each navigera command talks to a small session process, which keeps one browser open and prints back what changed.">
+<picture><source media="(max-width:600px)" srcset="../img/session-narrow.svg"><img class="plain" src="../img/session.svg" width="720" alt="Each navigera command talks to a small session process, which keeps one browser open and prints back what changed."></picture>
 
 ## A session keeps the browser open
 

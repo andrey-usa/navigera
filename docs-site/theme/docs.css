@@ -65,7 +65,7 @@ mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
 .docs main li::marker{color:var(--teal)}.docs main ol>li::marker{font-weight:600}
 .docs main code{overflow-wrap:break-word}
 .docs main :is(p,li,td,th,summary,strong)>code,.docs main a code{background:var(--tile);border-radius:4px;padding:1px 5px;font-size:.88em}
-.docs main code.nb{white-space:nowrap}
+.docs main .nb{white-space:nowrap}
 .docs main hr{border:0;border-top:1px solid var(--line);margin-top:48px}
 .docs main img{border-radius:8px}.docs main img.plain{border-radius:0}
 .docs main figure{margin-inline:0}
@@ -87,7 +87,7 @@ mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
 .docs main :is(pre,.copy){margin-top:18px}.docs main .copy pre{margin:0}
 .docs main pre{background:var(--term);color:var(--term-ink);border-radius:8px;padding:15px 18px;font:14px/1.65 var(--mono);white-space:pre-wrap;overflow-wrap:break-word}
 .docs main pre code{font:inherit;overflow-wrap:inherit}
-.js .docs main .copy code::before{content:"";float:right;width:62px;height:22px}
+.js .docs main .copy code::before{content:"";float:right;width:62px;height:1lh}
 .docs main .copy .ln{display:block;min-height:1lh;padding-left:calc(var(--in,2)*1ch);text-indent:calc(var(--in,2)*-1ch)}
 .docs main .copy{position:relative;display:block}
 .docs main .copy.wide pre{white-space:pre;overflow-wrap:normal;overflow-x:auto;scrollbar-width:thin;scrollbar-color:#3d5c61 transparent}
@@ -99,7 +99,8 @@ mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
 /* tables: words stack on a phone, numbers scroll in their own box */
 .table-wrapper{overflow-x:auto;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
 .docs main .table-wrapper{margin-top:18px}
-.docs main table{margin-top:0;font-size:16px;line-height:1.5}
+/* borders of their own, or a column that stays in place while the table scrolls hides some */
+.docs main table{margin-top:0;border-collapse:separate;border-spacing:0;font-size:16px;line-height:1.5}
 .docs main :is(th,td){text-align:left;padding:10px 20px 10px 0;overflow-wrap:break-word}.docs main :is(th,td):last-child{padding-right:0}
 .docs main thead th{padding-block:0 8px;border:0;vertical-align:bottom;font-size:14.5px;line-height:1.35}
 .docs main tbody tr:first-child :is(th,td){font-weight:400;color:inherit}
@@ -126,6 +127,7 @@ mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
 [data-page="docs.md"] main>ul>li>p:first-child a{font-weight:600;text-decoration:none}
 [data-page="docs.md"] main>ul>li>p:first-child a::after{content:"";position:absolute;inset:0}
 .docs[data-page="docs.md"] main>ul>li>p+p{margin-top:3px;color:var(--soft);font-size:15px;line-height:1.45}
+.docs[data-page="docs.md"] main>ul+p{margin-top:40px;color:var(--soft);font-size:15px}
 
 /* the way on */
 .turn{display:flex;flex-wrap:wrap;gap:12px;margin-top:40px}
@@ -151,9 +153,12 @@ html:not(.js) #mdbook-sidebar{display:block}#mdbook-sidebar a{padding-block:10px
 .docs main .table-wrapper:not(:has([style*=right])) tr:last-child{border-bottom:1px solid var(--line)}
 .docs main .table-wrapper:not(:has([style*=right])) td{padding:0;border:0!important}
 .docs main .table-wrapper:not(:has([style*=right])) td+td{margin-top:3px}
+.docs main .table-wrapper:not(:has([style*=right])) td:first-child{width:auto}
+.docs main .table-wrapper:not(:has([style*=right])) td:empty{display:none}
+.docs main .drawn :is(th,td):not(:first-child){min-width:74px;padding-right:9px}
 .docs main td[data-name]::before{content:attr(data-name) ": ";color:var(--soft);font-size:.92em}
 .docs main .table-wrapper:has([style*=right]) td::before{content:none}
 .docs main .table-wrapper:has([style*=right]) :is(th,td):first-child{position:sticky;left:0;z-index:1;min-width:8em;padding-right:12px;background:var(--paper)}}
-@media(max-width:560px){.find kbd{display:none}.docs .top nav{flex-basis:100%}.docs main pre{font-size:13px;padding:13px 13px}.docs main table{font-size:15.5px}.turn a{max-width:none;flex-basis:100%}}
+@media(max-width:560px){.find kbd{display:none}.docs .top nav{flex-basis:100%}.docs main pre{font-size:13px;padding:13px 13px}.docs .copy button{top:6px;right:6px;min-height:26px;padding:0 9px;font-size:13px}.docs main table{font-size:15.5px}.turn a{max-width:none;flex-basis:100%}}
 @media(prefers-reduced-motion:reduce){#mdbook-sidebar summary::before{transition:none}}
 @media print{.docs>:is(header,footer),.shell>:not(#mdbook-content),#toc,.turn,.copy button{display:none}.shell{display:block}.docs main pre{background:none;color:#000;border:1px solid #bbb}.docs main pre :is(b,i,em){color:inherit}}

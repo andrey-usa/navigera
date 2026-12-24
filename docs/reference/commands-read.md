@@ -59,7 +59,7 @@ Name an element, as in any command, to read only that part of the page.
 | Option | What it does |
 |---|---|
 | `--grep <words>` | Only the lines that mention the words, and what they sit in. `"red\|blue"` finds either |
-| `--limit <lines>` | Stops after so many lines (2,000). With `--grep`: after so many matches (30) |
+| `--limit <lines>` | Stops after so many lines (2,000), where a table's cells count too. With `--grep`: after so many matches (30) |
 | `--max-depth <n>` | Leaves out what is nested deeper than this |
 | `--full-text` | Doesn't cut long texts |
 | `--refs all` | A ref on every line, not only on what you can use |

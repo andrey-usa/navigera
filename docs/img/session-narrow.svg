@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 342 418" role="img" aria-labelledby="t">
+<title id="t">Each navigera command talks to a small session process, which keeps one browser open and prints back what changed.</title>
+<style>
+text{font:600 16px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;fill:#0e2a30}
+.s{font-weight:400;font-size:14.5px;fill:#475d61}
+.c text{font:500 14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#fff}
+.c .p{fill:#93abab}.c .n{fill:#7fd6d0}
+.t{fill:#0e2a30}
+.b{fill:#fff;stroke:#03787e;stroke-width:2}
+.l{fill:none;stroke:#03787e;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.d{fill:#ee6c3e}
+@media (prefers-color-scheme:dark){text{fill:#eef2ee}.s{fill:#a9bdbd}.b{fill:#0f282d;stroke:#58bfc3}.l{stroke:#58bfc3}}
+</style>
+<rect class="t" x="1" y="1" width="340" height="138" rx="10"/>
+<g class="c">
+<text x="20" y="34"><tspan class="p">$ </tspan>navigera ax</text>
+<text x="20" y="62"><tspan class="p">$ </tspan>navigera click 116</text>
+<text class="n" x="20" y="90">~ link "Cart 1"</text>
+<text class="n" x="20" y="118">+ status: Added to cart</text>
+</g>
+<path class="l" d="M154 150V184M147 177l7 8 7-8"/>
+<path class="l" d="M188 185V151M181 158l7-8 7 8"/>
+<text class="s" x="210" y="163">One command<tspan x="210" dy="19">at a time</tspan></text>
+<rect class="b" x="86" y="196" width="170" height="72" rx="10"/>
+<text x="171" y="228" text-anchor="middle">Session</text>
+<text class="s" x="171" y="250" text-anchor="middle">stays open</text>
+<path class="l" d="M171 280V314M164 287l7-8 7 8M164 307l7 8 7-8"/>
+<rect class="b" x="1" y="326" width="340" height="91" rx="10"/>
+<path class="l" d="M2 358H340"/>
+<circle class="d" cx="20" cy="342" r="5"/>
+<text class="s" x="34" y="347">Browser</text>
+<text x="171" y="383" text-anchor="middle">Your page</text>
+<text class="s" x="171" y="404" text-anchor="middle">tabs, sign-ins, storage</text>
+</svg>
