@@ -21,7 +21,11 @@ For maintainers: how a version of navigera goes out.
    `CHANGELOG.md` entry on `master`,
    with a "Behaviour changes" section for what a script or an agent relying
    on the old output or timing should know.
-3. Actions → release → Run workflow with that version. The run checks the
+3. Run the examples on the pages about other browsers, with Lightpanda, Moli
+   and Obscura installed (CI has none of them where it runs the examples), and
+   change the release those pages name if a browser has a newer one:
+   `python3 docs-site/examples.py --binary target/release/navigera docs/concepts`.
+4. Actions → release → Run workflow with that version. The run checks the
    version, builds every target, tags `v<version>`, creates the GitHub release
    and publishes to each registry that is switched on (see below).
 

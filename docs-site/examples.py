@@ -3,7 +3,7 @@
 
   python3 docs-site/examples.py --binary target/release/navigera [PAGE...]
   python3 docs-site/examples.py --binary target/release/navigera --write [PAGE...]
-  python3 docs-site/examples.py --binary target/release/navigera --reference
+  python3 docs-site/examples.py --binary target/release/navigera --reference [docs]
 
 A page under docs/ takes part when it has a `<!-- run -->` line. Every `$ `
 line of its ```console blocks is then run, in order, in one shell, against the
@@ -13,7 +13,8 @@ a browser of its own, so several run at once (--jobs). Numbers may differ (a
 size, a time), and so may refs: the page's own are followed from the output
 they are in to the commands that use them. `…` in an output stands for any
 text, and a line of its own for any lines. --write puts what a command prints
-where the page has a `?` line (`? 12`: its first 12 lines).
+where the page has a `?` line (`? 12`: its first 12 lines). A session on
+Lightpanda, Moli or Obscura is left out where that browser isn't installed.
 
 In a page, on lines of their own:
 
@@ -25,7 +26,8 @@ In a page, on lines of their own:
 command `navigera --help` lists has a heading there, and every option that
 `navigera help <command>` names is in its section, or on the pages about
 naming an element and the options every command has. And every message on the
-errors page is one that navigera's source, or Chrome, still prints.
+errors page is one that navigera's source, or Chrome, still prints. With `docs`
+after it, the examples are run as well: what CI does.
 
 The start page's folder, docs-site/home/, is served too, as https://navigera.dev.
 Python 3.9+, standard library only."""
@@ -52,6 +54,12 @@ MARK = "--examples-done--"
 HEREDOC = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?")
 REF = re.compile(r"\bref=(\d+)")
 SKIP = "…"  # any text
+START = re.compile(r"^navigera\b.* start\b(?:.*--engine[ =](lightpanda|moli|obscura)\b)?")
+
+
+def here(engine):
+    """Whether this browser is installed: named by its variable, or on PATH."""
+    return bool(os.environ.get(f"{engine.upper()}_BIN") or shutil.which(engine))
 
 
 def answers(url):
@@ -172,7 +180,8 @@ def pattern(shown):
         if line.strip() == SKIP:
             out.append(r"(?:.*(?:\n|\Z))*?")
             continue
-        parts = [re.sub(r"\d+", r"\\d+", re.escape(p).replace(r"\ ", " ")) for p in line.rstrip().split(SKIP)]
+        parts = [re.sub(r"\d+(?:\\\.\d+)?", lambda _: r"\d+(?:\.\d+)?", re.escape(p).replace(r"\ ", " "))
+                 for p in line.rstrip().split(SKIP)]
         out.append(".*".join(parts) + r"[ \t]*(?:\n|\Z)")
     return re.compile("".join(out))
 
@@ -207,13 +216,21 @@ def run_page(page, binary, write):
             printed = printed.replace(a, b)
         return printed
 
-    out, problems, refs, count = [], [], {}, 0
+    out, problems, refs, count, missing, without = [], [], {}, 0, None, []
     try:
         for piece in parse(text):
             if piece[0] == "line":
                 out.append(piece[1])
                 continue
             command = piece[1]
+            start = START.match(command)
+            if start:
+                missing = start.group(1) if start.group(1) and not here(start.group(1)) else None
+                without += [missing] if missing else []
+            if missing:  # until the next session starts
+                if piece[0] != "hidden":
+                    out += ("$ " + command).split("\n") + piece[2]
+                continue
             ran = re.sub(r"(?<![\w.=/:-])(\d+)(?![\w.:/-])", lambda m: refs.get(m.group(1), m.group(1)), command)
             printed, ended = shell.run(there(ran))
             printed = back(printed)
@@ -258,7 +275,7 @@ def run_page(page, binary, write):
         shutil.rmtree(tmp, ignore_errors=True)
     if write and "\n".join(out) != text:
         page.write_text("\n".join(out), encoding="utf-8")
-    return count, problems
+    return count, problems, without
 
 
 def reference(binary):
@@ -316,7 +333,7 @@ def main():
     ap.add_argument("--write", action="store_true", help="put what a command prints where the page has `?`")
     ap.add_argument("--reference", action="store_true", help="check the reference against the binary's help")
     ap.add_argument("--jobs", type=int, default=4, help="pages run at once (default 4)")
-    ap.add_argument("pages", nargs="*", help="pages under docs/ (default: every one)")
+    ap.add_argument("pages", nargs="*", help="pages, or folders of them (default: docs)")
     a = ap.parse_args()
     binary = pathlib.Path(a.binary).resolve()
     bad = 0
@@ -328,7 +345,8 @@ def main():
         bad += len(problems)
         if not a.pages:
             sys.exit(1 if bad else 0)
-    pages = [pathlib.Path(p).resolve() for p in a.pages] or sorted(DOCS.rglob("*.md"))
+    named = [pathlib.Path(p).resolve() for p in a.pages] or [DOCS]
+    pages = [page for p in named for page in (sorted(p.rglob("*.md")) if p.is_dir() else [p])]
     for page in pages:
         if not page.is_file():
             ap.error(f"there is no page {page}; name it from here, like docs/guides/mock.md")
@@ -337,10 +355,11 @@ def main():
     for page, done in zip(pages, results):
         if done is None:
             continue
-        count, problems = done
+        count, problems, without = done
         bad += len(problems)
         print(f"{page.relative_to(ROOT)}: {count} commands, {len(problems)} not as shown" if problems
-              else f"{page.relative_to(ROOT)}: {count} commands, all as shown")
+              else f"{page.relative_to(ROOT)}: {count} commands, all as shown"
+              + "".join(f"; the ones on {x} were not run: it isn't installed" for x in without))
         for p in problems:
             print("  " + p)
     sys.exit(1 if bad else 0)

@@ -72,7 +72,7 @@ The rules for every number we publish:
 
 | Workflow | When | What it does |
 |---|---|---|
-| `ci.yml` | Every push, and weekly | Tests on Linux, macOS and Windows, with several versions of Chrome |
+| `ci.yml` | Every push, and weekly | Tests on Linux, macOS and Windows, with several versions of Chrome. It also runs every example in the docs |
 | `docs.yml` | Every push | Builds this site and checks it |
 | `agent-check.yml` | Every push, and nightly | A real agent buys something in the demo shop |
 | `agent-eval.yml` | Weekly | Agents do whole tasks with navigera and with other tools |

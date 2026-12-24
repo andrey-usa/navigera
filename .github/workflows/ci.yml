@@ -77,6 +77,18 @@ jobs:
           python3 bench/ladder/annotate.py "$RUNNER_TEMP/cdp-check.md" "cdp check"
           exit $rc
 
+      # Every command the docs show is run, and must print what its page says;
+      # every command, option and error message is in the reference.
+      - name: The docs' examples
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          if ! python3 docs-site/examples.py --binary target/debug/navigera --reference docs 2>&1 | tee /tmp/examples.log; then
+            grep -v ', all as shown' /tmp/examples.log | tail -c 30000 > /tmp/examples-tail.log || true
+            python3 bench/ladder/annotate.py /tmp/examples-tail.log "docs examples"
+            exit 1
+          fi
+
       - name: Clippy
         run: cargo clippy --locked --features http --all-targets -- -D warnings
 
