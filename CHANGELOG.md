@@ -30,8 +30,10 @@ All notable changes to this project are documented here. The format follows
   the next click's request there was not waited for at all, however quick. An
   action's own request now holds the read after it for up to 3 s, the wait's
   limit, and only a request open longer makes its URL a long poll's. The cost:
-  a click that opens a real long poll holds one read for 3 s where it held it
-  for 1 s, once per URL.
+  a click that opens a real long poll holds one read for 3 s, not 1 s, once
+  per URL (tests in [run 51518579984](https://github.com/andrey-usa/navigera/actions/runs/51518579984)).
+  An A/B of the everyday operations showed no change in their speed
+  ([run 51518601586](https://github.com/andrey-usa/navigera/actions/runs/51518601586)).
 - A page that loads its data for more than 1 s was read at its "Loading..."
   line, and at once on every later visit. While the page says it is loading,
   the read now waits on for the answer, 3 s in all. Any other page is still
