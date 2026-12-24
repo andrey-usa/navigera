@@ -2,6 +2,7 @@
 
 Usage: gen_readme.py README.md publish.json ["what the nv-baseline A/B changed"]
                      [--run ID] [--baseline NAME] [--page PATH [--losses PATH] [--ops PATH]]
+                     [--browsers PATH]
 
 Numbers in the docs come from a run's publish.json, never retyped. Every
 generated page opens with a link to the run (all its tables are that run's):
@@ -14,23 +15,30 @@ table to the page --ops names (docs/operations.md: the results page stays
 under the site's 1,500 words); README.md's `## Benchmarks` gets the headline: one table of
 the main drivers, the agent tools' time to a first page and per step, the same list of
 losses, and a link to the page. Without it, every table goes to README.md
-(how runs before the docs site were written)."""
+(how runs before the docs site were written).
+
+--browsers names the page (docs/navigera.md) where Lightpanda and Moli each
+have a section: the sentence there that opens "In the benchmark session" gets
+that browser's own figures, with no other browser's beside them."""
 import json
 import os
 import re
+import statistics
 import sys
+import textwrap
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from agent_steps import first_page_ms, step_ms  # noqa: E402  (same directory)
 
 args = sys.argv[1:]
 opts = {}
-for flag in ("--run", "--baseline", "--page", "--losses", "--ops"):
+for flag in ("--run", "--baseline", "--page", "--losses", "--ops", "--browsers"):
     if flag in args:
         i = args.index(flag)
         opts[flag] = args[i + 1]
         del args[i:i + 2]
 run_arg, page_path, losses_path, ops_path = opts.get("--run"), opts.get("--page"), opts.get("--losses"), opts.get("--ops")
+browsers_path = opts.get("--browsers")
 readme_path, pub_path = args[0], args[1]
 change_note = args[2].strip() if len(args) > 2 else ""
 doc = json.load(open(pub_path))
@@ -60,11 +68,6 @@ def ver(key, fallback):
 NAMES = {
     "nv-serve": "`nv-serve` (this repo on Chrome)",
     "nv-shell": "`nv-shell` (this repo on chrome-headless-shell)",
-    "nv-brave": "`nv-brave` (this repo on Brave)",
-    "nv-edge": "`nv-edge` (this repo on Edge)",
-    "nv-lightpanda": "`nv-lightpanda` (this repo on Lightpanda, 1 tab)",
-    "nv-moli": "`nv-moli` (this repo on Moli)",
-    "nv-obscura": "`nv-obscura` (this repo on Obscura)",
     "gorod": f"`gorod` (go-rod {ver('go-rod', '0.116.2')}, Go)",
     "gorod-shell": f"`gorod-shell` (go-rod {ver('go-rod', '0.116.2')}, Go, on chrome-headless-shell)",
     "chromedp": f"`chromedp` {ver('chromedp', '0.19.1')} (Go)",
@@ -80,11 +83,20 @@ def cpu(v):
     return "<10 ms" if v < 0.005 else (f"{v * 1000:.0f} ms" if v < 0.1 else f"{v:.2f} s")
 
 
-chrome = sorted([r for r in rows if not r["experimental"]], key=lambda r: r["session"]["wall_s"])
-exp = [r for r in rows if r["experimental"]]
+# The tables rank tools, each group on one browser. Browsers are built for
+# different work, so navigera's rows on another browser are measured and
+# named, and no page sets one browser's numbers beside another's.
+OTHER_BROWSERS = {"nv-brave": "Brave", "nv-edge": "Edge", "nv-lightpanda": "Lightpanda", "nv-moli": "Moli"}
+# Measured, not named: its end-to-end tests do not all pass yet.
+UNPUBLISHED = {"nv-obscura"}
+chrome = sorted([r for r in rows if r["name"] not in OTHER_BROWSERS and r["name"] not in UNPUBLISHED],
+                key=lambda r: r["session"]["wall_s"])
+# Rows on chrome-headless-shell: compared with each other, not with Chrome.
+SHELL_ROWS = ("nv-shell", "gorod-shell")
+on_chrome = [r for r in chrome if r["name"] not in SHELL_ROWS]
+on_shell = [r for r in chrome if r["name"] in SHELL_ROWS]
+elsewhere = sorted(OTHER_BROWSERS[r["name"]] for r in rows if r["name"] in OTHER_BROWSERS)
 best = lambda key, rs: min(rs, key=key)
-fast_wall = chrome[0]["session"]["wall_s"]
-fast_eval = min(r["eval"]["mean_ms"] for r in chrome if r.get("eval"))
 
 
 def mid(stage):
@@ -98,10 +110,7 @@ def reps_of(key, fallback):
     return max((len(r[key].get("runs_wall_s") or []) for r in rows if r.get(key)), default=0) or fallback
 
 
-fast_cold = min(mid(r["cold"]) for r in chrome if r.get("cold"))
 cold_reps = reps_of("cold", 5)
-low_cpu = min(r["session"]["driver_cpu_s"] for r in chrome)
-low_rss = min(r["session"]["driver_rss_mb"] for r in chrome)
 
 
 if doc.get("mem_reps"):
@@ -182,6 +191,30 @@ def png_note(cell):
     return f" ({png_kb(cell)} PNG)" if png_kb(cell) else ""
 
 
+def ladder_table(rs):
+    """One group's rows, the best of the group in each column in bold."""
+    fast_wall = min(r["session"]["wall_s"] for r in rs)
+    fast_eval = min((r["eval"]["mean_ms"] for r in rs if r.get("eval")), default=None)
+    fast_cold = min((mid(r["cold"]) for r in rs if r.get("cold")), default=None)
+    low_rss = min(r["session"]["driver_rss_mb"] for r in rs)
+    out = [
+        f"| contender | session wall, best (median) of {doc['reps']} | warm eval mean (200×) | cold start, median (best) of {cold_reps} | driver CPU (own) | driver peak RSS (own) | browser memory (PSS) |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for r in rs:
+        s = r["session"]
+        ev = r.get("eval", {}).get("mean_ms")
+        cold = mid(r.get("cold"))
+        out.append(
+            f"| {NAMES.get(r['name'], r['name'])} | {b(f'{s['wall_s']:.2f}s', s['wall_s'] == fast_wall)}{med(s)} | "
+            f"{b(f'{ev:.2f} ms', ev == fast_eval) if ev is not None else '—'} | "
+            f"{b(f'{cold:.2f}s', cold == fast_cold) + best_of(r.get('cold')) if cold is not None else '—'} | "
+            f"{b(cpu(s['driver_cpu_s']), s['driver_cpu_s'] < 0.05)} | "
+            f"{b(f'{s['driver_rss_mb']:.0f} MB', round(s['driver_rss_mb']) == round(low_rss))} | "
+            f"{mem(s['browser_pss_mb'])} |")
+    return out
+
+
 lines = [
     "## Benchmarks",
     "",
@@ -194,21 +227,8 @@ lines = [
     "1000-row detail). navigera is the static Linux binary the releases ship.",
     "Reps are interleaved across contenders.",
     "",
-    f"| contender | session wall, best (median) of {doc['reps']} | warm eval mean (200×) | cold start, median (best) of {cold_reps} | driver CPU (own) | driver peak RSS (own) | browser memory (PSS) |",
-    "|---|---|---|---|---|---|---|",
+    *ladder_table(on_chrome),
 ]
-for r in chrome + exp:
-    s = r["session"]
-    ev = r.get("eval", {}).get("mean_ms")
-    cold = mid(r.get("cold"))
-    lines.append(
-        f"| {NAMES.get(r['name'], r['name'])} | {b(f'{s['wall_s']:.2f}s', s['wall_s'] == fast_wall)}{med(s)} | "
-        f"{b(f'{ev:.2f} ms', ev == fast_eval and not r['experimental']) if ev is not None else '—'} | "
-        f"{b(f'{cold:.2f}s', cold == fast_cold and not r['experimental']) + best_of(r.get('cold')) if cold is not None else '—'} | "
-        f"{b(cpu(s['driver_cpu_s']), s['driver_cpu_s'] < 0.05)} | "
-        f"{b(f'{s['driver_rss_mb']:.0f} MB', round(s['driver_rss_mb']) == round(low_rss))} | "
-        f"{mem(s['browser_pss_mb'])} |"
-    )
 date = doc["generated_utc"][:10]
 # Runs from before the image was recorded ran on the moving label.
 runner = doc.get("runner") or "ubuntu-latest"
@@ -237,30 +257,28 @@ if doc.get("build_failed"):
         f"`{n}` ({why})" for n, why in doc["build_failed"].items()) + ".", ""]
 nv_best = next(r for r in chrome if r["name"].startswith("nv-"))
 serve_row = next((r for r in chrome if r["name"] == "nv-serve"), None)
-# Rows on chrome-headless-shell: compared with each other, not with Chrome.
-SHELL_ROWS = ("nv-shell", "gorod-shell")
 other = next((r for r in chrome if not r["name"].startswith("nv-") and r["name"] not in SHELL_ROWS), None)
 gorod_shell = next((r for r in chrome if r["name"] == "gorod-shell"), None)
 rank = chrome.index(nv_best) + 1
-shell_row = next((r for r in chrome if r["name"] == "nv-shell"), None)
-# Rows that run a browser other than the regular Google Chrome.
-off = [f"`{n}`" for n in ("nv-shell", "gorod-shell", "nv-edge", "nv-brave") if any(r["name"] == n for r in chrome)]
-off_text = off[0] if len(off) == 1 else ", ".join(off[:-1]) + " and " + off[-1] if off else ""
 lines += [
-    "**Reading the table**:"
-    + (f" every driver{' but ' + off_text if off else ''} runs the same Google Chrome; on it, nv-serve ({serve_row['session']['wall_s']:.2f}s) is "
+    "**Reading the table**: every driver runs the same Google Chrome"
+    + (f"; on it, nv-serve ({serve_row['session']['wall_s']:.2f}s) is "
        + ("ahead of" if serve_row["session"]["wall_s"] < other["session"]["wall_s"] else "behind")
        + f" the fastest other driver, {other['name']} ({other['session']['wall_s']:.2f}s)"
        if serve_row and other else "")
-    + (f". `nv-shell`'s lead is partly chrome-headless-shell's, a lighter build"
-       + (f"; its pair is `gorod-shell` ({gorod_shell['session']['wall_s']:.2f}s), go-rod on the same"
-          " shell" if gorod_shell else " no other row runs")
-       if shell_row else "")
     + ".",
     "",
 ]
-rw = [r for r in chrome if r.get("realworld")]
-br = [r for r in chrome if r.get("browse")]
+if on_shell:
+    lines += [
+        "On chrome-headless-shell, the same session" + (", two tools:" if len(on_shell) == 2 else ":"),
+        "",
+        *ladder_table(on_shell),
+        "",
+    ]
+rw = [r for r in on_chrome if r.get("realworld")]
+br = [r for r in on_chrome if r.get("browse")]
+rw_shell = [r for r in on_shell if r.get("realworld") and r.get("browse")]
 if rw and br:
     rw_ok = sum(1 for r in rw if r["realworld"]["ok"])
     br_ok = sum(1 for r in br if r["browse"]["ok"])
@@ -280,6 +298,8 @@ if rw and br:
         "navigera's click returns once the new page has settled; the other drivers'",
         "clicks return at once and they then poll the URL, so the browse rows do not",
         "time the same readiness. The example.com check is the title; h1 is read, not checked.",
+        *(["On chrome-headless-shell: example.com " + live(rw_shell, "realworld")
+           + "; GitHub browse " + live(rw_shell, "browse") + "."] if rw_shell else []),
         "Live pages change between runs, so these are informational, not part of the",
         "correctness gate.",
         "",
@@ -340,9 +360,9 @@ label = {
     "browser-use": f"`browser-use` {ver('browser-use', '')}".replace("  ", " "),
 }
 # Diagnostic agent rows (the A/B baseline build, a browser of its own) stay
-# out of the README.
+# out of the README, and so does the row on another browser build.
 agent = [a for a in doc.get("agent_cli") or []
-         if a["name"] not in ("navigera (baseline)", "navigera (own browser)")]
+         if a["name"] not in ("navigera (baseline)", "navigera (own browser)", "navigera (headless shell)")]
 
 def first_of(a):
     """An agent tool's start to first page, ms: the run's own median, or for
@@ -481,38 +501,49 @@ if ops:
         "is ranked by its mean, the time expected over the frame grid; the other ops by",
         "the median.",
         "",
-    ] if rest else []) + [
-        "| op | " + " | ".join(ops_label.get(o["name"], o["name"]) for o in ops_cols) + " |",
-        "|---|" + "---|" * len(ops_cols),
-    ]
-    for op in op_names:
-        # A run from before an op existed has no row for it.
-        if not any(op in (o.get("cells") or {}) for o in ops_cols):
+    ] if rest else [])
+    # A table per browser: the tools on Chrome, then the tools on Firefox.
+    groups = [("On Chrome", [o for o in ops_cols if "Firefox" not in o["name"]]),
+              ("On Firefox", [o for o in ops_cols if "Firefox" in o["name"]])]
+    for title, cols in groups:
+        if not cols:
             continue
-        row = [op_name(op)]
-        for o in ops_cols:
-            cell = (o.get("cells") or {}).get(op) or {}
-            size = (", " + "/".join(cell["png"])) if cell.get("png") else ""
-            size += png_kb(cell, ", ")
-            if cell.get("not_run"):
-                row.append("not run: " + cell["not_run"])
-            elif cell.get("median_ms") is None:
-                row.append("failed")
-            elif cell.get("incomplete"):
-                n = cell.get("reps", 0)
-                n_expected = cell.get("expected_reps", 10)
-                row.append(f"incomplete ({n}/{n_expected}) {cell['median_ms']:.1f} ms"
-                           + paren(calls_note(cell) + size))
-            else:
-                # The mean only where it ranks the op; one-frame shares
-                # only on the captures: the page stays under the site's
-                # word limit, and publish.json keeps the rest.
-                mean = (f", mean {cell['mean_ms']:.1f}"
-                        if op in MEAN_RANKED and cell.get("mean_ms") is not None else "")
-                frames = (f", one frame {cell['one_frame']}/{cell.get('reps', 10)}"
-                          if "one_frame" in cell else "")
-                row.append(f"{cell['median_ms']:.1f} ms{mean}" + paren(calls_note(cell) + size + frames))
-        ops_lines.append("| " + " | ".join(row) + " |")
+        ops_lines += [
+            f"{title}:",
+            "",
+            "| op | " + " | ".join(ops_label.get(o["name"], o["name"]) for o in cols) + " |",
+            "|---|" + "---|" * len(cols),
+        ]
+        for op in op_names:
+            # A run from before an op existed has no row for it.
+            if not any(op in (o.get("cells") or {}) for o in cols):
+                continue
+            row = [op_name(op)]
+            for o in cols:
+                cell = (o.get("cells") or {}).get(op) or {}
+                size = (", " + "/".join(cell["png"])) if cell.get("png") else ""
+                size += png_kb(cell, ", ")
+                if cell.get("not_run"):
+                    row.append("not run: " + cell["not_run"])
+                elif cell.get("median_ms") is None:
+                    row.append("failed")
+                elif cell.get("incomplete"):
+                    n = cell.get("reps", 0)
+                    n_expected = cell.get("expected_reps", 10)
+                    row.append(f"incomplete ({n}/{n_expected}) {cell['median_ms']:.1f} ms"
+                               + paren(calls_note(cell) + size))
+                else:
+                    # The mean only where it ranks the op; one-frame shares
+                    # only on the captures: the page stays under the site's
+                    # word limit, and publish.json keeps the rest.
+                    mean = (f", mean {cell['mean_ms']:.1f}"
+                            if op in MEAN_RANKED and cell.get("mean_ms") is not None else "")
+                    frames = (f", one frame {cell['one_frame']}/{cell.get('reps', 10)}"
+                              if "one_frame" in cell else "")
+                    row.append(f"{cell['median_ms']:.1f} ms{mean}" + paren(calls_note(cell) + size + frames))
+            ops_lines.append("| " + " | ".join(row) + " |")
+        ops_lines.append("")
+    ops_lines.pop()
     if any(png_kb(c) for o in ops_cols for c in (o.get("cells") or {}).values()):
         ops_lines += [
             "",
@@ -578,17 +609,16 @@ if par:
                if len(ok) > 1 else "—")
         lines.append(f"| {plabel.get(p_['name'], p_['name'])} | " + " | ".join(cells) + f" | {per} |")
     lines.append("")
-for r in exp:
-    if r["name"] != "nv-lightpanda":
-        continue
-    s = r["session"]
+if elsewhere:
+    named = ", ".join(elsewhere[:-1]) + " and " + elsewhere[-1] if len(elsewhere) > 1 else elsewhere[0]
     lines += [
-        f"**Lightpanda** (experimental) passes the same correctness gate in",
-        f"{s['wall_s']:.2f}s" + (f" with ~{s['browser_pss_mb']:.0f} MB of browser memory" if s['browser_pss_mb'] else "") + ". It has no",
-        "rendering engine and one tab, so it is listed apart from the Chrome ranking.",
+        "### Other browsers",
+        "",
+        f"The same run also drives navigera in {named}. Browsers are built for",
+        "different work, so this page compares tools and not browsers. The numbers for",
+        "each browser are in the run's `publish.json`.",
         "",
     ]
-
 
 
 def short(r):
@@ -822,8 +852,7 @@ if page_path:
             "driver's extracted data is checked identical:", "",
             "| driver | session | cold start | warm eval | its own memory |",
             "|---|---|---|---|---|"]
-    picks = [r for r in chrome if r["name"] in ("nv-serve", "nv-shell")]
-    picks += [r for r in chrome if r["name"] in ("gorod", "gorod-shell", "puppeteer", "playwright", "playwright-bun")]
+    picks = [r for r in chrome if r["name"] in ("nv-serve", "gorod", "puppeteer", "playwright", "playwright-bun")]
     for r in sorted(picks, key=lambda r: r["session"]["wall_s"]):
         ev = (r.get("eval") or {}).get("mean_ms")
         head.append(f"| {short(r)} | {r['session']['wall_s']:.2f} s | {mid(r.get('cold')):.2f} s | "
@@ -850,4 +879,31 @@ if not page_path:
 end = rest + 1 if rest >= 0 else len(text)
 text = text[:start] + "\n".join(lines) + "\n" + text[end:]
 open(readme_path, "w").write(text)
-print("README" + "".join(f", {p}" for p in (page_path, losses_path, ops_path) if p) + " updated from run", run_id)
+
+
+def own_figures(text, engine, name, how):
+    """The page with `engine`'s one sentence of numbers from this run."""
+    row = next((r for r in rows if r["name"] == "nv-" + engine), None)
+    if not row or not row["session"].get("browser_pss_mb"):
+        return text  # not in this run: the sentence keeps the run it cites
+    s = row["session"]
+    wall = statistics.median(s.get("runs_wall_s") or [s["wall_s"]])
+    said = (f"In the benchmark session{how} {name} used {s['browser_pss_mb']:.0f} MB of memory and navigera "
+            f"finished in {wall:.2f} s "
+            f"([run\0{run_id}](https://github.com/andrey-usa/navigera/actions/runs/{run_id})).")  # \0: no break in the link
+    said = textwrap.fill(said, 78, initial_indent="  ", subsequent_indent="  ",
+                         break_long_words=False, break_on_hyphens=False).replace("\0", " ")
+    at = text.index(f"- **`--engine {engine}`**")
+    found = re.compile(r"^  In the benchmark session.*?\)\)\.$", re.M | re.S).search(text, at)
+    following = text.find("\n- **`--engine", at + 1)
+    if not found or (following >= 0 and found.start() > following):
+        sys.exit(f"{browsers_path}: no line opens \"In the benchmark session\" under --engine {engine}")
+    return text[:found.start()] + said + text[found.end():]
+
+
+if browsers_path:
+    page = open(browsers_path).read()
+    page = own_figures(page, "lightpanda", "Lightpanda", ", with one tab,")
+    page = own_figures(page, "moli", "Moli", "")
+    open(browsers_path, "w").write(page)
+print("README" + "".join(f", {p}" for p in (page_path, losses_path, ops_path, browsers_path) if p) + " updated from run", run_id)

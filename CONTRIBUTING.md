@@ -97,9 +97,13 @@ Measurement rules the ladder follows:
   typed by hand: `bench/ladder/fetch_publish.py <run id>` writes the run's
   `publish.json` from its notices (no token, no artifact download), then
   `bench/ladder/gen_readme.py README.md publish.json "<what changed>"
-  --page docs/benchmarks.md --losses docs/losses.md --ops docs/operations.md` writes every table to
-  the docs site's Benchmarks pages, the measures another tool won to its
-  losses page, and the headline to the README.
+  --page docs/benchmarks.md --losses docs/losses.md --ops docs/operations.md
+  --browsers docs/navigera.md` writes every table to the docs site's
+  Benchmarks pages, the measures another tool won to its losses page,
+  Lightpanda's and Moli's own figures to their sections, and the headline to
+  the README.
+- The benchmark pages compare tools on the same browser. No page sets one
+  browser's numbers beside another's: browsers are built for different work.
 
 ## Keeping docs in step
 
