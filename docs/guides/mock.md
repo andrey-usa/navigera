@@ -94,4 +94,4 @@ Every timer that comes due on the way fires. See [`clock`](../reference/commands
 
 `route` alone lists your rules, and `unroute` removes them. They last until then, or until the session ends.
 
-Next: [limit where a session can go](allow-domains.md), so that a test never reaches the live site.
+Next: [limit where a session can go](allow-domains.md), so that a test stays off the live site.

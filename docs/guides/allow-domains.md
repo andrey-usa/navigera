@@ -1,6 +1,6 @@
 # Limit where a session can go
 
-Give a session a list of sites, and it can reach nothing else. Use it when an agent reads pages you don't control.
+Give a session a list of sites, and it opens and loads only those. Use it when an agent reads pages you don't control.
 
 <!-- run -->
 ```console
@@ -12,7 +12,7 @@ $ navigera -s shop goto https://example.com
 error: goto https://example.com: refused by --allow-domains: example.com is not in this session's allowlist, so the navigation was blocked (net::ERR_BLOCKED_BY_CLIENT)
 ```
 
-The list covers everything the page does: opening pages, loading pictures and scripts, calling APIs, and every step of a redirect. `status` shows which sites were refused and how often.
+The list covers the pages a session opens, the pictures and scripts they load, the APIs they call, and every step of a redirect. `status` shows which sites were refused and how often.
 
 ## Write the list
 
@@ -29,10 +29,12 @@ To set it for every session, use `NAVIGERA_ALLOW_DOMAINS`. The [MCP server](../a
 > [!IMPORTANT]
 > This limits where the browser goes. It isn't a wall around your data.
 
-- Chrome doesn't let navigera check WebSocket connections, so a page can still open one to another site.
+- Chrome doesn't show navigera every connection. A page can still reach another site by WebSocket, WebRTC or WebTransport, or by asking Chrome to load a page ahead of time.
 - It looks at the site's name only. `http` and `https`, and all ports, count as the same.
-- In the shared browser, a site's service worker can make requests of its own. Add `--own-browser` to check those too.
+- In the shared browser, a site's service workers and shared workers make requests of their own. Add `--own-browser` to check those too.
 - `file:`, `data:` and `blob:` addresses have no site name, so they pass.
+
+When nothing at all may get out, limit the network as well: run the browser in a container, or behind a firewall, that lets only your sites through.
 
 ## Only the pages you open
 

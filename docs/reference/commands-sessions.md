@@ -21,7 +21,7 @@ By default the browser has no window and shares one process with your other sess
 | `--own-browser` | Gives the session a browser to itself |
 | `--natural` | Looks like Chrome with a window: [natural mode](../concepts/natural-mode.md) |
 | `--download-dir <dir>` | Where downloads go |
-| `--allow-domains <list>` | The only sites the session may reach: [limit where a session can go](../guides/allow-domains.md) |
+| `--allow-domains <list>` | The only sites the session may open and load: [limit where a session can go](../guides/allow-domains.md) |
 | `--allow-domains-docs-only` | The same, for the pages you open but not for what they load |
 
 To work in a browser of yours, see [hand the agent your browser](../guides/your-browser.md):

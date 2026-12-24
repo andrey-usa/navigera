@@ -29,7 +29,7 @@ gh attestation verify navigera-x86_64-unknown-linux-musl.tar.gz -R andrey-usa/na
 
 ### From an agent that goes too far
 
-- [`--allow-domains`](docs/guides/allow-domains.md) limits which sites a session can reach. With `--allow-domains-docs-only` it limits only the pages you open, and doesn't keep data in.
+- [`--allow-domains`](docs/guides/allow-domains.md) limits which sites a session opens and loads. The guide also says [what it doesn't stop](docs/guides/allow-domains.md#what-it-doesnt-stop). With `--allow-domains-docs-only` it limits only the pages you open, and doesn't keep data in.
 - [Over MCP](docs/agents/mcp.md#what-it-cant-touch), tools can only read and write files in the folder your app has open. `file:` pages and the browser's own pages don't open.
 
 ## What to look out for
