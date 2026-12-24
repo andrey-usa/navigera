@@ -36,6 +36,12 @@ All notable changes to this project are documented here. The format follows
   per URL (tests in [run 51518579984](https://github.com/andrey-usa/navigera/actions/runs/51518579984)).
   An A/B of the everyday operations showed no change in their speed
   ([run 51518601586](https://github.com/andrey-usa/navigera/actions/runs/51518601586)).
+- Over chromedriver's WebDriver BiDi (`--webdriver <url> --bidi`) with Chrome
+  159, `network` right after an `eval` or an action could leave out a request
+  that had just been answered. This chromedriver reports a request only some
+  milliseconds after the page has its answer. `network` now asks the page
+  which requests it finished, waits up to 500 ms for one that is not in the
+  list yet, and names any that still did not come.
 - On Obscura 0.2.9, `ax` of a page with an iframe printed the page inside its
   own iframe, again and again, up to the output's limit. Asked for a frame's
   accessibility tree, Obscura answers with the whole page's. A tree that holds

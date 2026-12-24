@@ -5,7 +5,7 @@
 //! events that arrive meanwhile (console entries, dialogs, navigations) are
 //! taken as they come, so nothing runs in the background and nothing locks.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpStream;
 use std::process::{Child, Stdio};
@@ -59,6 +59,59 @@ const LOG_STARTED: &str = "on this engine navigera listens to requests from the 
 
 /// How long `network` waits for the answers of requests sent just before.
 const CATCH_UP: Duration = Duration::from_millis(150);
+
+/// How long `network` waits for a request the page has seen answered and the
+/// browser has not reported yet ([`Bidi::await_reports`]), and how soon after
+/// an answer it looks for one: what a caller saw longer ago has been.
+const REPORT_LAG: Duration = Duration::from_millis(500);
+
+/// The http(s) requests the document finished in the last 2 s, begun at most
+/// `age` ms ago: `[url, when it began (ms since the epoch)]`, the newest 64.
+/// The browser stops noting them past 250 a page: later ones are not waited
+/// for. Nor is a `/favicon.ico`, which chromedriver never reports.
+const FINISHED: &str = "(age) => { const now = performance.now(), at = Date.now() - now; \
+     return performance.getEntriesByType('resource') \
+       .filter(e => now - e.responseEnd < 2000 && now - e.startTime < age && /^https?:/.test(e.name) \
+         && !e.name.endsWith('/favicon.ico') && e.name.length < 4096) \
+       .slice(-64).map(e => [e.name, at + e.startTime]); }";
+
+/// Those of the page's `finished` requests (URL, when it began in s) that
+/// `log` has no entry for, each URL once. By number, so a poll's next
+/// request is not taken for its last one; a preflight is the browser's own.
+fn unreported<'a>(log: &VecDeque<Hop>, finished: &'a [(String, f64)]) -> Vec<&'a str> {
+    // Both times are the browser's clock, read at two places of one request.
+    const SLACK: f64 = 0.05;
+    let mut want: HashMap<&str, (usize, f64)> = HashMap::with_capacity(finished.len());
+    for (url, began) in finished {
+        let w = want.entry(url).or_insert((0, *began));
+        *w = (w.0 + 1, w.1.min(*began));
+    }
+    for h in log.iter().filter(|h| h.count == 0 && h.r.method != "OPTIONS") {
+        if let Some(w) = want.get_mut(h.r.url.split('#').next().unwrap_or("")) {
+            if h.r.started >= w.1 - SLACK {
+                w.0 = w.0.saturating_sub(1);
+            }
+        }
+    }
+    let mut missing: Vec<&str> = Vec::new();
+    for (url, _) in finished {
+        if want.remove(url.as_str()).is_some_and(|w| w.0 > 0) {
+            missing.push(url);
+        }
+    }
+    missing
+}
+
+/// What `network` says of requests the browser never reported in time.
+fn unreported_note(missing: &[&str]) -> String {
+    let shown: Vec<String> = missing.iter().take(3).map(|u| super::clip(u, 200)).collect();
+    let more = if missing.len() > 3 { format!(" and {} more", missing.len() - 3) } else { String::new() };
+    format!(
+        "the page fetched {}{more}, which the browser had not reported after {} ms; run `network` again",
+        shown.join(", "),
+        REPORT_LAG.as_millis()
+    )
+}
 
 /// Seconds since the epoch, as BiDi's timestamps (in ms) over 1000.
 fn now_s() -> f64 {
@@ -252,6 +305,12 @@ pub struct Bidi {
     /// whether the `network` that started it has yet to say so.
     log_started: bool,
     log_note: bool,
+    /// When the log's subscription was answered, and what the last
+    /// `network` waited for in vain ([`Self::await_reports`]).
+    log_since: Option<Instant>,
+    late_note: Option<String>,
+    /// When the browser last answered a command.
+    answered: Instant,
     last_request: u64,
     /// The last request `network --clear` took. Those up to it stay in
     /// the log, not shown, so that an event of theirs that comes after
@@ -977,6 +1036,9 @@ impl Bidi {
             requests: None,
             log_started: false,
             log_note: false,
+            log_since: None,
+            late_note: None,
+            answered: Instant::now(),
             last_request: 0,
             cleared: 0,
             collector: None,
@@ -1049,6 +1111,7 @@ impl Bidi {
             return;
         }
         self.requests = Some(VecDeque::new());
+        self.log_since = Some(Instant::now());
         self.log_note = true;
         if !self.attached {
             self.collector = self.add_collector(None, timeout);
@@ -1059,6 +1122,62 @@ impl Bidi {
             let Some(x) = self.add_collector(Some(json!([tab])), timeout) else { break };
             self.collector.get_or_insert_with(|| x.clone());
             self.tab_collectors.push((tab, x));
+        }
+    }
+
+    /// Wait for the requests the page has seen answered and the browser has
+    /// not reported: an answer reaches the page from one process of the
+    /// browser, its events come through another. chromedriver 159 sends the
+    /// first event of a request only when the browser process has reported
+    /// it, so a list read right after the page's own answer could lack the
+    /// request, with nothing in the log to wait for (1 to 17 ms late on an
+    /// idle machine). The page says which there are; nothing missing costs
+    /// one round trip, and a page too busy to say is not waited for longer.
+    /// Only right after an answer: a caller that took longer to ask gets
+    /// the list as it is, at no cost.
+    fn await_reports(&mut self) {
+        self.late_note = None;
+        let Some(since) = self.log_since.filter(|_| self.answered.elapsed() < REPORT_LAG) else { return };
+        // A full log has dropped entries: nothing to compare with.
+        if self.requests.as_ref().is_none_or(|log| log.len() >= REQUESTS_MAX) {
+            return;
+        }
+        let deadline = Instant::now() + REPORT_LAG;
+        let ask = self.call_params(FINISHED, &json!([since.elapsed().as_millis() as u64]).to_string());
+        let Ok(answer) = self.send("script.evaluate", ask, REPORT_LAG) else { return };
+        let Some(said) = Self::call_answer(&answer)
+            .ok()
+            .and_then(|a| super::ok_text(&a).ok().and_then(|t| super::page_value(&t).ok()))
+        else {
+            return;
+        };
+        // The page's word: bounded here too, whatever it answers.
+        let finished: Vec<(String, f64)> = said
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(64)
+            .filter_map(|e| {
+                let url = e[0].as_str().filter(|u| u.len() < 16 << 10)?.split('#').next()?;
+                Some((url.to_string(), e[1].as_f64()? / 1000.0))
+            })
+            .collect();
+        loop {
+            let Some(log) = &self.requests else { return };
+            let missing = unreported(log, &finished);
+            if missing.is_empty() {
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.late_note = Some(unreported_note(&missing));
+                return;
+            }
+            match self.read_one(left.min(READ_SLICE)) {
+                Ok(Some(v)) if v["type"] == "event" => self.on_event(v),
+                Ok(_) => {}
+                Err(_) => return,
+            }
         }
     }
 
@@ -1136,6 +1255,7 @@ impl Bidi {
                         return Ok(None);
                     }
                     if v["type"] != "event" {
+                        self.answered = Instant::now();
                         if !self.asked_intercepts.is_empty() {
                             self.took_intercept(&v);
                         }
@@ -2035,7 +2155,11 @@ impl Wire for Bidi {
 
     fn requests(&mut self, clear: bool) -> Result<Vec<crate::cdp::logs::Request>> {
         self.idle();
-        self.start_log(Duration::from_secs(10));
+        if self.log_started {
+            self.await_reports();
+        } else {
+            self.start_log(Duration::from_secs(10));
+        }
         // A request sent in the last moments with no answer yet (in
         // flight, or its answer on its way to us) is waited for, a little.
         // One pending longer (a long poll) costs nothing.
@@ -2060,8 +2184,9 @@ impl Wire for Bidi {
         Ok(shown)
     }
 
-    fn requests_note(&mut self) -> Option<&'static str> {
-        std::mem::take(&mut self.log_note).then_some(LOG_STARTED)
+    fn requests_note(&mut self) -> Option<String> {
+        let started = std::mem::take(&mut self.log_note).then(|| LOG_STARTED.to_string());
+        started.or_else(|| self.late_note.take())
     }
 
     fn logged_document(&mut self, url: &str) -> Option<(u64, Value)> {
@@ -2605,7 +2730,7 @@ mod tests {
         let at_start = b.send("session.status", json!({}), Duration::from_secs(5)).map(|_| ());
         assert!(at_start.is_ok() && b.requests.is_none() && b.collector.is_none());
         assert_eq!(b.requests(false).unwrap().len(), 0);
-        assert_eq!(b.requests_note(), Some(LOG_STARTED));
+        assert_eq!(b.requests_note().as_deref(), Some(LOG_STARTED));
         b.requests(false).unwrap();
         assert_eq!((b.requests_note(), b.collector.as_deref()), (None, Some("c1")));
         b.closed = true;
@@ -2616,6 +2741,69 @@ mod tests {
         let network: Vec<_> = asked[status..].iter().filter(|m| m.contains("network.")).collect();
         assert_eq!(network.len(), 2, "{asked:?}");
         assert!(network[0].contains("network.beforeRequestSent") && network[1] == "network.addDataCollector");
+    }
+
+    /// chromedriver 159 reports a request some ms after the page has its
+    /// answer: `network` waits for one the page says it has finished, lists
+    /// it, and says which never came, with its bound kept.
+    #[test]
+    fn a_request_reported_after_the_pages_answer_is_waited_for() {
+        for comes in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let browser = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut ws = tungstenite::accept(stream).unwrap();
+                while let Ok(Message::Text(text)) = ws.read() {
+                    let v: Value = serde_json::from_str(text.as_str()).unwrap();
+                    let mut late = None;
+                    let result = if v["method"] == "script.evaluate" {
+                        let ms = now_s() * 1000.0;
+                        let page = json!({ "ok": [["http://a/nope?big", ms]] }).to_string();
+                        late = comes.then(|| {
+                            json!({ "type": "event", "method": "network.responseStarted", "params": {
+                                "context": "tab", "redirectCount": 0, "timestamp": ms,
+                                "request": { "request": "7", "url": "http://a/nope?big", "method": "POST",
+                                             "headers": [], "bodySize": 8 },
+                                "response": { "status": 404, "statusText": "", "headers": [] } } })
+                        });
+                        json!({ "result": { "type": "string", "value": page } })
+                    } else {
+                        json!({})
+                    };
+                    ws.send(Message::text(json!({ "type": "success", "id": v["id"], "result": result }).to_string()))
+                        .unwrap();
+                    if let Some(event) = late {
+                        std::thread::sleep(Duration::from_millis(60));
+                        ws.send(Message::text(event.to_string())).unwrap();
+                    }
+                }
+            });
+            let mut b = Bidi::connect(&format!("ws://{addr}/"), Duration::from_secs(5)).unwrap();
+            b.context = "tab".into();
+            assert!(b.requests(false).unwrap().is_empty(), "the log starts here: nothing to ask the page");
+            assert_eq!(b.requests_note().as_deref(), Some(LOG_STARTED));
+            let began = Instant::now();
+            let list = b.requests(false).unwrap();
+            let (took, note) = (began.elapsed(), b.requests_note());
+            if comes {
+                assert_eq!((list.len(), note), (1, None));
+                assert_eq!((list[0].url.as_str(), list[0].status), ("http://a/nope?big", Some(404)));
+                assert!(took < REPORT_LAG, "{took:?}");
+            } else {
+                assert!(list.is_empty() && took >= REPORT_LAG && took < REPORT_LAG * 4, "{took:?}");
+                assert!(note.is_some_and(|n| n.contains("http://a/nope?big") && n.contains("again")));
+                assert_eq!(b.requests_note(), None, "said once");
+            }
+            // Long after the last answer there is nothing to wait for.
+            b.answered = Instant::now().checked_sub(REPORT_LAG).unwrap();
+            let id = b.next_id;
+            b.requests(false).unwrap();
+            assert_eq!(b.next_id, id, "the page is not asked");
+            b.closed = true;
+            drop(b);
+            browser.join().unwrap();
+        }
     }
 
     /// A request's body is asked of the browser (a BiDi event carries only
@@ -3084,6 +3272,36 @@ mod network_tests {
         assert_eq!(log.len(), 2);
         assert_eq!(log[0].r.ended, Some(1.005));
         assert_eq!(log[1].r.failed.as_deref(), Some("NS_ERROR_NET_RESET"));
+    }
+
+    /// What the page finished and the log lacks: by number, so a poll's last
+    /// request does not stand for its next, by the first hop of a redirect,
+    /// a preflight and a request from before left out.
+    #[test]
+    fn requests_the_log_lacks_are_told_from_those_it_has() {
+        let mut log = VecDeque::new();
+        let mut last = 0;
+        let mut add = |id: &str, url: &str, ms: f64, method: &str, count: u64| {
+            let mut e = sent(id, url, ms, count);
+            e["request"]["method"] = json!(method);
+            log_request(&mut log, &mut last, "network.beforeRequestSent", &e);
+        };
+        add("1", "http://a/poll", 1000.0, "GET", 0);
+        add("2", "http://a/poll", 5000.0, "GET", 0);
+        add("3", "http://a/api", 5000.0, "OPTIONS", 0);
+        add("4", "http://a/to", 5000.0, "GET", 0);
+        add("4", "http://a/next", 5010.0, "GET", 1);
+        add("5", "http://a/page#top", 5000.0, "GET", 0);
+        let lacks = |finished: &[(&str, f64)]| -> Vec<String> {
+            let f: Vec<_> = finished.iter().map(|(u, at)| (u.to_string(), *at)).collect();
+            super::unreported(&log, &f).into_iter().map(str::to_string).collect()
+        };
+        assert!(lacks(&[("http://a/poll", 5.0), ("http://a/to", 5.0), ("http://a/page", 5.0)]).is_empty());
+        assert_eq!(lacks(&[("http://a/poll", 5.0), ("http://a/poll", 5.2)]), ["http://a/poll"]);
+        assert_eq!(lacks(&[("http://a/poll", 6.0)]), ["http://a/poll"], "the one before it is another request");
+        assert_eq!(lacks(&[("http://a/api", 5.0), ("http://a/b", 5.0)]), ["http://a/api", "http://a/b"]);
+        let note = super::unreported_note(&["http://a/1", "http://a/2", "http://a/3", "http://a/4"]);
+        assert!(note.contains("http://a/3 and 1 more") && !note.contains("http://a/4"), "{note}");
     }
 
     /// chromedriver's mapper (chromium-bidi) holds `beforeRequestSent`
