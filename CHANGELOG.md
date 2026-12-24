@@ -13,8 +13,17 @@ All notable changes to this project are documented here. The format follows
   dark with the system. They load the start page's one font and no
   highlighting script.
 
+- Comments in the docs' and the skill's command examples stand on their own
+  line above the command when they are long. On the site a long one beside
+  its command wrapped, and its end looked like a second command.
+
 ### Fixed
 
+- `--engine lightpanda`, `moli` and `obscura` start sooner: navigera looked
+  for the engine's server every 100 ms, and each one listens well before the
+  first of those. It now looks after 1 ms and then at growing intervals.
+- The install page said navigera looks for a browser in Playwright's and
+  Puppeteer's caches. It doesn't; the page now gives the order it does use.
 - The docs page `navigera --help` had a dash for the two hyphens in its title.
 
 ## [0.21.0] - 2026-12-23
