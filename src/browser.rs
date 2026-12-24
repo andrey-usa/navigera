@@ -343,6 +343,17 @@ const WATCH: Duration = Duration::from_millis(300);
 /// one poll, laid out again before each (see `Page::fresh_layout`).
 const WATCH_KEPT_LAYOUT: Duration = Duration::from_millis(100);
 
+/// What a `wait` that gave up says: what never came or, for the end of
+/// something (`--gone`), what is still there.
+fn gave_up(what: &str, place: &str, wait: Duration) -> String {
+    let ms = wait.as_millis();
+    let said = match what.strip_suffix(" gone") {
+        Some(thing) if !what.contains(" and ") => format!("{thing}{place} still there after {ms} ms"),
+        _ => format!("{what}{place} not seen within {ms} ms"),
+    };
+    format!("wait: {said} (wait longer with --timeout-ms)")
+}
+
 /// `--natural`: the browser looks like the browser it is, not like an
 /// automated one. Set once per process, before the browser starts.
 static NATURAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4541,7 +4552,7 @@ impl BrowserSession {
                 return Ok((started.elapsed().as_secs_f64() * 1000.0).round());
             }
             if started.elapsed() >= wait {
-                bail!("wait: {what} not seen within {} ms (wait longer with --timeout-ms)", wait.as_millis());
+                bail!(gave_up(what, "", wait));
             }
         }
     }
@@ -4574,10 +4585,7 @@ impl BrowserSession {
                 Ok(false) => {}
             }
             if started.elapsed() >= wait {
-                bail!(
-                    "wait: {what} in frame {chain:?} not seen within {} ms (wait longer with --timeout-ms)",
-                    wait.as_millis()
-                );
+                bail!(gave_up(what, &format!(" in frame {chain:?}"), wait));
             }
         }
     }

@@ -2018,6 +2018,16 @@ fn a_snapshot_does_not_wait_on_polls_and_no_wait_skips_the_wait() {
     s.ok(&["goto", &format!("{}/one-fetch", site.url)]);
     let early = s.text(&["ax", "--no-wait"]);
     assert!(early.contains("Loading"), "{early}");
+    // An audit and a PDF take the whole page in, as a screenshot does: the
+    // list is there when they answer, so they saw it and not the placeholder.
+    let pdf = std::env::temp_dir().join(format!("navigera-quiet-{}.pdf", std::process::id()));
+    for whole in [&["a11y"][..], &["pdf", pdf.to_str().unwrap()]] {
+        s.ok(&["goto", &format!("{}/one-fetch", site.url)]);
+        s.ok(whole);
+        let list = s.text(&["eval", "document.getElementById('list').innerText"]);
+        assert!(list.contains("Alpha"), "{whole:?} answered while the page said {list:?}");
+    }
+    let _ = std::fs::remove_file(pdf);
 
     // A page polling every 300 ms: the wait never holds a snapshot for the
     // 3 s cap. Let the polling settle first (two requests are not yet a poll).

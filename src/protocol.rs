@@ -4948,6 +4948,8 @@ impl Driver {
         let (own, state) = split_state(value);
         let Some(state) = state else { return };
         let before = self.reported.replace(state.clone());
+        // `url` asks where the page is: that is its answer, moved or not.
+        let before = before.filter(|_| !matches!(command, Command::Url {}));
         if compact {
             // `check` and `uncheck` echo the state they were asked for, and a
             // box that flipped is what was asked: `ok`, as a click says. One
@@ -5602,8 +5604,16 @@ impl Driver {
             // `wait` just synced with the page and no request has happened
             // since: the agent already waited for what it needed, and
             // re-waiting costs the whole quiet window again.
-            if matches!(command, Command::Ax { .. } | Command::Screenshot { .. } | Command::Grep { .. })
-                && !command.no_wait()
+            // What takes the whole page in waits: an audit or a PDF of the
+            // placeholder would say as little as a picture of it.
+            if matches!(
+                command,
+                Command::Ax { .. }
+                    | Command::Screenshot { .. }
+                    | Command::Grep { .. }
+                    | Command::A11y { .. }
+                    | Command::Pdf { .. }
+            ) && !command.no_wait()
                 && !self.session.quiet_synced()
             {
                 // After an action whose requests have started (a click's

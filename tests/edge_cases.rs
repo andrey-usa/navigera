@@ -448,6 +448,7 @@ fn wait_considers_every_match() {
     assert_eq!(r["ok"], true, "a visible .t exists: {r}");
     let (r, _) = s.run(&["wait", "--gone", ".t", "--timeout-ms", "500"]);
     assert_eq!(r["ok"], false, "a visible .t is still there: {r}");
+    assert_eq!(r["error"], r#"wait: selector ".t" still there after 500 ms (wait longer with --timeout-ms)"#);
     // A global --timeout-ms on a client call applies to that op.
     let (r, took) = s.run(&["--timeout-ms", "500", "wait", "--text", "never there"]);
     assert_eq!(r["ok"], false, "{r}");

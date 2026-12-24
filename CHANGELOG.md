@@ -25,6 +25,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `a11y` right after `goto` could say "no violations" of a page that was
+  still loading: it checked the placeholder. `a11y` and `pdf` now wait for the
+  page's data first, as `ax` and `screenshot` do.
+- `wait --gone` that gives up says what is "still there". It said "gone not
+  seen".
+- `url` and `get url` print the page's address every time. In the default
+  output they said `ok` when the page had not moved since the last command.
 - A read after a click gave up on the click's own request after 1 s: an
   answer that took 2 s was read as "Loading...", or, where the page leaves
   the old rows standing, the click said `ok` as if nothing had changed. And
