@@ -2,50 +2,67 @@
 
 For maintainers: how a version of navigera goes out.
 
-1. Actions → gate → Run workflow on the candidate branch: the same probes
-   (snapshots of large and div-heavy pages, scoped snapshots, waits around
-   long polls, beacons and clicks that fetch, a covered click, a big select)
-   on the last release and the candidate, one runner; it fails when the
-   candidate is more than 25% (and 20 ms) slower on any of them. Both are
-   the static musl build a release ships. Locally:
-   `cargo build --release --target x86_64-unknown-linux-musl`, then
-   `python3 bench/gate/gate.py --base <old navigera> --candidate target/x86_64-unknown-linux-musl/release/navigera`.
-   Then Actions → webdriver → Run workflow with `base` set to the last
-   release tag: it times Firefox, chromedriver (classic and BiDi) and the
-   text search against that release on one runner
-   (`bench/gate/engines.py`; it reports, it does not fail). A CHANGELOG
-   entry that gives a number cites the run that measured it, this one or a
-   bench run.
-2. Bump `version` in `Cargo.toml` and in `skills/.claude-plugin/plugin.json`
-   (the Claude Code plugin; `tests/plugin.rs` fails until they match), and add a
-   `CHANGELOG.md` entry on `master`,
-   with a "Behaviour changes" section for what a script or an agent relying
-   on the old output or timing should know.
-3. Run the examples on the pages about other browsers, with Lightpanda, Moli
-   and Obscura installed (CI has none of them where it runs the examples), and
-   change the release those pages name if a browser has a newer one:
-   `python3 docs-site/examples.py --binary target/release/navigera docs/concepts`.
-4. Actions → release → Run workflow with that version. The run checks the
-   version, builds every target, tags `v<version>`, creates the GitHub release
-   and publishes to each registry that is switched on (see below).
+## 1. Time it against the last release
 
-Registries are switched on per repository with Actions variables, once the
-account and trusted publisher exist:
+On GitHub, open Actions → gate → Run workflow, on the branch you want to release. It runs the same steps with the last release and with your branch, on one machine. It fails when your branch is more than 25% and 20 ms slower at any of them. Pushes to `next` go through it too.
 
-| variable | publishes to | trusted publisher to configure |
+To run it on your computer:
+
+```sh
+cargo build --release --target x86_64-unknown-linux-musl
+python3 bench/gate/gate.py --base <old navigera> \
+  --candidate target/x86_64-unknown-linux-musl/release/navigera
+```
+
+Both have to be musl builds, as the releases are. A different build compares two allocators, not two versions.
+
+Then run Actions → webdriver, with `base` set to the last release's tag. It times Firefox, chromedriver and the text search against that release. It reports and never fails.
+
+## 2. Run the examples on other browsers
+
+CI runs every example in the docs, except the ones on Lightpanda, Moli and Obscura. Install those three, then:
+
+```sh
+python3 docs-site/examples.py --binary target/release/navigera docs/concepts
+```
+
+If one of them has a newer release, change the version its page names.
+
+## 3. Write down the version
+
+1. Change `version` in `Cargo.toml` and in `skills/.claude-plugin/plugin.json`. A test fails until they match.
+2. In `CHANGELOG.md`, on `master`, give the entries under "Unreleased" the version and the date. Say in one line what the release is about.
+3. Under "Changed", tell what a script or an agent will notice, such as other output or other timing.
+
+A speed in the changelog links to the run that measured it.
+
+## 4. Release
+
+Open Actions → release → Run workflow, on `master`, with that version. The run:
+
+1. checks that the version is the one in `Cargo.toml`;
+2. builds navigera for every system;
+3. tags the commit and makes the GitHub release;
+4. publishes to each registry that is switched on.
+
+If a registry was down, run it again with the same version. It publishes to the ones that don't have it yet.
+
+## Registries
+
+A registry needs an account and, at most of them, a trusted publisher: the registry then accepts what this repository's `release.yml` sends, without a key. Once that is set up, a variable in the repository's Actions settings switches it on:
+
+| Variable | Publishes to | Set up there |
 |---|---|---|
-| `PUBLISH_CRATES=true` | crates.io | crate `navigera`, workflow `release.yml` |
-| `PUBLISH_NPM=true` | npm (`navigera` + one package per platform) | each package, workflow `release.yml` |
-| `PUBLISH_PYPI=true` | PyPI (platform wheels) | project `navigera`, workflow `release.yml`, environment `release` |
-| `HOMEBREW_TAP=owner/homebrew-tap` | Homebrew formula | secret `TAP_TOKEN` with write access to the tap |
-| `SCOOP_BUCKET=owner/scoop-bucket` | Scoop manifest | the same `TAP_TOKEN` |
-
-Re-running the workflow for a version that already exists rebuilds its files
-and publishes it to any registry that doesn't have it yet.
+| `PUBLISH_CRATES=true` | crates.io | crate `navigera` |
+| `PUBLISH_NPM=true` | npm | `navigera`, and its package for each system |
+| `PUBLISH_PYPI=true` | PyPI | project `navigera`, with the environment `release` |
+| `PUBLISH_MCP_REGISTRY=true` | the MCP Registry, after npm | nothing: the run signs in as this repository |
+| `HOMEBREW_TAP=owner/homebrew-tap` | Homebrew | a secret `TAP_TOKEN` that can write to the tap |
+| `SCOOP_BUCKET=owner/scoop-bucket` | Scoop | the same secret, for the bucket |
 
 ## Update the benchmark pages
 
-Every number on them comes from one run, never typed by hand:
+Every number on them comes from one run. Never type one in:
 
 ```sh
 python3 bench/ladder/fetch_publish.py <run id> /tmp/publish.json
@@ -53,54 +70,39 @@ python3 bench/ladder/gen_readme.py /tmp/publish.json
 python3 docs-site/build.py --write --mdbook <path to mdbook>
 ```
 
-The run has to be a full one: Actions → bench → Run workflow with its default
-settings, or the weekly run. `gen_readme.py` writes the README's Benchmarks
-section, `docs/benchmarks.md`, `docs/operations.md`, `docs/losses.md`, and the
-one sentence of figures on the Lightpanda and Moli pages. To change what the
-pages say, edit the script. `docs/agent-eval.md` is written by hand, with the
-number of the run behind each table.
+The run has to be a full one: the weekly one, or Actions → bench with its default settings. The second command writes:
 
-## When a test fails on one Chrome version
+- the README's Benchmarks section;
+- `docs/benchmarks.md`, `docs/operations.md` and `docs/losses.md`;
+- the sentence with figures on the Lightpanda page and on the Moli page.
 
-Actions → chrome-bisect runs one test many times against the Chrome milestone
-you name, under several settings, and shows the results as one table. A branch
-where the workflow can't be started by hand runs it by committing
-`.github/bisect.env`. The comments in `chrome-bisect.yml` name every line of
-that file; don't merge it.
+To change what these say, edit `gen_readme.py`. Only `docs/agent-eval.md` is written by hand, with the run behind each table.
+
+## When a test fails on one version of Chrome
+
+Actions → chrome-bisect runs one test many times on the Chrome version you name, under several settings, and shows the results in one table.
+
+GitHub offers the button only for workflows on the default branch. On another branch, commit a `.github/bisect.env` instead. The comments in `chrome-bisect.yml` explain its lines. Don't merge that file.
 
 ## Glama
 
-Glama ([glama.ai/mcp/servers/andrey-usa/navigera](https://glama.ai/mcp/servers/andrey-usa/navigera))
-builds its own image of `navigera mcp` from what is already published, and
-needs two files in this repository, used by nothing else:
+[Glama](https://glama.ai/mcp/servers/andrey-usa/navigera) lists navigera's MCP server and runs it in an image of its own. Two files here are only for Glama. No package contains them, and CI checks that:
 
-| file | what Glama does with it |
+| File | What it's for |
 |---|---|
-| `glama.json` (repository root, where Glama looks) | names the maintainers, for the listing |
-| `packaging/glama/build.sh` | its build steps: the system libraries Chrome links against, `uv tool install navigera==<version>` from PyPI, `navigera install-browser chrome-headless-shell`, a check that the browser's libraries load, and one page read through `navigera mcp` with no browser variable set, so a missing library or a server that needs a setting fails the build instead of the first call |
+| `glama.json` | Names the maintainers |
+| `packaging/glama/build.sh` | Installs navigera from PyPI and a browser, then reads a page. A build with something missing fails there, not at a user's first call |
 
-Neither goes into a release: the crate is an allowlist (`include` in
-`Cargo.toml`, checked by the "Glama files stay out of the packages" step in
-`ci.yml`), and npm, PyPI, Homebrew, Scoop and the archives carry the binary
-alone. Glama's admin form holds the rest: the build step is
-`sh packaging/glama/build.sh`, run in Glama's copy of this repository (the
-build's working directory), the command is
-`["mcp-proxy", "--", "/root/.local/bin/navigera", "mcp"]` (Glama's proxy in
-front of navigera's stdio server), and it offers users **no settings**:
-the environment-variable schema in that form is empty. The server finds the
-browser the build installed by itself, and needs no key. A field left there
-(a browser path, a key) is asked of everyone who tries the server, and a
-wrong browser path breaks it.
+The rest is in the form on Glama's site:
 
-A navigera release is a Glama release under the same number: auto-release
-names it after the tag without the `v` (`v0.8.0` is `0.8.0`). Glama builds
-from its copy of the repository, not from the tag, and `build.sh` takes the
-version from that copy's `Cargo.toml`. So after the release merge reaches
-`master`, sync Glama's copy (the link next to its head commit) before the
-build. A stale copy fails the build, or builds the version before. After it,
-check the listing in Glama's "try it": it asks for no settings, `tools/list` gives the 13 default tools, and
-`browser_navigate` to https://example.com followed by `browser_snapshot`
-returns the page's tree. Glama can't rebuild a version it has released, so a
-fix to Glama's image alone would need a number of its own. Wait for the next
-navigera release instead: a Glama-only number reads like a navigera release
-that doesn't exist.
+- The build step is `sh packaging/glama/build.sh`.
+- The command is `["mcp-proxy", "--", "/root/.local/bin/navigera", "mcp"]`.
+- The list of settings stays empty. navigera finds the browser by itself and needs no key. A setting left there is asked of everyone who tries the server, and a wrong browser path breaks it.
+
+After a release:
+
+1. Sync Glama's copy of the repository, with the link beside its latest commit. The build takes the version from that copy, so an old copy builds the old version, or fails.
+2. Let it build. The release gets navigera's number, without the `v`.
+3. Open the listing and choose "try it". It asks for no settings, lists 13 tools, and reads `https://example.com` with `browser_navigate` and `browser_snapshot`.
+
+Glama can't build one version twice. A fix to its image alone waits for navigera's next release: a number of its own would look like a navigera release that doesn't exist.

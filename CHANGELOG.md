@@ -27,6 +27,7 @@ The docs are written anew, and reads wait better for slow pages.
 - `network` over chromedriver's BiDi with Chrome 159 could leave out a request that had just been answered.
 - On Obscura 0.2.9, `ax` printed a page with a frame inside itself, again and again.
 - The docs were wrong on three points: where navigera looks for a browser, how long a read waited (1 s, not 5), and `Runtime.enable`, which navigera does send, to hear a page's console and errors.
+- The privacy policy said that navigera never takes a password from the command line, and hides it in what it prints. `navigera history` does list what you typed, until the session ends. The policy says so now.
 
 ## [0.21.0] - 2026-12-23
 
