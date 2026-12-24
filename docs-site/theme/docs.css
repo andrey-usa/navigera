@@ -108,7 +108,9 @@ mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
 /* two columns: the first is as wide in every table of a page, so that they line up */
 .docs main :is(th,td):first-child{min-width:5em}
 .docs main tr:not(:has(>:nth-child(3)))>:first-child{width:34%}
-.docs main :is(th,td)[style*=right]{text-align:right;font-variant-numeric:tabular-nums}.docs main td[style*=right]{white-space:nowrap}
+/* figures of one width in the number columns alone: in words they push hyphens apart */
+.docs main td{font-variant-numeric:normal}
+.docs main :is(th,td)[style*=right]{text-align:right}.docs main td[style*=right]{white-space:nowrap;font-variant-numeric:tabular-nums}
 .docs main .table-wrapper:has([style*=right]) :is(th,td):first-child{min-width:11.5em}
 .docs main td:first-child>code{background:none;padding:0;font-weight:600;font-size:.86em}
 /* a bar under each number, as long as the number beside the largest in its column */
