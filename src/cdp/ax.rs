@@ -157,6 +157,16 @@ pub struct Frame<N = Value> {
     pub nodes: Vec<N>,
 }
 
+impl Frame {
+    /// The tree holds the very `<iframe>` this frame is in. That element is
+    /// in the parent document, never in the frame's own, so this is not the
+    /// frame's tree: the engine answered with a parent's. Printed under its
+    /// owner it would hold itself again, without end.
+    pub fn is_a_parents(&self) -> bool {
+        self.nodes.iter().any(|n| n.get("backendDOMNodeId").and_then(Value::as_u64) == Some(self.owner_backend_id))
+    }
+}
+
 /// A node as the printer reads it: the parts of Chrome's `AXNode` it uses.
 /// Chrome's JSON is read into these ([`Node::from_value`]); the tree built
 /// from a DOM snapshot is made of them directly, without a JSON map per
@@ -2116,6 +2126,22 @@ mod tests {
             "- Iframe \"Pay\":\n  - document \"Card form\":\n    - button \"Pay now\" [ref=71]\n\
              - combobox \"Color\" [ref=4] value=\"Blue\" options: \"Red\", \"Blue (selected)\""
         );
+    }
+
+    /// An engine that ignores `frameId` answers for a frame with the tree of
+    /// the page around it, the frame's own `<iframe>` included.
+    #[test]
+    fn a_frame_answered_with_its_parents_tree_is_told_apart() {
+        let page =
+            vec![node("1", None, "RootWebArea", "Outer", &["2"], 0), node("2", Some("1"), "Iframe", "Pay", &[], 14)];
+        assert!(Frame { owner_backend_id: 14, nodes: page }.is_a_parents());
+        // Its own document, with an iframe of its own in it.
+        let own = vec![
+            node("70", None, "RootWebArea", "Card form", &["71"], 70),
+            node("71", Some("70"), "Iframe", "Bank", &[], 71),
+        ];
+        assert!(!Frame { owner_backend_id: 14, nodes: own }.is_a_parents());
+        assert!(!Frame { owner_backend_id: 14, nodes: Vec::new() }.is_a_parents());
     }
 
     /// What Lightpanda's tree says about a form, rendered as Chrome's reads:

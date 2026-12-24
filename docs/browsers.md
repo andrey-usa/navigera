@@ -79,9 +79,10 @@ and lay pages out, so they take Chrome's paths.
 navigation, the accessibility tree and acting on its refs, fill, a form
 submitted with the keyboard (the server checks the sign-in), a checkbox
 click, a select, tabs, a screenshot, and the engine's server gone after
-`quit`. CI runs it on Moli's newest stable release on every push; on
-Obscura it last ran on 0.2.7
-([run 45312041662](https://github.com/andrey-usa/navigera/actions/runs/45312041662)).
+`quit`. CI runs it on Moli's newest stable release on every push. CI does
+not run it on Obscura; its last run there was on 0.2.7
+([run 45312041662](https://github.com/andrey-usa/navigera/actions/runs/45312041662)),
+and it passed on 0.2.9 on a Linux machine of ours in December 2026.
 With either as the default (`NAVIGERA_ENGINE`), the rest of the suite shows
 which commands work on each. The differences agents meet are in
 [docs/navigera.md](navigera.md#obscura-and-moli): Moli keeps its layout

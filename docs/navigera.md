@@ -751,7 +751,7 @@ server, like Lightpanda: navigera starts each as `<engine> serve` on a free port
 Unlike Lightpanda they open tabs and contexts and lay pages out, so they
 take Chrome's paths; each session gets a browser of its own.
 
-- **`--engine obscura`** (experimental; tested on Obscura 0.2.7)
+- **`--engine obscura`** (experimental; tested on Obscura 0.2.7 and 0.2.9)
   starts `obscura serve --allow-private-network`: Obscura
   refuses loopback and private addresses otherwise, and a local dev server
   is what agents test. The binary comes from `$OBSCURA_BIN` or `PATH`, or
@@ -778,7 +778,8 @@ take Chrome's paths; each session gets a browser of its own.
     `Accessibility.getRootAXNode` answers nothing: `ax` reads the whole tree
     and takes the title and URL from the page.
   - its accessibility tree is the top document's light DOM only: no
-    shadow root's content and no frame's document. navigera asks each
+    shadow root's content and no frame's document (asked for a frame, it
+    answers with the page's tree, which navigera drops). navigera asks each
     engine it starts as a CDP server once whether an open shadow root's
     button is in its tree; where it is not, `ax` lists what open shadow
     roots and same-origin frames hold after the tree, under

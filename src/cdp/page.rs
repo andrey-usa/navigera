@@ -8645,8 +8645,13 @@ impl Page {
         base64::engine::general_purpose::STANDARD.decode(data).context("screenshot base64 decode")
     }
 
-    /// Child frames' AX trees, each keyed by its owner `<iframe>` node.
+    /// Child frames' AX trees, each keyed by its owner `<iframe>` node. None
+    /// from an engine that answers for a frame with the page's own tree.
     fn frame_trees(&self, timeout: Duration) -> Vec<ax::Frame> {
+        let ignores_frames = &self.shared.ax_ignores_frames;
+        if ignores_frames.load(std::sync::atomic::Ordering::Relaxed) {
+            return Vec::new();
+        }
         let Ok(tree) = self.send("Page.getFrameTree", json!({}), timeout) else {
             return Vec::new();
         };
@@ -8673,7 +8678,12 @@ impl Page {
                 continue;
             };
             let nodes = res.get("nodes").and_then(Value::as_array).cloned().unwrap_or_default();
-            frames.push(ax::Frame { owner_backend_id, nodes });
+            let frame = ax::Frame { owner_backend_id, nodes };
+            if frame.is_a_parents() {
+                ignores_frames.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Vec::new();
+            }
+            frames.push(frame);
         }
         frames
     }

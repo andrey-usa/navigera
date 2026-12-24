@@ -410,6 +410,10 @@ pub struct Shared {
     /// did not start as a CDP server), [`AX_SHADOW_ASK`] (not known yet) or
     /// [`AX_SHADOW_PAGE`] (it leaves shadow roots out: see [`ask_ax_shadow`]).
     pub ax_shadow_mode: std::sync::atomic::AtomicU8,
+    /// The engine answered `Accessibility.getFullAXTree` for a frame with
+    /// the tree of the page around it (Obscura 0.2.9 reads no `frameId`):
+    /// no frame's tree is asked for again.
+    pub ax_ignores_frames: AtomicBool,
     /// Whether the engine's mouse events reach an element inside a shadow
     /// root: [`PRESS_SHADOW_ENGINE`] (Chrome, and every browser navigera
     /// did not start as a CDP server), [`PRESS_SHADOW_ASK`] (not known yet)

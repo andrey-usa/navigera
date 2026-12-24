@@ -34,6 +34,11 @@ All notable changes to this project are documented here. The format follows
   per URL (tests in [run 51518579984](https://github.com/andrey-usa/navigera/actions/runs/51518579984)).
   An A/B of the everyday operations showed no change in their speed
   ([run 51518601586](https://github.com/andrey-usa/navigera/actions/runs/51518601586)).
+- On Obscura 0.2.9, `ax` of a page with an iframe printed the page inside its
+  own iframe, again and again, up to the output's limit. Asked for a frame's
+  accessibility tree, Obscura answers with the whole page's. A tree that holds
+  the very `<iframe>` it was asked for is no longer taken for the frame's: the
+  frame's form is listed after the tree, as on Obscura 0.2.7.
 - A page that loads its data for more than 1 s was read at its "Loading..."
   line, and at once on every later visit. While the page says it is loading,
   the read now waits on for the answer, 3 s in all. Any other page is still
