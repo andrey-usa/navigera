@@ -10,7 +10,8 @@ run in CI (`.github/workflows/bench.yml`) on identical hardware.
 | `nv-serve` | `navigera serve` — this repo (navigera + Chrome), the static musl build the releases ship | native, no Node |
 | `nv-baseline` | the same, built the same way from `baseline_ref` (A/B, on request) | native, no Node |
 | `nv-ws` | `nv-serve` over a DevTools WebSocket instead of the pipe | native, no Node |
-| `nv-shell` / `nv-edge` / `nv-brave` / `nv-lightpanda` | `nv-serve` on chrome-headless-shell / Edge / Brave / Lightpanda | native, no Node |
+| `nv-shell` / `nv-edge` / `nv-brave` | `nv-serve` on chrome-headless-shell / Edge / Brave | native, no Node |
+| `nv-lightpanda` / `nv-moli` / `nv-obscura` | `nv-serve` on Lightpanda / Moli (`$MOLI_BIN`) / Obscura (`$OBSCURA_BIN`), experimental engines | native, no Node |
 | `playwright` | `playwright-core`, `channel: 'chrome'` | Node |
 | `playwright-bun` | the same `playwright-core` script, run by Bun | Bun |
 | `puppeteer` | `puppeteer-core`, system Chrome | Node |

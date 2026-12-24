@@ -1,11 +1,15 @@
 # A first session
 
 ```sh
-navigera -s work start                      # warm headless browser behind a local socket
+# Start a headless browser that stays open between commands
+navigera -s work start
 navigera -s work goto example.com
-navigera -s work --raw ax                   # page as an indented tree, [ref=N] on actionable nodes
-navigera -s work click 12                   # act on a ref
+# Print the page as a tree. What you can act on has a [ref=N].
+navigera -s work --raw ax
+# Click the element whose ref is 12
+navigera -s work click 12
 navigera -s work fill 31 "hello" && navigera -s work press Enter
+# Wait until the page shows "Saved"
 navigera -s work wait --text "Saved"
 navigera -s work quit
 ```

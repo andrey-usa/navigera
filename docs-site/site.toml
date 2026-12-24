@@ -92,7 +92,7 @@ source = { file = "docs/navigera.md", section = "Lightpanda and your own browser
 [[part.page]]
 title = "Obscura and Moli"
 path = "concepts/obscura-moli.md"
-about = "Two more CDP server engines."
+about = "Two more headless browsers, and what differs in each."
 source = { file = "docs/navigera.md", section = "Obscura and Moli" }
 
 [[part.page]]

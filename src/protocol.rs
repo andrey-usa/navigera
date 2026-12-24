@@ -1420,7 +1420,7 @@ const OPS: &[(&str, &str, &str)] = &[
     ("totp", "<ENV_NAME>", "the current code of a sign-in's authenticator app (two-factor), from the secret in that environment variable (its base32 key or otpauth:// URI; never on the command line): fill it in with `fill --label Code \"$(navigera totp SHOP_TOTP)\"`; a code with under 3 s left waits for the next"),
     ("profiles", "", "list what a session can be handed: your browsers' profiles (name, email, whether --attach can reach them now) and navigera's own --profile browsers"),
     ("skill", "", "print the agent skill (usage guide) for this version"),
-    ("install-browser", "[chrome-headless-shell | chrome] [--channel stable|beta|dev|canary] [--where]", "download Chrome from Google's Chrome for Testing into navigera's cache (default chrome-headless-shell: the same Chrome without its UI layer, ~3x faster to start), used from then on; --where prints the directory"),
+    ("install-browser", "[chrome-headless-shell | chrome] [--channel stable|beta|dev|canary] [--where]", "download Chrome from Google's Chrome for Testing into navigera's cache (default chrome-headless-shell: Chrome without its UI, used for headless sessions from then on); --where prints the directory"),
     ("install-skill", "[--dir <skills dir>] [--claude | --continue] [--global]", "install the skill for agents (default ./.agents/skills, read by Cline and Kilo; --claude: ./.claude/skills; --continue: ./.continue/skills)"),
 ];
 

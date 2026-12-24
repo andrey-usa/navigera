@@ -102,7 +102,7 @@ another process are reachable by ref only.
 | `dialog` | `--accept [--prompt-text t]` or `--dismiss` | `{dialogs: "accept"\|"dismiss"}` |
 | `quit` (`close`) | `--close-browser`, `--keep-tabs` | `{bye: true}`; a session server exits with its browser context (a browser of its own: with its browser). `--close-browser` on a shared browser closes it with this session unless other sessions use it, and says which. Attached (`--attach`, `--profile`): `browser: "left open"`, and the tabs navigera opened close (`closed_tabs: n`) while yours stay (`user_tabs_left: n`), never the browser's last tab; `--keep-tabs` leaves navigera's open too |
 | `skill` | — | prints the agent guide (SKILL.md) |
-| `install-browser` | `[chrome-headless-shell \| chrome] [--channel stable\|beta\|dev\|canary] [--where]` | downloads that Chrome from Google's Chrome for Testing into navigera's cache, used from then on (see Browsers and engines): `{installed, version}`; `--where` prints the directory |
+| `install-browser` | `[chrome-headless-shell \| chrome] [--channel stable\|beta\|dev\|canary] [--where]` | downloads the channel's latest build from Google's Chrome for Testing into navigera's cache (Browsers and engines says when navigera uses it): `{installed, version}`; `--where` prints the directory |
 | `install-skill` | `[--dir <skills dir>] [--claude \| --continue] [--global]` | writes `<dir>/navigera/SKILL.md` with its `references/` (default `./.agents/skills`, read by Cline and Kilo; `--claude`: `.claude/skills`; `--continue`: `.continue/skills`; `--global`: under your home directory) |
 
 Other names the parser takes, for agents used to other tools' names: `navigate`
@@ -174,9 +174,9 @@ page "Cart — Acme Supply" http://127.0.0.1:8765/cart (tab 0 of 2)
 - A page of more than 3,000 DOM nodes is read from that one DOM snapshot
   instead (roles, names, states and values as Chrome computes them),
   printed the same way, refs included, in about a fifth of the time (a
-  2,000-row table: 325 ms, where Chrome's tree took 1.8 s). What it does
-  not model: a modal `<dialog>`'s
-  modality, the inner fields of date and time inputs, and closed shadow
+  2,000-row table: 325 ms instead of 1.8 s). What it does
+  not model: a modal `<dialog>`'s modality, the inner fields of date and
+  time inputs, and closed shadow
   roots. `NAVIGERA_AX_SOURCE=chrome` (or `dom`) picks one source for every
   page; `both` prints Chrome's tree, then the snapshot's, of one page load.
 - Wrapper nodes (`generic`, label boxes) are collapsed, and text that repeats
@@ -586,8 +586,8 @@ MCP Registry, as `io.github.andrey-usa/navigera`.
   4. system Chrome, Chromium or Edge;
   5. the Chrome `navigera install-browser chrome` installed.
 
-  Brave and Edge work via `--chromium`. chrome-headless-shell starts
-  faster than full Chrome: it has no browser UI to bring up.
+  Brave and Edge work via `--chromium`. chrome-headless-shell is
+  Chrome's own build without the browser UI, for servers and CI.
 - **Installing a browser.** `navigera install-browser [chrome-headless-shell
   | chrome] [--channel stable|beta|dev|canary]` downloads the latest of that
   channel from Google's [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/),
@@ -656,7 +656,11 @@ MCP Registry, as `io.github.andrey-usa/navigera`.
   release) starts `lightpanda serve` with iframes and stylesheets loaded and
   telemetry off (`LIGHTPANDA_DISABLE_TELEMETRY`). The binary comes from
   `$LIGHTPANDA_BIN` or `PATH`, or from `--chromium`; no X server is needed.
-  `goto` waits for load as on Chrome. Differences from Chrome:
+  `goto` waits for load as on Chrome.
+  In the benchmark session, with one tab, Lightpanda used 34 MB of memory and
+  navigera finished in 0.11 s
+  ([run 51485704073](https://github.com/andrey-usa/navigera/actions/runs/51485704073)).
+  Differences from Chrome:
   - one tab: a page opened with `target=_blank` or `window.open` is loaded in
     the current tab, and the response says so in `notes`; `tab-new` fails.
     Lightpanda 1.0.9 reports such a page nowhere over CDP: there it is not
@@ -683,7 +687,8 @@ MCP Registry, as `io.github.andrey-usa/navigera`.
     empty field.
   - infinite scroll: with no layout, an `IntersectionObserver` sees every
     target as on screen, so a page that loads more as you scroll loads all
-    of it (60 products where Chrome shows 12), and `ax` is that much longer.
+    of it (all 60 products of a list that opens with 12), and `ax` is that
+    much longer.
   - `status` reports the engine of a running session; `start` on a session
     that runs the other engine fails instead of reusing it.
 
@@ -732,13 +737,13 @@ arrives in 144): use `--profile` there, which works on any version.
 
 ## Obscura and Moli
 
-Two more experimental headless engines that are their own CDP server, like
-Lightpanda: navigera starts each as `<engine> serve` on a free port.
+Two more headless browsers, both experimental here, that are their own CDP
+server, like Lightpanda: navigera starts each as `<engine> serve` on a free port.
 Unlike Lightpanda they open tabs and contexts and lay pages out, so they
 take Chrome's paths; each session gets a browser of its own.
 
-- **`--engine obscura`** (experimental; tested on Obscura 0.2.7, its newest
-  stable release) starts `obscura serve --allow-private-network`: Obscura
+- **`--engine obscura`** (experimental; tested on Obscura 0.2.7)
+  starts `obscura serve --allow-private-network`: Obscura
   refuses loopback and private addresses otherwise, and a local dev server
   is what agents test. The binary comes from `$OBSCURA_BIN` or `PATH`, or
   from `--chromium`. Tabs, contexts, layout and screenshots work as on
@@ -752,8 +757,7 @@ take Chrome's paths; each session gets a browser of its own.
     functions; they are checked in the top document only, not in frames.
   - input during a navigation the page started (a script or a form): a key
     or click sent meanwhile answers only once the new document has loaded
-    (Obscura #921): 1.5 s for a document that takes 1.5 s, where Chrome
-    answers in under 3 ms.
+    (Obscura #921): 1.5 s for a document that takes 1.5 s.
   - shadow roots: its mouse events go to `document.elementFromPoint`, the
     shadow host, so a press never reaches an element inside a shadow root.
     navigera asks each engine it starts as a CDP server once, with a button
@@ -776,7 +780,7 @@ take Chrome's paths; each session gets a browser of its own.
   - `eval`: Obscura runs a script it is asked to check for side effects, so
     navigera can't tell a read from a change there and runs every `eval` as
     an action (the page's change watch armed first), never as a read.
-- **`--engine moli`** (experimental; tested on Moli 1.1.28) starts
+- **`--engine moli`** (experimental; tested on Moli's newest stable release) starts
   `moli serve --layout --realtime`: without `--layout` Moli answers geometry from a
   fixed compatibility layout and paints nothing. `--realtime` (1.1.28+; it
   takes precedence over `--layout`) keeps geometry current without a
@@ -785,7 +789,11 @@ take Chrome's paths; each session gets a browser of its own.
   the floor for live layout, and older Moli still works, with the 1x1
   refresh below. The binary comes from
   `$MOLI_BIN` or `PATH`, or from `--chromium`. Tabs, popups (as tabs),
-  dialogs and screenshots work as on Chrome. Differences:
+  dialogs and screenshots work as on Chrome.
+  In the benchmark session Moli used 155 MB of memory and navigera finished in
+  0.63 s
+  ([run 51485704073](https://github.com/andrey-usa/navigera/actions/runs/51485704073)).
+  Differences:
   - layout: with `--realtime` Moli keeps geometry current, so an element a
     script adds afterwards has a box and `innerText` at the next read and
     boxes follow a scroll; navigera's probe finds the layout live and takes

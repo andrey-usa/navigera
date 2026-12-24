@@ -7,7 +7,9 @@ Contenders (each drives the same headless Chrome on the same fixture pages):
   nv-baseline     the same, another build for an A/B ($NAVIGERA_BASELINE)
   nv-edge         navigera serve on Microsoft Edge
   nv-brave        navigera serve on Brave
-  nv-lightpanda   navigera serve on Lightpanda (headless Chromium for AI agents)
+  nv-lightpanda   navigera serve on Lightpanda (a headless engine of its own)
+  nv-moli         navigera serve on Moli ($MOLI_BIN), another such engine
+  nv-obscura      navigera serve on Obscura ($OBSCURA_BIN), another such engine
   playwright      playwright-core + channel:chrome (Node)
   playwright-bun  the same script run by Bun
   puppeteer       puppeteer-core (Node)
@@ -17,8 +19,9 @@ Contenders (each drives the same headless Chrome on the same fixture pages):
   gorod           go-rod (native Go CDP)
   gorod-shell     go-rod on chrome-headless-shell ($SHELL_BIN): nv-shell's pair
 
-Engine variants (nv-edge/nv-brave/nv-lightpanda) are skipped gracefully when
-their binary is not installed (env EDGE_BIN / BRAVE_BIN / lightpanda shim).
+Engine variants (nv-edge/nv-brave/nv-lightpanda/nv-moli/nv-obscura) are skipped
+gracefully when their binary is not installed (env EDGE_BIN / BRAVE_BIN /
+MOLI_BIN / OBSCURA_BIN / lightpanda shim).
 
 Three measurements:
   session   full 12-op scripted session, best-of-N wall
@@ -194,7 +197,7 @@ def build_failed_rows(names, cols: int) -> list[str]:
 # Experimental contenders: a failure in any stage, or a correctness mismatch,
 # is recorded in the table instead of aborting the ladder. Lightpanda is a
 # single-tab engine and runs the session's second page in the same tab.
-EXPERIMENTAL = {"nv-lightpanda"}
+EXPERIMENTAL = {"nv-lightpanda", "nv-moli", "nv-obscura"}
 NOTES: dict[str, list[str]] = {}
 # The ops A/B verdicts of this run, per engine (ab_verdict), for the table.
 AB_VERDICTS: dict[str, list[dict]] = {}
@@ -202,7 +205,7 @@ AB_VERDICTS: dict[str, list[dict]] = {}
 # Process name the sampler should attribute to each contender's browser
 # (Edge/Brave run under their own binary names, not Chrome's).
 BROWSER_TAGS = {"nv-edge": "msedge", "nv-brave": "brave", "nv-lightpanda": "lightpanda",
-                "nv-shell": "chrome-headless-shell"}
+                "nv-shell": "chrome-headless-shell", "nv-moli": "moli", "nv-obscura": "obscura"}
 
 OPTIONAL_SCENARIOS = ("eval", "cold", "realworld", "browse", "agent", "parallel", "ops")
 
@@ -384,7 +387,7 @@ def is_zombie(pid: int) -> bool:
 
 # Process names (comm) that belong to a browser: Chrome's processes are
 # "chrome" (crashpad "chrome_crashpad"), Edge "msedge", Brave "brave".
-BROWSER_PREFIXES = ("chrome", "google-chrome", "msedge", "brave", "lightpanda")
+BROWSER_PREFIXES = ("chrome", "google-chrome", "msedge", "brave", "lightpanda", "moli", "obscura")
 
 
 def proc_table() -> dict[int, tuple[int, str]]:
@@ -1530,7 +1533,7 @@ def collect_versions(records: dict[str, dict] | None = None) -> dict[str, str]:
             v["nv-baseline"] += f" at {os.environ['NAVIGERA_BASELINE_COMMIT']}"
     for label, env_var in (("chrome", "CHROME_BIN"), ("edge", "EDGE_BIN"), ("brave", "BRAVE_BIN"),
                            ("chrome-headless-shell", "SHELL_BIN"), ("firefox", "NAVIGERA_FIREFOX"),
-                           ("firefox-vibium", "VIBIUM_FIREFOX")):
+                           ("firefox-vibium", "VIBIUM_FIREFOX"), ("moli", "MOLI_BIN"), ("obscura", "OBSCURA_BIN")):
         binary = os.environ.get(env_var)
         if binary and Path(binary).exists():
             v[label] = first_line([binary, "--version"])
@@ -1871,6 +1874,8 @@ def main() -> int:
         # WebSocket port instead of the default --remote-debugging-pipe.
         "nv-ws": ("chrome", "CHROME_BIN"),
         "nv-lightpanda": ("lightpanda", None),
+        "nv-moli": ("moli", "MOLI_BIN"),
+        "nv-obscura": ("obscura", "OBSCURA_BIN"),
     }
     contenders: dict[str, list[str]] = {}
     nv_engine_args: dict[str, list[str]] = {}
@@ -2211,7 +2216,8 @@ def main() -> int:
     for name in contenders:
         b = results[name]["session"]["best"]
         runs = ",".join(f"{x['wall_s']:.2f}" for x in results[name]["session"]["runs"])
-        label = f"`{name}`" + (" (experimental, one tab)" if name in EXPERIMENTAL else "")
+        note = " (experimental, one tab)" if name == "nv-lightpanda" else " (experimental)"
+        label = f"`{name}`" + (note if name in EXPERIMENTAL else "")
         if not results[name].get("correct", False):
             label += " ✗ gate"
         lines.append(

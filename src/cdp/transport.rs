@@ -574,6 +574,9 @@ fn read_devtools_port(profile_dir: &tempfile::TempDir, child: &mut Child) -> Res
 pub fn poll_ws_url_standalone(port: u16, timeout: Duration) -> Result<String> {
     let start = Instant::now();
     let mut logged = false;
+    // These servers listen 5-20 ms after their start: look often at first,
+    // then every 25 ms.
+    let mut pause = Duration::from_millis(1);
     loop {
         if !logged && start.elapsed() > Duration::from_secs(5) {
             eprintln!("[transport] still waiting for /json/version on 127.0.0.1:{port} ...");
@@ -596,7 +599,8 @@ pub fn poll_ws_url_standalone(port: u16, timeout: Duration) -> Result<String> {
         if start.elapsed() > timeout {
             anyhow::bail!("timed out waiting for /json/version on 127.0.0.1:{port}");
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(25));
     }
 }
 

@@ -10,19 +10,23 @@ does.
 
 ## Which browser navigera uses
 
-navigera finds Chrome or Chromium on its own: a system install,
-`$CHROME_BIN`, or a Playwright/Puppeteer browser cache. It uses a system
-Chrome first; with none installed it picks chrome-headless-shell (or
-Chromium) from a Playwright or Puppeteer cache. Set `$CHROME_BIN` to choose
-explicitly.
+navigera uses the first of these it finds:
 
-For the fastest cold start, use
+1. the browser you name: `--chromium <path>`, `$NAVIGERA_CHROMIUM` or
+   `$CHROME_BIN`;
+2. for a headless session, a chrome-headless-shell that
+   `navigera install-browser` downloaded;
+3. the Chrome, Chromium or Edge installed on the system;
+4. a full Chrome that `navigera install-browser chrome` downloaded.
+
+For servers and CI there is
 [chrome-headless-shell](https://developer.chrome.com/blog/chrome-headless-shell),
-the same Chrome without its browser UI layer:
+Chrome's own build without the browser UI:
 
 ```sh
-navigera install-browser chrome-headless-shell   # from Google's Chrome for Testing, used from then on
+# Download it from Google's Chrome for Testing. Headless sessions then use it.
+navigera install-browser chrome-headless-shell
 ```
 
-What it saves, measured in CI, is the chrome-headless-shell line of the
-[benchmarks](benchmarks.md).
+In the [benchmarks](benchmarks.md) `nv-serve` is navigera on Chrome and
+`nv-shell` is navigera on chrome-headless-shell.
