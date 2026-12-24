@@ -57,16 +57,10 @@ $ navigera -s shop --pretty status
 {
   "attached": false,
   "browser": "shared (1 session)",
-  "endpoint": "shared browser /home/you/run/navigera/browser-ded4f76a925aaa8f.sock",
+…
   "engine": "chrome",
   "executable": "/usr/bin/google-chrome",
-  "server": {
-    "idle_s": 0,
-    "parent": null,
-    "pid": 21538,
-    "started_at": 1798147366
-  },
-  "title": "",
+…
   "url": "about:blank",
   "version": "0.21.0"
 }
@@ -84,9 +78,7 @@ $ navigera --pretty sessions
   "memory_mib": 169.2,
   "sessions": [
     {
-      "age_s": 0,
-      "browser": "shared (1 session)",
-      "idle_s": 0,
+…
       "memory_mib": 1.8,
       "name": "shop",
       "pid": 21538,
@@ -94,14 +86,7 @@ $ navigera --pretty sessions
       "url": "about:blank"
     }
   ],
-  "shared_browsers": [
-    {
-      "memory_mib": 167.4,
-      "pid": 21544,
-      "socket": "/home/you/run/navigera/browser-ded4f76a925aaa8f.sock"
-    }
-  ]
-}
+…
 ```
 
 A session is `ready`, `busy` (a command is running) or `stale` (its process is gone).
@@ -160,21 +145,7 @@ Lists what the session did, oldest first: pages opened, clicks, typing. It keeps
 $ navigera -s shop --pretty history
 {
   "history": [
-    {
-      "at": 1798148295935,
-      "command": {
-        "op": "goto",
-        "url": "localhost:3000/shop"
-      },
-      "page": {
-        "h1": "Shop",
-        "status": [
-          "Loading products…"
-        ],
-        "title": "Shop — Acme Supply"
-      },
-      "url": "http://localhost:3000/shop"
-    },
+…
     {
       "at": 1798148296485,
       "command": {
@@ -183,9 +154,7 @@ $ navigera -s shop --pretty history
       },
       "page": {
         "h1": "Shop",
-        "status": [
-          "Showing 12 of 60 products"
-        ],
+…
         "title": "Shop — Acme Supply"
       },
       "url": "http://localhost:3000/shop"

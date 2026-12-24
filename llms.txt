@@ -1,60 +1,73 @@
 # navigera
 
-> navigera is browser automation for AI agents from the shell: one native binary (Rust, no Node) that drives Chrome over the DevTools Protocol, one command per step, with pages read as a compact accessibility tree with [ref=N] handles.
+> navigera drives a real browser from the command line, for AI agents, scripts and people. One native binary, one command for each step. A page comes back as a short outline, with a [ref=N] on everything you can act on.
 
 Each page below is markdown. The whole site in one file: https://navigera.dev/llms-full.txt
 
 ## Start
 
-- [Install](https://navigera.dev/start/install.md): Every way to install navigera, the platforms it runs on, and which browser it uses.
-- [Quick start](https://navigera.dev/start/quick-start.md): One session and four commands, from install to a page read.
-- [A first session](https://navigera.dev/start/tutorial.md): A tour of one session: the page tree and its refs, the commands, naming an element, what comes back.
+- [Install](https://navigera.dev/start/install.md): Every way to install it, and how to check that it works.
+- [Quick start](https://navigera.dev/start/quick-start.md): Four commands, from a new session to a page's title.
+- [Your first session](https://navigera.dev/start/tutorial.md): Order something in a practice shop, step by step.
 
 ## Guides
 
-- [Hand the agent your browser](https://navigera.dev/guides/your-browser.md): Give an agent your own signed-in browser, a copy of its profile, or a saved state.
-- [Drive a browser from a program](https://navigera.dev/guides/programs.md): One browser on a pipe with `navigera serve`: one JSON command per line in, one reply out.
-- [Use a page's own tools (WebMCP)](https://navigera.dev/guides/webmcp.md): Call the tools a page registers for agents through WebMCP, and see which ones it offers.
-- [Switch from agent-browser](https://navigera.dev/guides/from-agent-browser.md): agent-browser's commands and flags, each with its navigera equivalent.
+- [Hand the agent your browser](https://navigera.dev/guides/your-browser.md): Your own browser, a copy of its profile, or a saved sign-in.
+- [Sign in once, stay signed in](https://navigera.dev/guides/sign-in.md): Save a sign-in for later sessions, other machines and CI.
+- [Run several agents](https://navigera.dev/guides/parallel.md): Many sessions at once, sharing one browser.
+- [See a page as your users do](https://navigera.dev/guides/check-a-page.md): Phones, dark mode, slow networks, accessibility and speed.
+- [Mock the server](https://navigera.dev/guides/mock.md): The page when an API fails, is slow or answers oddly.
+- [Limit where a session can go](https://navigera.dev/guides/allow-domains.md): Give a session a list of sites, and it reaches no other.
+- [Drive a browser from a program](https://navigera.dev/guides/programs.md): JSON lines in and out, with `navigera serve`.
+- [Use a page's own tools](https://navigera.dev/guides/webmcp.md): Call the tools a page offers to agents through WebMCP.
+- [Switch from agent-browser](https://navigera.dev/guides/from-agent-browser.md): Each agent-browser command and its counterpart.
 
 ## Concepts
 
-- [How navigera works](https://navigera.dev/concepts/how-it-works.md): The three ways to run navigera; what it does between commands: waits, settling, tabs, dialogs.
-- [Supported browsers](https://navigera.dev/concepts/browsers.md): Which browsers and engines navigera drives, CI coverage, and how one is found.
-- [Lightpanda and your own browser](https://navigera.dev/concepts/lightpanda.md): The Lightpanda engine; your own browser, `--attach` and `--profile`.
-- [Obscura and Moli](https://navigera.dev/concepts/obscura-moli.md): Two more headless browsers, and what differs in each.
-- [Electron and natural mode](https://navigera.dev/concepts/electron.md): Electron apps, `--electron`; `--natural`: a headless run a page cannot tell.
+- [How navigera works](https://navigera.dev/concepts/how-it-works.md): What happens between your command and its answer.
+- [The page outline](https://navigera.dev/concepts/outline.md): How a page looks to you and to your agent.
+- [Clicks and waits](https://navigera.dev/concepts/clicks-and-waits.md): When navigera waits, and what it says about a click.
+- [Supported browsers](https://navigera.dev/concepts/browsers.md): Which browsers it drives, and how it picks one.
+- [Lightpanda](https://navigera.dev/concepts/lightpanda.md): Reading many pages with little memory.
+- [Moli and Obscura](https://navigera.dev/concepts/obscura-moli.md): Two newer headless browsers, with tabs and page layout.
+- [Firefox and Safari](https://navigera.dev/concepts/webdriver.md): See your site the way their users do.
+- [Electron apps](https://navigera.dev/concepts/electron.md): Windows become tabs, and the commands stay the same.
+- [Natural mode](https://navigera.dev/concepts/natural-mode.md): A headless session that looks like Chrome with a window.
+- [Under the hood](https://navigera.dev/concepts/internals.md): The parts inside, for debugging and work on the code.
 
 ## Reference
 
-- [Commands](https://navigera.dev/reference/commands.md): The navigera command line: sessions, flags and output, with the command list by topic.
-- [Commands: sessions, tabs and the browser](https://navigera.dev/reference/commands-sessions.md): start, batch, sessions, reset, tabs, status, history, profiles, installers.
-- [Commands: read the page](https://navigera.dev/reference/commands-read.md): goto, the ax tree, text, get, is, eval, find, console, errors, network, locate.
-- [Commands: act on the page](https://navigera.dev/reference/commands-act.md): click, fill, type and the other actions, wait, downloads, screenshot, pdf, screencast.
-- [Commands: state, emulation and audit](https://navigera.dev/reference/commands-state.md): cookies, storage, set, route, clock, init-script, WebMCP, passkey, a11y, vitals and totp.
-- [navigera --help](https://navigera.dev/reference/help.md): The command list exactly as this build prints it.
+- [Commands](https://navigera.dev/reference/commands.md): Every command, by what you want to do.
+- [Sessions and tabs](https://navigera.dev/reference/commands-sessions.md): Start, end and look after sessions, tabs and browsers.
+- [Read the page](https://navigera.dev/reference/commands-read.md): Open a page, and find out what is on it.
+- [Act on the page](https://navigera.dev/reference/commands-act.md): Click, fill, choose, scroll and wait.
+- [Pictures and files](https://navigera.dev/reference/commands-files.md): Screenshots, PDFs, recordings, uploads and downloads.
+- [Sign-ins and requests](https://navigera.dev/reference/commands-state.md): Cookies, storage, passkeys, `http` and network rules.
+- [Emulate and check](https://navigera.dev/reference/commands-emulate.md): Devices, clocks, accessibility and speed.
+- [Name an element](https://navigera.dev/reference/targets.md): Seven ways to say which element you mean.
+- [Output and exit codes](https://navigera.dev/reference/output.md): How to read an answer, and how to get JSON.
+- [Options and environment variables](https://navigera.dev/reference/flags.md): Options for every command, and variables to set them once.
+- [Errors](https://navigera.dev/reference/errors.md): What each message means, and what to do.
+- [navigera --help](https://navigera.dev/reference/help.md): The command list as this version prints it.
 
 ## Agents
 
-- [For AI agents](https://navigera.dev/agents/overview.md): What an agent gets: the skill, the MCP server, and these docs as markdown.
-- [Skill](https://navigera.dev/agents/skill.md): The guide `navigera install-skill` gives an agent, as this version prints it.
-- [Skill references](https://navigera.dev/agents/skill-references.md): The detail the skill sends an agent to: acting on a page and reading one.
-- [Skill references: inspecting and sessions](https://navigera.dev/agents/skill-references-inspecting.md): Inspecting page and browser, state and emulation, and sessions.
-- [Skill references: setup and errors](https://navigera.dev/agents/skill-references-setup.md): Electron, setup, when something fails.
-- [MCP server](https://navigera.dev/agents/mcp.md): Run navigera as a Model Context Protocol server for IDE agents, with the setup for each client.
+- [For AI agents](https://navigera.dev/agents/overview.md): The skill or the MCP server: which one fits your agent.
+- [The skill](https://navigera.dev/agents/skill.md): The guide that teaches your agent the commands.
+- [The MCP server](https://navigera.dev/agents/mcp.md): For Cursor, VS Code, Claude Desktop and other apps.
 
 ## Benchmarks
 
-- [Results](https://navigera.dev/benchmarks/results.md): Every driver and agent tool on the same scripted session, from one CI run, with how each number is taken.
-- [Matched operations](https://navigera.dev/benchmarks/operations.md): One call per op, warm session, median of 10: navigera against agent-browser, playwright-cli, Playwright MCP, Chrome DevTools MCP and browser-use, each in its default output.
-- [Where navigera is not ahead](https://navigera.dev/benchmarks/losses.md): Each measure on which another tool beat navigera in the same run.
-- [Agent eval](https://navigera.dev/benchmarks/agent-eval.md): A generic coding agent, given only the tool and its docs, finishing real tasks: navigera, Playwright, agent-browser.
+- [Benchmark results](https://navigera.dev/benchmarks/results.md): Speed and memory, next to other tools.
+- [Time per call](https://navigera.dev/benchmarks/operations.md): A click, a fill and a read, in every tool.
+- [Where other tools do better](https://navigera.dev/benchmarks/losses.md): Every measure another tool won.
+- [Real tasks with an AI model](https://navigera.dev/benchmarks/agent-eval.md): Seven tasks in a web shop, solved with each tool.
 
 ## Project
 
-- [Changelog](https://navigera.dev/project/changelog.md): What changed in each release, and what is on the way.
-- [Contributing](https://navigera.dev/project/contributing.md): How to build, test, benchmark and release navigera.
-- [Source layout](https://navigera.dev/project/layout.md): Where each part of navigera lives in the repository.
-- [Security](https://navigera.dev/project/security.md): What navigera protects and how, its known exposures, and how to report a problem.
+- [Changelog](https://navigera.dev/project/changelog.md): What changed in each release.
+- [Contributing](https://navigera.dev/project/contributing.md): How to build, test and send a change.
+- [Source layout](https://navigera.dev/project/layout.md): Where each part lives in the repository.
+- [Security](https://navigera.dev/project/security.md): How to report a problem, and what navigera protects.
 - [Privacy policy](https://navigera.dev/project/privacy.md): navigera collects nothing.
 - [Terms of use](https://navigera.dev/project/terms.md): The terms for navigera and its plugin.

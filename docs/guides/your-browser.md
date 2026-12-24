@@ -81,3 +81,5 @@ navigera -s cloud start
 ```
 
 navigera checks the server's certificate and shows the address with its key hidden. If you are behind a proxy, it uses `HTTPS_PROXY` and `NO_PROXY`, as curl does.
+
+Next: [limit where a session can go](allow-domains.md), before an agent works with your sign-ins.

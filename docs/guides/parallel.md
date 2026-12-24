@@ -17,34 +17,23 @@ $ navigera --pretty sessions
   "memory_mib": 217.2,
   "sessions": [
     {
-      "age_s": 0,
+…
       "browser": "shared (2 sessions)",
-      "idle_s": 0,
-      "memory_mib": 1.6,
+…
       "name": "ada",
-      "pid": 22880,
-      "state": "ready",
+…
       "url": "http://localhost:3000/shop"
     },
     {
-      "age_s": 0,
+…
       "browser": "shared (2 sessions)",
-      "idle_s": 0,
-      "memory_mib": 1.8,
+…
       "name": "ben",
-      "pid": 22996,
-      "state": "ready",
+…
       "url": "http://localhost:3000/docs"
     }
   ],
-  "shared_browsers": [
-    {
-      "memory_mib": 213.8,
-      "pid": 22883,
-      "socket": "/home/you/run/navigera/browser-ded4f76a925aaa8f.sock"
-    }
-  ]
-}
+…
 ```
 
 Both sessions use one browser. Their tabs, cookies, storage and downloads are separate, so `ada` can be signed in while `ben` is not.
@@ -86,3 +75,5 @@ Sharing is right for most work. `start --own-browser` is for the exceptions:
 - a crash in one must not touch the rest.
 
 Sessions with other Chrome flags, with `--natural` or with a visible window get another browser on their own.
+
+Next: [sign in once](sign-in.md), and give every agent the same sign-in.

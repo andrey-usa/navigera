@@ -32,21 +32,10 @@ navigera takes the first one it finds:
 ```console
 $ navigera -s work --pretty status
 {
-  "attached": false,
-  "browser": "shared (1 session)",
-  "endpoint": "shared browser /home/you/run/navigera/browser-ded4f76a925aaa8f.sock",
+…
   "engine": "chrome",
   "executable": "/usr/bin/google-chrome",
-  "server": {
-    "idle_s": 0,
-    "parent": null,
-    "pid": 16435,
-    "started_at": 1798146945
-  },
-  "title": "",
-  "url": "about:blank",
-  "version": "0.21.0"
-}
+…
 ```
 
 ## Chrome for servers and CI

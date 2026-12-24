@@ -36,3 +36,5 @@ navigera -s trip webmcp-call add_to_cart --params '{"sku": "A1"}' --confirm
 - In a browser you started yourself (`--attach`), start it with `--enable-features=WebMCP`. Without that, `webmcp-list` tells you what is missing.
 
 Over MCP, the tools are `browser_webmcp_list` and `browser_webmcp_call`.
+
+Next: [limit where a session can go](allow-domains.md), when a page isn't yours.

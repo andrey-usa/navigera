@@ -21,17 +21,10 @@ page "Shop — Acme Supply" http://localhost:3000/shop
   - link "Acme Supply" [ref=8] url=/
   - link "Shop" [ref=10] url=/shop
   - link "Docs" [ref=12] url=/docs
-  - link "Support" [ref=14] url=/support
-  - link "Cart 0" [ref=16] url=/cart
-  - link "Account ▾" [ref=27] url=#
+…
 - main:
   - heading "Shop" [level=1]
   - searchbox "Search products" [ref=55]
-  - combobox "Category" [ref=58] value="All categories" options: "All categories", "Drive", "Fasteners", "Mechanical", "Mounting", "Plumbing"
-  - combobox "Sort by" [ref=73] value="Featured" options: "Featured", "Price: low to high", "Price: high to low", "Name"
-  - status: Showing 12 of 60 products
-  - article:
-    - heading "Nickel Hinge" [level=3]: link [ref=103] url=/shop/p/141
 …
 ```
 

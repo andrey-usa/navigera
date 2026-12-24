@@ -44,22 +44,15 @@ $ navigera -s shop network --failed
 ```console
 $ navigera -s shop --pretty a11y
 {
-  "axe": "4.14.0",
-  "by_impact": {
-    "serious": 12
-  },
+…
   "rules": [
     {
       "count": 12,
       "help": "Elements must have their visible text as part of their accessible name",
       "impact": "serious",
-      "more": 7,
-      "nodes": [
-        {
+…
           "html": "<button data-add=\"141\" aria-label=\"Add Nickel Hinge to cart\">Add to cart</button>",
           "ref": 25,
-          "selector": "button[data-add=\"141\"]"
-        },
 …
 ```
 
@@ -80,21 +73,19 @@ $ navigera -s shop goto localhost:3000/shop
 ok
 $ navigera -s shop --pretty vitals
 {
-  "cls": 0,
+…
   "fcp": 616,
-  "inp": null,
-  "interactions": 0,
+…
   "lcp": 624,
   "lcp_element": "#cookie > span",
-  "load": 619.8,
+…
   "rating": {
     "cls": "good",
     "fcp": "good",
     "lcp": "good",
     "ttfb": "good"
   },
-  "ttfb": 564.3
-}
+…
 ```
 
 Each value has a rating: `good`, `needs-improvement` or `poor`. `lcp_element` is the element your visitors wait for the longest. [`vitals`](../reference/commands-emulate.md#vitals) explains the rest.

@@ -37,3 +37,5 @@ To set it for every session, use `NAVIGERA_ALLOW_DOMAINS`. The [MCP server](../a
 ## Only the pages you open
 
 `--allow-domains-docs-only` checks the pages the session opens, and lets those pages load what they want from anywhere. It keeps an agent on your site. It doesn't keep data in.
+
+Next: [hand the agent your browser](your-browser.md), with a list like this one.

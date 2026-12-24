@@ -27,4 +27,4 @@ $ navigera -s shop click 116
 + status: Added to cart
 ```
 
-To give your agent the guide for navigera, run `navigera install-skill`.
+Next: [give your agent the skill](../agents/skill.md), so it knows all this too.

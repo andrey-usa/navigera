@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The docs are written anew: a short page for each task, and every example is a
+  command that was run, with what it printed. New pages show how to sign in,
+  run several agents, see a page as its users do, mock an API, and keep a
+  session to some sites. The reference has a page for each kind of target,
+  for the output, the options and
+  [every error message](https://navigera.dev/reference/errors.html). They
+  replace the one long manual, `docs/navigera.md`.
 - The docs pages on [navigera.dev](https://navigera.dev/) look like its start
   page: the same header, footer, colours, type and terminal blocks, light or
   dark with the system. They load the start page's one font and no
@@ -18,8 +25,10 @@ All notable changes to this project are documented here. The format follows
 - The README and the start page say what Chrome, Lightpanda and Moli are each
   good for, and name the other browsers navigera drives. "Experimental" now
   says what it means: navigera's support for a browser, not the browser.
-- The benchmark pages compare tools on the same browser, and no longer set one
-  browser's numbers beside another's.
+- The benchmark pages open with a summary, give medians throughout, and list
+  [every measure another tool won](https://navigera.dev/benchmarks/losses.html),
+  with the reasons. They compare tools on the same browser, and no longer set
+  one browser's numbers beside another's.
 - The npm, PyPI, Homebrew and Scoop packages name
   [navigera.dev](https://navigera.dev/) as their homepage.
 
@@ -71,6 +80,8 @@ All notable changes to this project are documented here. The format follows
 - The install page said navigera looks for a browser in Playwright's and
   Puppeteer's caches. It doesn't; the page now gives the order it does use.
 - The docs page `navigera --help` had a dash for the two hyphens in its title.
+- The docs said navigera never sends Chrome `Runtime.enable`. It does, to hear a
+  page's console and its errors.
 
 ## [0.21.0] - 2026-12-23
 

@@ -28,8 +28,9 @@ The commands are the ones you know from the command line. `op` is the name, and 
 ```python
 import json, subprocess
 
-browser = subprocess.Popen(["navigera", "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
+browser = subprocess.Popen(
+    ["navigera", "serve"], text=True, encoding="utf-8",
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
 def call(op, **fields):
     browser.stdin.write(json.dumps({"id": 1, "op": op, **fields}) + "\n")
@@ -59,7 +60,7 @@ call("quit")
 A line can hold a list of commands. Each gets its own answer line, and a failure doesn't stop the rest:
 
 ```json
-[{"id": 1, "op": "goto", "url": "https://example.com"}, {"id": 2, "op": "title"}]
+[{"id": 1, "op": "goto", "url": "example.com"}, {"id": 2, "op": "title"}]
 ```
 
 This also helps in PowerShell, where `echo` can't send several lines.
@@ -67,3 +68,5 @@ This also helps in PowerShell, where `echo` can't send several lines.
 ## Reach a running session
 
 A session's socket speaks the same language, for one connection at a time. `start --output json` prints where the socket is.
+
+Next: [mock the server](mock.md), so your program's test gives the same result every time.

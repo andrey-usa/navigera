@@ -15,3 +15,9 @@ site-url = "/"
 git-repository-url = "https://github.com/andrey-usa/navigera"
 no-section-label = true
 additional-css = ["theme/docs.css"]
+
+# Pages that moved, so that old links still lead somewhere.
+[output.html.redirect]
+"/agents/skill-references.html" = "skill.html"
+"/agents/skill-references-inspecting.html" = "../reference/commands-read.html"
+"/agents/skill-references-setup.html" = "../reference/errors.html"

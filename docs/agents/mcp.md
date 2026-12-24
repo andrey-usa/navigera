@@ -11,7 +11,11 @@ Your app starts the server itself. Put this in its settings:
 ### Cursor, Claude Desktop, Cline, Roo Code
 
 ```json
-{ "mcpServers": { "navigera": { "command": "navigera", "args": ["mcp"] } } }
+{
+  "mcpServers": {
+    "navigera": { "command": "navigera", "args": ["mcp"] }
+  }
+}
 ```
 
 It goes in `.cursor/mcp.json`, `claude_desktop_config.json`, `cline_mcp_settings.json` or `.roo/mcp.json`.
@@ -21,7 +25,11 @@ It goes in `.cursor/mcp.json`, `claude_desktop_config.json`, `cline_mcp_settings
 In `.vscode/mcp.json`:
 
 ```json
-{ "servers": { "navigera": { "type": "stdio", "command": "navigera", "args": ["mcp"] } } }
+{
+  "servers": {
+    "navigera": { "type": "stdio", "command": "navigera", "args": ["mcp"] }
+  }
+}
 ```
 
 ### Kilo Code
@@ -29,7 +37,11 @@ In `.vscode/mcp.json`:
 In `kilo.json`:
 
 ```json
-{ "mcp": { "navigera": { "type": "local", "command": ["navigera", "mcp"] } } }
+{
+  "mcp": {
+    "navigera": { "type": "local", "command": ["navigera", "mcp"] }
+  }
+}
 ```
 
 ### Continue
@@ -55,7 +67,11 @@ cline mcp install navigera -- navigera mcp
 If you have Node, `npx` can fetch navigera the first time:
 
 ```json
-{ "mcpServers": { "navigera": { "command": "npx", "args": ["-y", "navigera", "mcp"] } } }
+{
+  "mcpServers": {
+    "navigera": { "command": "npx", "args": ["-y", "navigera", "mcp"] }
+  }
+}
 ```
 
 In the MCP Registry, the server is `io.github.andrey-usa/navigera`.

@@ -21,23 +21,16 @@ $ navigera -s work ax --selector main
 page "Practice shop" https://navigera.dev/practice/
 - main:
   - heading "Practice shop" [level=1]
-  - paragraph: A page to try navigera on. Nothing here is for sale, and nothing you type leaves your browser.
+…
   - status: Your cart is empty
   - list:
     - listitem:
       - text: Blue mug $14
       - button "Add to cart: Blue mug" [ref=64]
-    - listitem:
-      - text: Desk lamp $39
-      - button "Add to cart: Desk lamp" [ref=74]
-    - listitem:
-      - text: Wool blanket $62
-      - button "Add to cart: Wool blanket" [ref=84]
-  - heading "Your order" [level=2]
+…
   - form:
     - textbox "Name" [required, ref=3]
-    - combobox "Delivery" [ref=4] value="Standard" options: "Standard", "Express"
-    - checkbox "Wrap it as a gift" [ref=5]
+…
     - button "Place order" [ref=106]
 ```
 

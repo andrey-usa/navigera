@@ -68,6 +68,7 @@ READING = {"paragraph": "a paragraph", "item": "a list item", "cell": "a table c
            "stretch": "text with no heading, example or table in it"}
 
 HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+RELEASE = re.compile(r"\[(Unreleased|v?\d[\w.+-]*)\](?:\([^)]*\))?(?:\s+-\s+(\S+))?", re.I)
 # A title drawn as an image, as a README with a logo has it: `<h1 ...>...<img alt="name" ...>...</h1>` on one line.
 HTML_H1 = re.compile(r"^<h1\b[^>]*>.*</h1>\s*$")
 IMG_ALT = re.compile(r"<img\b[^>]*\balt=\"([^\"]*)\"")
@@ -220,6 +221,12 @@ class Page:
         return pathlib.PurePosixPath(self.path).parent
 
 
+def unlinked(text):
+    """A changelog's `[0.5.0] - 2026-10-22` in words: on the site a heading is a link itself, and can't hold one."""
+    m = RELEASE.fullmatch(text)
+    return text if not m else m.group(1) + (f" ({m.group(2)})" if m.group(2) else "")
+
+
 def take(page, src, start, end, drop_first, demote=False):
     """Copy lines [start, end) of a source onto a page.
 
@@ -235,7 +242,7 @@ def take(page, src, start, end, drop_first, demote=False):
         text = src.lines[i]
         if h:
             m = HEADING.match(text)
-            text = "#" * min(6, max(2, h[0] + shift)) + " " + m.group(2)
+            text = "#" * min(6, max(2, h[0] + shift)) + " " + unlinked(m.group(2))
             page.lines.append(Line(text, False, src.rel, h[2]))
         else:
             page.lines.append(Line(text, src.code[i], src.rel))
@@ -591,6 +598,11 @@ def contents(cfg, pages, base, ext, about):
     return out
 
 
+def plain(title):
+    """A title in a page's text, where mdBook would make one dash of `--`."""
+    return title.replace("--", r"\-\-")
+
+
 def tiles(cfg, pages):
     """The front page's contents: under each part its pages, each a name and what it is for."""
     out = []
@@ -598,7 +610,7 @@ def tiles(cfg, pages):
         out += [f"## {part['title']}", ""]
         for p in pages:
             if p.part == part["title"]:
-                out += [f"- [{p.title}]({p.path})", "", f"  {first_sentence(p.about)}", ""]
+                out += [f"- [{plain(p.title)}]({p.path})", "", f"  {first_sentence(p.about)}", ""]
     return out
 
 
