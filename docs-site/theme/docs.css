@@ -1,15 +1,18 @@
 /* The docs pages, over the start page's landing/site.css: its colours, type,
    header, footer and terminal are used as they are; here is what only the docs have. */
-.docs .hidden{display:none}
+.docs{--ui:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+--note:light-dark(#eaf4f4,#10313a);--warn:light-dark(#fdf0e9,#37231a);--warn-edge:light-dark(#d9541f,#f08a62)}
+.docs .hidden,.docs [hidden]{display:none}
 .docs .top nav{margin-left:0}
-.find{order:1;min-height:44px;padding:0 14px;border:1.5px solid var(--line);border-radius:6px;background:var(--paper);color:var(--soft);font:16px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;cursor:pointer}
+.find{order:1;min-height:44px;padding:0 14px;border:1.5px solid var(--line);border-radius:6px;background:var(--paper);color:var(--soft);font:16px var(--ui);cursor:pointer}
 .top nav{order:2}.find:hover{border-color:var(--teal);color:var(--ink)}
 html:not(.js) :is(.find,#pages-toggle){display:none}
 kbd{font:.82em/1 var(--mono);padding:3px 7px;border:1px solid var(--line);border-radius:5px;background:var(--paper);color:var(--ink);white-space:nowrap}
 .find kbd{margin-left:6px;color:var(--soft)}
+
 /* search */
 #mdbook-search-wrapper{padding-bottom:22px}
-#mdbook-searchbar{width:100%;min-height:50px;padding:0 16px;font:18px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:var(--paper);border:1.5px solid var(--teal);border-radius:8px}
+#mdbook-searchbar{width:100%;min-height:50px;padding:0 16px;font:18px var(--ui);color:var(--ink);background:var(--paper);border:1.5px solid var(--teal);border-radius:8px}
 #mdbook-searchresults-outer{margin-top:14px;max-height:60vh;overflow-y:auto}
 #mdbook-searchresults-header{color:var(--soft);font-size:15px}
 #mdbook-searchresults{list-style:none;margin:6px 0 0;padding:0}
@@ -17,60 +20,126 @@ kbd{font:.82em/1 var(--mono);padding:3px 7px;border:1px solid var(--line);border
 #mdbook-searchresults a{font-weight:600}#mdbook-searchresults .teaser{display:block;color:var(--soft);font-size:15px;margin-top:3px}
 #mdbook-searchresults .teaser em{font-style:normal;font-weight:650;color:var(--ink)}
 mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
-/* the page list and the page */
-.shell{display:grid;grid-template-columns:256px minmax(0,1fr);gap:0 clamp(36px,5vw,72px);align-items:start}
+
+/* three columns: the page list, the text, the page's sections */
+.shell{display:grid;grid-template-columns:216px minmax(0,1fr) 190px;gap:0 48px;align-items:start}
 #pages-toggle{display:none}
-#mdbook-sidebar{position:sticky;top:0;max-height:100vh;overflow-y:auto;overscroll-behavior:contain;padding-block:34px 40px;font-size:15.5px;line-height:1.4;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
-#mdbook-sidebar ol{list-style:none;margin:0;padding:0}
-#mdbook-sidebar .part-title{font:500 16px/1.3 Poppins,system-ui,sans-serif;margin:24px 0 4px}
+#mdbook-content{padding-block:42px clamp(48px,6vw,88px);max-width:760px}
+:is(#mdbook-sidebar,.shell>#toc){position:sticky;top:0;max-height:100vh;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+#mdbook-sidebar{padding-block:40px;font-size:15.5px;line-height:1.4}
+#mdbook-sidebar ol,#toc ol{list-style:none;margin:0;padding:0}
 #mdbook-sidebar a{display:block;position:relative;padding:6px 0 6px 20px;color:var(--soft);text-decoration:none}
 #mdbook-sidebar a:hover{color:var(--ink);text-decoration:underline}
-/* the page you are on, as the start page draws a route: a line from the open ring to the orange end */
+#mdbook-sidebar summary{display:flex;align-items:center;gap:9px;padding:9px 0;font:500 16px/1.3 Poppins,var(--ui);cursor:pointer;list-style:none}
+#mdbook-sidebar summary::-webkit-details-marker,#toc summary::-webkit-details-marker{display:none}
+#mdbook-sidebar summary::before{content:"";flex:none;width:7px;height:7px;margin:0 2px;border:solid var(--soft);border-width:0 2px 2px 0;transform:rotate(-45deg);transition:transform .12s}
+#mdbook-sidebar details[open]>summary::before{transform:rotate(45deg)}
+#mdbook-sidebar details[open]>ol{margin-bottom:12px}
+/* the page you are on: the orange end of the start page's route */
 #mdbook-sidebar a.active{color:var(--ink);font-weight:600}
-#mdbook-sidebar a.active::before{content:"";position:absolute;left:0;top:11px;width:11px;height:11px;border-radius:50%;background:var(--signal)}
-#mdbook-sidebar .on-this-page{margin:2px 0 8px 4.5px;border-left:2px solid var(--teal)}
-#mdbook-sidebar .on-this-page a{padding:4px 0 4px 14px;font-size:14.5px}
-#mdbook-sidebar .on-this-page a[aria-current]{color:var(--teal);font-weight:600}
-#mdbook-content{padding-block:44px clamp(48px,6vw,88px);max-width:920px}
+#mdbook-sidebar a.active::before{content:"";position:absolute;left:1px;top:12px;width:9px;height:9px;border-radius:50%;background:var(--signal)}
+#toc{font-size:14.5px;line-height:1.4}
+.shell>#toc{padding-block:58px 40px}
+#toc summary{list-style:none;font-weight:600;color:var(--ink)}
+.shell>#toc summary{pointer-events:none;margin-bottom:8px}
+#toc a{display:block;padding:5px 0 5px 14px;border-left:2px solid var(--line);color:var(--soft);text-decoration:none}
+#toc a:hover{color:var(--ink);text-decoration:underline}
+#toc a[aria-current]{border-color:var(--teal);color:var(--ink);font-weight:600}
+#toc code{font-size:.95em;background:none;padding:0}
+
 /* the text */
+.part{margin:0 0 8px;color:var(--teal);font-size:15px;font-weight:600}
 .docs main>*+*{margin-top:16px}
-.docs main h1{font-size:clamp(34px,4vw,50px);line-height:1.08}
-.docs main h1+p{font-size:clamp(18px,1.5vw,20px);color:var(--soft)}
-.docs main>h2{font-size:clamp(24px,2.3vw,30px);line-height:1.2;margin-top:56px}
-.docs main>h3{font-size:20px;margin-top:36px}.docs main>h4{font-size:17px;line-height:1.4;margin-top:28px}
-.docs main :is(h1,h2,h3,h4) code{font-size:.86em;font-weight:600;letter-spacing:0}
+.docs main h1{font-size:clamp(32px,3.5vw,44px);line-height:1.1}
+.docs main h1+p{margin-top:14px;font-size:clamp(18px,1.45vw,20px);line-height:1.5;color:var(--soft);text-wrap:pretty}
+.docs main>h2{font-size:clamp(23px,2vw,27px);line-height:1.25;margin-top:52px}
+.docs main>h3{font-size:19.5px;margin-top:34px}.docs main>h4{font-size:17px;line-height:1.4;margin-top:28px}
+.docs main>:is(h2,h3)+*{margin-top:12px}
+.docs main :is(h1,h2,h3,h4) code{font-size:.88em;font-weight:650;letter-spacing:0;background:none;padding:0}
 .docs main :is(h1,h2,h3,h4) a.header{color:inherit;text-decoration:none}
 .docs main :is(h2,h3,h4) a.header:hover::after{content:" #";color:var(--teal)}
-.docs main :is(ul,ol){padding-left:24px;max-width:72ch}.docs main li+li{margin-top:7px}.docs main li>:is(ul,ol,p,.copy){margin-top:7px}
-.docs main li::marker{color:var(--teal)}
 .docs main p{max-width:72ch}
-.docs main :is(p,li,td,th,summary)>code,.docs main a code{background:var(--tile);border-radius:4px;padding:2px 5px}
-.docs main hr{border:0;border-top:1px solid var(--line);margin-top:52px}
-.docs main small{color:var(--soft);font-size:15px}
+.docs main :is(ul,ol){padding-left:22px;max-width:72ch}.docs main li+li{margin-top:8px}.docs main li>:is(ul,ol,p,.copy){margin-top:8px}
+.docs main li::marker{color:var(--teal)}.docs main ol>li::marker{font-weight:600}
+.docs main code{overflow-wrap:break-word}
+.docs main :is(p,li,td,th,summary,strong)>code,.docs main a code{background:var(--tile);border-radius:4px;padding:1px 5px;font-size:.88em}
+.docs main code.nb{white-space:nowrap}
+.docs main hr{border:0;border-top:1px solid var(--line);margin-top:48px}
+.docs main img{border-radius:8px}.docs main img.plain{border-radius:0}
+.docs main figure{margin-inline:0}
+/* where to change this page */
+.source{margin-top:52px;padding-top:16px;border-top:1px solid var(--line);color:var(--soft);font-size:15px}
+
+/* callouts: > [!NOTE], [!TIP], [!IMPORTANT], [!WARNING] */
 .docs main blockquote{margin-inline:0;padding:4px 0 4px 18px;border-left:3px solid var(--teal)}
-/* code: the start page's terminal, with its copy button */
+.docs main .blockquote-tag{margin-top:20px;padding:14px 18px 15px;border-left-width:4px;border-radius:0 8px 8px 0;background:var(--note)}
+.docs main .blockquote-tag>*+*{margin-top:6px}
+.docs main .blockquote-tag-title{display:flex;align-items:center;gap:8px;font-weight:650;color:var(--teal)}
+.docs main .blockquote-tag-title svg{fill:currentColor;width:16px;height:16px;flex:none}
+.docs main :is(.blockquote-tag-warning,.blockquote-tag-caution){background:var(--warn);border-color:var(--warn-edge)}
+.docs main :is(.blockquote-tag-warning,.blockquote-tag-caution) .blockquote-tag-title{color:light-dark(#a83c10,#f5a282)}
+.docs main .blockquote-tag code{background:light-dark(rgb(255 255 255/.75),rgb(255 255 255/.08))}
+
+/* code: the start page's terminal, its copy button in the corner */
 .docs main :is(pre,.copy){margin-top:18px}.docs main .copy pre{margin:0}
-.docs main pre{background:var(--term);color:var(--term-ink);border-radius:8px;padding:15px 16px;font:14.5px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.docs main pre{background:var(--term);color:var(--term-ink);border-radius:8px;padding:15px 18px;font:14px/1.65 var(--mono);white-space:pre-wrap;overflow-wrap:break-word}
 .docs main pre code{font:inherit;overflow-wrap:inherit}
+.docs main .copy{position:relative;display:block}
 .docs main .copy.wide pre{white-space:pre;overflow-wrap:normal;overflow-x:auto;scrollbar-width:thin;scrollbar-color:#3d5c61 transparent}
 .docs main pre b{color:#fff;font-weight:600}.docs main pre i{font-style:normal;color:var(--term-soft)}.docs main pre em{font-style:normal;color:var(--term-new)}
-.docs .copy button{display:flex;justify-content:center;align-items:flex-start;padding:15px 0 0;line-height:1.5}
-/* tables: a wide one scrolls in its own box */
+.docs .copy button{position:absolute;top:8px;right:8px;width:auto;min-height:30px;padding:0 11px;border:1px solid #3d5c61;border-radius:6px;background:var(--term);color:var(--term-soft);font:600 13.5px var(--ui)}
+.docs .copy button:hover{color:#fff;background:#1b3d43}
+.docs .copy button:focus-visible{outline-offset:2px}
+
+/* tables: words stack on a phone, numbers scroll in their own box */
 .table-wrapper{overflow-x:auto;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+.docs main .table-wrapper{margin-top:18px}
 .docs main table{margin-top:0;font-size:16px;line-height:1.5}
-.docs main :is(th,td){text-align:left;padding:11px 20px 11px 0;min-width:8ch}.docs main :is(th,td):first-child{min-width:13ch}.docs main :is(th,td):last-child{padding-right:0}
-.docs main thead th{border:0;vertical-align:bottom;line-height:1.35}.docs main tbody tr:first-child :is(th,td){font-weight:400;color:inherit}
-.docs main :is(th,td)[style*=right]{font-variant-numeric:tabular-nums}
-.docs main td code{overflow-wrap:break-word}
+.docs main :is(th,td){text-align:left;padding:10px 20px 10px 0;overflow-wrap:break-word}.docs main :is(th,td):last-child{padding-right:0}
+.docs main thead th{padding-block:0 8px;border:0;vertical-align:bottom;font-size:14.5px;line-height:1.35}
+.docs main tbody tr:first-child :is(th,td){font-weight:400;color:inherit}
+.docs main tbody tr:last-child :is(th,td){border-bottom:1px solid var(--line)}
+.docs main :is(th,td)[style*=right]{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.docs main td:first-child>code{background:none;padding:0;font-weight:600;font-size:.86em}
+
+/* the docs' front page: each page a tile, its name over what it is for */
+[data-page="docs.md"] #mdbook-content{max-width:none;grid-column:2/-1}
+[data-page="docs.md"] #toc{display:none}
+[data-page="docs.md"] main>ul:has(>li>p+p){display:grid;grid-template-columns:repeat(auto-fill,minmax(258px,1fr));gap:12px;padding:0;max-width:none;list-style:none}
+[data-page="docs.md"] main>ul>li:has(>p+p){position:relative;margin:0;padding:14px 16px 15px;border:1.5px solid var(--line);border-radius:8px}
+[data-page="docs.md"] main>ul>li:has(>p+p):is(:hover,:focus-within){border-color:var(--teal)}
+[data-page="docs.md"] main>ul>li>p{margin:0}
+[data-page="docs.md"] main>ul>li>p:first-child a{font-weight:600;text-decoration:none}
+[data-page="docs.md"] main>ul>li>p:first-child a::after{content:"";position:absolute;inset:0}
+[data-page="docs.md"] main>ul>li>p+p{margin-top:3px;color:var(--soft);font-size:15px;line-height:1.45}
+
 /* the way on */
-.turn{display:flex;flex-wrap:wrap;gap:12px;margin-top:44px}
-.turn a{flex:1 1 240px;max-width:50%;padding:14px 18px;border:1.5px solid var(--line);border-radius:8px;font-weight:600;text-decoration:none}
+.turn{display:flex;flex-wrap:wrap;gap:12px;margin-top:40px}
+.turn a{flex:1 1 240px;max-width:50%;padding:13px 18px;border:1.5px solid var(--line);border-radius:8px;font-weight:600;text-decoration:none}
 .turn a:hover{border-color:var(--teal);text-decoration:underline}.turn a[rel=next]{margin-left:auto;text-align:right}
 .turn span{display:block;color:var(--soft);font-size:15px;font-weight:400}
+
+@media(max-width:1179px){.shell{grid-template-columns:216px minmax(0,1fr);gap:0 40px}
+.docs main #toc{margin-top:20px;border:1.5px solid var(--line);border-radius:8px;font-size:16px}
+.docs main #toc summary{display:flex;justify-content:space-between;align-items:center;min-height:46px;padding:0 16px;cursor:pointer}
+.docs main #toc summary::after{content:"";width:8px;height:8px;margin-right:4px;border:solid var(--teal);border-width:0 2px 2px 0;transform:translateY(-2px) rotate(45deg)}
+.docs main #toc[open] summary::after{transform:translateY(2px) rotate(225deg)}
+.docs main #toc ol{padding:0 16px 12px;max-width:none}.docs main #toc li{margin:0}.docs main #toc a{padding-block:8px}}
 @media(max-width:900px){
-.shell{display:block}.docs #pages-toggle{display:inline-flex;margin-top:20px;background:transparent;color:var(--teal);font:600 16px system-ui,sans-serif;cursor:pointer}
-#mdbook-sidebar{display:none;position:static;max-height:none;padding-block:4px 20px;border-bottom:1px solid var(--line)}#mdbook-sidebar.open{display:block}
-html:not(.js) #mdbook-sidebar{display:block}#mdbook-sidebar a{padding-block:10px}#mdbook-sidebar a.active::before{top:15px}
-#mdbook-content{padding-top:26px}}
-@media(max-width:560px){.find kbd{display:none}.docs .top nav{flex-basis:100%}.docs main pre{font-size:13.5px;padding:13px 12px}.docs main table{font-size:15px}.turn a{max-width:none;flex-basis:100%}}
-@media print{.docs>:is(header,footer),.shell>:not(#mdbook-content),.turn,.copy button{display:none}.shell{display:block}.docs main pre{background:none;color:#000;border:1px solid #bbb}.docs main pre :is(b,i,em){color:inherit}}
+.shell{display:block}.docs #pages-toggle{display:inline-flex;margin-top:20px;background:transparent;color:var(--teal);font:600 16px var(--ui);cursor:pointer}
+#mdbook-sidebar{display:none;position:static;max-height:none;padding-block:4px 20px;border-bottom:1px solid var(--line);font-size:16px}#mdbook-sidebar.open{display:block}
+html:not(.js) #mdbook-sidebar{display:block}#mdbook-sidebar a{padding-block:10px}#mdbook-sidebar a.active::before{top:17px}#mdbook-sidebar summary{padding-block:12px}
+#mdbook-content{padding-top:26px;max-width:none}}
+@media(max-width:640px){
+.docs main .table-wrapper:not(:has([style*=right])) :is(table,tbody,tr,td){display:block}
+.docs main .table-wrapper:not(:has([style*=right])) thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.docs main .table-wrapper:not(:has([style*=right])) tr{padding:11px 0;border-top:1px solid var(--line)}
+.docs main .table-wrapper:not(:has([style*=right])) tr:last-child{border-bottom:1px solid var(--line)}
+.docs main .table-wrapper:not(:has([style*=right])) td{padding:0;border:0!important}
+.docs main .table-wrapper:not(:has([style*=right])) td+td{margin-top:3px}
+.docs main td[data-name]::before{content:attr(data-name) ": ";color:var(--soft);font-size:.92em}
+.docs main .table-wrapper:has([style*=right]) td::before{content:none}}
+@media(max-width:560px){.find kbd{display:none}.docs .top nav{flex-basis:100%}.docs main pre{font-size:13px;padding:13px 13px}.docs main table{font-size:15.5px}.turn a{max-width:none;flex-basis:100%}
+.docs main .copy pre{padding-top:44px}}
+@media(prefers-reduced-motion:reduce){#mdbook-sidebar summary::before{transition:none}}
+@media print{.docs>:is(header,footer),.shell>:not(#mdbook-content),#toc,.turn,.copy button{display:none}.shell{display:block}.docs main pre{background:none;color:#000;border:1px solid #bbb}.docs main pre :is(b,i,em){color:inherit}}

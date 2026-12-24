@@ -1,45 +1,55 @@
-# Security policy
+# Security
 
-Please report vulnerabilities privately through
-[GitHub security advisories](https://github.com/andrey-usa/navigera/security/advisories/new)
-rather than a public issue. Only the latest release receives fixes.
+Report a vulnerability privately, through [GitHub security advisories](https://github.com/andrey-usa/navigera/security/advisories/new), and not in a public issue. Fixes go into the latest release.
 
-## What navigera protects, and how
+## What protects you
 
-navigera runs a real browser for an agent that opens pages nobody vetted.
+navigera runs a real browser for an agent, and the agent opens pages nobody has checked. This is what stands between them and you.
 
-| boundary | protection |
-|---|---|
-| a malicious page vs. your account | Chrome's renderer sandbox stays on. navigera adds `--no-sandbox` only when Chrome can't have one: as root (containers, CI), with `NAVIGERA_NO_SANDBOX=1`, or after Chrome reports at launch that the machine has no usable sandbox, in which case it says so on stderr. It remembers that for that browser binary in the private session directory, until the binary changes or the machine reboots, so later launches skip the attempt; deleting `no-sandbox-*` there brings it back |
-| other local users vs. your session | Unix: the session socket and log live in `$XDG_RUNTIME_DIR/navigera` or `$TMPDIR/navigera-<uid>`, mode 0700, refused if it is a symlink, someone else's or open to others; the log is 0600 and never follows a symlink. Windows: a loopback port that drops any client whose first line isn't the 128-bit token from your own `%TEMP%` |
-| a web page vs. the CDP connection | the default transport is a private pipe (Linux/macOS): no port at all. Chrome rejects DevTools WebSocket connections from web origins |
-| the downloaded binary | `install.sh` / `install.ps1` verify the SHA-256 published with each release; release builds carry GitHub build-provenance attestations (`gh attestation verify <file> -R andrey-usa/navigera`) |
-| the MCP server's file access | every file a tool or `browser_run` step reads or writes (upload, route `body_file`, `state`, `network --har`/`--body-file`, `pdf`, `screenshot --path`, `downloads --dir`) must be inside the working directory, and `file:` and `chrome://`/`devtools://` pages are refused, unless `NAVIGERA_MCP_ALLOW_FILES=1` |
-| what a session may reach | `start --allow-domains <list>` (`$NAVIGERA_ALLOW_DOMAINS`, `mcp --allow-domains`): navigation and requests to other hosts are refused before they are sent, on every redirect hop. `--allow-domains-docs-only` checks top-level navigation only: a navigation limit, not exfiltration protection |
-| page content vs. third parties | nothing leaves the machine but the browser's own traffic |
+### From the pages it opens
 
-## Known exposures
+- Chrome's sandbox stays on. navigera leaves it off only where Chrome can't have one: as root, in some containers, or when you set `NAVIGERA_NO_SANDBOX=1`. If Chrome reports that a machine has no sandbox, navigera says so.
+- On Linux and macOS, navigera talks to Chrome over a private pipe, so there is no port to connect to. On Windows there is one, and Chrome turns away every web page that tries it.
+- Nothing leaves your computer except what the browser itself sends.
 
-- **DevTools port.** `--transport ws`, Windows sessions and the persistent
-  `--profile` browser listen on a loopback DevTools port. Chrome has no
-  authentication there: any process on the machine that finds the port can
-  drive that browser. For a `--profile` browser (your sign-ins), that lasts as
-  long as the browser stays open. On a shared machine, close it with
-  `quit --close-browser` when you're done.
-- **Your own browser is the agent's to read.** `--attach` and
-  `--auto-connect` give the session your running browser: `tab-list` shows
-  the address and title of each of your tabs, and `tab-select` lets the
-  agent read and act in any of them with your sign-ins. navigera lists them
-  only in that mode and never closes them, and with `--allow-domains` a tab
-  of yours on another site is neither listed (only counted) nor handed to
-  the agent.
-- **`eval` runs any JavaScript** in the page, and `upload` (CLI) sends any
-  file you name: by design, for the agent you run.
-- **WebMCP tools are the page's.** `webmcp-call` (MCP: `browser_webmcp_call`)
-  refuses a tool the page doesn't mark read-only without `--confirm`
-  (`confirm: true`), but that mark is the page's own claim, `eval` can call
-  page tools around the check, and of two tools with one name the first
-  registered runs. Their output is marked untrusted.
-- **Prompt injection.** Page text reaches the model. The skill and the MCP
-  server tell the agent to treat it as data; the agent and its approval
-  settings decide what it does with it.
+navigera remembers that a machine has no sandbox, until the browser changes or the machine restarts. To make it try again, delete the `no-sandbox-*` file in the session folder.
+
+### From other people on the same computer
+
+- On Linux and macOS, only you can open the folder with the sessions and their logs. navigera refuses to use it if it is a symlink, or belongs to someone else.
+- On Windows, a session listens on a local port, and drops any program that doesn't open with the session's secret token. The token is in your own temporary folder.
+
+### From a changed download
+
+The install scripts compare the download with the SHA-256 published for the release. Release files also carry GitHub's build attestation, which you can check:
+
+```sh
+gh attestation verify navigera-x86_64-unknown-linux-musl.tar.gz -R andrey-usa/navigera
+```
+
+### From an agent that goes too far
+
+- [`--allow-domains`](docs/guides/allow-domains.md) limits which sites a session can reach. With `--allow-domains-docs-only` it limits only the pages you open, and doesn't keep data in.
+- [Over MCP](docs/agents/mcp.md#what-it-cant-touch), tools can only read and write files in the folder your app has open. `file:` pages and the browser's own pages don't open.
+
+## What to look out for
+
+### Your own browser
+
+With `--attach` and `--auto-connect`, the agent sees the address and title of every tab you have open, and can work in any of them as you. navigera never closes your tabs. With `--allow-domains`, tabs on other sites are counted but not shown.
+
+### DevTools ports
+
+A `--profile` browser, a session on Windows and `--transport ws` open a DevTools port on your computer. Chrome asks for no password there, so any program on the machine can drive that browser. A `--profile` browser stays open with your sign-ins in it. On a shared machine, close it with `quit --close-browser`.
+
+### Text on pages
+
+A page can hold text written to mislead an agent. The skill and the MCP server tell the agent to treat page text as data. What it does in the end is up to the agent, and to what you let it do without asking.
+
+### Tools a page offers
+
+`webmcp-call` refuses a tool that the page doesn't mark as read-only, until you add `--confirm`. The mark is the page's own word. JavaScript run with `eval` can call page tools without this check.
+
+### Commands with no limits
+
+`eval` runs any JavaScript in the page, and `upload` sends any file you name. That is what they are for.

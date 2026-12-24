@@ -1,11 +1,55 @@
-// The docs pages' script, in place of mdBook's: copy buttons, the marks in a
-// terminal block, and the page list on a small screen. A page reads the same without it.
+// The docs pages' script, in place of mdBook's: "On this page", copy buttons, the marks
+// in a terminal block, and the page list on a small screen. A page reads the same without it.
 const said = document.getElementById("said");
 
 // searcher.js asks this before it takes "/" or "s" for itself.
 // eslint-disable-next-line no-unused-vars
 function mdbook_something_else_has_focus(e) {
   return /^(?:input|select|textarea)$/i.test(e.target.nodeName);
+}
+
+// mdBook leaves an empty link in a heading that holds a link of its own.
+for (const a of document.querySelectorAll("main a.header:empty")) a.remove();
+
+// The page's sections: beside the text on a wide screen, folded under the opening on others.
+const toc = document.getElementById("toc");
+const heads = [...document.querySelectorAll("main h2[id]")];
+if (toc && heads.length > 1) {
+  const list = document.createElement("ol");
+  const links = heads.map((h) => {
+    const a = document.createElement("a");
+    a.href = "#" + h.id;
+    a.innerHTML = h.querySelector("a.header")?.innerHTML ?? h.innerHTML;
+    const li = document.createElement("li");
+    li.append(a);
+    list.append(li);
+    return a;
+  });
+  toc.append(list);
+  toc.hidden = false;
+  const wide = matchMedia("(min-width:1180px)");
+  const opening = document.querySelector("main h1 + p") ?? document.querySelector("main h1");
+  const place = () => {
+    toc.open = wide.matches;
+    if (wide.matches) document.querySelector(".shell").append(toc);
+    else opening?.after(toc);
+  };
+  place();
+  wide.addEventListener("change", place);
+  let last = null;
+  const follow = () => {
+    const now = links[heads.findLastIndex((h) => h.getBoundingClientRect().top < 120)] ?? null;
+    if (now === last) return;
+    last?.removeAttribute("aria-current");
+    now?.setAttribute("aria-current", "location");
+    if (now && wide.matches) {
+      const row = now.getBoundingClientRect(), box = toc.getBoundingClientRect();
+      if (row.bottom > box.bottom || row.top < box.top) toc.scrollTop += row.top - box.top - box.height / 2;
+    }
+    last = now;
+  };
+  follow();
+  addEventListener("scroll", follow, { passive: true });
 }
 
 // A terminal block, marked as the start page's are: the prompt and comments
@@ -39,10 +83,28 @@ function mark(code) {
   code.replaceChildren(out);
 }
 
+// What Copy takes: of a block that shows commands and their answers, the commands alone.
+const HEREDOC = /<<-?\s*['"]?(\w+)['"]?/;
+function commands(text) {
+  if (!/^\$ /m.test(text)) return text.trim();
+  const out = [];
+  let end = null, more = false;
+  for (const line of text.split("\n")) {
+    if (line.startsWith("$ ") || end || more) {
+      const said = line.startsWith("$ ") && !end && !more ? line.slice(2) : line;
+      out.push(said);
+      if (end) { if (line.trim() === end) end = null; }
+      else end = said.match(HEREDOC)?.[1] ?? null;
+      more = !end && said.endsWith("\\");
+    }
+  }
+  return out.join("\n");
+}
+
 for (const pre of document.querySelectorAll("main pre")) {
   const code = pre.querySelector("code");
   if (!code) continue;
-  const text = code.textContent;
+  const text = commands(code.textContent);
   const shell = SHELL.test(code.className);
   if (shell) mark(code);
   const box = document.createElement("div");
@@ -50,11 +112,11 @@ for (const pre of document.querySelectorAll("main pre")) {
   const button = document.createElement("button");
   button.type = "button";
   button.textContent = "Copy";
-  button.setAttribute("aria-label", "Copy this block");
+  button.setAttribute("aria-label", shell ? "Copy the commands" : "Copy this block");
   button.addEventListener("click", async () => {
     let label = "Copied";
     try {
-      await navigator.clipboard.writeText(text.trim());
+      await navigator.clipboard.writeText(text);
     } catch {
       getSelection().selectAllChildren(code);
       label = "Selected";
@@ -67,6 +129,14 @@ for (const pre of document.querySelectorAll("main pre")) {
   box.append(pre, button);
 }
 
+// On a phone a table of words becomes a list, each cell under its column's name.
+for (const table of document.querySelectorAll("main table")) {
+  const names = [...table.querySelectorAll("thead th")].map((th) => th.textContent);
+  if (names.length < 3) continue;
+  for (const row of table.querySelectorAll("tbody tr"))
+    [...row.children].forEach((cell, i) => { if (i) cell.dataset.name = names[i]; });
+}
+
 // A box wider than the page scrolls by keyboard too, once it can be reached with Tab.
 for (const box of document.querySelectorAll("main :is(.table-wrapper, .wide pre)")) {
   if (box.scrollWidth <= box.clientWidth) continue;
@@ -74,8 +144,6 @@ for (const box of document.querySelectorAll("main :is(.table-wrapper, .wide pre)
   box.setAttribute("role", "region");
   box.setAttribute("aria-label", box.localName === "pre" ? "Code" : "Table");
 }
-// mdBook leaves an empty link in a heading that holds a link of its own.
-for (const a of document.querySelectorAll("main a.header:empty")) a.remove();
 
 // The page list: beside the text on a wide screen, behind a button on a small one.
 const pages = document.getElementById("mdbook-sidebar");

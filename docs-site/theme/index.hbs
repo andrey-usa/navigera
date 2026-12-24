@@ -8,6 +8,9 @@
 {{#if is_print}}<meta name="robots" content="noindex">{{/if}}
 {{#if base_url}}<base href="{{ base_url }}">{{/if}}
 <meta name="description" content="{{ description }}">
+<meta property="og:title" content="{{ title }}">
+<meta property="og:description" content="{{ description }}">
+<meta property="og:image" content="https://navigera.dev/landing/social-card.png">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="{{ path_to_root }}landing/mark.svg" type="image/svg+xml">
 <link rel="preload" href="{{ path_to_root }}landing/poppins-500.woff2" as="font" type="font/woff2" crossorigin>
@@ -22,7 +25,7 @@ const path_to_root = "{{ path_to_root }}";
 </script>
 <script src="{{ resource "toc.js" }}"></script>
 </head>
-<body class="docs">
+<body class="docs" data-page="{{ path }}">
 <a class="skip" href="#mdbook-content">Skip to the content</a>
 <header class="hero"><div class="wrap top"><a class="logo" href="{{ path_to_root }}index.html"><img class="lite" src="{{ path_to_root }}landing/wordmark.svg" alt="navigera" width="453" height="112"><img class="dark" src="{{ path_to_root }}landing/wordmark-dark.svg" alt="navigera" width="453" height="112"></a>
 {{#if search_enabled}}<button id="mdbook-search-toggle" class="find" type="button" aria-expanded="false" aria-controls="mdbook-search-wrapper" aria-keyshortcuts="/ s">Search <kbd>/</kbd></button>{{/if}}
@@ -38,14 +41,17 @@ const path_to_root = "{{ path_to_root }}";
 <button id="pages-toggle" class="btn" type="button" aria-expanded="false" aria-controls="mdbook-sidebar">All pages</button>
 <nav id="mdbook-sidebar" aria-label="All pages"><mdbook-sidebar-scrollbox></mdbook-sidebar-scrollbox><noscript><a href="{{ path_to_root }}docs.html">All pages</a></noscript></nav>
 <div id="mdbook-content">
+<!--part-->
 <main>
 {{{ content }}}
 </main>
+<!--source-->
 <nav class="turn" aria-label="Next and previous page">
 {{#if previous}}<a rel="prev" href="{{ path_to_root }}{{ previous.link }}"><span>Previous</span> {{ previous.title }}</a>{{/if}}
 {{#if next}}<a rel="next" href="{{ path_to_root }}{{ next.link }}"><span>Next</span> {{ next.title }}</a>{{/if}}
 </nav>
 </div>
+<details id="toc" hidden><summary>On this page</summary></details>
 </div>
 <footer class="foot"><div class="wrap"><a class="logo" href="{{ path_to_root }}index.html"><img class="lite" src="{{ path_to_root }}landing/wordmark.svg" alt="navigera" width="453" height="112"><img class="dark" src="{{ path_to_root }}landing/wordmark-dark.svg" alt="navigera" width="453" height="112"></a>
 <nav aria-label="More"><a href="{{ path_to_root }}start/install.html">Install</a><a href="{{ path_to_root }}reference/commands.html">Commands</a><a href="{{ path_to_root }}agents/mcp.html">MCP server</a><a href="{{ path_to_root }}benchmarks/results.html">Benchmarks</a><a href="{{ path_to_root }}project/changelog.html">Changelog</a><a href="{{ path_to_root }}project/security.html">Security</a><a href="{{ path_to_root }}project/privacy.html">Privacy</a><a href="{{ git_repository_url }}">GitHub</a></nav>

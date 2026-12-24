@@ -1,7 +1,7 @@
 #!/bin/sh
 # Glama's build of navigera's MCP server: Glama runs this as a build step on
 # its Debian image, as root. Nothing else runs it, and no release includes it
-# (CONTRIBUTING.md, "Glama").
+# (docs/releasing.md, "Glama").
 #
 #   sh packaging/glama/build.sh [<version>]
 #

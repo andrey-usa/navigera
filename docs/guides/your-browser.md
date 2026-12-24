@@ -1,28 +1,83 @@
 # Hand the agent your browser
 
-**Hand the agent your browser.** Three ways, from most direct to most
-portable:
+Let an agent work where you are already signed in: in your own browser, in a copy of its profile, or with a saved sign-in.
 
-| | the agent gets | needs |
+| | What the agent gets | What you need |
 |---|---|---|
-| `start --attach` | your running Chrome itself, in a window of its own: your logins, settings, extensions, live | Chrome 144+, remote debugging turned on once at `chrome://inspect/#remote-debugging`, and a click on Allow |
-| `start --profile agent --from chrome` | a browser of its own, seeded with a copy of your Chrome profile's sign-ins (cookies, site storage, saved logins); it can run `--headless` while you keep working | any Chrome; same machine and user. On Windows close Chrome for the copy (it locks its cookies) |
-| `state save` / `state load` | the cookies and site storage of a session, as a file, to any other machine or CI job | nothing; Playwright's `storageState` format |
+| [Attach](#work-in-your-running-browser) | Your running browser, in a window of its own | Chrome 144 or later, and one click on Allow |
+| [A copy](#give-it-a-copy-of-your-sign-ins) | A separate browser with your sign-ins copied in | Any Chrome, on the same computer |
+| [A file](sign-in.md#save-a-sign-in) | The cookies and storage of one session | Nothing. It works on other machines and in CI |
 
-The other way round, `show` puts a headless session on the person's screen
-with the same tabs and sign-ins, for the step only they can do (a login, a
-2FA prompt, a CAPTCHA), and `hide` takes it back; MCP clients get the same as
-`browser_handoff`.
+> [!WARNING]
+> In your own browser, the agent can see the address and title of every tab you have open, and can work in any of them as you. Use a copy or a file when that is more than it needs.
 
-`navigera profiles` lists what can be handed over: each installed browser's
-profiles (name, signed-in email), whether `--attach` reaches it right now,
-and navigera's own `--profile` browsers. `--profile work` without `--from` is
-a persistent browser you sign in to yourself. Either way navigera works in windows of its own, `quit` only
-disconnects, and `quit --close-browser` waits until the profile is free.
+## Work in your running browser
 
-**Natural mode.** `--natural` makes a headless browser look like the browser
-it is: no `HeadlessChrome` in the user agent (page, workers, request
-headers), and a real screen size. `navigator.webdriver` is false in every
-mode, and navigera never passes `--enable-automation`. It is not a CAPTCHA
-solver and fakes no fingerprint: it is a regular Chrome, run for you.
-Details: [docs/navigera.md](../navigera.md#electron-and-natural-mode).
+Turn on remote debugging once: open `chrome://inspect/#remote-debugging` in Chrome and switch it on. Then:
+
+```sh
+navigera -s me start --auto-connect
+```
+
+Chrome asks you to allow the connection. After that the agent has a window of its own, opened behind yours, so the window you type in keeps the keyboard. `start` tells you which browser it found and how many tabs you have open.
+
+`--auto-connect` takes the first of your browsers that allows it. To name one, use `--attach`:
+
+| Write | It connects to |
+|---|---|
+| `--attach chrome` | Your Chrome. Also `edge`, `brave`, `beta`, `dev`, `canary`, `chromium`, `vivaldi`, `opera`, and `arc` on macOS |
+| `--attach firefox` | [Your Firefox](../concepts/webdriver.md#firefox), if it was started for this |
+| `--attach 9222` | A browser with a debugging port. `host:port` and `ws://…` work too |
+| `--attach <folder>` | The browser that uses this profile folder |
+
+`navigera profiles` lists your browsers and says which can be reached right now.
+
+### Work in the tab you are on
+
+```sh
+navigera -s me start --auto-connect --tab current
+```
+
+The agent then works in your tab and opens no window. During a session, `tab-select current` goes to the tab you are looking at.
+
+### What happens to your tabs
+
+- `tab-list` shows them to the agent under `user_tabs`.
+- `quit` closes the tabs navigera opened and leaves yours alone. `--keep-tabs` leaves both.
+- When the agent needs you to look at something, `show` brings its tab to the front. From then on that tab is yours.
+- With [`--allow-domains`](allow-domains.md), tabs on other sites are only counted, never listed.
+
+Chrome 136 to 143 can't be reached this way. Use a copy instead.
+
+## Give it a copy of your sign-ins
+
+This makes a second browser and copies your Chrome sign-ins into it:
+
+```sh
+navigera -s work start --profile agent --from chrome
+```
+
+It stays on your computer under the name `agent`. The next time, `start --profile agent` opens it again with everything in it.
+
+| Option | What it does |
+|---|---|
+| `--from <browser>` | Which browser to copy: `chrome`, `beta`, `dev`, `canary`, `chromium`, `edge`, or a folder |
+| `--from-profile <name>` | Which of its profiles, by name or email. The one you used last, if you leave it out |
+| `--headless` | Hides the window, so it can run while you work |
+
+Cookies, site storage, saved passwords, bookmarks and settings are copied. History, open tabs, extensions and caches are not. The copy opens only for you, on this computer, because the key to the passwords stays where your system keeps it.
+
+Close Chrome before the copy on Windows, where it locks its cookies.
+
+Without `--from`, `--profile work` is an empty browser that you sign in to once. It keeps what you do there. `quit` leaves it open, and `quit --close-browser` closes it.
+
+## Use a browser in the cloud
+
+A cloud service gives you an address that starts with `wss://`, often with a key in it. Put it in a variable, so the key stays off the command line:
+
+```sh
+export NAVIGERA_ATTACH="wss://browser.example.com?token=…"
+navigera -s cloud start
+```
+
+navigera checks the server's certificate and shows the address with its key hidden. If you are behind a proxy, it uses `HTTPS_PROXY` and `NO_PROXY`, as curl does.
