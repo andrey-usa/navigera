@@ -25,8 +25,11 @@ import json
 import re
 import stat
 import tarfile
+import tomllib
 import zipfile
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
 
 # Rust target -> (npm os, npm cpu, wheel platform tag, Homebrew os/arch). The
 # musl builds are static and run on any Linux; the gnu ones need glibc 2.28.
@@ -108,11 +111,10 @@ def platform_package(args, os_: str, cpu: str) -> tuple[str, str]:
     return f"{args.name}-{os_}-{cpu}", f"{args.name}-{os_}-{cpu}"
 
 
+def site() -> str:
+    """The docs site, every registry's homepage: `site` in docs-site/site.toml."""
+    return tomllib.loads((ROOT / "docs-site" / "site.toml").read_text(encoding="utf-8"))["site"]
 
-def site(args) -> str:
-    """The docs site, every registry's homepage: https://<owner>.github.io/<repo>/."""
-    owner, name = args.repo.split("/", 1)
-    return f"https://{owner}.github.io/{name}/"
 
 def npm(args) -> None:
     root = Path(args.out) / "npm"
@@ -122,7 +124,7 @@ def npm(args) -> None:
         "version": args.version,
         "license": args.license,
         "repository": {"type": "git", "url": f"git+https://github.com/{args.repo}.git"},
-        "homepage": site(args),
+        "homepage": site(),
         "bugs": {"url": f"https://github.com/{args.repo}/issues"},
     }
     optional = {}
@@ -176,8 +178,8 @@ def wheel(args) -> None:
         f"Name: {args.name}",
         f"Version: {args.version}",
         f"Summary: {args.description}",
-        f"Home-page: {site(args)}",
-        f"Project-URL: Documentation, {site(args)}",
+        f"Home-page: {site()}",
+        f"Project-URL: Documentation, {site()}",
         f"Project-URL: Source, https://github.com/{args.repo}",
         f"Project-URL: Issues, https://github.com/{args.repo}/issues",
         f"Project-URL: Changelog, https://github.com/{args.repo}/blob/HEAD/CHANGELOG.md",
@@ -233,7 +235,7 @@ def homebrew(args) -> None:
     blocks = "".join(f"  on_{os_} do\n{''.join(arms)}  end\n\n" for os_, arms in by_os.items() if arms)
     formula = (f"class {klass} < Formula\n"
                f"  desc \"{args.description}\"\n"
-               f"  homepage \"{site(args)}\"\n"
+               f"  homepage \"{site()}\"\n"
                f"  version \"{args.version}\"\n"
                f"  license \"{args.license}\"\n\n"
                f"{blocks}"
@@ -252,7 +254,7 @@ def scoop(args) -> None:
     manifest = {
         "version": args.version,
         "description": args.description,
-        "homepage": site(args),
+        "homepage": site(),
         "license": args.license,
         "architecture": {"64bit": {"url": url, "hash": sha}},
         "bin": f"{args.name}.exe",

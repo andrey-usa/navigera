@@ -20,6 +20,8 @@ All notable changes to this project are documented here. The format follows
   says what it means: navigera's support for a browser, not the browser.
 - The benchmark pages compare tools on the same browser, and no longer set one
   browser's numbers beside another's.
+- The npm, PyPI, Homebrew and Scoop packages name
+  [navigera.dev](https://navigera.dev/) as their homepage.
 
 ### Fixed
 
