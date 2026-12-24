@@ -193,6 +193,14 @@ jobs:
           ln -sf "$LIGHTPANDA_BIN" /usr/local/bin/lightpanda
           lightpanda version || true
 
+      - name: Install Moli (newest stable release)
+        # Optional, like Lightpanda.
+        continue-on-error: true
+        uses: ./.github/actions/moli
+      - name: Install Obscura (newest stable release)
+        continue-on-error: true
+        uses: ./.github/actions/obscura
+
       - name: Install chrome-headless-shell (nv-shell contender)
         # Chrome for Testing's headless-only build of the same Stable Chrome:
         # no browser UI layer, so it starts faster. Optional.

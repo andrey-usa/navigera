@@ -63,6 +63,8 @@ NAMES = {
     "nv-brave": "`nv-brave` (this repo on Brave)",
     "nv-edge": "`nv-edge` (this repo on Edge)",
     "nv-lightpanda": "`nv-lightpanda` (this repo on Lightpanda, 1 tab)",
+    "nv-moli": "`nv-moli` (this repo on Moli)",
+    "nv-obscura": "`nv-obscura` (this repo on Obscura)",
     "gorod": f"`gorod` (go-rod {ver('go-rod', '0.116.2')}, Go)",
     "gorod-shell": f"`gorod-shell` (go-rod {ver('go-rod', '0.116.2')}, Go, on chrome-headless-shell)",
     "chromedp": f"`chromedp` {ver('chromedp', '0.19.1')} (Go)",
@@ -577,6 +579,8 @@ if par:
         lines.append(f"| {plabel.get(p_['name'], p_['name'])} | " + " | ".join(cells) + f" | {per} |")
     lines.append("")
 for r in exp:
+    if r["name"] != "nv-lightpanda":
+        continue
     s = r["session"]
     lines += [
         f"**Lightpanda** (experimental) passes the same correctness gate in",
