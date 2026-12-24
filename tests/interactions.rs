@@ -2183,6 +2183,12 @@ fn a_read_after_a_load_waits_on_while_the_page_says_it_is_loading() {
         visits += 1;
         assert!(!tree.contains("Loading") && !r.to_string().contains("still open"), "visit {visits}: {r}");
     }
+    // No placeholder: an empty page is not the whole answer, and says so on
+    // each visit (the first waits a second, the next ones don't).
+    for visit in 1..=2 {
+        let r = read("/load-slow?ms=2000&plain");
+        assert!(r.to_string().contains("GET /slow-echo; if something is missing"), "visit {visit}: {r}");
+    }
     let r = read("/long-poll?hold=20000");
     assert!(r["result"].as_str().unwrap_or("").contains("connecting"), "{r}");
     assert!(r.to_string().contains("GET /hold; if something is missing"), "{r}");
