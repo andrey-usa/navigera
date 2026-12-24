@@ -1346,6 +1346,37 @@ const SETTLE_REARM: &str = "(() => { const c = window.__nvMut; return c && c.arm
 const TURN_QUIET: &str =
     "(() => { const c = window.__nvMut; return !!(c && c.unT && c.p && !c.p.size && !(c.pp && c.pp.size) && !c.q); })()";
 
+/// Words that say a page is between states ("Loading…", "Saving").
+pub(crate) const PLACEHOLDER_WORDS: &[&str] = &[
+    "loading",
+    "please wait",
+    "saving",
+    "submitting",
+    "processing",
+    "searching",
+    "updating",
+    "sending",
+    "signing in",
+    "logging in",
+];
+
+/// Whether the page shows that it is waiting for something: a short line of
+/// its text with one of [`PLACEHOLDER_WORDS`], a part marked `aria-busy`,
+/// or a progress bar that says no value.
+static SHOWS_PLACEHOLDER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "(() => {{ const b = document.body; if (!b) return false; \
+         for (const e of document.querySelectorAll('[aria-busy=true], [role=progressbar]:not([aria-valuenow]), progress:not([value])')) \
+           if (e.getClientRects().length) return true; \
+         return /^(?=.{{1,40}}$).*(?<![\\p{{L}}\\p{{N}}])(?:{})(?![\\p{{L}}\\p{{N}}])/imu.test(b.innerText); }})()",
+        PLACEHOLDER_WORDS.join("|")
+    )
+});
+
+/// How long after its last answer a page may still show the placeholder
+/// that answer replaces (see [`Page::placeholder_wait`]).
+const PLACEHOLDER_DRAW: Duration = Duration::from_millis(100);
+
 /// The settle proof's minimum span after the last response (see
 /// [`Page::action_settle_wait`]): half the window.
 fn settle_floor(quiet: Duration) -> Duration {
@@ -5189,6 +5220,62 @@ impl Page {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Wait on, at most `max`, while the page shows a placeholder
+    /// ("Loading…", see [`SHOWS_PLACEHOLDER`]) and a request the quiet wait
+    /// gave up on may still bring what goes in its place: slow data and a
+    /// long poll look the same from here, and the page says which it waits
+    /// for. On any other page this costs one look at it, and only while
+    /// such a request is open. Returns whether the placeholder is still
+    /// there, and how long this waited.
+    pub fn placeholder_wait(&self, max: Duration) -> (bool, Duration) {
+        let started = Instant::now();
+        let open = || self.shared.may_bring_data(&self.session_id);
+        if !open() || !self.shows_placeholder() {
+            return (false, Duration::ZERO);
+        }
+        let mut quiet_from: Option<Instant> = None;
+        while started.elapsed() < max {
+            // The page draws the data in a task after the last answer; until
+            // then a look every 100 ms finds data another request brought.
+            let pause = if quiet_from.is_some() { 20 } else { 100 };
+            let look_at = Instant::now() + Duration::from_millis(pause);
+            while Instant::now() < look_at && (quiet_from.is_some() || open()) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            quiet_from = if open() { None } else { quiet_from.or_else(|| Some(Instant::now())) };
+            if !self.shows_placeholder() {
+                // Drawn as the response began: its end follows.
+                let end = Instant::now() + PLACEHOLDER_DRAW;
+                while self.shared.arriving(&self.session_id) && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return (false, started.elapsed());
+            }
+            if quiet_from.is_some_and(|t| t.elapsed() >= PLACEHOLDER_DRAW) {
+                break;
+            }
+        }
+        (true, started.elapsed())
+    }
+
+    fn shows_placeholder(&self) -> bool {
+        self.block_on(self.client.send_harmless(
+            "Runtime.evaluate",
+            json!({ "expression": SHOWS_PLACEHOLDER.as_str(), "returnByValue": true }),
+            Some(&self.session_id),
+            Duration::from_millis(500),
+        ))
+        .ok()
+        .and_then(|r| r.pointer("/result/value").and_then(Value::as_bool))
+        .unwrap_or(false)
+    }
+
+    /// The requests a read has given up on, each said once (see
+    /// [`Shared::given_up`]).
+    pub fn given_up(&self, placeholder: bool) -> Vec<(String, Duration)> {
+        self.shared.given_up(&self.session_id, placeholder)
     }
 
     /// The wait after an action's own requests, ended on proof instead of

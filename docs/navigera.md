@@ -280,15 +280,23 @@ page "Cart — Acme Supply" http://127.0.0.1:8765/cart (tab 0 of 2)
 - **Snapshots wait for fetched data.** Before `ax` and `screenshot`,
   navigera waits until the tab has had no `fetch`/XHR in flight for 500 ms
   (the usual network-idle window), at most 3 s, so `goto … && … ax` shows a
-  single-page app's list, not its "Loading…" placeholder. Requests open
-  longer than 5 s (long polls, streams) don't count, nor does a poll (a URL
-  the page has fetched twice at a steady interval); a page that has been
-  quiet, as it usually is while an agent thinks, is read at once. After an
-  action whose own requests have started (a click that fetches), the
-  snapshot waits for those requests and 100 ms more: a click that loads
-  data for 200 ms is read about 300 ms later, with the data. A window set
-  with `set network-quiet <ms>` holds after actions too. `--no-wait` (on
-  `ax`, `screenshot` and `ax --grep`) skips the wait.
+  single-page app's list, not its "Loading…" placeholder. A page that has
+  been quiet, as it usually is while an agent thinks, is read at once.
+  - A poll (a URL the page has fetched twice at a steady interval) doesn't
+    count. A request the page sent on its own counts for 1 s, as it may be a
+    long poll, or for the 3 s while the page says it is loading: a short line
+    with "Loading", "Please wait" or the like, `aria-busy`, or a progress bar
+    with no value.
+  - After an action whose own requests have started (a click that fetches),
+    the snapshot waits for those requests, up to 3 s, and 100 ms more: a
+    click that loads data for 200 ms is read about 300 ms later, with the
+    data, and one that loads for 2 s about 2 s later. A click that opens a
+    long poll holds one snapshot for 3 s, and no later one on that URL. A
+    body still coming 1 s after its response began (a stream) is let go.
+  - A snapshot that stopped waiting for a request says which, once: ``still
+    open after 3.0 s: GET /api/orders; if something is missing, `ax` again``.
+  - A window set with `set network-quiet <ms>` holds after actions too.
+    `--no-wait` (on `ax`, `screenshot` and `ax --grep`) skips the wait.
 - **Compact output folds the `ax` tree.** What reads the same on one line
   is on one line: a table row (`row: "A-1042" | "Delivered"`, under
   `columns: "Order" | "Status"`), a paragraph with links or code in it

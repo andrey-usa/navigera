@@ -23,6 +23,22 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A read after a click gave up on the click's own request after 1 s: an
+  answer that took 2 s was read as "Loading...", or, where the page leaves
+  the old rows standing, the click said `ok` as if nothing had changed. And
+  that URL then counted as a long poll's for the rest of the tab's life, so
+  the next click's request there was not waited for at all, however quick. An
+  action's own request now holds the read after it for up to 3 s, the wait's
+  limit, and only a request open longer makes its URL a long poll's. The cost:
+  a click that opens a real long poll holds one read for 3 s where it held it
+  for 1 s, once per URL.
+- A page that loads its data for more than 1 s was read at its "Loading..."
+  line, and at once on every later visit. While the page says it is loading,
+  the read now waits on for the answer, 3 s in all. Any other page is still
+  read after 1 s of a request that may be a long poll.
+- A read that stops waiting for a request says which, once: ``still open after
+  3.0 s: GET /api/orders; if something is missing, `ax` again``.
+- The docs said the wait ignores requests open longer than 5 s. It was 1 s.
 - `--engine lightpanda`, `moli` and `obscura` start sooner: navigera looked
   for the engine's server every 100 ms, and each one listens well before the
   first of those. It now looks after 1 ms and then at growing intervals. A

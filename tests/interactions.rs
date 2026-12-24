@@ -2059,11 +2059,135 @@ fn a_snapshot_after_a_wait_skips_the_quiet_wait_and_reports_it() {
     assert!(r["result"].as_str().unwrap_or("").contains("Alpha"));
 
     // A click is not a wait: the snapshot after it waits, and says so.
-    s.ok(&["goto", &format!("{}/click-fetch", site.url)]);
-    s.ok(&["click", "--role", "button", "--name", "Go"]);
-    let (_, r) = s.run(&["ax"]);
+    let mut stalls = 0;
+    let r = loop {
+        s.ok(&["goto", &format!("{}/click-fetch", site.url)]);
+        s.ok(&["click", "--role", "button", "--name", "Go"]);
+        let (_, r) = s.run(&["ax"]);
+        if r["result"].as_str().unwrap_or("").contains("Alpha") {
+            break r;
+        }
+        stalls = fixture_stalled(&s, stalls, &r);
+    };
     assert!(has_quiet_note(&r), "a snapshot that waited should say so: {r}");
-    assert!(r["result"].as_str().unwrap_or("").contains("Alpha"));
+}
+
+/// A read after a click came back without the data its fetch brings. That
+/// is right when the fixture's server did not answer before the read's
+/// limit (3 s; a loaded Windows runner froze it for over one), so the page's
+/// own clock decides: the count of such stalls so far, for the caller to try
+/// again, or a failure that says how long the answer took and what the read
+/// said. The page keeps `window.__t`: `clicked`, and `drawn` once it is.
+fn fixture_stalled(s: &Session, stalls: u32, read: &Value) -> u32 {
+    s.ok(&["wait", "--js", "window.__t && window.__t.drawn", "--timeout-ms", "30000"]);
+    let took = s.ok(&["eval", "window.__t.drawn - window.__t.clicked"]).as_f64().unwrap_or(0.0);
+    assert!(took > 2500.0, "a read without the data, which the page drew {took:.0} ms after the click: {read}");
+    assert!(stalls < 5, "the fixture's server stalled {stalls} times, the last for {took:.0} ms");
+    stalls + 1
+}
+
+/// A read after a click waits for an answer that takes seconds, where it
+/// gave up after one and showed the placeholder or the old rows, and on the
+/// same URL's next request did not wait at all. A long poll the click opens
+/// holds one read, to its limit, and that read says what is still open; a
+/// body that keeps coming is let go after a second.
+#[test]
+fn a_read_after_a_click_waits_for_an_answer_that_takes_seconds() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("click-slow", &[]);
+    let notes = |r: &Value| r["notes"].as_array().cloned().unwrap_or_default();
+    let still_open = |r: &Value| notes(r).iter().any(|n| n.as_str().unwrap_or("").starts_with("still open after"));
+    let mut stalls = 0;
+    for name in ["Load", "Next"] {
+        // Twice on one page: the second request is to a URL that was slow.
+        'page: loop {
+            s.ok(&["goto", &format!("{}/click-slow?ms=2000", site.url)]);
+            for row in ["Row 1", "Row 2"] {
+                s.ok(&["click", "--role", "button", "--name", name]);
+                let (ok, r) = s.run(&["ax"]);
+                assert!(ok, "{r}");
+                if !r["result"].as_str().unwrap_or("").contains(row) {
+                    stalls = fixture_stalled(&s, stalls, &r);
+                    continue 'page;
+                }
+                assert!(!still_open(&r), "nothing is open any more: {r}");
+            }
+            break;
+        }
+    }
+
+    // Compact output, as an agent runs it: the click itself says what came,
+    // where it said `ok` with the old rows standing.
+    let compact = |args: &[&str]| {
+        let mut run = Command::new(tool_exe());
+        run.env_remove("NAVIGERA_OUTPUT").arg("--session").arg(&s.name).args(args).stdin(Stdio::null());
+        let out = run.output().expect("run navigera");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    loop {
+        s.ok(&["goto", &format!("{}/click-slow?ms=2000", site.url)]);
+        assert!(compact(&["ax"]).contains("Old row"));
+        let said = compact(&["click", "--role", "button", "--name", "Next"]);
+        if said.contains("Row 1") {
+            break;
+        }
+        stalls = fixture_stalled(&s, stalls, &Value::String(said));
+    }
+
+    // The click and the read in one call: how long the command line takes to
+    // start is not in the read's time.
+    let read_after = |name: &str| {
+        let steps = std::env::temp_dir().join(format!("nv-click-slow-{}-{name}.txt", std::process::id()));
+        std::fs::write(&steps, format!("click --role button --name {name}\nax\n")).unwrap();
+        let t = std::time::Instant::now();
+        let (ok, r) = s.run(&["batch", &steps.display().to_string()]);
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        let _ = std::fs::remove_file(&steps);
+        assert!(ok, "{r}");
+        (ms, r)
+    };
+    let (ms, r) = read_after("Chat");
+    assert!(r["result"].to_string().contains("chat open"), "{r}");
+    assert!((2900.0..6000.0).contains(&ms), "the read after a click that opens a long poll took {ms} ms");
+    assert!(r["notes"].to_string().contains("GET /hold; if something is missing"), "{r}");
+    let (ms, r) = read_after("Chat");
+    assert!(ms < 1500.0, "the URL is a long poll's now, but the read took {ms} ms");
+    assert!(!r.to_string().contains("still open"), "{r}");
+    let (ms, r) = read_after("Stream");
+    assert!(r["result"].to_string().contains("streamed"), "{r}");
+    assert!(ms < 2500.0, "the read after a click that opens a stream took {ms} ms");
+}
+
+/// A page's own request holds the first read for a second, a long poll's
+/// time; when the page says it is loading, the read waits on for the
+/// answer, on this visit and the next. A page that says nothing is read
+/// after the second, and the read names the request still open, once.
+#[test]
+fn a_read_after_a_load_waits_on_while_the_page_says_it_is_loading() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("load-slow", &[]);
+    let read = |page: &str| {
+        s.ok(&["goto", &format!("{}{page}", site.url)]);
+        let (ok, r) = s.run(&["ax"]);
+        assert!(ok, "{r}");
+        r
+    };
+    let (mut visits, mut stalls) = (0, 0);
+    while visits < 2 {
+        let r = read("/load-slow?ms=2000");
+        let tree = r["result"].as_str().unwrap_or("");
+        if !tree.contains("Alpha") {
+            stalls = fixture_stalled(&s, stalls, &r);
+            continue;
+        }
+        visits += 1;
+        assert!(!tree.contains("Loading") && !r.to_string().contains("still open"), "visit {visits}: {r}");
+    }
+    let r = read("/long-poll?hold=20000");
+    assert!(r["result"].as_str().unwrap_or("").contains("connecting"), "{r}");
+    assert!(r.to_string().contains("GET /hold; if something is missing"), "{r}");
+    let (_, r) = s.run(&["ax"]);
+    assert!(!r.to_string().contains("still open"), "said once: {r}");
 }
 
 /// A click on a link or a submit button waits for the page it loads only
@@ -3087,11 +3211,16 @@ fn a_snapshot_after_a_click_that_fetches_waits_for_the_fetch_not_the_window() {
     // was drawn and the read ended).
     let mut after_drawn = Vec::new();
     let mut said = Vec::new();
-    for _ in 0..3 {
+    let mut stalls = 0;
+    while after_drawn.len() < 3 {
         let r = s.ok(&["batch", &steps]);
         let results = r["results"].as_array().cloned().unwrap_or_default();
         let tree = results.iter().find(|v| v["do"] == "ax").and_then(|v| v["result"].as_str()).unwrap_or_default();
-        assert!(tree.contains("Alpha") && !tree.contains("Loading"), "{r}");
+        if !tree.contains("Alpha") {
+            stalls = fixture_stalled(&s, stalls, &r);
+            continue;
+        }
+        assert!(!tree.contains("Loading"), "{r}");
         let clock: Value = results
             .iter()
             .find(|v| v["do"].as_str().is_some_and(|d| d.starts_with("eval")))
@@ -3111,10 +3240,15 @@ fn a_snapshot_after_a_click_that_fetches_waits_for_the_fetch_not_the_window() {
     let _ = std::fs::remove_file(&steps);
 
     s.ok(&["set", "network-quiet", "800"]);
-    s.ok(&["goto", &format!("{}/click-fetch", site.url)]);
-    s.ok(&["click", "--role", "button", "--name", "Go"]);
-    let (ms, r) = timed(&s, &["ax"]);
-    assert!(r.as_str().unwrap_or("").contains("Alpha"), "{r}");
+    let ms = loop {
+        s.ok(&["goto", &format!("{}/click-fetch", site.url)]);
+        s.ok(&["click", "--role", "button", "--name", "Go"]);
+        let (ms, r) = timed(&s, &["ax"]);
+        if r.as_str().unwrap_or("").contains("Alpha") {
+            break ms;
+        }
+        stalls = fixture_stalled(&s, stalls, &r);
+    };
     assert!(ms >= 800.0, "a chosen window holds after a click: {ms} ms");
 
     // `eval --main` is for an Electron app's main process.

@@ -3710,6 +3710,16 @@ impl BrowserSession {
         self.active_tab().network_quiet_waited(quiet, max)
     }
 
+    /// [`Page::placeholder_wait`] on the active tab.
+    pub fn placeholder_wait(&self, max: Duration) -> (bool, Duration) {
+        self.active_tab().placeholder_wait(max)
+    }
+
+    /// [`Page::given_up`] on the active tab.
+    pub fn given_up(&self, placeholder: bool) -> Vec<(String, Duration)> {
+        self.active_tab().given_up(placeholder)
+    }
+
     /// [`Page::action_settle_wait`] on the active tab.
     pub fn action_settle_wait(&self, quiet: Duration, max: Duration) -> (bool, Duration) {
         self.active_tab().action_settle_wait(quiet, max)

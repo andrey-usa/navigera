@@ -20,7 +20,7 @@
 //! navigation ~15 ms after it. Tracking events costs nothing when nothing
 //! navigates (no fixed grace sleep per click).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -69,39 +69,85 @@ pub struct NavState {
     pub committed_at: Option<std::time::Instant>,
 }
 
-/// A fetch/XHR open this long is a long poll or a stream, not data the
-/// page is about to render: it stops holding a snapshot, and the URL's
-/// later requests (a long poll's reconnects) never hold one. A data request
-/// slower than this is what `wait` is for.
+/// A fetch/XHR the page sent on its own (as it loaded, on a timer) and open
+/// this long may be a long poll or a stream, not data the page is about to
+/// render: it stops holding a snapshot, and the URL's later requests of that
+/// kind (a long poll's reconnects) don't hold one. The same for any request
+/// this long after its response began: a body that keeps coming is a stream.
 const LONG_REQUEST: Duration = Duration::from_secs(1);
+
+/// An action's own request holds the snapshot after it this long: an answer
+/// in one to three seconds is an ordinary one for a search or a save, and a
+/// read before it shows the page as it was, or its placeholder. Past this a
+/// request is a long poll or a stream whoever sent it, and its URL's later
+/// requests hold nothing.
+pub(crate) const ACTION_LONG_REQUEST: Duration = Duration::from_secs(3);
+
+/// A request that starts this soon after one of the action's own ended is
+/// the action's too: a page chains a token's fetch and the data's.
+const ACTION_CHAIN: Duration = Duration::from_millis(250);
+
+/// A fetch/XHR in flight.
+#[derive(Clone, Debug)]
+pub struct Sent {
+    pub started: std::time::Instant,
+    /// Its method and URL without the query (`POST /collect`).
+    pub target: String,
+    /// The last action's own (see [`ACTION_REQUEST_WINDOW`]), not the page's.
+    pub by_action: bool,
+    /// When its response began: headers in, the body still coming.
+    pub answered: Option<std::time::Instant>,
+    /// A read that gave up on it has said so.
+    pub told: bool,
+}
+
+impl Sent {
+    /// Its response has just begun: the data is on its way, or in (a page
+    /// may draw it before the browser says the request has ended).
+    fn arriving(&self) -> bool {
+        self.answered.is_some_and(|t| t.elapsed() < LONG_REQUEST)
+    }
+
+    /// Open past the time a read waits for it.
+    fn long(&self) -> bool {
+        let limit = if self.by_action { ACTION_LONG_REQUEST } else { LONG_REQUEST };
+        self.started.elapsed() >= limit || self.answered.is_some_and(|t| t.elapsed() >= LONG_REQUEST)
+    }
+}
 
 /// A tab's in-flight `fetch`/XHR requests (`Network` events), so a read
 /// right after an action can wait for the data it triggered to arrive.
 #[derive(Clone, Debug, Default)]
 pub struct NetState {
-    /// request id -> when it started, its method and URL without the query
-    /// (`POST /collect`), and the quiet clock before it started (put back if
-    /// it turns out to be background traffic and nothing else moved it).
-    pub pending: HashMap<String, (std::time::Instant, String, Option<std::time::Instant>)>,
+    /// The requests that may hold a snapshot, by request id.
+    pub pending: HashMap<String, Sent>,
     /// Methods and URLs (without the query) whose requests are background
-    /// traffic: one
-    /// stayed open past [`LONG_REQUEST`] (a long poll, a stream), or the
-    /// server answered 202/204, no content (an analytics beacon). Their
-    /// requests neither hold a snapshot nor move the quiet clock.
-    pub background: std::collections::HashSet<String>,
-    /// Requests to those URLs in flight: request id -> when it started. No
-    /// wait holds on them, but a cover over the page may be a loading
-    /// overlay waiting on one (see [`Shared::fetching`]): a request that was
-    /// long once (a slow search) is background on every later visit.
-    pub background_pending: HashMap<String, std::time::Instant>,
+    /// traffic: one was a long poll or a stream (open past
+    /// [`ACTION_LONG_REQUEST`], or its body still coming when a read gave up
+    /// on it), or the server answered 202/204, no content (an analytics
+    /// beacon). Their requests neither hold a snapshot nor move the quiet
+    /// clock.
+    pub background: HashSet<String>,
+    /// Methods and URLs one of whose requests, sent by the page itself, was
+    /// open past [`LONG_REQUEST`]: a long poll or slow data, not known
+    /// which. The page's own requests there are background traffic; an
+    /// action's hold the snapshot after it as any other.
+    pub slow: HashSet<String>,
+    /// Background requests in flight, by request id. No wait holds on them,
+    /// but a cover over the page may be a loading overlay waiting on one
+    /// (see [`Shared::fetching`]), and so may a placeholder (see
+    /// [`Shared::may_bring_data`]): a request that was long once (a slow
+    /// search) is background on every later visit.
+    pub background_pending: HashMap<String, Sent>,
     /// When the last fetch/XHR started or ended, background traffic left
     /// out (see [`NetState::clock_moves`]).
     pub last: Option<std::time::Instant>,
     /// The recent moves of that clock: when, and which method and URL
-    /// moved it. A URL found to be background traffic later (a beacon's
-    /// 204 arriving after the next beacon started) is taken out again,
-    /// whatever order the events came in.
-    pub clock_moves: Vec<(std::time::Instant, String)>,
+    /// moved it, by the action's own request or not. A URL found to be
+    /// background traffic later (a beacon's 204 arriving after the next
+    /// beacon started) is taken out again, whatever order the events came
+    /// in.
+    pub clock_moves: Vec<(std::time::Instant, String, bool)>,
     /// URL without its query string -> when its last requests started (the
     /// last three), to tell a poll from data the page is waiting for.
     pub starts: HashMap<String, Vec<std::time::Instant>>,
@@ -122,40 +168,91 @@ pub struct NetState {
     /// When that action started: a request soon after it is the action's
     /// own (a "load more"), however much it looks like a poll.
     pub action_at: Option<std::time::Instant>,
+    /// When the last of the action's own requests ended: one that follows
+    /// at once is its own too (see [`ACTION_CHAIN`]).
+    pub action_request_ended: Option<std::time::Instant>,
 }
 
 impl NetState {
-    /// The quiet clock moves: `target` started or ended now.
-    fn touch(&mut self, target: &str) {
+    /// The quiet clock moves: a request to `target` started or ended now.
+    fn touch(&mut self, target: &str, by_action: bool) {
         let now = std::time::Instant::now();
-        self.clock_moves.retain(|(t, _)| now.duration_since(*t) < Duration::from_secs(10));
+        self.clock_moves.retain(|(t, ..)| now.duration_since(*t) < Duration::from_secs(10));
         if self.clock_moves.len() >= 64 {
             self.clock_moves.remove(0);
         }
-        self.clock_moves.push((now, target.to_string()));
+        self.clock_moves.push((now, target.to_string(), by_action));
         self.recompute_last();
     }
 
     /// The clock without the moves of what is now known to be background.
     fn recompute_last(&mut self) {
-        let background = &self.background;
-        self.last =
-            self.clock_moves.iter().filter(|(_, t)| t.is_empty() || !background.contains(t)).map(|(at, _)| *at).max();
+        let counts = |t: &str, by_action: bool| t.is_empty() || !self.is_background(t, by_action);
+        self.last = self.clock_moves.iter().filter(|(_, t, by)| counts(t, *by)).map(|(at, ..)| *at).max();
     }
 
-    /// Requests in flight that may still bring data the page renders: one
-    /// open past [`LONG_REQUEST`] is a long poll or a stream, and from now
-    /// on its URL is background traffic.
+    /// Whether requests to `target` are background traffic: anyone's to a
+    /// long poll's or a beacon's URL, the page's own to a slow one.
+    fn is_background(&self, target: &str, by_action: bool) -> bool {
+        self.background.contains(target) || (!by_action && self.slow.contains(target))
+    }
+
+    /// Requests in flight that may still bring data the page renders; one
+    /// open past its time ([`Sent::long`]) no longer does, and says so of
+    /// its URL.
     fn live_pending(&mut self) -> usize {
         let mut live = 0;
-        for (started, key, _) in self.pending.values() {
-            if started.elapsed() < LONG_REQUEST {
+        for sent in self.pending.values() {
+            if sent.long() {
+                learn(sent, &mut self.background, &mut self.slow);
+            } else {
                 live += 1;
-            } else if !key.is_empty() {
-                self.background.insert(key.clone());
             }
         }
         live
+    }
+
+    /// Whether data may still come from a request no wait holds on: the
+    /// page's own, open past [`LONG_REQUEST`] now or on an earlier visit,
+    /// or the action's own, a stream or to a URL that was a long poll. Not
+    /// one open past [`ACTION_LONG_REQUEST`], and not a poll.
+    fn may_bring_data(&self) -> bool {
+        let recent = |s: &Sent| s.started.elapsed() < ACTION_LONG_REQUEST;
+        self.pending.values().any(recent)
+            || self.background_pending.values().any(|s| {
+                recent(s) && (s.by_action || (self.slow.contains(&s.target) && !self.background.contains(&s.target)))
+            })
+    }
+
+    /// The document is gone, and its requests with it: a new one's requests
+    /// are not the old one's polls nor its last action's, and a wait on the
+    /// old document does not sync the new one.
+    fn new_document(&mut self) {
+        for (_, sent) in self.pending.drain().chain(self.background_pending.drain()) {
+            learn(&sent, &mut self.background, &mut self.slow);
+        }
+        self.starts.clear();
+        self.synced = None;
+        self.synced_seq = None;
+        self.action_at = None;
+        self.action_request_ended = None;
+    }
+}
+
+/// What a request's age says of its URL: past [`ACTION_LONG_REQUEST`] it
+/// was a long poll or a stream; one the page sent itself, past
+/// [`LONG_REQUEST`], may have been.
+fn learn(sent: &Sent, background: &mut HashSet<String>, slow: &mut HashSet<String>) {
+    let age = sent.started.elapsed();
+    let of = if age >= ACTION_LONG_REQUEST {
+        background
+    } else if age >= LONG_REQUEST && !sent.by_action {
+        slow
+    } else {
+        return;
+    };
+    if !sent.target.is_empty() && !of.contains(&sent.target) {
+        of.insert(sent.target.clone());
     }
 }
 
@@ -235,7 +332,7 @@ pub struct Shared {
     pub adopt_windows: std::sync::atomic::AtomicBool,
     /// Of those, the `<webview>`s inside an app's windows: tabs a session
     /// can select, never the one it goes on in by itself.
-    pub embedded: Mutex<std::collections::HashSet<String>>,
+    pub embedded: Mutex<HashSet<String>>,
     /// Page targets that went away (e.g. `window.close()`).
     pub destroyed: Mutex<Vec<String>>,
     /// session id -> target id, registered when a tab is attached. A page
@@ -264,7 +361,7 @@ pub struct Shared {
     /// itself, outside the tab's interception (see [`note_popup`]).
     pub popups_refused: Mutex<Vec<String>>,
     /// Frames announced by `Page.frameAttached` (iframes): not popups.
-    pub child_frames: Mutex<std::collections::HashSet<String>>,
+    pub child_frames: Mutex<HashSet<String>>,
     /// Events the watcher has handled (see [`Shared::caught_up`]).
     pub processed: std::sync::atomic::AtomicU64,
     /// Console, exceptions and network requests per tab.
@@ -618,7 +715,7 @@ fn browser_verdict(shared: &Shared, url: &str, frame_id: &str, resource_type: &s
     if allow.is_empty() {
         return None;
     }
-    let scopes: std::collections::HashSet<Scope> = shared.scopes.lock().unwrap().values().cloned().collect();
+    let scopes: HashSet<Scope> = shared.scopes.lock().unwrap().values().cloned().collect();
     if scopes.iter().any(|s| !allow.contains_key(s)) {
         return None;
     }
@@ -959,8 +1056,9 @@ impl Shared {
     }
 
     /// (fetch/XHR requests in flight, when the last one started or ended).
-    /// Requests open longer than [`LONG_REQUEST`] are long polls or streams,
-    /// not data the page is about to render: they don't count.
+    /// Requests open past their time ([`LONG_REQUEST`], an action's own
+    /// [`ACTION_LONG_REQUEST`]) are taken for long polls or streams, not data
+    /// the page is about to render: they don't count.
     pub fn net_state(&self, session_id: &str) -> (usize, Option<std::time::Instant>) {
         self.net.lock().unwrap().get_mut(session_id).map(|n| (n.live_pending(), n.last)).unwrap_or((0, None))
     }
@@ -970,16 +1068,48 @@ impl Shared {
     /// the page may be a loading overlay about to go (a click waits for one;
     /// see `Page::click`).
     pub fn fetching(&self, session_id: &str) -> usize {
-        let recent = |t: &std::time::Instant| t.elapsed() < Duration::from_secs(10);
-        self.net
-            .lock()
-            .unwrap()
-            .get(session_id)
-            .map(|n| {
-                n.pending.values().filter(|p| recent(&p.0)).count()
-                    + n.background_pending.values().filter(|t| recent(t)).count()
-            })
+        let recent = |s: &&Sent| s.started.elapsed() < Duration::from_secs(10);
+        let net = self.net.lock().unwrap();
+        net.get(session_id)
+            .map(|n| n.pending.values().chain(n.background_pending.values()).filter(recent).count())
             .unwrap_or(0)
+    }
+
+    /// Whether data the page is waiting for may still come from a request
+    /// [`Shared::net_state`] does not count (see [`NetState::may_bring_data`]).
+    pub fn may_bring_data(&self, session_id: &str) -> bool {
+        self.net.lock().unwrap().get(session_id).is_some_and(NetState::may_bring_data)
+    }
+
+    /// Whether a response has begun and not ended (see [`Sent::arriving`]).
+    pub fn arriving(&self, session_id: &str) -> bool {
+        let net = self.net.lock().unwrap();
+        net.get(session_id).is_some_and(|n| n.pending.values().chain(n.background_pending.values()).any(Sent::arriving))
+    }
+
+    /// The requests a read has given up on, said once each: (method and URL
+    /// without the query, how long it has been open), oldest first.
+    /// `placeholder`: the page still shows one, so those to URLs known to be
+    /// slow count too.
+    pub fn given_up(&self, session_id: &str, placeholder: bool) -> Vec<(String, Duration)> {
+        let mut net = self.net.lock().unwrap();
+        let Some(NetState { pending, background_pending, background, slow, .. }) = net.get_mut(session_id) else {
+            return Vec::new();
+        };
+        let awaited =
+            |s: &Sent| placeholder && (s.by_action || (slow.contains(&s.target) && !background.contains(&s.target)));
+        let mut open: Vec<(String, Duration)> = pending
+            .values_mut()
+            .filter(|s| s.long())
+            .chain(background_pending.values_mut().filter(|s| awaited(s)))
+            .filter(|s| !s.told && !s.target.is_empty() && !s.arriving())
+            .map(|s| {
+                s.told = true;
+                (s.target.clone(), s.started.elapsed())
+            })
+            .collect();
+        open.sort_by_key(|(_, age)| std::cmp::Reverse(*age));
+        open
     }
 
     /// (Requests started, requests in flight) on this tab, for the
@@ -1597,23 +1727,26 @@ fn note_network(shared: &Shared, method: &str, params: &Value, session: &str) {
                 let key = url.split(['?', '#']).next().unwrap_or("").to_string();
                 let method = params.pointer("/request/method").and_then(Value::as_str).unwrap_or("GET");
                 let target = if key.is_empty() { String::new() } else { format!("{method} {key}") };
-                let mut poll = state.background.contains(&target);
-                let by_action = state.action_at.is_some_and(|t| now.duration_since(t) <= ACTION_REQUEST_WINDOW);
+                let direct = state.action_at.is_some_and(|t| now.duration_since(t) <= ACTION_REQUEST_WINDOW);
+                let by_action = direct
+                    || state.action_request_ended.is_some_and(|t| now.duration_since(t) <= ACTION_CHAIN)
+                    || state.pending.values().any(|s| s.by_action && !s.long());
+                let mut poll = state.is_background(&target, by_action);
                 if !key.is_empty() {
                     let starts = state.starts.entry(key.clone()).or_default();
-                    poll |= !by_action && is_poll(starts, now);
+                    poll |= !direct && is_poll(starts, now);
                     starts.push(now);
                     if starts.len() > 3 {
                         starts.remove(0);
                     }
                 }
+                let sent = Sent { started: now, target: target.clone(), by_action, answered: None, told: false };
                 if poll {
-                    state.background_pending.insert(id.to_string(), now);
+                    state.background_pending.insert(id.to_string(), sent);
                 } else {
                     state.seq += 1;
-                    let before = state.last;
-                    state.pending.entry(id.to_string()).or_insert((now, target.clone(), before));
-                    state.touch(&target);
+                    state.pending.entry(id.to_string()).or_insert(sent);
+                    state.touch(&target, by_action);
                 }
             }
         }
@@ -1621,36 +1754,42 @@ fn note_network(shared: &Shared, method: &str, params: &Value, session: &str) {
         // that URL's requests are background traffic.
         "Network.responseReceived" => {
             let status = params.pointer("/response/status").and_then(Value::as_u64);
-            if let (Some(202 | 204), Some(id)) = (status, params.get("requestId").and_then(Value::as_str)) {
-                let mut net = shared.net.lock().unwrap();
-                if let Some(state) = net.get_mut(session) {
-                    if let Some((_, key, _)) = state.pending.remove(id) {
-                        if !key.is_empty() {
-                            // It never was data, nor are the same URL's
-                            // requests still out: none of them moves the
-                            // quiet clock, however the events interleaved.
-                            state.pending.retain(|_, (_, k, _)| *k != key);
-                            state.background.insert(key);
-                        }
-                        state.recompute_last();
-                    }
+            let Some(id) = params.get("requestId").and_then(Value::as_str) else { return };
+            let mut net = shared.net.lock().unwrap();
+            let Some(state) = net.get_mut(session) else { return };
+            if !matches!(status, Some(202 | 204)) {
+                let NetState { pending, background_pending, .. } = state;
+                if let Some(sent) = pending.get_mut(id).or_else(|| background_pending.get_mut(id)) {
+                    sent.answered = Some(std::time::Instant::now());
                 }
+            } else if let Some(Sent { target, .. }) = state.pending.remove(id) {
+                if !target.is_empty() {
+                    // It never was data, nor are the same URL's
+                    // requests still out: none of them moves the
+                    // quiet clock, however the events interleaved.
+                    state.pending.retain(|_, s| s.target != target);
+                    state.background.insert(target);
+                }
+                state.recompute_last();
             }
         }
         "Network.loadingFinished" | "Network.loadingFailed" => {
             if let Some(id) = params.get("requestId").and_then(Value::as_str) {
                 let mut net = shared.net.lock().unwrap();
                 if let Some(state) = net.get_mut(session) {
-                    state.background_pending.remove(id);
-                    if let Some((started, key, _)) = state.pending.remove(id) {
-                        if started.elapsed() >= LONG_REQUEST && !key.is_empty() {
-                            state.background.insert(key.clone());
+                    if let Some(sent) = state.background_pending.remove(id) {
+                        learn(&sent, &mut state.background, &mut state.slow);
+                    }
+                    if let Some(sent) = state.pending.remove(id) {
+                        learn(&sent, &mut state.background, &mut state.slow);
+                        if sent.by_action {
+                            state.action_request_ended = Some(std::time::Instant::now());
                         }
                         // A long poll's end is background too.
-                        if state.background.contains(&key) {
+                        if state.is_background(&sent.target, sent.by_action) {
                             state.recompute_last();
                         } else {
-                            state.touch(&key);
+                            state.touch(&sent.target, sent.by_action);
                         }
                     }
                 }
@@ -1983,13 +2122,7 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
                 "Page.frameStartedLoading" => {
                     // The old document's requests die with it.
                     if let Some(net) = shared.net.lock().unwrap().get_mut(session) {
-                        net.pending.clear();
-                        net.background_pending.clear();
-                        // A new document's requests are not the old one's polls,
-                        // and a wait on the old document does not sync the new one.
-                        net.starts.clear();
-                        net.synced = None;
-                        net.synced_seq = None;
+                        net.new_document();
                     }
                     state.loading = true;
                     state.dom_ready = false;
@@ -2071,6 +2204,123 @@ mod tests {
         ev("Network.requestWillBeSent", sent("3"));
         assert_eq!(shared.net_state("s").0, 1);
         assert!(shared.action_traffic_seen("s", 0));
+    }
+
+    /// `sent` as if it had been open for `age`.
+    fn aged(age: Duration, by_action: bool) -> Sent {
+        let started = std::time::Instant::now().checked_sub(age).expect("a clock older than the test");
+        Sent { started, target: "GET http://x.test/api".into(), by_action, answered: None, told: false }
+    }
+
+    /// An action's own request holds a read past the second one of the
+    /// page's does, to three seconds; one whose body keeps coming a second
+    /// after its response began is a stream whoever sent it.
+    #[test]
+    fn an_actions_own_request_holds_a_read_longer_than_the_pages() {
+        let s = Duration::from_secs_f64;
+        assert!(!aged(s(0.5), false).long() && aged(s(1.1), false).long());
+        assert!(!aged(s(1.1), true).long() && !aged(s(2.5), true).long() && aged(s(3.1), true).long());
+        let mut stream = aged(s(1.5), true);
+        stream.answered = std::time::Instant::now().checked_sub(s(1.2));
+        assert!(stream.long(), "a body still coming");
+        stream.answered = std::time::Instant::now().checked_sub(s(0.2));
+        assert!(!stream.long(), "a slow answer that has just begun");
+    }
+
+    /// One slow answer to an action does not make its URL background
+    /// traffic: the next action's request there is waited for. A long poll
+    /// makes it so for everyone, and the page's own slow request for the
+    /// page's own only.
+    #[test]
+    fn a_slow_answer_is_not_a_long_poll() {
+        let s = Duration::from_secs_f64;
+        let shared = Shared::default();
+        let ev = |method: &str, params: Value| note_network(&shared, method, &params, "s");
+        let sent = |id: &str| json!({ "requestId": id, "type": "Fetch", "request": { "url": "http://x.test/api?q=1", "method": "GET" } });
+        let put = |id: &str, sent: Sent| {
+            shared.net.lock().unwrap().entry("s".into()).or_default().pending.insert(id.into(), sent);
+        };
+        let ends = |id: &str| ev("Network.loadingFinished", json!({ "requestId": id }));
+        // The action's own, 1.5 s: the next one still counts.
+        put("a", aged(s(1.5), true));
+        assert_eq!(shared.net_state("s").0, 1);
+        ends("a");
+        shared.mark_action("s", 0);
+        ev("Network.requestWillBeSent", sent("b"));
+        assert_eq!(shared.net_state("s").0, 1);
+        assert!(shared.action_traffic_seen("s", 0));
+        ends("b");
+        // The page's own, 1.5 s: background from the page, not from an action.
+        put("c", aged(s(1.5), false));
+        assert_eq!(shared.net_state("s").0, 0);
+        assert!(shared.may_bring_data("s"), "slow data or a long poll: the page may be waiting for it");
+        ends("c");
+        let ago = std::time::Instant::now().checked_sub(s(5.0));
+        let at = |t| {
+            let mut net = shared.net.lock().unwrap();
+            let state = net.get_mut("s").unwrap();
+            (state.action_at, state.action_request_ended) = (t, None);
+        };
+        at(ago);
+        ev("Network.requestWillBeSent", sent("d"));
+        assert_eq!(shared.net_state("s").0, 0);
+        ends("d");
+        shared.mark_action("s", 0);
+        ev("Network.requestWillBeSent", sent("e"));
+        assert_eq!(shared.net_state("s").0, 1);
+        ends("e");
+        // Open past three seconds, whoever sent it: background for all.
+        put("f", aged(s(3.5), true));
+        assert_eq!(shared.net_state("s").0, 0);
+        assert!(!shared.may_bring_data("s"));
+        shared.mark_action("s", 0);
+        ev("Network.requestWillBeSent", sent("g"));
+        // `f` is still in flight and not counted; `g` is not either.
+        assert_eq!(shared.net_state("s").0, 0);
+    }
+
+    /// A request that follows the action's own is the action's too, a
+    /// second after the action or later: a token's fetch, then the data's.
+    #[test]
+    fn a_request_chained_to_the_actions_is_the_actions() {
+        let shared = Shared::default();
+        let ev = |method: &str, params: Value| note_network(&shared, method, &params, "s");
+        let sent = |id: &str| json!({ "requestId": id, "type": "Fetch", "request": { "url": format!("http://x.test/{id}"), "method": "GET" } });
+        let by_action = |id: &str| shared.net.lock().unwrap()["s"].pending[id].by_action;
+        ev("Network.requestWillBeSent", sent("page"));
+        assert!(!by_action("page"));
+        shared
+            .net
+            .lock()
+            .unwrap()
+            .get_mut("s")
+            .unwrap()
+            .pending
+            .insert("token".into(), aged(Duration::from_millis(1500), true));
+        ev("Network.requestWillBeSent", sent("beside"));
+        assert!(by_action("beside"), "sent while the action's own is out");
+        for id in ["token", "beside"] {
+            ev("Network.loadingFinished", json!({ "requestId": id }));
+        }
+        ev("Network.requestWillBeSent", sent("data"));
+        assert!(by_action("data"), "sent as the action's own ended");
+    }
+
+    /// What a read gave up on is said once, the oldest first.
+    #[test]
+    fn a_request_given_up_on_is_said_once() {
+        let shared = Shared::default();
+        {
+            let mut net = shared.net.lock().unwrap();
+            let state = net.entry("s".into()).or_default();
+            state.pending.insert("a".into(), aged(Duration::from_millis(1200), false));
+            state.pending.insert("b".into(), aged(Duration::from_millis(3200), true));
+            state.pending.insert("c".into(), aged(Duration::from_millis(1200), true));
+        }
+        let open = shared.given_up("s", false);
+        assert_eq!(open.len(), 2, "{open:?}");
+        assert!(open[0].1 > open[1].1);
+        assert!(shared.given_up("s", false).is_empty());
     }
 
     #[test]
