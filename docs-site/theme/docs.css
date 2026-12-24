@@ -1,0 +1,76 @@
+/* The docs pages, over the start page's landing/site.css: its colours, type,
+   header, footer and terminal are used as they are; here is what only the docs have. */
+.docs .hidden{display:none}
+.docs .top nav{margin-left:0}
+.find{order:1;min-height:44px;padding:0 14px;border:1.5px solid var(--line);border-radius:6px;background:var(--paper);color:var(--soft);font:16px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;cursor:pointer}
+.top nav{order:2}.find:hover{border-color:var(--teal);color:var(--ink)}
+html:not(.js) :is(.find,#pages-toggle){display:none}
+kbd{font:.82em/1 var(--mono);padding:3px 7px;border:1px solid var(--line);border-radius:5px;background:var(--paper);color:var(--ink);white-space:nowrap}
+.find kbd{margin-left:6px;color:var(--soft)}
+/* search */
+#mdbook-search-wrapper{padding-bottom:22px}
+#mdbook-searchbar{width:100%;min-height:50px;padding:0 16px;font:18px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:var(--paper);border:1.5px solid var(--teal);border-radius:8px}
+#mdbook-searchresults-outer{margin-top:14px;max-height:60vh;overflow-y:auto}
+#mdbook-searchresults-header{color:var(--soft);font-size:15px}
+#mdbook-searchresults{list-style:none;margin:6px 0 0;padding:0}
+#mdbook-searchresults li{padding:12px 10px;border-top:1px solid var(--line)}#mdbook-searchresults li.focus{background:var(--paper)}
+#mdbook-searchresults a{font-weight:600}#mdbook-searchresults .teaser{display:block;color:var(--soft);font-size:15px;margin-top:3px}
+#mdbook-searchresults .teaser em{font-style:normal;font-weight:650;color:var(--ink)}
+mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
+/* the page list and the page */
+.shell{display:grid;grid-template-columns:256px minmax(0,1fr);gap:0 clamp(36px,5vw,72px);align-items:start}
+#pages-toggle{display:none}
+#mdbook-sidebar{position:sticky;top:0;max-height:100vh;overflow-y:auto;overscroll-behavior:contain;padding-block:34px 40px;font-size:15.5px;line-height:1.4;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+#mdbook-sidebar ol{list-style:none;margin:0;padding:0}
+#mdbook-sidebar .part-title{font:500 16px/1.3 Poppins,system-ui,sans-serif;margin:24px 0 4px}
+#mdbook-sidebar a{display:block;position:relative;padding:6px 0 6px 20px;color:var(--soft);text-decoration:none}
+#mdbook-sidebar a:hover{color:var(--ink);text-decoration:underline}
+/* the page you are on, as the start page draws a route: a line from the open ring to the orange end */
+#mdbook-sidebar a.active{color:var(--ink);font-weight:600}
+#mdbook-sidebar a.active::before{content:"";position:absolute;left:0;top:11px;width:11px;height:11px;border-radius:50%;background:var(--signal)}
+#mdbook-sidebar .on-this-page{margin:2px 0 8px 4.5px;border-left:2px solid var(--teal)}
+#mdbook-sidebar .on-this-page a{padding:4px 0 4px 14px;font-size:14.5px}
+#mdbook-sidebar .on-this-page a[aria-current]{color:var(--teal);font-weight:600}
+#mdbook-content{padding-block:44px clamp(48px,6vw,88px);max-width:920px}
+/* the text */
+.docs main>*+*{margin-top:16px}
+.docs main h1{font-size:clamp(34px,4vw,50px);line-height:1.08}
+.docs main h1+p{font-size:clamp(18px,1.5vw,20px);color:var(--soft)}
+.docs main>h2{font-size:clamp(24px,2.3vw,30px);line-height:1.2;margin-top:56px}
+.docs main>h3{font-size:20px;margin-top:36px}.docs main>h4{font-size:17px;line-height:1.4;margin-top:28px}
+.docs main :is(h1,h2,h3,h4) code{font-size:.86em;font-weight:600;letter-spacing:0}
+.docs main :is(h1,h2,h3,h4) a.header{color:inherit;text-decoration:none}
+.docs main :is(h2,h3,h4) a.header:hover::after{content:" #";color:var(--teal)}
+.docs main :is(ul,ol){padding-left:24px;max-width:72ch}.docs main li+li{margin-top:7px}.docs main li>:is(ul,ol,p,.copy){margin-top:7px}
+.docs main li::marker{color:var(--teal)}
+.docs main p{max-width:72ch}
+.docs main :is(p,li,td,th,summary)>code,.docs main a code{background:var(--tile);border-radius:4px;padding:2px 5px}
+.docs main hr{border:0;border-top:1px solid var(--line);margin-top:52px}
+.docs main small{color:var(--soft);font-size:15px}
+.docs main blockquote{margin-inline:0;padding:4px 0 4px 18px;border-left:3px solid var(--teal)}
+/* code: the start page's terminal, with its copy button */
+.docs main :is(pre,.copy){margin-top:18px}.docs main .copy pre{margin:0}
+.docs main pre{background:var(--term);color:var(--term-ink);border-radius:8px;padding:15px 16px;font:14.5px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.docs main pre code{font:inherit;overflow-wrap:inherit}
+.docs main .copy.wide pre{white-space:pre;overflow-wrap:normal;overflow-x:auto;scrollbar-width:thin;scrollbar-color:#3d5c61 transparent}
+.docs main pre b{color:#fff;font-weight:600}.docs main pre i{font-style:normal;color:var(--term-soft)}.docs main pre em{font-style:normal;color:var(--term-new)}
+.docs .copy button{display:flex;justify-content:center;align-items:flex-start;padding:15px 0 0;line-height:1.5}
+/* tables: a wide one scrolls in its own box */
+.table-wrapper{overflow-x:auto;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+.docs main table{margin-top:0;font-size:16px;line-height:1.5}
+.docs main :is(th,td){text-align:left;padding:11px 20px 11px 0;min-width:8ch}.docs main :is(th,td):first-child{min-width:13ch}.docs main :is(th,td):last-child{padding-right:0}
+.docs main thead th{border:0;vertical-align:bottom;line-height:1.35}.docs main tbody tr:first-child :is(th,td){font-weight:400;color:inherit}
+.docs main :is(th,td)[style*=right]{font-variant-numeric:tabular-nums}
+.docs main td code{overflow-wrap:break-word}
+/* the way on */
+.turn{display:flex;flex-wrap:wrap;gap:12px;margin-top:44px}
+.turn a{flex:1 1 240px;max-width:50%;padding:14px 18px;border:1.5px solid var(--line);border-radius:8px;font-weight:600;text-decoration:none}
+.turn a:hover{border-color:var(--teal);text-decoration:underline}.turn a[rel=next]{margin-left:auto;text-align:right}
+.turn span{display:block;color:var(--soft);font-size:15px;font-weight:400}
+@media(max-width:900px){
+.shell{display:block}.docs #pages-toggle{display:inline-flex;margin-top:20px;background:transparent;color:var(--teal);font:600 16px system-ui,sans-serif;cursor:pointer}
+#mdbook-sidebar{display:none;position:static;max-height:none;padding-block:4px 20px;border-bottom:1px solid var(--line)}#mdbook-sidebar.open{display:block}
+html:not(.js) #mdbook-sidebar{display:block}#mdbook-sidebar a{padding-block:10px}#mdbook-sidebar a.active::before{top:15px}
+#mdbook-content{padding-top:26px}}
+@media(max-width:560px){.find kbd{display:none}.docs .top nav{flex-basis:100%}.docs main pre{font-size:13.5px;padding:13px 12px}.docs main table{font-size:15px}.turn a{max-width:none;flex-basis:100%}}
+@media print{.docs>:is(header,footer),.shell>:not(#mdbook-content),.turn,.copy button{display:none}.shell{display:block}.docs main pre{background:none;color:#000;border:1px solid #bbb}.docs main pre :is(b,i,em){color:inherit}}
