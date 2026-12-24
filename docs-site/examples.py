@@ -5,16 +5,17 @@
   python3 docs-site/examples.py --binary target/release/navigera --write [PAGE...]
   python3 docs-site/examples.py --binary target/release/navigera --reference [docs]
 
-A page under docs/ takes part when it has a `<!-- run -->` line. Every `$ `
-line of its ```console blocks is then run, in order, in one shell, against the
-demo shop (bench/site/server.py), which the docs write as localhost:3000, and
-what it prints must be what the page shows under it. Each page has a shop and
-a browser of its own, so several run at once (--jobs). Numbers may differ (a
-size, a time), and so may refs: the page's own are followed from the output
-they are in to the commands that use them. `…` in an output stands for any
-text, and a line of its own for any lines. --write puts what a command prints
-where the page has a `?` line (`? 12`: its first 12 lines). A session on
-Lightpanda, Moli or Obscura is left out where that browser isn't installed.
+A page under docs/ takes part when it has a `<!-- run -->` line. Every `$ ` line
+of its ```console blocks is then run, in order, in one shell, against the demo
+shop (bench/site/server.py), which the docs write as localhost:3000, and what it
+prints must be what the page shows under it. Each page has a shop and a browser
+of its own, so several run at once (--jobs). Numbers may differ (a size, a
+time), and so may refs: the page's own are followed from the output they are in
+to the commands that use them. A `note:` line may come with a later command than
+on the page. `…` in an output stands for any text, and a line of its own for any
+lines. --write puts what a command prints where the page has a `?` line (`? 12`:
+its first 12 lines). A session on Lightpanda, Moli or Obscura is left out where
+that browser isn't installed.
 
 In a page, on lines of their own:
 
@@ -216,7 +217,7 @@ def run_page(page, binary, write):
             printed = printed.replace(a, b)
         return printed
 
-    out, problems, refs, count, missing, without = [], [], {}, 0, None, []
+    out, problems, refs, count, missing, without, owed = [], [], {}, 0, None, [], []
     try:
         for piece in parse(text):
             if piece[0] == "line":
@@ -250,7 +251,17 @@ def run_page(page, binary, write):
                     problems.append(f"$ {command}\n      has no output yet: --write puts it in")
                 continue
             out += shown
-            if not pattern(shown).fullmatch("\n".join(got)):
+            # A note tells what the page did meanwhile: on a slow machine it comes with a later command.
+            for note in owed[:]:
+                line = next((g for g in got if pattern([note]).fullmatch(g)), None)
+                if line is not None:
+                    got.remove(line)
+                    owed.remove(note)
+            notes = [line for line in shown if line.startswith("note: ")]
+            rest = [line for line in shown if line not in notes]
+            if notes and pattern(rest).fullmatch("\n".join(got)):
+                owed += notes
+            elif not pattern(shown).fullmatch("\n".join(got)):
                 diff = difflib.unified_diff(shown, got, "the page", "printed", lineterm="", n=1)
                 problems.append(f"$ {command}\n" + "\n".join("      " + d for d in list(diff)[:40]))
                 continue
@@ -273,6 +284,7 @@ def run_page(page, binary, write):
         site.stop()
         time.sleep(0.1)
         shutil.rmtree(tmp, ignore_errors=True)
+    problems += [f"{note}\n      this never came" for note in owed]
     if write and "\n".join(out) != text:
         page.write_text("\n".join(out), encoding="utf-8")
     return count, problems, without

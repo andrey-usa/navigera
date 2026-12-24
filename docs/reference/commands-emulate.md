@@ -124,6 +124,7 @@ It looks inside the page's own frames, but not inside frames from other sites.
 
 Prints the page's Web Vitals as the browser measured them: how fast it showed something, how much it jumped around, how quickly it answered a click.
 
+<!-- run: navigera -s shop cookies set consent 1 -->
 <!-- run: navigera -s shop goto localhost:3000/shop -->
 ```console
 $ navigera -s shop --pretty vitals
