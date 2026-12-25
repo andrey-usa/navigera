@@ -44,7 +44,7 @@ pub use events::{
 };
 pub(crate) use page::PLACEHOLDER_WORDS;
 pub use page::{
-    locate_fn as locate_js, presses, AxOptions, ClickOptions, Locator, Page, RawCdp, Restated, Target, DEEP,
+    locate_fn as locate_js, presses, AxOptions, ClickOptions, Locator, Page, Pressed, RawCdp, Restated, Target, DEEP,
     DEFAULT_ELEMENT_WAIT,
 };
 pub use transport::electron_exit_note;

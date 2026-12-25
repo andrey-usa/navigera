@@ -134,7 +134,7 @@ Every line is checked before the first one runs. The batch stops at the first st
 
 ## history
 
-Lists what the session did, oldest first: pages opened, clicks, typing. It keeps the last 1,000 steps, and leaves out reads.
+Lists what the session did, oldest first: pages opened, clicks, typing. It keeps the last 1,000 steps, and leaves out reads. A password or a one-time code you typed shows as `***`.
 
 <!-- run: navigera -s shop reset -->
 <!-- run: navigera -s shop history --clear -->

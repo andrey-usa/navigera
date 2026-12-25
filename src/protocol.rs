@@ -1408,7 +1408,7 @@ const OPS: &[(&str, &str, &str)] = &[
     ("cdp", "<Domain.method> ['{json}'] [--browser] [--listen <Domain.event,...> [--for <ms>]] | --list [<Domain>[.<name>]]", "send a raw Chrome DevTools Protocol command and print Chrome's answer, for what no command here covers (a trace, coverage, an animation paused); on the active tab, or the browser's own connection with --browser; --listen collects the events so named (Domain.* for a whole domain) for --for ms (default 1000, at most 60000, 1000 events); --list reads the running browser's own protocol: its domains, a domain's commands, events and types, or one of them with its parameters; refused for the few that would cut navigera off from its tabs (Page.disable, Target.detachFromTarget, Browser.close), in a session with --allow-domains, and over MCP unless NAVIGERA_MCP_ALLOW_CDP=1"),
     ("status", "", "the session as JSON: version, engine, executable (the browser binary), endpoint (\"pipe\": a private pipe; else the DevTools address), attached (true: a browser that stays open when the session quits, from --attach or --profile), tab (the active one), tabs, url, title"),
     ("locate", "<target>", "the locators that find an element again, most stable first, each checked on the page (to turn refs into tests)"),
-    ("history", "[--clear]", "the actions this session ran, a ref's with the locators of its element (bitti, the test runner built on navigera, turns it into a test with `from-session`)"),
+    ("history", "[--clear]", "the actions this session ran, a ref's with the locators of its element, a typed password as *** (bitti, the test runner built on navigera, turns it into a test with `from-session`)"),
     ("back", "", "history back"),
     ("forward", "", "history forward"),
     ("reload", "", "reload the page"),
@@ -2443,10 +2443,8 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
                      otpauth:// URI), as in `navigera totp SHOP_TOTP`",
                 );
             };
-            if let Some(extra) = args.front() {
-                return invalid(format!(
-                    "unexpected argument {extra:?} after totp: it takes the variable's name only, never the secret itself"
-                ));
+            if args.front().is_some() {
+                return invalid("totp takes the variable's name only, never the secret itself");
             }
             return parsed(config, None, false, Some(Local::Totp { env }));
         }
@@ -3252,6 +3250,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
     if let Some(extra) = args.front() {
         let hint = if extra.starts_with("--") {
             format!("\n{}", op_usage(&program, &op).unwrap_or_default())
+        } else if command.typed().is_some() {
+            // A word of a password with spaces, perhaps: not printed.
+            return invalid(format!("`{op}` takes one value: quote it when it has spaces"));
         } else {
             " (quote arguments that contain spaces)".to_string()
         };
@@ -3439,6 +3440,9 @@ pub struct Driver {
     /// a recorded command's state, for its history entry: `None` inside
     /// while the command recorded asks for it and no state was read yet.
     said: std::cell::RefCell<Option<Option<Value>>>,
+    /// The command running typed a secret (a password, a one-time code):
+    /// `history` says so and leaves the value out.
+    typed_secret: std::cell::Cell<bool>,
     /// The command running is an action whose change report will wait one
     /// turn of the page's event loop (see `page_change`): its state read
     /// asks for the turn first, so the two share a round trip.
@@ -4349,6 +4353,7 @@ impl Driver {
                 aside: Aside::default(),
                 inner_read: false,
                 said: Default::default(),
+                typed_secret: Default::default(),
                 turn_wanted: Default::default(),
                 doc_seen: Default::default(),
                 doc_said: Default::default(),
@@ -4379,6 +4384,7 @@ impl Driver {
                 aside: Aside::default(),
                 inner_read: false,
                 said: Default::default(),
+                typed_secret: Default::default(),
                 turn_wanted: Default::default(),
                 doc_seen: Default::default(),
                 doc_said: Default::default(),
@@ -4417,6 +4423,7 @@ impl Driver {
             aside: Aside::default(),
             inner_read: false,
             said: Default::default(),
+            typed_secret: Default::default(),
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
             doc_said: Default::default(),
@@ -4458,6 +4465,7 @@ impl Driver {
             aside: Aside::default(),
             inner_read: false,
             said: Default::default(),
+            typed_secret: Default::default(),
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
             doc_said: Default::default(),
@@ -4512,6 +4520,7 @@ impl Driver {
             aside: Aside::default(),
             inner_read: false,
             said: Default::default(),
+            typed_secret: Default::default(),
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
             doc_said: Default::default(),
@@ -5078,12 +5087,7 @@ impl Driver {
     /// could see changed. None when the action navigated or changed tabs
     /// (the state says so), or there is no earlier look at this document.
     fn page_change(&mut self, command: &Command, short: &Value) -> Option<Value> {
-        let typed = match command {
-            Command::Fill { value, .. } | Command::Type { value, .. } | Command::InsertText { value, .. } => {
-                Some(value.as_str())
-            }
-            _ => None,
-        };
+        let typed = command.typed();
         if !reports_page_change(command)
             || short.get("url").is_some()
             || short.get("title").is_some()
@@ -5685,6 +5689,7 @@ impl Driver {
             || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         let mut entry = command.recorded().then(|| json!({ "command": command, "at": at() }));
         *self.said.borrow_mut() = entry.is_some().then_some(None);
+        self.typed_secret.set(false);
         self.session.turn_drop();
         self.turn_wanted.set(
             self.compact
@@ -5694,9 +5699,6 @@ impl Driver {
         );
         if let (Some(e), Some(r)) = (entry.as_mut(), command.clone().target_mut().and_then(|t| t.node_ref)) {
             let found = self.session.locate(&Target::Ref(r), Some(2000.0)).ok();
-            if found.as_ref().is_some_and(|v| v["secret"] == true) {
-                e["secret"] = json!(true);
-            }
             e["locators"] = found.and_then(|v| v.get("locators").cloned()).unwrap_or_else(|| json!([]));
         }
         // An `eval` is tried as a read first: when V8 shows it changes
@@ -5841,6 +5843,10 @@ impl Driver {
             // same click again, once the page is ready for it).
             if r.get("no_effect").is_some() {
                 e["no_effect"] = json!(true);
+            }
+            if self.typed_secret.take() {
+                e["secret"] = json!(true);
+                hide_typed(&mut e["command"]);
             }
             // What the page says after it: its heading, and messages it
             // announces (what a test would check next). A state read posted
@@ -6248,11 +6254,12 @@ impl Driver {
             }
             Command::Fill { target, value, timeout_ms, keys, force } => {
                 let t = target.target("fill")?;
-                if *keys {
-                    s.fill_keys(&t, value, *force, *timeout_ms).map_err(|e| on_target("fill", &t, e))?;
+                let secret = if *keys {
+                    s.fill_keys(&t, value, *force, *timeout_ms)
                 } else {
-                    s.fill_target(&t, value, *force, *timeout_ms).map_err(|e| on_target("fill", &t, e))?;
-                }
+                    s.fill_target(&t, value, *force, *timeout_ms)
+                };
+                self.typed_secret.set(secret.map_err(|e| on_target("fill", &t, e))?);
                 Ok(self.state_json())
             }
             Command::Select { target, value, timeout_ms, add } => {
@@ -6264,16 +6271,17 @@ impl Driver {
             }
             Command::Press { key, target, timeout_ms } => {
                 let t = target.optional("press")?;
-                let invalid = s.press(t.as_ref(), key, *timeout_ms).map_err(|e| e.context(format!("press {key}")))?;
+                let pressed = s.press(t.as_ref(), key, *timeout_ms).map_err(|e| e.context(format!("press {key}")))?;
+                self.typed_secret.set(pressed.secret);
                 let mut state = self.state_json();
-                if let Some(bad) = invalid {
+                if let Some(bad) = pressed.invalid {
                     state["not_submitted"] = json!(not_submitted(&bad));
                 }
                 Ok(state)
             }
             Command::Type { value, target, timeout_ms } => {
                 let t = target.optional("type")?;
-                s.type_text(t.as_ref(), value, *timeout_ms).map_err(|e| e.context("type"))?;
+                self.typed_secret.set(s.type_text(t.as_ref(), value, *timeout_ms).map_err(|e| e.context("type"))?);
                 Ok(self.state_json())
             }
             Command::Scroll { target, by, to, timeout_ms } => {
@@ -6898,16 +6906,17 @@ impl Driver {
                 Ok(state)
             }
             Command::KeyDown { key } => {
-                s.key_event(key, true).map_err(|e| e.context("keydown"))?;
+                self.typed_secret.set(s.key_event(key, true).map_err(|e| e.context("keydown"))?);
                 Ok(json!({ "down": key }))
             }
             Command::KeyUp { key } => {
-                s.key_event(key, false).map_err(|e| e.context("keyup"))?;
+                self.typed_secret.set(s.key_event(key, false).map_err(|e| e.context("keyup"))?);
                 Ok(json!({ "up": key }))
             }
             Command::InsertText { value, target, timeout_ms } => {
                 let t = target.optional("insert-text")?;
-                s.insert_text(t.as_ref(), value, *timeout_ms).map_err(|e| e.context("insert-text"))?;
+                let secret = s.insert_text(t.as_ref(), value, *timeout_ms).map_err(|e| e.context("insert-text"))?;
+                self.typed_secret.set(secret);
                 Ok(self.state_json())
             }
             Command::Url {} => Ok(self.state_json()),
@@ -7213,6 +7222,17 @@ impl Command {
             | Command::InsertText { target, .. }
             | Command::Screenshot { target, .. } => Some(target),
             Command::Ax { scope, .. } => Some(scope),
+            _ => None,
+        }
+    }
+
+    /// The text this command types. It may be a password, so no message
+    /// quotes it.
+    fn typed(&self) -> Option<&str> {
+        match self {
+            Command::Fill { value, .. } | Command::Type { value, .. } | Command::InsertText { value, .. } => {
+                Some(value)
+            }
             _ => None,
         }
     }
@@ -8063,12 +8083,22 @@ fn webmcp_tool_json(t: &Value) -> Value {
     out
 }
 
-/// One step of a `batch`: where it was written and the command.
+/// One step of a `batch`: where it was written, the command, and the line
+/// as a message quotes it, `***` for what it types.
 #[derive(Debug, Clone)]
 pub struct BatchStep {
     pub line: usize,
     pub text: String,
     pub command: Command,
+}
+
+/// Leave out what a command (as JSON) types: `***` in its place.
+fn hide_typed(command: &mut Value) {
+    for typed in ["value", "key"] {
+        if let Some(v) = command.get_mut(typed) {
+            *v = json!("***");
+        }
+    }
 }
 
 /// Split a command line the way a POSIX shell would for plain words:
@@ -8147,27 +8177,40 @@ pub fn batch_steps(text: &str) -> Result<Vec<BatchStep>, String> {
                 Value::Array(items) => items,
                 one => vec![one],
             };
-            for op in ops {
-                let text = op.to_string();
+            for mut op in ops {
                 let command: Command =
-                    serde_json::from_value(op).map_err(|e| format!("line {line}: not a command: {e}"))?;
-                steps.push(BatchStep { line, text, command });
+                    serde_json::from_value(op.clone()).map_err(|e| format!("line {line}: not a command: {e}"))?;
+                if command.typed().is_some() {
+                    hide_typed(&mut op);
+                }
+                steps.push(BatchStep { line, text: op.to_string(), command });
             }
             continue;
         }
         let words = split_words(t).map_err(|e| format!("line {line}: {e}"))?;
-        let argv = std::iter::once("navigera".to_string()).chain(words);
+        let argv = std::iter::once("navigera".to_string()).chain(words.iter().cloned());
         let parsed = match parse_args(argv) {
             Ok(parsed) => parsed,
             Err(ArgsError::Help(_)) => return Err(format!("line {line}: help is not a step: {t}")),
             Err(ArgsError::Invalid(e)) => return Err(format!("line {line}: {e}")),
+        };
+        let t = match parsed.command.as_ref().and_then(Command::typed) {
+            None => t.to_string(),
+            Some(typed) => {
+                let quoted = |w: &String| match w.strip_prefix("--value=").unwrap_or(w) {
+                    v if v == typed => w.replace(typed, "***"),
+                    _ if w.contains(char::is_whitespace) => format!("{w:?}"),
+                    _ => w.clone(),
+                };
+                words.iter().map(quoted).collect::<Vec<_>>().join(" ")
+            }
         };
         if parsed.config.session.is_some() {
             return Err(format!("line {line}: a step can't name a session (the batch runs on one): {t}"));
         }
         match parsed.command {
             Some(command) if parsed.local.is_none() && !parsed.start && !parsed.mcp => {
-                steps.push(BatchStep { line, text: t.to_string(), command })
+                steps.push(BatchStep { line, text: t, command })
             }
             _ => {
                 return Err(format!(
@@ -10173,6 +10216,42 @@ mod tests {
         );
         let click = Command::KeyDown { key: "a".into() };
         assert_eq!(with_change(&click, &json!("ok"), "+ text: x".into()), "+ text: x");
+    }
+
+    /// The text may be a password: no message about a step quotes it.
+    #[test]
+    fn a_message_never_quotes_what_a_step_types() {
+        let steps = batch_steps(
+            "fill --label Password 'my hunter2'\n\
+             type --value=hunter2\n\
+             fill --label 'New password' hunter2 --keys\n\
+             {\"op\":\"insert-text\",\"value\":\"hunter2\"}\n\
+             {\"op\":\"press\",\"key\":\"Enter\"}\n\
+             click --text 'Sign in'",
+        )
+        .unwrap();
+        let shown: Vec<&str> = steps.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            shown,
+            [
+                "fill --label Password ***",
+                "type --value=***",
+                "fill --label \"New password\" *** --keys",
+                r#"{"op":"insert-text","value":"***"}"#,
+                r#"{"key":"Enter","op":"press"}"#,
+                "click --text 'Sign in'",
+            ]
+        );
+        // The command itself still has it.
+        assert_eq!(steps[0].command.typed(), Some("my hunter2"));
+        assert_eq!(steps[3].command.typed(), Some("hunter2"));
+        // Nor does one about a line that isn't a step, or a value in two words.
+        for (line, says) in
+            [("-s shop fill --label Password hunter2", "can't name a session"), ("fill 4 my hunter2", "quote it")]
+        {
+            let e = batch_steps(line).unwrap_err();
+            assert!(e.contains(says) && !e.contains("hunter2"), "{e}");
+        }
     }
 
     #[test]

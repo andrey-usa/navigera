@@ -10,6 +10,7 @@ The docs are written anew, reads wait better for slow pages, and `--allow-domain
 
 - `--allow-domains` now covers every way a page has to reach another site: WebSocket, WebRTC, WebTransport, shared and service workers, and pages that Chrome loads ahead of time. Until now it checked only what a page opened and loaded, and Chrome still looked up the names of refused sites. [Where it covers less](https://navigera.dev/guides/allow-domains.html#where-it-covers-less), `start` and `status` say so.
 - `show`, `hide` and a browser crash dropped the list, so the session could then go anywhere. It keeps the list now.
+- `history` printed the passwords you had typed into a page. It shows `***` for a password or a one-time code, however you named the field. The error of a failed `batch` step no longer quotes the text the step was to type.
 
 ### Changed
 
@@ -39,7 +40,7 @@ The docs are written anew, reads wait better for slow pages, and `--allow-domain
 - `network` over chromedriver's BiDi with Chrome 159 could leave out a request that had just been answered.
 - On Obscura 0.2.9, `ax` printed a page with a frame inside itself, again and again.
 - The docs were wrong on four points: where navigera looks for a browser, how long a read waited (1 s, not 5), `Runtime.enable`, which navigera does send, to hear a page's console and errors, and what `--allow-domains` stopped.
-- The privacy policy said that navigera never takes a password from the command line, and hides it in what it prints. `navigera history` does list what you typed, until the session ends. The policy says so now.
+- The privacy policy said that navigera never takes a password from the command line. It does, and the policy now says how to keep it out of your shell's history.
 
 ## [0.21.0] - 2026-12-23
 

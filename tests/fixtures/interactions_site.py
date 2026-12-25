@@ -89,6 +89,9 @@ getting wrong, one page each, built the way those sites behave:
                 on pointerdown; neither: a still button
 /xo-parent      a card form in a cross-site iframe (localhost in a 127.0.0.1
                 page: its own process); ?same-site: cross-origin, same process
+/secrets        a password field on its own, in a component, in a frame and in
+                two cross-site frames, each beside a plain field; and a code
+                field. Enter in Name goes on to Password
 
 Prints "LISTENING http://127.0.0.1:<port>" and serves until killed."""
 import sys
@@ -1091,6 +1094,31 @@ addEventListener('message', (e) => {{ if (e.data && e.data.paid) document.getEle
 </script>""")
 
 
+SECRETS_FORM = """
+<label>Name <input id=name onkeydown="if (event.key === 'Enter') document.getElementById('pw').focus()"></label>
+<label>Password <input id=pw type=password></label>"""
+
+PAGES["/secrets-frame"] = ("frame", "", SECRETS_FORM)
+
+
+def secrets(port):
+    return ("secrets", "iframe{width:420px;height:80px}", SECRETS_FORM + f"""
+<label>Code <input id=code autocomplete="one-time-code"></label>
+<x-vault id=vault></x-vault>
+<iframe id=same src="/secrets-frame"></iframe>
+<iframe id=before src="http://localhost:{port}/secrets-frame"></iframe>
+<iframe id=other src="http://localhost:{port}/secrets-frame"></iframe>
+<script>
+customElements.define('x-vault', class extends HTMLElement {{
+  connectedCallback() {{
+    this.attachShadow({{ mode: 'open', delegatesFocus: true }}).innerHTML = '<input type=password aria-label="Vault key">';
+  }}
+  get value() {{ return this.shadowRoot.firstChild.value; }}
+  set value(v) {{ this.shadowRoot.firstChild.value = v; }}
+}});
+</script>""")
+
+
 PAGES["/journal"] = ("journal", ".tip{display:none} #tipped:focus ~ .tip{display:inline} .hint{display:none} "
     "form:has(#code:placeholder-shown) .hint{display:block}", """
 <input id=name aria-label=Name>
@@ -1357,6 +1385,8 @@ class Handler(BaseHTTPRequestHandler):
             page = slow_page(int(q.get("ms", ["2000"])[0]))
         elif u.path == "/twin-frames":
             page = twin_frames(self.server.server_address[1])
+        elif u.path == "/secrets":
+            page = secrets(self.server.server_port)
         elif u.path == "/xo-parent":
             # localhost and 127.0.0.1 are different sites: the frame is
             # cross-site, so Chrome runs it in a process of its own.

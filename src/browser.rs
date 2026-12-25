@@ -3061,7 +3061,7 @@ impl BrowserSession {
     pub fn focus(&self, target: &Target, timeout_ms: Option<f64>) -> Result<bool> {
         let (wait, timeout) = self.element_budget(timeout_ms);
         let v = self.active_tab().on_element(target, "focus", cdp::page_js::FOCUS_EL, &[], wait, timeout)?;
-        Ok(v.as_bool().unwrap_or(false))
+        Ok(v["took"] == true)
     }
 
     /// Make a checkbox/radio/switch checked (`want`) by clicking it when it
@@ -3092,8 +3092,10 @@ impl BrowserSession {
         }
     }
 
-    pub fn key_event(&self, key: &str, down: bool) -> Result<()> {
-        self.active_tab().key_event(key, down, self.timeout(None))?;
+    /// Press or release one key. Like every op that types, it says whether
+    /// what it typed is a secret (see [`cdp::Page::key_event`]).
+    pub fn key_event(&self, key: &str, down: bool) -> Result<bool> {
+        let secret = self.active_tab().key_event(key, down, self.timeout(None))?;
         let modifier = ["Shift", "Control", "Alt", "Meta"].into_iter().find(|m| m.eq_ignore_ascii_case(key));
         if let Some(m) = modifier {
             let mut held = self.held.lock().unwrap();
@@ -3102,10 +3104,10 @@ impl BrowserSession {
                 held.push(m.to_string());
             }
         }
-        Ok(())
+        Ok(secret)
     }
 
-    pub fn insert_text(&self, target: Option<&Target>, text: &str, timeout_ms: Option<f64>) -> Result<()> {
+    pub fn insert_text(&self, target: Option<&Target>, text: &str, timeout_ms: Option<f64>) -> Result<bool> {
         let (wait, timeout) = self.element_budget(timeout_ms);
         self.active_tab().insert_text(target, text, wait, timeout)
     }
@@ -4476,14 +4478,14 @@ impl BrowserSession {
         self.active_tab().hover(target, wait, timeout)
     }
 
-    pub fn fill_target(&self, target: &Target, value: &str, force: bool, timeout_ms: Option<f64>) -> Result<()> {
+    pub fn fill_target(&self, target: &Target, value: &str, force: bool, timeout_ms: Option<f64>) -> Result<bool> {
         let (wait, timeout) = self.element_budget(timeout_ms);
         self.active_tab().fill(target, value, force, wait, timeout)
     }
 
     /// `fill --keys`: select what the field holds and type over it, key by
     /// key; Backspace clears it for an empty value.
-    pub fn fill_keys(&self, target: &Target, value: &str, force: bool, timeout_ms: Option<f64>) -> Result<()> {
+    pub fn fill_keys(&self, target: &Target, value: &str, force: bool, timeout_ms: Option<f64>) -> Result<bool> {
         let (wait, timeout) = self.element_budget(timeout_ms);
         let page = self.active_tab();
         page.field_ready(target, force, wait, timeout)?;
@@ -4492,13 +4494,13 @@ impl BrowserSession {
         {
             bail!("the field did not take focus (disabled, hidden, or not editable); nothing was typed");
         }
-        if value.is_empty() {
-            page.press(None, "Backspace", wait, timeout)?;
+        let secret = if value.is_empty() {
+            page.press(None, "Backspace", wait, timeout)?.secret
         } else {
-            page.type_text(None, value, wait, timeout)?;
-        }
+            page.type_text(None, value, wait, timeout)?
+        };
         self.settle_for(timeout_ms);
-        Ok(())
+        Ok(secret)
     }
 
     pub fn select(
@@ -4619,12 +4621,7 @@ impl BrowserSession {
 
     /// Press a key or chord (see [`cdp::Page::press`]); Enter in a form
     /// whose fields failed their checks answers which (`{ fields, more }`).
-    pub fn press(
-        &self,
-        target: Option<&Target>,
-        key: &str,
-        timeout_ms: Option<f64>,
-    ) -> Result<Option<serde_json::Value>> {
+    pub fn press(&self, target: Option<&Target>, key: &str, timeout_ms: Option<f64>) -> Result<cdp::Pressed> {
         let (wait, timeout) = self.element_budget(timeout_ms);
         let before = self.active_tab().activity();
         // Modifiers held with `keydown` apply, as on a real keyboard.
@@ -4643,14 +4640,14 @@ impl BrowserSession {
             self.active_tab().navigation_started_since(before, NAV_GRACE);
         }
         self.settle_for(timeout_ms);
-        Ok(pressed.invalid)
+        Ok(pressed)
     }
 
-    pub fn type_text(&self, target: Option<&Target>, text: &str, timeout_ms: Option<f64>) -> Result<()> {
+    pub fn type_text(&self, target: Option<&Target>, text: &str, timeout_ms: Option<f64>) -> Result<bool> {
         let (wait, timeout) = self.element_budget(timeout_ms);
-        self.active_tab().type_text(target, text, wait, timeout)?;
+        let secret = self.active_tab().type_text(target, text, wait, timeout)?;
         self.settle_for(timeout_ms);
-        Ok(())
+        Ok(secret)
     }
 
     pub fn scroll(
@@ -4773,7 +4770,7 @@ impl BrowserSession {
 
     /// Fill the first matching field with `value`.
     pub fn fill(&self, selector: &str, value: &str, timeout_ms: Option<f64>) -> Result<()> {
-        self.fill_target(&Target::Selector(selector.to_string()), value, false, timeout_ms)
+        self.fill_target(&Target::Selector(selector.to_string()), value, false, timeout_ms).map(|_| ())
     }
 
     /// Click the node with this `backendNodeId` (an `ax` ref).
@@ -4783,7 +4780,7 @@ impl BrowserSession {
 
     /// Fill the node with this `backendNodeId` (an `ax` ref) with `value`.
     pub fn fill_ref(&self, backend_node_id: u64, value: &str, timeout_ms: Option<f64>) -> Result<()> {
-        self.fill_target(&Target::Ref(backend_node_id), value, false, timeout_ms)
+        self.fill_target(&Target::Ref(backend_node_id), value, false, timeout_ms).map(|_| ())
     }
 
     /// First element's text content for `selector`, if present.

@@ -55,8 +55,9 @@ environment variable instead ([how](guides/sign-in.md)). navigera reads a
 two-factor key only from there. Wherever it prints a cloud browser's address, it
 hides the key: what follows `?`, and what stands before `@`.
 
-`navigera history` lists what was typed into the page, passwords included. It
-is kept in memory and gone when the session ends.
+`navigera history` lists what was typed into the page, with `***` for a
+password or a one-time code. It is kept in memory and gone when the session
+ends.
 
 ## Children
 

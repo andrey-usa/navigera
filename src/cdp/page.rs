@@ -146,6 +146,8 @@ pub struct Pressed {
     /// Enter in a form whose fields failed their checks: `{ fields, more }`
     /// (see `protocol::not_submitted`).
     pub invalid: Option<Value>,
+    /// The key typed a character of a secret (see [`secret_js`]).
+    pub secret: bool,
 }
 
 /// What an element op acts on.
@@ -383,6 +385,36 @@ macro_rules! invalid_listener_js {
     };
 }
 pub(crate) use invalid_listener_js;
+
+/// `(el) => …`: the field that takes the keys while `el` has the focus, in a
+/// component's shadow root or a frame too; `undefined` when there is none.
+/// `null` when it is in a frame of another site, which the page can't look
+/// into.
+macro_rules! focused_js {
+    () => {
+        r#"((el) => {
+    for (;;) {
+        if (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+        else if (el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME')) {
+            let d = null;
+            try { d = el.contentDocument; } catch (_) {}
+            if (!d) return null;
+            el = d.activeElement;
+        } else return el || undefined;
+    }
+})"#
+    };
+}
+
+/// `(el) => …`: whether what `el` holds is a secret, a password or a code
+/// sent to a phone: `history` leaves it out, and a test writes it as
+/// `${secret:…}`. (A component's own `type` and `autocomplete` count too.)
+macro_rules! secret_js {
+    () => {
+        "((el) => !!el && (el.type === 'password' \
+         || /(current|new)-password|one-time-code/.test(el.getAttribute('autocomplete') || '')))"
+    };
+}
 
 /// `nvRoots(d, whole)`: the open shadow roots in document `d` (nested ones
 /// too, at most 2000), kept per document between calls (`__nvRoots` on its
@@ -2924,7 +2956,9 @@ pub const FIELD_READY: &str = r#"async function (el, settleMs, checkBox) {
 /// A field whose centre is under something else (a sticky bar, an
 /// overlapping panel) is scrolled until it isn't, as a user would before
 /// typing; some pages check.
-const FILL_EL: &str = r#"async function (el, value) {
+/// Answers whether the field holds a secret.
+const FILL_EL: &str = concat!(
+    r#"async function (el, value) {
     const covered = () => {
         const r = el.getBoundingClientRect();
         if (!(r.width > 0 && r.height > 0)) return false;
@@ -2938,10 +2972,16 @@ const FILL_EL: &str = r#"async function (el, value) {
         }
     }
     el.focus();
+    // Asked before the page hears of the value and moves the focus on.
+    const secret = "#,
+    secret_js!(),
+    "(",
+    focused_js!(),
+    r#"(el));
     if (el.isContentEditable) {
         el.textContent = value;
         el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true }));
-        return true;
+        return secret;
     }
     if (el.tagName === 'SELECT') throw new Error('fill: this is a <select>; use `select --value`');
     if (!('value' in el)) throw new Error('fill: element is not an input, textarea or contenteditable (' + el.tagName.toLowerCase() + ')');
@@ -2954,8 +2994,9 @@ const FILL_EL: &str = r#"async function (el, value) {
     if (desc && desc.set) { desc.set.call(el, value); } else { el.value = value; }
     el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
-    return true;
-}"#;
+    return secret;
+}"#
+);
 
 /// What [`FILL_READY_EL`] answers for a field that is not ready yet.
 const NOT_READY: &str = "nv:not-ready";
@@ -3055,13 +3096,26 @@ pub const FOCUS_SELECT_ALL: &str = r#"function (el) {
     return a === el || el.contains(a);
 }"#;
 
-/// Focus an element (for `press`/`type` with a target).
-pub const FOCUS_EL: &str = r#"function (el) {
+/// Focus an element (for `press`/`type` with a target): whether it `took`
+/// the focus, and whether what is typed now is a `secret` (`null` when that
+/// can't be told from here, see [`focused_js`]).
+pub const FOCUS_EL: &str = concat!(
+    r#"function (el) {
     el.scrollIntoView({ block: 'center', behavior: 'instant' });
     el.focus();
     const a = el.getRootNode().activeElement || el.ownerDocument.activeElement;
-    return a === el || el.contains(a);
-}"#;
+    const f = "#,
+    focused_js!(),
+    r#"(el.ownerDocument.activeElement);
+    return { took: a === el || el.contains(a), secret: f === null ? f : "#,
+    secret_js!(),
+    r#"(f) };
+}"#
+);
+
+/// Whether what is typed now is a secret (`null`: see [`FOCUS_EL`]).
+const TYPES_SECRET: &str =
+    concat!("((f) => f === null ? f : ", secret_js!(), "(f))(", focused_js!(), "(document.activeElement))");
 
 /// How long `scroll --to bottom` at the end already waits for more to load.
 const LAZY_GROW: Duration = Duration::from_millis(2000);
@@ -3468,10 +3522,7 @@ const LOCATE_EL: &str = crate::page_js!(
     if (text && text.length <= 60) await add('text', ['--text', text], finds(byText(text, 0, 'locate', deep, 2)));
     const css = cssOf(el);
     await add('css', ['--selector', css], finds(byCss(css, 0, 'locate', () => deep)));
-    // A field whose value is a secret (what a test writes as ${secret:…}).
-    const secret = el.tagName === 'INPUT'
-        && (el.type === 'password' || /(current|new)-password|one-time-code/.test(el.getAttribute('autocomplete') || ''));
-    return { locators: out, ...(up.cut ? { xframe: true } : {}), ...(secret ? { secret: true } : {}) };
+    return { locators: out, ...(up.cut ? { xframe: true } : {}), ...(__SECRET__(el) ? { secret: true } : {}) };
 }"#
 );
 
@@ -3485,6 +3536,7 @@ pub fn locate_fn() -> &'static str {
             .replace("__WAIT_LOCATOR__", WAIT_LOCATOR)
             .replace("__WAIT_TEXT__", WAIT_TEXT)
             .replace("__WAIT_FOR__", WAIT_FOR)
+            .replace("__SECRET__", secret_js!())
     })
 }
 
@@ -3613,6 +3665,11 @@ const WAIT_TEXT: &str = crate::page_js!(
     }
 }"#
 );
+
+/// A key's `text` is a character it types (Enter's is a line's end).
+fn types_a_character(text: &Option<String>) -> bool {
+    text.as_deref().is_some_and(|t| t != "\r")
+}
 
 /// Key name -> (key, code, windowsVirtualKeyCode, text) for `press`.
 fn key_info(name: &str) -> Option<(String, String, u32, Option<String>)> {
@@ -4064,17 +4121,10 @@ const SHADOW_AX: &str = crate::page_js!(
 );
 
 const ENTER_MAY_NAVIGATE: &str = crate::page_js!(concat!(
-    r#"(() => {
-    let e = document.activeElement;
-    for (;;) {
-        if (e && e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; }
-        if (e && (e.tagName === 'IFRAME' || e.tagName === 'FRAME')) {
-            let d = null; try { d = e.contentDocument; } catch (_) {}
-            if (!d) return true;
-            e = d.activeElement; continue;
-        }
-        break;
-    }
+    "(() => {\n    const e = ",
+    focused_js!(),
+    r#"(document.activeElement);
+    if (e === null) return true;
     if (!e || e === document.body) return false;
     const nav = !!(e.form || e.closest('a[href], button, [role=button], [role=link]'));
     // A form that loads its answer in this tab (another tab, or a frame's
@@ -8122,11 +8172,44 @@ impl Page {
         Ok(json!({ "x": p.x, "y": p.y, "held": buttons }))
     }
 
-    /// Press or release one key (`down`), without the other half.
-    pub fn key_event(&self, name: &str, down: bool, timeout: Duration) -> Result<()> {
+    /// Put the focus on `target` before something is typed, or leave it
+    /// where it is: whether the element took it, and whether what is typed
+    /// now is a secret (see [`secret_js`]).
+    fn focus_to_type(
+        &self,
+        target: Option<&Target>,
+        what: &str,
+        wait: Duration,
+        timeout: Duration,
+    ) -> Result<(bool, bool)> {
+        let (took, secret) = match target {
+            Some(target) => {
+                let v = self.on_element(target, what, FOCUS_EL, &[], wait, timeout)?;
+                (v["took"] == true, v["secret"].as_bool())
+            }
+            None => match self.evaluate_raw(TYPES_SECRET, timeout) {
+                Err(e) if !navigated_away(&e) => return Err(e),
+                v => (true, v.ok().and_then(|v| v.as_bool())),
+            },
+        };
+        // The focus is in a frame of another site: that frame knows. One in
+        // another process (a user's browser) can't be asked: taken for one,
+        // a value left out does less harm than a password shown.
+        let secret = secret.or_else(|| {
+            let ask = format!("document.hasFocus() ? {TYPES_SECRET} : null");
+            let mut frames = self.foreign_frames(timeout).into_iter();
+            frames.find_map(|(_, context)| self.evaluate_in(context, &ask, timeout).ok()?.as_bool())
+        });
+        Ok((took, secret.unwrap_or(true)))
+    }
+
+    /// Press or release one key (`down`), without the other half. Whether
+    /// it is a character of a secret.
+    pub fn key_event(&self, name: &str, down: bool, timeout: Duration) -> Result<bool> {
         let (key, code, vk, text) = key_info(name).ok_or_else(|| {
             anyhow::anyhow!("unknown key {name:?} (use Shift, Control, ArrowDown, a single character, …)")
         })?;
+        let secret = types_a_character(&text) && self.focus_to_type(None, "keydown", timeout, timeout)?.1;
         let mut event = json!({
             "type": if !down { "keyUp" } else if text.is_some() { "keyDown" } else { "rawKeyDown" },
             "key": key, "code": code, "windowsVirtualKeyCode": vk,
@@ -8134,16 +8217,16 @@ impl Page {
         if let (true, Some(t)) = (down, &text) {
             event["text"] = json!(t);
         }
-        self.send("Input.dispatchKeyEvent", event, timeout).map(|_| ())
+        self.send("Input.dispatchKeyEvent", event, timeout)?;
+        Ok(secret)
     }
 
     /// Insert text at the caret in one go (`Input.insertText`): like a paste
-    /// or an IME commit, no per-key events.
-    pub fn insert_text(&self, target: Option<&Target>, text: &str, wait: Duration, timeout: Duration) -> Result<()> {
-        if let Some(target) = target {
-            self.on_element(target, "insert-text", FOCUS_EL, &[], wait, timeout)?;
-        }
-        self.send("Input.insertText", json!({ "text": text }), timeout).map(|_| ())
+    /// or an IME commit, no per-key events. Whether it is a secret.
+    pub fn insert_text(&self, target: Option<&Target>, text: &str, wait: Duration, timeout: Duration) -> Result<bool> {
+        let (_, secret) = self.focus_to_type(target, "insert-text", wait, timeout)?;
+        self.send("Input.insertText", json!({ "text": text }), timeout)?;
+        Ok(secret)
     }
 
     /// Move the mouse over the element (opens hover menus and tooltips).
@@ -8184,17 +8267,17 @@ impl Page {
     /// [`FILL_READY_EL`] checks and fills in the same call. A field that
     /// is not ready yet takes the two-step path, which finds the element
     /// again after the wait (a page can replace a field as it enables it).
-    pub fn fill(&self, target: &Target, value: &str, force: bool, wait: Duration, timeout: Duration) -> Result<()> {
+    /// Whether the value is a secret.
+    pub fn fill(&self, target: &Target, value: &str, force: bool, wait: Duration, timeout: Duration) -> Result<bool> {
         if !force {
             let check_box = json!(!self.shared.is_single_target());
             let done = self.on_element(target, "fill", &FILL_READY_EL, &[json!(value), check_box], wait, timeout)?;
             if done != json!(NOT_READY) {
-                return Ok(());
+                return Ok(done == true);
             }
         }
         self.field_ready(target, force, wait, timeout)?;
-        self.on_element(target, "fill", FILL_EL, &[json!(value)], wait, timeout)?;
-        Ok(())
+        Ok(self.on_element(target, "fill", FILL_EL, &[json!(value)], wait, timeout)? == true)
     }
 
     /// Wait for a field a user could type into (see [`FIELD_READY`]), unless
@@ -8263,9 +8346,6 @@ impl Page {
     /// checks held it back), so the caller knows to wait for one; other
     /// keys cost no navigation grace. And the fields that failed.
     pub fn press(&self, target: Option<&Target>, chord: &str, wait: Duration, timeout: Duration) -> Result<Pressed> {
-        if let Some(target) = target {
-            self.on_element(target, "press", FOCUS_EL, &[], wait, timeout)?;
-        }
         let enter = matches!(chord.to_ascii_lowercase().as_str(), "enter" | "return");
         let parts: Vec<&str> = chord.split('+').filter(|p| !p.is_empty()).collect();
         let parts = if chord.ends_with("++") || chord == "+" {
@@ -8297,6 +8377,9 @@ impl Page {
         };
         // With Control/Alt/Meta held the key produces no text (a shortcut).
         let text = if modifiers & (1 | 2 | 4) != 0 { None } else { text };
+        // Which field gets a character is asked; any other key says nothing.
+        let types = types_a_character(&text);
+        let secret = (types || target.is_some()) && self.focus_to_type(target, "press", wait, timeout)?.1 && types;
         // Enter navigates only from a form control, a link or a button.
         // (Cross-origin frames hide their focus: assume it might.) Asked
         // once the key is known to be sent: a form's watch is read after.
@@ -8336,27 +8419,34 @@ impl Page {
             self.hash_settled(timeout);
         }
         let Some(verdict) = verdict else {
-            return Ok(Pressed { may_navigate, invalid: None });
+            return Ok(Pressed { may_navigate, invalid: None, secret });
         };
         Ok(Pressed {
             may_navigate: verdict.go != Some(false),
             invalid: (!verdict.invalid.is_empty()).then(|| json!({ "fields": verdict.invalid, "more": verdict.more })),
+            secret,
         })
     }
 
     /// Type text key by key into `target` (or the focused element): real
     /// keyDown/keyUp per character, so key listeners and autocomplete fire.
-    pub fn type_text(&self, target: Option<&Target>, text: &str, wait: Duration, timeout: Duration) -> Result<()> {
-        if let Some(target) = target {
-            // Keys go to whatever has focus: typing after a focus that didn't
-            // take would land in another field.
-            if self.on_element(target, "type", FOCUS_EL, &[], wait, timeout)? != Value::Bool(true) {
-                bail!("the element did not take focus (disabled, hidden, or not focusable); nothing was typed");
-            }
+    /// Whether any of it is a secret.
+    pub fn type_text(&self, target: Option<&Target>, text: &str, wait: Duration, timeout: Duration) -> Result<bool> {
+        let (took, mut secret) = self.focus_to_type(target, "type", wait, timeout)?;
+        // Keys go to whatever has focus: typing after a focus that didn't
+        // take would land in another field.
+        if !took {
+            bail!("the element did not take focus (disabled, hidden, or not focusable); nothing was typed");
         }
+        let mut moved = false;
         for c in text.chars() {
+            // Enter may bring the next field (the password after the name).
+            if std::mem::take(&mut moved) && !secret {
+                secret = self.focus_to_type(None, "type", wait, timeout)?.1;
+            }
             if c == '\n' {
                 self.press(None, "Enter", wait, timeout)?;
+                moved = true;
                 continue;
             }
             let s = c.to_string();
@@ -8372,7 +8462,7 @@ impl Page {
                 timeout,
             )?;
         }
-        Ok(())
+        Ok(secret)
     }
 
     /// Set the files of an `<input type=file>`.
