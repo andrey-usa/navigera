@@ -3,6 +3,9 @@ what it had when its own script ran, which is before navigera hears of it.
 
 GET /log: the page requests since the last look, as
 `<address> <X-Mine header> <first word of the User-Agent> <who signed in>`.
+
+GET /go: the page whose "later" was clicked opens its tab, as soon as this is
+answered.
 """
 
 import base64
@@ -19,7 +22,7 @@ OPENER = """<!doctype html><title>start</title><h1>Start</h1>
 <p><button onclick="window.open(OTHER + '/page?other')">other</button>
 <p><button onclick="window.open('/page?noopener', '_blank', 'noopener')">noopener</button>
 <p><button onclick="blank = window.open(); blank.document.title = 'blank'">blank</button>
-<p><button onclick="setTimeout(() => window.open('/page?later'), 1000)">later</button>
+<p><button onclick="setTimeout(later, 1000)">later</button>
 <p><button onclick="written = window.open().document; written.write(WRITTEN); written.close()">written</button>
 <p><button onclick="window.open('/page?brief').close()">brief</button>
 <p><a target=_blank href="/file">file</a>
@@ -27,6 +30,10 @@ OPENER = """<!doctype html><title>start</title><h1>Start</h1>
 <script>
 OTHER = location.origin.replace('127.0.0.1', 'localhost')
 WRITTEN = '<title>written</title><h1>Written</h1><iframe src="/page?inside"></iframe>'
+async function later() {
+  await fetch('/wait')
+  window.open('/page?later')
+}
 </script>"""
 
 PAGE = """<!doctype html><title>page</title><h1>Page</h1><p id=first></p><script>
@@ -43,6 +50,7 @@ first.textContent = JSON.stringify({
 })</script>"""
 
 seen, lock = [], threading.Lock()
+go, told = threading.Event(), threading.Event()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -63,6 +71,14 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 body, seen[:] = json.dumps(seen), []
             return self.answer(200, body)
+        if path == "/wait":
+            go.wait(30)
+            self.answer(200, "")
+            return told.set()
+        if path == "/go":
+            go.set()
+            told.wait(30)
+            return self.answer(200, "")
         login = self.headers.get("Authorization", "")
         who = base64.b64decode(login.partition(" ")[2]).decode().partition(":")[0] or "nobody"
         if path in ("/page", "/private"):

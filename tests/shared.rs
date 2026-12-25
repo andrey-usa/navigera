@@ -901,10 +901,11 @@ fn a_session_that_hangs_holds_no_tab_of_another() {
     let server = processes().into_iter().find(|(_, cmd)| cmd.contains(&stopped.sock) && cmd.contains(" serve"));
     let server = server.expect("the session's server").0.to_string();
     let signal = |name: &str| assert!(Command::new("kill").args([name, &server]).status().unwrap().success());
-    // It hangs before its page opens a tab.
+    // It hangs before its page opens a tab, which waits for /go.
     stopped.ok(&["click", "--text", "later"]);
     signal("-STOP");
-    std::thread::sleep(Duration::from_millis(1500));
+    ureq::get(format!("{}/go", site.url)).call().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
     let mut asked = Vec::new();
     for s in [&other, &plain] {
         s.ok(&["click", "--text", "link"]);
