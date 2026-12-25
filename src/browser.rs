@@ -1139,6 +1139,9 @@ pub struct BrowserSession {
     /// (`lightpanda`, `obscura`, `moli`).
     engine: &'static str,
     timeout_ms: f64,
+    /// When the op under way has to be over, whatever its own limits are
+    /// (see [`crate::protocol::Driver::run_op_until`]).
+    until: std::sync::Mutex<Option<std::time::Instant>>,
     /// (tab target, navigation generation) whose load we stopped waiting
     /// for after a full navigation timeout (a page that streams forever,
     /// a hung server). Later ops don't wait on it again.
@@ -1318,6 +1321,7 @@ impl BrowserSession {
             lightpanda,
             engine: server.map_or("chrome", CdpServer::name),
             timeout_ms: nav_timeout_ms,
+            until: std::sync::Mutex::new(None),
             abandoned: std::sync::Mutex::new(None),
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             context,
@@ -1422,6 +1426,7 @@ impl BrowserSession {
             lightpanda: false,
             engine: "chrome",
             timeout_ms: nav_timeout_ms,
+            until: std::sync::Mutex::new(None),
             abandoned: std::sync::Mutex::new(None),
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             context: Some(context),
@@ -1617,6 +1622,7 @@ impl BrowserSession {
             lightpanda: false,
             engine: "chrome",
             timeout_ms: nav_timeout_ms,
+            until: std::sync::Mutex::new(None),
             abandoned: std::sync::Mutex::new(None),
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             context: None,
@@ -1743,6 +1749,7 @@ impl BrowserSession {
             lightpanda: false,
             engine: "chrome",
             timeout_ms: nav_timeout_ms,
+            until: std::sync::Mutex::new(None),
             abandoned: std::sync::Mutex::new(None),
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             context: None,
@@ -1802,18 +1809,32 @@ impl BrowserSession {
         }
     }
 
-    fn timeout(&self, override_ms: Option<f64>) -> Duration {
-        Duration::from_secs_f64(override_ms.unwrap_or(self.timeout_ms) / 1000.0)
+    /// An op's time limit: its own `timeout_ms`, else the session's.
+    pub(crate) fn timeout(&self, override_ms: Option<f64>) -> Duration {
+        self.within(Duration::from_secs_f64(override_ms.unwrap_or(self.timeout_ms) / 1000.0))
+    }
+
+    /// The op under way ends by then, None: when its own limits say.
+    pub(crate) fn set_until(&self, until: Option<std::time::Instant>) {
+        *self.until.lock().unwrap() = until;
+    }
+
+    /// `limit`, or what the op under way has left if that is less.
+    pub(crate) fn within(&self, limit: Duration) -> Duration {
+        let left = |until: std::time::Instant| until.saturating_duration_since(std::time::Instant::now());
+        // Not zero, which some calls take for no limit.
+        self.until.lock().unwrap().map_or(limit, |until| limit.min(left(until).max(Duration::from_millis(1))))
     }
 
     /// (element auto-wait, CDP command timeout) for an element op: the op's
     /// own `timeout_ms` bounds the wait; without one, the element wait is
     /// [`element_wait`] (by default 5 s: fast feedback on a wrong selector).
-    fn element_budget(&self, override_ms: Option<f64>) -> (Duration, Duration) {
+    pub(crate) fn element_budget(&self, override_ms: Option<f64>) -> (Duration, Duration) {
         let wait = match override_ms {
             Some(ms) => Duration::from_secs_f64(ms / 1000.0),
             None => element_wait(),
         };
+        let wait = self.within(wait);
         (wait, self.timeout(None).max(wait + Duration::from_secs(1)))
     }
 
@@ -2153,6 +2174,7 @@ impl BrowserSession {
             lightpanda: false,
             engine: self.engine,
             timeout_ms: self.timeout_ms,
+            until: std::sync::Mutex::new(None),
             abandoned: std::sync::Mutex::new(None),
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             attached: self.attached,
@@ -3121,7 +3143,7 @@ impl BrowserSession {
     /// enabled, not checked: false (true for `hidden`), after a short wait.
     pub fn is_state(&self, target: &Target, state: &str, timeout_ms: Option<f64>) -> Result<bool> {
         let (_, timeout) = self.element_budget(timeout_ms);
-        let wait = timeout_ms.map(|ms| Duration::from_secs_f64(ms / 1000.0)).unwrap_or(Duration::from_millis(500));
+        let wait = self.timeout(timeout_ms.or(Some(500.0)));
         match self.active_tab().on_element(
             target,
             "is",
@@ -3989,7 +4011,7 @@ impl BrowserSession {
         if tab.settle(budget).is_ok() {
             return true;
         }
-        if budget >= self.timeout(None) {
+        if budget.as_secs_f64() * 1000.0 >= self.timeout_ms {
             if let Ok(mut a) = self.abandoned.lock() {
                 *a = Some(key);
             }
@@ -4000,9 +4022,7 @@ impl BrowserSession {
     /// Settle after an action: up to the op's own `timeout_ms` if it gave
     /// one, else the navigation timeout.
     fn settle_for(&self, timeout_ms: Option<f64>) -> bool {
-        self.settle_within(
-            timeout_ms.map(|ms| Duration::from_secs_f64(ms / 1000.0)).unwrap_or_else(|| self.timeout(None)),
-        )
+        self.settle_within(self.timeout(timeout_ms))
     }
 
     /// Let fetch/XHR data the active tab is loading arrive before a read

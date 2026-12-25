@@ -13,6 +13,7 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 - `upload` works in a browser that can't read your disk: one in the cloud, on another machine or in a container. navigera sends it what is in the files, up to 50 MB. Until now a page in Chrome got an empty file, and `upload` reported success.
 - `wait --download` brings the file here when the browser saved it on another machine, up to 50 MB.
+- For Rust programs that use navigera as a library, `Driver::run_op_until` ends a command at the time you give, whatever its own limit is.
 
 ### Fixed
 

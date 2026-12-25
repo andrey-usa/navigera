@@ -5597,6 +5597,15 @@ impl Driver {
         short
     }
 
+    /// [`Self::run_op`], over by `until` whatever the command's own limits
+    /// are: for a caller that gives several commands one limit.
+    pub fn run_op_until(&mut self, command: &Command, until: Option<Instant>) -> anyhow::Result<Outcome> {
+        self.session.set_until(until);
+        let result = self.run_op(command);
+        self.session.set_until(None);
+        result
+    }
+
     /// Run one op, after relaunching the shared browser if it died since the
     /// last one; its outcome says so, and what was lost.
     pub fn run_op(&mut self, command: &Command) -> anyhow::Result<Outcome> {
@@ -6151,9 +6160,7 @@ impl Driver {
                     ..
                 }
         );
-        let budget = op_timeout_ms(command)
-            .map(|ms| std::time::Duration::from_secs_f64(ms / 1000.0))
-            .unwrap_or_else(|| self.session.nav_timeout());
+        let budget = self.session.timeout(op_timeout_ms(command));
         let until = std::time::Instant::now() + budget;
         // Snapshots read what the page shows. What takes the whole page in
         // waits as they do: an audit or a PDF of the placeholder would say
@@ -6395,10 +6402,7 @@ impl Driver {
         if !opened.is_empty() {
             // The op opened a tab and the session switched to it: let its
             // page load before reporting it (bounded like any settle).
-            let budget = op_timeout_ms(command)
-                .map(|ms| std::time::Duration::from_secs_f64(ms / 1000.0))
-                .unwrap_or_else(|| self.session.nav_timeout());
-            self.session.settle_within(budget);
+            self.session.settle_within(self.session.timeout(op_timeout_ms(command)));
         }
         new_tabs.extend(opened);
         // The click saw its tab's session end before the browser said so:
@@ -6518,8 +6522,7 @@ impl Driver {
         point: &mut Value,
     ) -> (u32, String) {
         let s = &self.session;
-        let wait =
-            timeout_ms.map(|ms| Duration::from_secs_f64(ms / 1000.0)).unwrap_or_else(crate::browser::element_wait);
+        let (wait, _) = s.element_budget(timeout_ms);
         let mut clicks = 1;
         // Lightpanda's clicks are DOM events navigera does not watch, so no
         // `no_effect` comes back: the page before a click (the second on),
@@ -6850,7 +6853,12 @@ impl Driver {
             }
             Command::Wait { selector, text, url, gone, js, frame, ms, idle, timeout_ms, download } => {
                 if let Some(ms) = ms {
-                    std::thread::sleep(std::time::Duration::from_secs_f64(ms.max(0.0) / 1000.0));
+                    let asked = Duration::from_secs_f64(ms.max(0.0) / 1000.0);
+                    let left = s.within(asked);
+                    std::thread::sleep(left);
+                    if left < asked {
+                        anyhow::bail!("wait: {} of {ms} ms", left.as_millis());
+                    }
                 }
                 if let Some(glob) = download {
                     let started = std::time::Instant::now();
@@ -6864,9 +6872,7 @@ impl Driver {
                     }
                 }
                 if *idle {
-                    let max = timeout_ms
-                        .map(|ms| std::time::Duration::from_secs_f64(ms / 1000.0))
-                        .unwrap_or(std::time::Duration::from_secs(10));
+                    let max = s.timeout(timeout_ms.or(Some(10_000.0)));
                     let started = std::time::Instant::now();
                     if !s.network_quiet(self.session.network_quiet_window(), max) {
                         anyhow::bail!("wait: the network was not idle within {} ms", max.as_millis());
@@ -7521,7 +7527,7 @@ impl Driver {
                         "webmcp-call {name}: the page doesn't mark this tool read-only, so it may change things (place an order, send a message, change a setting); call it with --confirm only if the user asked for that"
                     );
                 }
-                let timeout = Duration::from_millis(timeout_ms.unwrap_or(self.session.timeout_ms()).max(1.0) as u64);
+                let timeout = self.session.timeout(timeout_ms.map(|ms| ms.max(1.0)));
                 let output = self
                     .session
                     .webmcp_invoke(tool, params.clone().unwrap_or_else(|| json!({})), timeout)
@@ -7545,8 +7551,8 @@ impl Driver {
                 if let Some(why) = method.as_deref().and_then(cdp_refusal) {
                     anyhow::bail!("{why}");
                 }
-                let timeout = Duration::from_millis(timeout_ms.unwrap_or(self.session.timeout_ms()).max(1.0) as u64);
-                let wait = Duration::from_millis(for_ms.unwrap_or(if listen.is_empty() { 0.0 } else { 1000.0 }) as u64);
+                let timeout = self.session.timeout(timeout_ms.map(|ms| ms.max(1.0)));
+                let wait = s.timeout(for_ms.or(Some(if listen.is_empty() { 0.0 } else { 1000.0 })));
                 let label = method.as_deref().unwrap_or("--listen");
                 let params = params.clone().unwrap_or_else(|| json!({}));
                 let raw = self

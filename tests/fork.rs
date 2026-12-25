@@ -1,5 +1,6 @@
-//! Several drivers on one browser (`Driver::fork`): each in a browser
-//! context of its own, usable from its own thread.
+//! navigera as a library: several drivers on one browser (`Driver::fork`),
+//! each in a browser context of its own, usable from its own thread; and one
+//! limit for several commands.
 
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
@@ -40,6 +41,36 @@ fn site() -> Option<(Site, String)> {
     BufReader::new(site.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let url = line.trim().strip_prefix("LISTENING ").unwrap().to_string();
     Some((Site(site), url))
+}
+
+/// A command ends with its caller's limit, whatever its own is. The next one
+/// has its own again.
+#[test]
+fn a_command_is_over_when_its_callers_time_is() {
+    let Some((_site, url)) = site() else { return };
+    let mut driver = Driver::launch(&SessionConfig::default()).expect("launch");
+    let page = format!("{url}/effects");
+    op(&mut driver, &["goto", &page]);
+    let hangs = format!("{url}/hold?ms=20000");
+    for words in [
+        &["wait", "--ms", "20000"][..],
+        &["wait", "--text", "never there"],
+        &["wait", "--idle", "--timeout-ms", "20000", "--js", "false"],
+        &["wait", "--download", "*.zip"],
+        &["click", "--text", "never there", "--timeout-ms", "20000"],
+        &["eval", "new Promise(() => {})"],
+        &["goto", &hangs],
+        &["goto", &hangs, "--timeout-ms", "20000"],
+    ] {
+        let parsed = parse_args(std::iter::once("navigera").chain(words.iter().copied()).map(String::from)).unwrap();
+        let started = std::time::Instant::now();
+        let limit = started + std::time::Duration::from_millis(800);
+        let said = driver.run_op_until(&parsed.command.expect("a command"), Some(limit)).map(|o| o.result);
+        let took = started.elapsed().as_millis();
+        assert!(said.is_err() && (780..4000).contains(&took), "{words:?}: {took} ms, {said:?}");
+    }
+    op(&mut driver, &["goto", &page]);
+    op(&mut driver, &["wait", "--ms", "900"]);
 }
 
 #[test]
