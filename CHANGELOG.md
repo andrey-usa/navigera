@@ -4,7 +4,9 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
-The docs are written anew, reads wait better for slow pages, and `--allow-domains` holds everything a page sends.
+## [0.22.0] - 2026-12-25
+
+Passwords stay out of what navigera prints, `--allow-domains` covers what a page could still send, and clicks say more of what changed. The docs are written anew.
 
 ### Security
 
@@ -711,6 +713,7 @@ The first public release.
 - `serve` takes commands from a program, and the skill explains navigera to an agent.
 - For Linux, macOS and Windows, from GitHub, npm, PyPI, crates.io, Homebrew and Scoop.
 
+[0.22.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.22.0
 [0.21.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.21.0
 [0.20.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.20.0
 [0.19.1]: https://github.com/andrey-usa/navigera/releases/tag/v0.19.1
