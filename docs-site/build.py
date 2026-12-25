@@ -662,7 +662,7 @@ def for_agents(text):
         m = re.match(r"\s*(```+|~~~+)", line)
         if m:
             fence = None if fence and m.group(1)[0] == fence[0] else (fence or m.group(1))
-        elif not fence and re.fullmatch(r"\s*<!--.*-->\s*", line):
+        elif not fence and line.lstrip().startswith("<!--") and line.rstrip().endswith("-->"):
             continue
         elif not fence and ("![" in line or "<img" in line) and not IMAGE_ONLY.sub("", line).strip():
             alt = IMG_ALT.search(line) if HTML_H1.match(line) else None
