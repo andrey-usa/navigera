@@ -26,7 +26,7 @@ mod fxhash;
 pub mod import;
 pub mod logs;
 pub(crate) mod page;
-mod procjob;
+pub(crate) mod procjob;
 mod profile;
 pub(crate) mod snap;
 pub(crate) mod transport;

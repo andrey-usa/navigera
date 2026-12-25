@@ -60,7 +60,7 @@ pub fn temp_profile() -> Result<tempfile::TempDir> {
 }
 
 /// Note the launched browser's process group (its pid: browsers lead their
-/// own group, see `transport::own_process_group`) in the owner record.
+/// own group, see `crate::owned`) in the owner record.
 pub fn record_browser(profile: &tempfile::TempDir, browser_pid: u32) {
     if let Some(owner) = owner_token(std::process::id()) {
         let _ = std::fs::write(profile.path().join(OWNER_FILE), format!("{owner} {browser_pid}"));

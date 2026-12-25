@@ -9,13 +9,14 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
 use super::{wrap, Wait, Watch, Wire, CONSOLE_HOOK, DIALOG_HOOK, LISTEN};
+use crate::owned::Owned;
 
 /// The key WebDriver names an element reference by.
 const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
@@ -330,7 +331,7 @@ pub struct Session {
     id: String,
     caps: Value,
     endpoint: String,
-    driver: Option<Child>,
+    driver: Option<Owned>,
     ended: bool,
 }
 
@@ -339,22 +340,11 @@ impl Session {
         mut http: Http,
         endpoint: String,
         mut caps: Value,
-        mut driver: Option<Child>,
+        driver: Option<Owned>,
         timeout: Duration,
     ) -> Result<Self> {
-        // A driver navigera started ends with a session the server refused.
-        let opened = Self::open(&mut http, &mut caps, timeout);
-        let v = match opened {
-            Ok(v) => v,
-            Err(e) => {
-                if let Some(mut child) = driver.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                return Err(e);
-            }
-        };
-        Ok(Self { http, id: v.0, caps: v.1, endpoint, driver, ended: false })
+        let (id, caps) = Self::open(&mut http, &mut caps, timeout)?;
+        Ok(Self { http, id, caps, endpoint, driver, ended: false })
     }
 
     /// A new session: its id and the capabilities the server answered with.
@@ -404,10 +394,7 @@ impl Session {
             self.ended = true;
             let _ = self.http.request("DELETE", &format!("/session/{}", self.id), None, Duration::from_secs(10));
         }
-        if let Some(mut child) = self.driver.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.driver = None;
     }
 }
 
@@ -449,7 +436,7 @@ fn free_port() -> Result<u16> {
 /// status 1 at a test's second session, the first one's just ended (macOS
 /// runner, nothing printed: its output was not read then). What it printed
 /// last is in the error when every try fails.
-fn start_driver(exe: &str, args: &[String], timeout: Duration) -> Result<(Child, String)> {
+fn start_driver(exe: &str, args: &[String], timeout: Duration) -> Result<(Owned, String)> {
     let started = Instant::now();
     let bound = timeout.max(Duration::from_secs(20));
     let mut tries = 0u32;
@@ -473,21 +460,16 @@ enum Start {
     Failed(anyhow::Error),
 }
 
-fn start_driver_once(exe: &str, args: &[String], started: Instant, bound: Duration) -> Result<(Child, String), Start> {
+fn start_driver_once(exe: &str, args: &[String], started: Instant, bound: Duration) -> Result<(Owned, String), Start> {
     let port = free_port().map_err(Start::Failed)?;
-    let mut child = std::process::Command::new(exe)
-        .arg(format!("--port={port}"))
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("could not start {exe}"))
-        .map_err(Start::Failed)?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(format!("--port={port}")).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child =
+        Owned::spawn_tied(&mut cmd).with_context(|| format!("could not start {exe}")).map_err(Start::Failed)?;
     // Read for as long as it runs, so a talkative driver never blocks on a
     // full pipe; the last lines are kept for an error.
     let said = std::sync::Arc::new(std::sync::Mutex::new(Tail::default()));
-    if let Some(err) = child.stderr.take() {
+    if let Some(err) = child.take_stderr() {
         let said = std::sync::Arc::clone(&said);
         std::thread::spawn(move || {
             for line in BufReader::new(err).lines() {
@@ -500,7 +482,7 @@ fn start_driver_once(exe: &str, args: &[String], started: Instant, bound: Durati
     let url = format!("http://127.0.0.1:{port}");
     let mut http = Http::new(&url).map_err(Start::Failed)?;
     loop {
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Some(status) = child.exited() {
             // Its last lines may still be on their way through the pipe.
             let until = Instant::now() + Duration::from_millis(200);
             while !said.lock().unwrap_or_else(|e| e.into_inner()).done && Instant::now() < until {
@@ -516,8 +498,6 @@ fn start_driver_once(exe: &str, args: &[String], started: Instant, bound: Durati
             }
         }
         if started.elapsed() > bound {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err(Start::Failed(anyhow!("{exe} did not answer on port {port} in {} s", bound.as_secs())));
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -596,7 +576,7 @@ fn start(
     endpoint: String,
     mut caps: Value,
     bidi: bool,
-    driver: Option<Child>,
+    driver: Option<Owned>,
     timeout: Duration,
 ) -> Result<Box<dyn Wire>> {
     if let Some(a) = caps.as_object_mut() {
@@ -1049,7 +1029,7 @@ mod tests {
     fn a_driver_that_keeps_exiting_is_tried_three_times_and_its_words_are_kept() {
         let dir = tempfile::tempdir().unwrap();
         let exe = fake_driver(dir.path(), "echo 'Could not start: a session is already running' >&2\nexit 1");
-        let e = start_driver(&exe, &[], Duration::from_secs(20)).expect_err("it never serves");
+        let e = start_driver(&exe, &[], Duration::from_secs(20)).err().expect("it never serves");
         let text = format!("{e:#}");
         assert!(text.contains("before it served WebDriver: Could not start: a session is already running"), "{text}");
         assert_eq!(std::fs::read_to_string(dir.path().join("n")).unwrap().lines().count(), 3);
@@ -1071,11 +1051,9 @@ class H(h.BaseHTTPRequestHandler):
         s.send_response(200); s.send_header("Content-Length", str(len(b))); s.end_headers(); s.wfile.write(b)
 socketserver.TCPServer(("127.0.0.1", '"$port"'), H).serve_forever()'"#;
         let exe = fake_driver(dir.path(), serve);
-        let (mut child, url) = start_driver(&exe, &[], Duration::from_secs(20)).expect("served on the second start");
+        let (_child, url) = start_driver(&exe, &[], Duration::from_secs(20)).expect("served on the second start");
         assert!(url.starts_with("http://127.0.0.1:"), "{url}");
         assert_eq!(std::fs::read_to_string(dir.path().join("n")).unwrap().lines().count(), 2);
-        let _ = child.kill();
-        let _ = child.wait();
     }
 
     #[test]

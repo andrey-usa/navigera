@@ -131,6 +131,58 @@ fn server_state(base: &str) -> Value {
     serde_json::from_str(&body[body.find("\r\n\r\n").expect("http body") + 4..]).expect("state json")
 }
 
+/// Lightpanda listens on a port, so it doesn't notice that navigera is gone,
+/// as Chrome notices its closed pipe. It ends with it all the same: after
+/// Ctrl-C, or an MCP client that ends its server, and on Linux however
+/// navigera dies.
+#[cfg(unix)]
+#[test]
+fn lightpanda_ends_with_navigera() {
+    use std::io::Write as _;
+    let Some(bin) = lightpanda() else { return };
+    let ps = |columns: &str| {
+        let out = Command::new("ps").args(["-A", "-o", columns]).output().expect("run ps");
+        let text = String::from_utf8(out.stdout).unwrap();
+        text.lines().map(|l| l.split_whitespace().map(str::to_string).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    // On Linux the kernel would end it after any signal; elsewhere only the
+    // handlers of SIGHUP (1), SIGINT (2) and SIGTERM (15) do.
+    let handles = |pid: &str| {
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else { return true };
+        let caught = status.lines().find_map(|l| l.strip_prefix("SigCgt:")).unwrap().trim();
+        let mask = 1 << 0 | 1 << 1 | 1 << 14;
+        u64::from_str_radix(caught, 16).unwrap() & mask == mask
+    };
+    let killed_outright = cfg!(target_os = "linux").then_some("KILL");
+    for signal in ["INT", "TERM"].into_iter().chain(killed_outright) {
+        let mut serve = Command::new(tool_exe())
+            .args(["serve", "--engine", "lightpanda", "--chromium"])
+            .arg(&bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        writeln!(serve.stdin.as_mut().unwrap(), r#"{{"id":1,"op":"url"}}"#).unwrap();
+        BufReader::new(serve.stdout.take().unwrap()).read_line(&mut String::new()).unwrap();
+        let us = serve.id().to_string();
+        let engine: Vec<String> = ps("pid=,ppid=").into_iter().filter(|p| p[1] == us).map(|p| p[0].clone()).collect();
+        assert_eq!(engine.len(), 1, "one browser: {engine:?}");
+        assert!(handles(&us), "navigera leaves SIGHUP, SIGINT or SIGTERM to the default");
+        let send = |signal: &str, pid: &str| Command::new("kill").args([&format!("-{signal}"), pid]).status();
+        assert!(send(signal, &us).unwrap().success());
+        serve.wait().unwrap();
+        let runs = || ps("pid=,stat=").iter().any(|p| p[0] == engine[0] && !p[1].starts_with('Z'));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while runs() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let left = runs();
+        let _ = send("KILL", &engine[0]);
+        assert!(!left, "SIG{signal} ended navigera and left Lightpanda running");
+    }
+}
+
 #[test]
 fn goto_waits_for_a_slow_server_and_the_load_event() {
     let Some(bin) = lightpanda() else {

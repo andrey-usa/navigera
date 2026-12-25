@@ -8,7 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpStream;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -18,6 +18,7 @@ use tokio_tungstenite::tungstenite::{self, stream::MaybeTlsStream, Message, WebS
 use super::{wrap, Wait, Watch, Wire, LISTEN};
 use crate::cdp::downloads::Download;
 use crate::cdp::{Route, RouteAction};
+use crate::owned::Owned;
 
 /// Events every session listens to.
 const EVENTS: &[&str] = &[
@@ -257,7 +258,7 @@ pub struct Bidi {
     browser: Value,
     endpoint: String,
     /// The Firefox navigera started, and its profile.
-    child: Option<Child>,
+    child: Option<Owned>,
     _profile: Option<tempfile::TempDir>,
     /// The classic session this BiDi connection belongs to (`--bidi`):
     /// ended with it.
@@ -783,22 +784,6 @@ user_pref("network.captive-portal-service.enabled", false);
 user_pref("network.connectivity-service.enabled", false);
 "#;
 
-fn kill_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        // SAFETY: kill(2) with the child's own process group (made at spawn,
-        // `process_group(0)`); a group already gone answers ESRCH.
-        unsafe {
-            kill(-(child.id() as i32), 9);
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 /// A session that failed half-way (a refused capability, say) still ends
 /// its Firefox and its driver.
 impl Drop for Bidi {
@@ -837,13 +822,8 @@ impl Bidi {
         // Firefox reads MOZ_HEADLESS too; a caller's MOZ_* settings that
         // would change the profile or the remote agent are dropped.
         cmd.env_remove("MOZ_REMOTE_SETTINGS_DEVTOOLS").env("MOZ_CRASHREPORTER_DISABLE", "1");
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        let mut child = cmd.spawn().with_context(|| format!("could not start Firefox ({exe})"))?;
-        let stderr = child.stderr.take().expect("piped stderr");
+        let mut child = Owned::spawn_tied(&mut cmd).with_context(|| format!("could not start Firefox ({exe})"))?;
+        let stderr = child.take_stderr().expect("piped stderr");
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
             let mut sent = false;
@@ -880,22 +860,14 @@ impl Bidi {
         let ws_base = match rx.recv_timeout(bound) {
             Ok(line) if !line.starts_with('!') => line,
             Ok(tail) => {
-                kill_tree(&mut child);
                 bail!("Firefox exited before its BiDi endpoint was up; its last output:\n{}", &tail[1..]);
             }
             Err(_) => {
-                kill_tree(&mut child);
                 bail!("Firefox did not open its BiDi endpoint in {} s ({exe})", bound.as_secs());
             }
         };
         let url = format!("{}/session", ws_base.trim_end_matches('/'));
-        let mut me = match Self::connect(&url, timeout) {
-            Ok(me) => me,
-            Err(e) => {
-                kill_tree(&mut child);
-                return Err(e);
-            }
-        };
+        let mut me = Self::connect(&url, timeout)?;
         me.child = Some(child);
         me._profile = Some(profile);
         // Certificates are checked, as on Chrome; `--capabilities
@@ -2611,13 +2583,10 @@ impl Wire for Bidi {
         }
         if let Some(mut child) = self.child.take() {
             let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                if let Ok(Some(_)) = child.try_wait() {
-                    break;
-                }
+            while child.exited().is_none() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            kill_tree(&mut child);
+            // One still running ends with `child`, here.
         }
     }
 }

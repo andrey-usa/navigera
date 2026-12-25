@@ -23,13 +23,15 @@
 
 use std::io::{BufRead, Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, ChildStderr, Command, Stdio};
+use std::process::{ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
+
+use crate::owned::Owned;
 
 /// How long a browser has to announce its DevTools URL after spawn.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -46,17 +48,11 @@ const STDERR_TAIL_BYTES: usize = 2000;
 const STDERR_BUF_CAP: usize = 64 * 1024;
 
 pub struct LaunchedChrome {
-    pub child: Child,
+    pub child: Owned,
     pub profile_dir: tempfile::TempDir,
     pub ws_url: String,
-    /// Windows: the kill-on-close job holding the browser (see `procjob`).
-    pub job: Option<super::procjob::ProcJob>,
 }
 
-/// Guard that reaps/terminates the spawned browser on drop unless disarmed.
-/// Ensures a failed launch never leaks a Chrome process (whose DevTools stderr
-/// we captured) — a failed `target.createTarget`-style discovery previously
-/// left browser processes running.
 /// How an Electron app that quit during launch ended, as a parenthesis for
 /// the error: a clean exit at once is what a single-instance app does when
 /// another copy holds its lock (it hands its arguments over and quits).
@@ -68,28 +64,6 @@ pub fn electron_exit_note(status: Option<std::process::ExitStatus>) -> String {
         ),
         Some(s) => format!(" ({s})"),
         None => String::new(),
-    }
-}
-
-struct KillOnDrop(Option<Child>);
-
-impl KillOnDrop {
-    fn as_mut(&mut self) -> &mut Child {
-        self.0.as_mut().expect("guard disarmed")
-    }
-    /// Take ownership back (e.g. to hand the child to the session) and stop
-    /// killing on drop.
-    fn disarm(mut self) -> Child {
-        self.0.take().expect("guard disarmed")
-    }
-}
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
     }
 }
 
@@ -139,13 +113,9 @@ pub fn launch_chrome(
         // `navigera` error reporting that lives on our stderr.
         .stderr(Stdio::piped());
 
-    own_process_group(&mut cmd);
-    let mut child = cmd.spawn().context("spawn chrome")?;
+    let mut child = Owned::spawn_tied(&mut cmd).context("spawn chrome")?;
     super::profile::record_browser(&profile_dir, child.id());
-    // Before Chrome starts its own children, so they land in the job too.
-    let job = super::procjob::ProcJob::contain(&child);
-    let stderr = child.stderr.take().context("chrome was spawned without a stderr pipe")?;
-    let mut kill = KillOnDrop(Some(child));
+    let stderr = child.take_stderr().context("chrome was spawned without a stderr pipe")?;
     let capture = Capture::start(stderr);
 
     let deadline = Instant::now() + DISCOVERY_TIMEOUT;
@@ -159,11 +129,10 @@ pub fn launch_chrome(
         if let Some(url) = capture.wait_url(Duration::from_millis(20)) {
             break Some(url);
         }
-        match kill.as_mut().try_wait() {
+        match child.exited() {
             // Real failure: Chrome exited non-zero during launch.
-            Ok(Some(status)) if !status.success() => {
+            Some(status) if !status.success() => {
                 thread::sleep(Duration::from_millis(20));
-                let _ = kill.disarm().wait(); // already exited; avoid double-kill noise
                 return Err(anyhow!(
                     "chrome exited during launch (status {status}); captured stderr:\n{}",
                     capture.tail()
@@ -172,8 +141,8 @@ pub fn launch_chrome(
             // The launcher stub exited cleanly (e.g. the Edge stub) while the
             // real browser runs on as a grandchild. Stop scanning stderr and
             // fall through to the port-file/HTTP fallback.
-            Ok(Some(_)) => break None,
-            _ => {}
+            Some(_) => break None,
+            None => {}
         }
         if Instant::now() >= deadline {
             break None;
@@ -187,8 +156,8 @@ pub fn launch_chrome(
             // line — recover the URL from the DevToolsActivePort file plus an
             // HTTP `/json/version` poll. Both tolerate a launcher-stub exit.
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let port = read_devtools_port(&profile_dir, kill.as_mut())?;
-            poll_ws_url(port, remaining, kill.as_mut())?
+            let port = read_devtools_port(&profile_dir, &mut child)?;
+            poll_ws_url(port, remaining, &mut child)?
         }
     };
 
@@ -196,20 +165,18 @@ pub fn launch_chrome(
     // never blocks on a full pipe buffer; the thread ends itself on Chrome exit.
     capture.detach();
 
-    Ok(LaunchedChrome { child: kill.disarm(), profile_dir, ws_url, job })
+    Ok(LaunchedChrome { child, profile_dir, ws_url })
 }
 
 /// An Electron app navigera launched (`start --electron`): the app's own
 /// process, its DevTools URL and its stderr tail.
 pub struct LaunchedElectron {
-    pub child: Child,
+    pub child: Owned,
     pub ws_url: String,
     /// The main process's Node inspector (`--inspect=0`), when the app
     /// allows it (a packaged app may turn the switch off).
     pub node_ws: Option<String>,
     pub stderr: StderrTail,
-    /// Windows: the kill-on-close job holding the app (see `procjob`).
-    pub job: Option<super::procjob::ProcJob>,
 }
 
 /// Launch an Electron app with a DevTools port of its own choosing and read
@@ -227,20 +194,16 @@ pub fn launch_electron(exe: &str, args: &[String], no_sandbox: bool) -> Result<L
         cmd.arg("--no-sandbox");
     }
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-    own_process_group(&mut cmd);
-    let mut child = cmd.spawn().with_context(|| format!("spawn the Electron app {exe}"))?;
-    let job = super::procjob::ProcJob::contain(&child);
-    let stderr = child.stderr.take().context("the app was spawned without a stderr pipe")?;
-    let mut kill = KillOnDrop(Some(child));
+    let mut child = Owned::spawn_tied(&mut cmd).with_context(|| format!("spawn the Electron app {exe}"))?;
+    let stderr = child.take_stderr().context("the app was spawned without a stderr pipe")?;
     let capture = Capture::start(stderr);
     let deadline = Instant::now() + DISCOVERY_TIMEOUT;
     let ws_url = loop {
         if let Some(url) = capture.wait_url(Duration::from_millis(20)) {
             break url;
         }
-        if let Ok(Some(status)) = kill.as_mut().try_wait() {
+        if let Some(status) = child.exited() {
             thread::sleep(Duration::from_millis(20));
-            let _ = kill.disarm().wait();
             return Err(anyhow!(
                 "the Electron app exited during launch before it opened a DevTools port{}; its stderr:\n{}",
                 electron_exit_note(Some(status)),
@@ -266,7 +229,7 @@ pub fn launch_electron(exe: &str, args: &[String], no_sandbox: bool) -> Result<L
     // Kept capturing for the app's lifetime: a crash later is explained by
     // its last lines.
     let stderr = capture.tail_handle();
-    Ok(LaunchedElectron { child: kill.disarm(), ws_url, node_ws, stderr, job })
+    Ok(LaunchedElectron { child, ws_url, node_ws, stderr })
 }
 
 /// A browser launched with `--remote-debugging-pipe`: CDP runs over two
@@ -279,7 +242,7 @@ pub fn launch_electron(exe: &str, args: &[String], no_sandbox: bool) -> Result<L
 /// machines — no TCP port any other local process could attach to.
 #[cfg(unix)]
 pub struct LaunchedPipe {
-    pub child: Child,
+    pub child: Owned,
     pub profile_dir: tempfile::TempDir,
     /// Our end of Chrome's fd 4 (replies and events).
     pub from_browser: std::os::fd::OwnedFd,
@@ -388,15 +351,13 @@ pub fn launch_chrome_pipe(
             Ok(())
         });
     }
-    own_process_group(&mut cmd);
-    let mut child = cmd.spawn().with_context(|| format!("spawn {exe} --remote-debugging-pipe"))?;
+    let mut child = Owned::spawn(&mut cmd).with_context(|| format!("spawn {exe} --remote-debugging-pipe"))?;
     super::profile::record_browser(&profile_dir, child.id());
     // The child's ends live on in Chrome; close ours so EOF propagates.
     drop(cmd_read);
     drop(reply_write);
     let stderr = child
-        .stderr
-        .take()
+        .take_stderr()
         .map(|e| Capture::start(e).tail_handle())
         .unwrap_or_else(|| StderrTail(Arc::default(), Arc::new(AtomicBool::new(true))));
     Ok(LaunchedPipe {
@@ -406,22 +367,6 @@ pub fn launch_chrome_pipe(
         to_browser: OwnedFd::from(cmd_write),
         stderr,
     })
-}
-
-/// Unix: the browser leads a process group of its own, which every helper
-/// it starts (zygotes, renderers, GPU, network and storage services)
-/// inherits, so `close` kills the whole tree with one signal. Killing only
-/// the browser process left the network and storage services alive for a
-/// few ms, writing `Default/Reporting and NEL` and friends into a profile
-/// that was being deleted (3 leaked profile dirs in 24 local cold runs).
-fn own_process_group(cmd: &mut Command) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    #[cfg(not(unix))]
-    let _ = cmd;
 }
 
 /// `NAVIGERA_CHROME_LOG=<file>`: append the browser's own stderr there (crash
@@ -544,7 +489,7 @@ impl Capture {
 /// Tolerates a launcher stub (e.g. Edge's) exiting `0`: the real browser keeps
 /// running as a grandchild and still writes this file, so an early stub exit is
 /// not treated as a launch failure here.
-fn read_devtools_port(profile_dir: &tempfile::TempDir, child: &mut Child) -> Result<u16> {
+fn read_devtools_port(profile_dir: &tempfile::TempDir, child: &mut Owned) -> Result<u16> {
     let port_file = profile_dir.path().join("DevToolsActivePort");
     let start = Instant::now();
     loop {
@@ -555,8 +500,8 @@ fn read_devtools_port(profile_dir: &tempfile::TempDir, child: &mut Child) -> Res
                 }
             }
         }
-        match child.try_wait() {
-            Ok(Some(status)) if !status.success() => {
+        match child.exited() {
+            Some(status) if !status.success() => {
                 anyhow::bail!("chrome exited during launch (status {status})");
             }
             _ => {}
@@ -606,13 +551,13 @@ pub fn poll_ws_url_standalone(port: u16, timeout: Duration) -> Result<String> {
 
 /// Poll the DevTools HTTP server (`/json/version`) for the browser-level
 /// WebSocket URL. Tolerates a launcher-stub exit like [`read_devtools_port`].
-fn poll_ws_url(port: u16, timeout: Duration, child: &mut Child) -> Result<String> {
+fn poll_ws_url(port: u16, timeout: Duration, child: &mut Owned) -> Result<String> {
     let start = Instant::now();
     let mut attempts = 0u64;
     loop {
         attempts += 1;
-        match child.try_wait() {
-            Ok(Some(status)) if !status.success() => {
+        match child.exited() {
+            Some(status) if !status.success() => {
                 anyhow::bail!("chrome exited during launch (status {status}) after {attempts} polls");
             }
             _ => {}

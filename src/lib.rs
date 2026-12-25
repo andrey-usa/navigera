@@ -22,6 +22,7 @@ pub mod install;
 pub mod jsmin;
 mod lean;
 pub mod mcp;
+pub mod owned;
 pub mod passkey;
 pub mod proc;
 pub mod protocol;

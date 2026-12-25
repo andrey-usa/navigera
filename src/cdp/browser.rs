@@ -1,6 +1,5 @@
 //! Browser-level CDP: launch, tab targets, shutdown.
 
-use std::process::Child;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -14,6 +13,7 @@ use super::events::{self, DialogPolicy, Shared};
 use super::page::Page;
 use super::transport::{self, LaunchedChrome};
 use crate::browser::CdpServer;
+use crate::owned::Owned;
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -101,10 +101,7 @@ impl TabView {
 pub struct Browser {
     handle: tokio::runtime::Handle,
     client: CdpClient,
-    child: Mutex<Option<Child>>,
-    /// The child leads its own process group (every browser we launch on
-    /// Unix): close kills the whole group, not just the browser process.
-    kill_group: bool,
+    child: Mutex<Option<Owned>>,
     /// Kept alive for the session; the temp profile is deleted by `close`
     /// (or on drop). `None` for engines that need no profile (Lightpanda).
     profile_dir: Mutex<Option<tempfile::TempDir>>,
@@ -113,9 +110,6 @@ pub struct Browser {
     stderr: Option<transport::StderrTail>,
     /// Dialog log, popups and per-tab navigation state (see `events`).
     shared: Arc<Shared>,
-    /// Windows: kill-on-close job holding the browser tree, so Chrome dies
-    /// with this process even when it is killed (see `procjob`).
-    job: Option<super::procjob::ProcJob>,
     /// An Electron app's main process (Node's inspector), and a client on
     /// it once `eval --main` has connected.
     node_ws: Option<String>,
@@ -145,29 +139,22 @@ fn try_launch_server(
     server: CdpServer,
     port: u16,
     log_path: &std::path::Path,
-) -> Result<(std::process::Child, String)> {
+) -> Result<(Owned, String)> {
     let log_file = crate::session::create_log(log_path).ok();
     let log_file_err = log_file.as_ref().and_then(|f| f.try_clone().ok());
     let mut cmd = std::process::Command::new(program);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd
-        .args(args)
+    cmd.args(args)
         .envs(serve_env(server).iter().copied())
         .stdin(std::process::Stdio::null())
         .stdout(log_file.map(std::process::Stdio::from).unwrap_or(std::process::Stdio::null()))
-        .stderr(log_file_err.map(std::process::Stdio::from).unwrap_or(std::process::Stdio::null()))
-        .spawn()
-        .with_context(|| format!("spawn `{program} {}`", args.join(" ")))?;
+        .stderr(log_file_err.map(std::process::Stdio::from).unwrap_or(std::process::Stdio::null()));
+    let mut child = Owned::spawn_tied(&mut cmd).with_context(|| format!("spawn `{program} {}`", args.join(" ")))?;
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         match transport::poll_ws_url_standalone(port, Duration::from_millis(250)) {
             Ok(url) => return Ok((child, url)),
             Err(e) => {
-                if let Ok(Some(status)) = child.try_wait() {
+                if let Some(status) = child.exited() {
                     let tail = log_tail(log_path);
                     anyhow::bail!(
                         "`{program} {}` exited ({status}) before listening on 127.0.0.1:{port}\nlog tail ({log_path:?}):\n{tail}",
@@ -176,8 +163,6 @@ fn try_launch_server(
                 }
                 if std::time::Instant::now() >= deadline {
                     let tail = log_tail(log_path);
-                    let _ = child.kill();
-                    let _ = child.wait();
                     anyhow::bail!(
                         "`{program} {}` did not come up on 127.0.0.1:{port}: {e:#}\nlog tail ({log_path:?}):\n{tail}",
                         args.join(" ")
@@ -256,12 +241,10 @@ impl Browser {
             handle: handle.clone(),
             client,
             child: Mutex::new(Some(child)),
-            kill_group: cfg!(unix),
             profile_dir: Mutex::new(None),
             ws_url,
             stderr: None,
             shared,
-            job: None,
             node_ws: None,
             node_client: Mutex::new(None),
         })
@@ -286,15 +269,14 @@ impl Browser {
             let _ = browser.shared.engine.set(chromium_name(&opts.exe));
             return Ok(browser);
         }
-        let LaunchedChrome { child, profile_dir, ws_url, job } =
+        let LaunchedChrome { child, profile_dir, ws_url } =
             transport::launch_chrome(&opts.exe, opts.headless, &opts.chrome_flags, opts.debugging_port)
                 .context("launch chrome")?;
         crate::timing::record("devtools_url", started);
         let connect_started = std::time::Instant::now();
         let client = handle.block_on(CdpClient::connect(&ws_url)).context("connect to the browser")?;
         crate::timing::record("ws_connect", connect_started);
-        let mut browser = Self::finish(handle, client, Some(child), Some(profile_dir), ws_url);
-        browser.job = job;
+        let browser = Self::finish(handle, client, Some(child), Some(profile_dir), ws_url);
         let _ = browser.shared.engine.set(chromium_name(&opts.exe));
         Ok(browser)
     }
@@ -319,10 +301,6 @@ impl Browser {
                 // single-instance app whose other copy is running).
                 let mut child = launched.child;
                 let status = wait_exit(&mut child, Duration::from_secs(1));
-                if status.is_none() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
                 return Err(e.context(format!(
                     "connect to the Electron app at {}{}",
                     launched.ws_url,
@@ -332,7 +310,6 @@ impl Browser {
         };
         let mut browser = Self::finish(handle, client, Some(launched.child), None, launched.ws_url);
         browser.stderr = Some(launched.stderr);
-        browser.job = launched.job;
         browser.node_ws = launched.node_ws;
         browser.shared.adopt_windows.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = browser.shared.engine.set("Electron");
@@ -455,7 +432,7 @@ impl Browser {
     fn finish(
         handle: &tokio::runtime::Handle,
         client: CdpClient,
-        child: Option<Child>,
+        child: Option<Owned>,
         profile_dir: Option<tempfile::TempDir>,
         ws_url: String,
     ) -> Self {
@@ -475,15 +452,11 @@ impl Browser {
         Self {
             handle: handle.clone(),
             client,
-            // Launched browsers lead their own process group (see
-            // `transport::own_process_group`); attached ones have no child.
-            kill_group: cfg!(unix) && child.is_some(),
             child: Mutex::new(child),
             profile_dir: Mutex::new(profile_dir),
             ws_url,
             shared,
             stderr: None,
-            job: None,
             node_ws: None,
             node_client: Mutex::new(None),
         }
@@ -1048,11 +1021,7 @@ impl Browser {
 
     pub fn exit_status(&self) -> Option<String> {
         let mut slot = self.child.lock().ok()?;
-        let child = slot.as_mut()?;
-        match child.try_wait() {
-            Ok(Some(status)) => Some(status.to_string()),
-            _ => None,
-        }
+        slot.as_mut()?.over().map(|status| status.to_string())
     }
 
     /// Shut the browser down: kill it, delete its profile, reap it.
@@ -1085,34 +1054,27 @@ impl Browser {
             crate::timing::record("close", started);
             return;
         };
-        if self.kill_group {
-            // Negative pid = the whole process group (wrapper and all).
-            #[cfg(unix)]
-            {
-                extern "C" {
-                    fn kill(pid: i32, sig: i32) -> i32;
-                }
-                // SAFETY: plain syscall; the group was created at spawn.
-                unsafe {
-                    kill(-(child.id() as i32), 9);
-                }
-            }
-        }
-        if let Some(job) = &self.job {
-            job.terminate();
-        }
-        let _ = child.kill();
+        child.end();
         let deleted = cfg!(unix) && profile.as_ref().is_none_or(|p| std::fs::remove_dir_all(p.path()).is_ok());
         if deleted {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+            std::thread::spawn(move || drop(child));
         } else {
-            let _ = child.wait();
+            drop(child);
         }
         // Deletes the profile if it is still there (a no-op otherwise).
         drop(profile);
         crate::timing::record("close", started);
+    }
+}
+
+/// A browser whose start failed never gets to [`Browser::close`]. It is
+/// closed all the same, the connection first: ended before that, it would
+/// be reported as lost.
+impl Drop for Browser {
+    fn drop(&mut self) {
+        if self.child.get_mut().is_ok_and(|child| child.is_some()) {
+            self.close();
+        }
     }
 }
 
@@ -1215,10 +1177,10 @@ fn free_port() -> Result<u16> {
 }
 
 /// The child's exit status once it has exited, polling for up to `wait`.
-fn wait_exit(child: &mut std::process::Child, wait: Duration) -> Option<std::process::ExitStatus> {
+fn wait_exit(child: &mut Owned, wait: Duration) -> Option<std::process::ExitStatus> {
     let deadline = std::time::Instant::now() + wait;
     loop {
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Some(status) = child.over() {
             return Some(status);
         }
         if std::time::Instant::now() >= deadline {

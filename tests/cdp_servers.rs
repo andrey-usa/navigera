@@ -447,3 +447,31 @@ fn error_pages_on_obscura() {
 fn error_pages_on_moli() {
     error_pages("moli");
 }
+
+/// Obscura can't hold a session to a list of sites, so that start is
+/// refused, once Obscura is up. Nothing is left of it, and the error tells
+/// the reason alone, not that a browser went away.
+#[cfg(unix)]
+#[test]
+fn a_refused_start_leaves_no_obscura() {
+    let Some(bin) = binary("obscura") else {
+        eprintln!("skipping: no obscura binary");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // A name of its own, to find it by among the running programs.
+    let own = dir.path().join("obscura");
+    std::os::unix::fs::symlink(bin, &own).unwrap();
+    let out = Command::new(tool_exe())
+        .args(["serve", "--engine", "obscura", "--allow-domains", "localhost", "--chromium"])
+        .arg(&own)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run navigera");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("could not install --allow-domains"), "{said}");
+    assert!(!said.contains("[cdp]"), "{said}");
+    let ps = Command::new("ps").args(["-A", "-ww", "-o", "args="]).output().expect("run ps");
+    let running = String::from_utf8_lossy(&ps.stdout);
+    assert_eq!(running.lines().find(|l| l.contains(own.to_str().unwrap())), None, "still running");
+}
