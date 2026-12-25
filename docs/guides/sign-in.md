@@ -40,6 +40,24 @@ It is Playwright's storage-state format, so your tests can use the same file.
 > [!WARNING]
 > Treat the file like a password. Keep it out of git, and in CI store it as a secret.
 
+## Open a site behind basic auth
+
+Some sites, often a staging copy, ask for a name and a password before they show anything. Set both for that site, then open the page again:
+
+<!-- run: export STAFF_PASSWORD=hunter2 -->
+```console
+$ navigera -s shop goto localhost:3000/staff
+error: goto http://localhost:3000/staff: the site asks for a name and password (net::ERR_INVALID_AUTH_CREDENTIALS): `set credentials <user> <password> http://localhost:3000`, then `goto` the page again
+$ navigera -s shop set credentials staff "$STAFF_PASSWORD" localhost:3000
+{"credentials":"set","site":"http://localhost:3000"}
+$ navigera -s shop goto localhost:3000/staff
+{"title":"Staff — Acme Supply"}
+```
+
+Only that site gets the login. A site it sends you on to doesn't, and neither does one whose pictures or scripts the page loads. To sign out, run `set credentials off`, then `reset`.
+
+An address with the login in it works too: `goto https://ada:secret@staging.example.com`. navigera never prints that password back.
+
 ## Let a person sign in
 
 Some steps need you: a CAPTCHA, a code from your phone, a sign-in the agent shouldn't see. `show` puts the browser on your screen with the page as it is, and `hide` hands it back:

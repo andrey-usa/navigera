@@ -15,6 +15,7 @@ use super::profile::Profile;
 use super::transport::{self, LaunchedChrome};
 use crate::browser::CdpServer;
 use crate::owned::Owned;
+use crate::signin::bare;
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -844,7 +845,7 @@ impl Browser {
                 .into_iter()
                 .flatten()
                 .filter(|t| matches!(t.get("type").and_then(Value::as_str), Some("page" | "webview")))
-                .map(|t| (text(t, "targetId"), (text(t, "url"), text(t, "title"))))
+                .map(|t| (text(t, "targetId"), (bare(&text(t, "url")).into_owned(), text(t, "title"))))
                 .collect())
         })
     }
@@ -861,7 +862,7 @@ impl Browser {
                 .into_iter()
                 .flatten()
                 .filter(|t| t.get("type").and_then(Value::as_str) == Some("page"))
-                .map(|t| (text(t, "targetId"), text(t, "url"), text(t, "title")))
+                .map(|t| (text(t, "targetId"), bare(&text(t, "url")).into_owned(), text(t, "title")))
                 .filter(|(_, url, _)| !url.starts_with("devtools://"))
                 .collect())
         })

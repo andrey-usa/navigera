@@ -340,7 +340,7 @@ pub fn request(
     how: How,
 ) -> Result<Response, String> {
     let started = Instant::now();
-    let fail = |at: &str, why: String| format!("{method} {at}: {why}");
+    let fail = |at: &str, why: String| format!("{method} {}: {why}", crate::signin::shown(at));
     let mut payload = match body {
         Some(b) => {
             let (bytes, kind) = encoded(b).map_err(|e| fail(url, e))?;

@@ -67,7 +67,7 @@ $ grep navigate trace.jsonl
 |---|---|
 | `NAVIGERA_VERBOSE=1` | Logs how the browser was launched |
 | `NAVIGERA_CHROME_LOG=<file>` | Keeps the browser's own error output |
-| `NAVIGERA_CDP_TRACE=<file>` | Records every DevTools command navigera sends |
+| `NAVIGERA_CDP_TRACE=<file>` | Records every DevTools command navigera sends, but not what you type or your passwords |
 | `NAVIGERA_TIMINGS=1` | Prints how long each part of the launch took |
 | `NAVIGERA_RSS_REPORT=1` | Prints navigera's peak memory when `serve` ends |
 | `NAVIGERA_AX_SOURCE=both` | Prints the outline from both sources, to compare them |

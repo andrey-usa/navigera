@@ -36,6 +36,8 @@ error: click text "Buy now": no element with text "Buy now" within 500 ms (run `
 | `net::ERR_CONNECTION_REFUSED` | Nothing answers there. Check that your server runs, and on which port |
 | `net::ERR_NAME_NOT_RESOLVED` | The name is wrong, or there's no network |
 | `net::ERR_CERT_AUTHORITY_INVALID` | The browser doesn't trust the site's certificate, for example a self-signed one. For your own test server, start the session with `NAVIGERA_EXTRA_FLAGS=--ignore-certificate-errors` |
+| `the site asks for a name and password` | It's behind basic auth. Give it a login: `set credentials <user> <password> <site>` |
+| `the site refused the name and password given` | Check both. In an address, write `/` as `%2F`, `?` as `%3F` and `#` as `%23` |
 | `refused by --allow-domains …` | The site isn't on [the session's list](../guides/allow-domains.md) |
 | `timed out after … waiting for …` | The page is slow, or never finishes. Try `goto <url> --wait domcontentloaded`, then `wait --text` |
 | `… not seen within …`, `… still there after …` | A `wait` ran out of time. Look at the page with `ax`, or give it longer with `--timeout-ms` |

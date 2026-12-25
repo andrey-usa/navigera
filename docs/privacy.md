@@ -52,8 +52,9 @@ may not share with your provider.
 
 A password you write in a command stays in your shell's history. Keep it in an
 environment variable instead ([how](guides/sign-in.md)). navigera reads a
-two-factor key only from there. Wherever it prints a cloud browser's address, it
-hides the key: what follows `?`, and what stands before `@`.
+two-factor key only from there. A password in a site's address is hidden wherever
+navigera prints it. So is the key in a cloud browser's address: what follows
+`?`, and what stands before `@`.
 
 `navigera history` lists what was typed into the page, with `***` for a
 password or a one-time code. It is kept in memory and gone when the session

@@ -1167,6 +1167,43 @@ fn reads_again(args: &[&str], engine: &str) {
     assert_eq!(back, changed, "{engine}");
 }
 
+/// A login in an address opens the page, whose own requests work, and
+/// stands in no answer.
+fn login_in_an_address(args: &[&str], engine: &str) {
+    struct Site(std::process::Child);
+    impl Drop for Site {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let server = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/signin_site.py");
+    let mut site = Site(Command::new("python3").arg(server).stdout(Stdio::piped()).spawn().expect("python3 starts"));
+    let mut line = String::new();
+    BufReader::new(site.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let host = line.trim().rsplit_once('/').unwrap().1;
+    let at = |path: &str| format!("http://bob:pw-of-bob@{host}{path}");
+    let a = session(
+        args,
+        &[
+            json!({ "id": 1, "op": "goto", "url": at("/") }),
+            json!({ "id": 2, "op": "wait", "text": "the page is bob" }),
+            json!({ "id": 3, "op": "ax", "format": "text" }),
+            json!({ "id": 4, "op": "tab-new", "url": at("/two") }),
+            json!({ "id": 5, "op": "wait", "text": "the page is bob" }),
+            json!({ "id": 6, "op": "goto", "url": "http://bob:pw-of-bob@127.0.0.1:1/" }),
+            json!({ "id": 7, "op": "goto", "url": "http://bob:pw-of/bob@127.0.0.1:1/" }),
+            json!({ "id": 9, "op": "quit" }),
+        ],
+    );
+    for id in [2, 5] {
+        ok(&a, id);
+    }
+    let tree = ok(&a, 3).as_str().unwrap();
+    assert!(tree.starts_with(&format!("page \"Hello bob\" http://{host}/\n")), "{engine}: {tree}");
+    assert!(!a.iter().any(|answer| answer.to_string().contains("pw-of")), "{engine}: {a:?}");
+}
+
 /// A document that is not the page asked for says so where the engine can
 /// tell: Cloudflare's challenge page by its own script on every engine; an
 /// error status where the engine gives the page one (`responseStatus`:
@@ -1494,6 +1531,8 @@ fn a_webdriver_server_is_driven_over_classic_webdriver_and_over_bidi() {
     walk_matches_its_reference(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi");
     reads_again(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic");
     reads_again(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi");
+    login_in_an_address(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic");
+    login_in_an_address(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi");
     network_ops(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi", false);
     screencast_ops(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi", None);
     screencast_ops(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic", Some("add --bidi"));

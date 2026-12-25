@@ -54,6 +54,9 @@ pub struct Request {
     pub url: String,
     /// CDP resource type: Document, XHR, Fetch, Script, Image, …
     pub kind: String,
+    /// The site of the page that made it; empty when the browser doesn't
+    /// say (Obscura).
+    pub by: String,
     pub status: Option<u64>,
     pub mime: String,
     pub request_headers: Value,
@@ -123,9 +126,9 @@ fn cut(text: &str, max: usize) -> String {
     out
 }
 
-/// A request's URL as the log keeps it ([`URL_KEPT`]).
+/// A request's URL as the log keeps it ([`URL_KEPT`], no login in it).
 pub fn kept_url(url: &str) -> String {
-    cut(url, URL_KEPT)
+    cut(&crate::signin::bare(url), URL_KEPT)
 }
 
 /// A request's body as the log keeps it ([`MAX_POST_DATA`]), also one the
@@ -482,6 +485,7 @@ impl Logs {
                     method: req.get("method").and_then(Value::as_str).unwrap_or("GET").to_string(),
                     url: kept_url(req.get("url").and_then(Value::as_str).unwrap_or("")),
                     kind: params.get("type").and_then(Value::as_str).unwrap_or("Other").to_string(),
+                    by: crate::signin::site(params.get("documentURL").and_then(Value::as_str).unwrap_or("")),
                     request_headers: kept_headers(req.get("headers")),
                     post_data: req.get("postData").and_then(Value::as_str).map(kept_post_data),
                     has_post_data: req.get("hasPostData").and_then(Value::as_bool) == Some(true),
@@ -551,6 +555,12 @@ impl Logs {
                 r.failed = Some("not on --allow-domains".into());
             }
         }
+    }
+
+    /// Whether a page of the same site made this request.
+    pub fn is_by_its_site(&self, session: &str, id: &str, url: &str) -> bool {
+        let made = self.tabs.get(session).and_then(|t| t.requests.iter().rev().find(|r| r.id == id));
+        made.is_some_and(|r| r.by == crate::signin::site(url))
     }
 
     fn find_open(&mut self, session: &str, id: &str) -> Option<&mut Request> {

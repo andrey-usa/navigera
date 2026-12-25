@@ -782,7 +782,7 @@ fn http_sends_the_browsers_cookies_and_keeps_what_it_sets() {
         a.ok(&["cookies", "set", "sid", "s3cret-value", "--http-only"]);
         // The browser's cookies for the URL go with the request, HttpOnly
         // too, and no value is printed (the site reports names only).
-        let r = a.text(&["http", &format!("{base}/api/whoami")]);
+        let r = a.text(&["http", &format!("{}/api/whoami", base.trim_start_matches("http://"))]);
         assert!(r.starts_with("HTTP 200 · ") && r.contains("sent the browser's 1 cookie(s)"), "[{engine}] {r}");
         assert!(r.contains(r#""cookies": ["sid"]"#) && r.contains(r#""sid_length": 12"#), "[{engine}] {r}");
         assert!(!r.contains("s3cret"), "[{engine}] {r}");

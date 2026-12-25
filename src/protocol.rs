@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 
 use crate::browser::BrowserSession;
 use crate::cdp::{AxOptions, Target};
+use crate::signin;
 
 /// Default navigation / command timeout when a command carries none of its own.
 pub const DEFAULT_TIMEOUT_MS: f64 = 35_000.0;
@@ -1385,7 +1386,7 @@ const OPS: &[(&str, &str, &str)] = &[
     ("pdf", "[--path <f.pdf>] [--landscape] [--background]", "the page as a PDF file"),
     ("storage", "[local|session] [get [<key>] | set <key> <value> | remove <key> | clear]", "the current page's localStorage (or sessionStorage)"),
     ("state", "save|load <file.json>", "every cookie and the open tabs' localStorage to a file, or back (`{cookies, origins}`, the common storage-state format): sign in once, reuse it in later sessions"),
-    ("set", "viewport <w> <h> [--scale <dpr>] [--mobile] | device <name> | media dark|light|print|reduced-motion | geo <lat> <lon> | offline on|off | network slow-3g|fast-3g|4g|<latency ms> <down kbit/s> [<up>] | cpu <slowdown>|mid-tier|low-end | headers <Name: value>… | ua <string> | locale <tag> | timezone <zone> | credentials <user> <password> | permissions grant|deny|reset <name>…  (`off` resets)", "emulate a device or network condition in every tab (and in tabs opened later)"),
+    ("set", "viewport <w> <h> [--scale <dpr>] [--mobile] | device <name> | media dark|light|print|reduced-motion | geo <lat> <lon> | offline on|off | network slow-3g|fast-3g|4g|<latency ms> <down kbit/s> [<up>] | cpu <slowdown>|mid-tier|low-end | headers <Name: value>… | ua <string> | locale <tag> | timezone <zone> | credentials <user> <password> [<site>] | permissions grant|deny|reset <name>…  (`off` resets)", "emulate a device or network condition in every tab (and in tabs opened later)"),
     ("route", "[<url glob> [--abort | --status <n> [--body <text> | --body-file <f>] [--content-type <t>] [--header 'Name: value'] | --modify [--set-header 'Name: value'] [--replace <from> <to>]]] [--har <f> [--not-found abort|continue]]", "fail, answer, or change the responses of requests whose URL matches (* and ? globs); --har answers from a recorded HAR; no flags = fail; no pattern = list the rules"),
     ("unroute", "[<url glob>]", "remove one route rule, or all"),
     ("clock", "[install [--time <t>] [--paused] | set <t> | run-for <length> | fast-forward <length> | pause-at <t> | resume | uninstall]", "the page's time under your control in every tab: Date, performance.now and timers start at --time (a date, or epoch ms), flow or pause, jump (set), or run forward firing the timers due (run-for 30m; fast-forward fires each once); no action shows it"),
@@ -4998,6 +4999,7 @@ impl Driver {
             // says it did; an address that is another one says where it is.
             if let (Command::Goto { url, .. }, Value::Object(map)) = (command, &mut short) {
                 let asked = normalize_url(url);
+                let asked = signin::bare(&asked);
                 let there = state.get("url").and_then(Value::as_str);
                 let bare = |u: &'_ str| u.strip_suffix('/').unwrap_or(u).len();
                 let same = |there: &str| there[..bare(there)] == asked[..bare(&asked)];
@@ -5847,6 +5849,10 @@ impl Driver {
             if self.typed_secret.take() {
                 e["secret"] = json!(true);
                 hide_typed(&mut e["command"]);
+            }
+            if let Some((url, shown)) = command.address().and_then(|_| command.hidden()) {
+                e["secret"] = json!(true);
+                hide_word(&mut e["command"], url, &shown);
             }
             // What the page says after it: its heading, and messages it
             // announces (what a test would check next). A state read posted
@@ -6762,14 +6768,27 @@ impl Driver {
                 Ok(json!({ "removed": removed }))
             }
             Command::Set { what, values, .. } if what == "credentials" || what == "auth" => {
-                let creds = match values.as_slice() {
-                    [off] if matches!(off.as_str(), "off" | "reset" | "none" | "clear") => None,
-                    [user, pass] => Some((user.clone(), pass.clone())),
-                    _ => anyhow::bail!("set credentials <user> <password> (or `off`)"),
-                };
-                let on = creds.is_some();
-                self.session.set_credentials(creds).map_err(|e| e.context("set credentials"))?;
-                Ok(json!({ "credentials": if on { "set" } else { "off" } }))
+                let failed = |e: anyhow::Error| e.context("set credentials");
+                match values.as_slice() {
+                    [off] if matches!(off.as_str(), "off" | "reset" | "none" | "clear") => {
+                        let mut r = json!({ "credentials": "off" });
+                        if self.session.set_credentials(None).map_err(failed)? {
+                            r["note"] = json!("the browser stays signed in where it is, until `reset`");
+                        }
+                        Ok(r)
+                    }
+                    [user, password] => {
+                        self.session.set_credentials(Some((user.clone(), password.clone()))).map_err(failed)?;
+                        Ok(json!({ "credentials": "set" }))
+                    }
+                    [user, password, site] => {
+                        let site = signin::named(site).map_err(failed)?;
+                        let login = signin::Login { user: user.clone(), password: password.clone() };
+                        self.session.sign_in(&site, login).map_err(failed)?;
+                        Ok(json!({ "credentials": "set", "site": site }))
+                    }
+                    _ => anyhow::bail!("set credentials <user> <password> [<site>] (or `off`)"),
+                }
             }
             Command::Set { what, values, .. } if what == "permissions" || what == "permission" => {
                 let usage =
@@ -7186,8 +7205,11 @@ impl Driver {
 
     /// Navigate the active page, applying the engine-aware policy.
     /// The file's name when the URL turned out to be a download.
-    fn goto(&self, url: &str, wait: Option<&str>, timeout_ms: Option<f64>) -> anyhow::Result<Option<String>> {
-        let url = normalize_url(url);
+    fn goto(&mut self, url: &str, wait: Option<&str>, timeout_ms: Option<f64>) -> anyhow::Result<Option<String>> {
+        let (url, login) = signin::from_address(&normalize_url(url)).map_err(|e| e.context("goto"))?;
+        if let Some(login) = login {
+            self.session.sign_in(&signin::site(&url), login).map_err(|e| e.context(format!("goto {url}")))?;
+        }
         let before = self.session.downloads(false).iter().map(|d| d.n).max().unwrap_or(0);
         let download = self
             .session
@@ -7234,6 +7256,31 @@ impl Command {
                 Some(value)
             }
             _ => None,
+        }
+    }
+
+    /// The address this command opens, or sends a request to.
+    fn address(&self) -> Option<&str> {
+        match self {
+            Command::Goto { url, .. } | Command::Http { url, .. } => Some(url),
+            Command::Open { url } | Command::TabNew { url } => url.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The word of this command that no message quotes, and what stands for
+    /// it: text it types, a password, an address with one in it.
+    fn hidden(&self) -> Option<(&str, String)> {
+        let address = || {
+            let url = normalize_url(self.address()?);
+            let shown = signin::shown(&url);
+            (shown != url).then(|| Some((self.address()?, shown.into_owned())))?
+        };
+        match self {
+            Command::Set { what, values, .. } if what == "credentials" || what == "auth" => {
+                values.get(1).map(|password| (password.as_str(), "***".into()))
+            }
+            _ => self.typed().map(|text| (text, "***".into())).or_else(address),
         }
     }
 
@@ -7393,15 +7440,21 @@ fn op_timeout_ms(command: &Command) -> Option<f64> {
 
 pub fn normalize_url(url: &str) -> String {
     let u = url.trim();
+    // Schemes whose addresses may have an `@` right after the colon. In any
+    // other, `ada:pw@staging.test` starts with a name.
+    const OPAQUE: [&str; 6] = ["about", "blob", "data", "javascript", "mailto", "view-source"];
     let has_scheme = u.split_once(':').is_some_and(|(scheme, rest)| {
         !scheme.is_empty()
             && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
             && !rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && (!rest.contains('@') || rest.starts_with('/') || OPAQUE.iter().any(|s| scheme.eq_ignore_ascii_case(s)))
     });
     if has_scheme {
         return u.to_string();
     }
-    let local = ["localhost", "127.", "0.0.0.0", "[::1]"].iter().any(|p| u.starts_with(p));
+    let host = u.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let local = ["localhost", "127.", "0.0.0.0", "[::1]"].iter().any(|p| host.starts_with(p));
     format!("{}://{u}", if local { "http" } else { "https" })
 }
 
@@ -7599,15 +7652,17 @@ fn http_op(
         // would let an allowed host redirect the request anywhere.)
         let how = http::How { follow: false, insecure };
         let now = http::unix_now();
-        let (mut at, mut sent_cookies, mut stored, mut ms) = (url.to_string(), 0, Vec::new(), 0.0);
-        let mut refused: Vec<String> = Vec::new();
+        let url = &normalize_url(url);
+        signin::from_address(url).map_err(|e| e.context("http"))?;
+        let (mut at, mut sent_cookies, mut stored, mut ms) = (url.clone(), 0, Vec::new(), 0.0);
+        let (mut refused, mut sent_login): (Vec<String>, _) = (Vec::new(), false);
         let origin = |url: &str| http::Url::parse(url).map(|u| (u.scheme, u.host, u.port));
         let first = origin(url);
         let mut hops = 0;
         let r = loop {
             let lower = at.to_ascii_lowercase();
             if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-                anyhow::bail!("http: {at:?} is not an http:// or https:// URL");
+                anyhow::bail!("http: {:?} is not an http:// or https:// URL", signin::shown(&at));
             }
             if !s.allows_request(&at) {
                 anyhow::bail!("http: {} is outside this session's --allow-domains", crate::domains::refusal_host(&at));
@@ -7635,6 +7690,12 @@ fn http_op(
                 if !pairs.is_empty() {
                     hop.push(format!("Cookie: {}", pairs.join("; ")));
                 }
+            }
+            // And its login for this site, unless the caller brings one.
+            let own_login = http::has_header(&hop, "authorization") || signin::bare(&at) != at;
+            if let Some(login) = s.login_header(&at).filter(|_| !own_login) {
+                hop.push(format!("Authorization: {login}"));
+                sent_login = true;
             }
             let r = http::request(&method, &at, &hop, payload.as_ref(), s.op_timeout(), how)
                 .map_err(|e| anyhow::anyhow!("http: {e}"))?;
@@ -7682,10 +7743,11 @@ fn http_op(
             return Ok(json!({
                 "status": r.status,
                 "ms": (ms * 10.0).round() / 10.0,
-                "url": at,
+                "url": signin::bare(&at),
                 "content_type": content_type,
                 "body": &r.body[..cut],
                 "more_bytes": rest,
+                "login_sent": sent_login,
                 "cookies_sent": sent_cookies,
                 "cookies_stored": stored,
                 "cookies_refused": refused,
@@ -7693,10 +7755,13 @@ fn http_op(
         }
         let mut text = format!("HTTP {} · {:.0} ms", r.status, ms);
         if hops > 0 {
-            text.push_str(&format!(" · {at} after {hops} redirect(s)"));
+            text.push_str(&format!(" · {} after {hops} redirect(s)", signin::bare(&at)));
         }
         if let Some(t) = &content_type {
             text.push_str(&format!(" · {t}"));
+        }
+        if sent_login {
+            text.push_str(" · sent the session's name and password for this site");
         }
         if sent_cookies > 0 {
             text.push_str(&format!(" · sent the browser's {sent_cookies} cookie(s) for this URL"));
@@ -8092,6 +8157,16 @@ pub struct BatchStep {
     pub command: Command,
 }
 
+/// `shown` for `word` wherever it stands in a command (as JSON).
+fn hide_word(command: &mut Value, word: &str, shown: &str) {
+    match command {
+        Value::String(s) if s == word => *s = shown.to_string(),
+        Value::Array(all) => all.iter_mut().for_each(|v| hide_word(v, word, shown)),
+        Value::Object(all) => all.values_mut().for_each(|v| hide_word(v, word, shown)),
+        _ => {}
+    }
+}
+
 /// Leave out what a command (as JSON) types: `***` in its place.
 fn hide_typed(command: &mut Value) {
     for typed in ["value", "key"] {
@@ -8180,8 +8255,8 @@ pub fn batch_steps(text: &str) -> Result<Vec<BatchStep>, String> {
             for mut op in ops {
                 let command: Command =
                     serde_json::from_value(op.clone()).map_err(|e| format!("line {line}: not a command: {e}"))?;
-                if command.typed().is_some() {
-                    hide_typed(&mut op);
+                if let Some((word, shown)) = command.hidden() {
+                    hide_word(&mut op, word, &shown);
                 }
                 steps.push(BatchStep { line, text: op.to_string(), command });
             }
@@ -8194,13 +8269,16 @@ pub fn batch_steps(text: &str) -> Result<Vec<BatchStep>, String> {
             Err(ArgsError::Help(_)) => return Err(format!("line {line}: help is not a step: {t}")),
             Err(ArgsError::Invalid(e)) => return Err(format!("line {line}: {e}")),
         };
-        let t = match parsed.command.as_ref().and_then(Command::typed) {
+        let t = match parsed.command.as_ref().and_then(Command::hidden) {
             None => t.to_string(),
-            Some(typed) => {
-                let quoted = |w: &String| match w.strip_prefix("--value=").unwrap_or(w) {
-                    v if v == typed => w.replace(typed, "***"),
-                    _ if w.contains(char::is_whitespace) => format!("{w:?}"),
-                    _ => w.clone(),
+            Some((word, shown)) => {
+                let quoted = |w: &String| {
+                    let flag = ["--value=", "--url="].into_iter().find(|f| w.starts_with(f)).unwrap_or("");
+                    match &w[flag.len()..] {
+                        v if v == word => format!("{flag}{shown}"),
+                        _ if w.contains(char::is_whitespace) => format!("{w:?}"),
+                        _ => w.clone(),
+                    }
                 };
                 words.iter().map(quoted).collect::<Vec<_>>().join(" ")
             }
@@ -10227,7 +10305,15 @@ mod tests {
              fill --label 'New password' hunter2 --keys\n\
              {\"op\":\"insert-text\",\"value\":\"hunter2\"}\n\
              {\"op\":\"press\",\"key\":\"Enter\"}\n\
-             click --text 'Sign in'",
+             click --text 'Sign in'\n\
+             goto http://ada:hunter2@staging.test/\n\
+             tab-new --url=http://ada:hunter2@staging.test/\n\
+             {\"op\":\"goto\",\"url\":\"ada:hunter2/@staging.test\"}\n\
+             goto http://staging.test/@ada\n\
+             set credentials ada hunter2 staging.test\n\
+             {\"op\":\"set\",\"what\":\"credentials\",\"values\":[\"ada\",\"hunter2\"]}\n\
+             http POST http://ada:hunter2@staging.test/api\n\
+             set timezone Asia/Tokyo",
         )
         .unwrap();
         let shown: Vec<&str> = steps.iter().map(|s| s.text.as_str()).collect();
@@ -10240,6 +10326,14 @@ mod tests {
                 r#"{"op":"insert-text","value":"***"}"#,
                 r#"{"key":"Enter","op":"press"}"#,
                 "click --text 'Sign in'",
+                "goto http://***@staging.test/",
+                "tab-new --url=http://***@staging.test/",
+                r#"{"op":"goto","url":"https://***@staging.test"}"#,
+                "goto http://staging.test/@ada",
+                "set credentials ada *** staging.test",
+                r#"{"op":"set","values":["ada","***"],"what":"credentials"}"#,
+                "http POST http://***@staging.test/api",
+                "set timezone Asia/Tokyo",
             ]
         );
         // The command itself still has it.
@@ -10551,6 +10645,14 @@ mod tests {
         assert_eq!(normalize_url("data:text/html,hi"), "data:text/html,hi");
         assert_eq!(normalize_url("file:///tmp/a.html"), "file:///tmp/a.html");
         assert_eq!(normalize_url("about:blank"), "about:blank");
+        // A name and a password are no scheme.
+        assert_eq!(normalize_url("ada:pw@staging.test/x"), "https://ada:pw@staging.test/x");
+        assert_eq!(normalize_url("ada:1pw@localhost:3000"), "http://ada:1pw@localhost:3000");
+        assert_eq!(normalize_url("ada@127.0.0.1/@x"), "http://ada@127.0.0.1/@x");
+        assert_eq!(normalize_url("ada:p/w@staging.test"), "https://ada:p/w@staging.test");
+        assert_eq!(normalize_url("data:text/html,a@b"), "data:text/html,a@b");
+        assert_eq!(normalize_url("mailto:ada@site.test"), "mailto:ada@site.test");
+        assert_eq!(normalize_url("app://open/@x"), "app://open/@x");
     }
 
     #[test]

@@ -112,7 +112,7 @@ From then on, a page that creates a passkey gets one, and a page that asks for i
 
 ## http
 
-Sends one request with the browser's cookies, outside the page. It reaches an API that the page's own code can't call, as the user who is signed in.
+Sends one request with the browser's cookies, and your `set credentials` login for that site, outside the page. It reaches an API that the page's own code can't call, as the user who is signed in.
 
 ```console
 $ navigera -s shop http http://localhost:3000/api/products/141

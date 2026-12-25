@@ -30,6 +30,7 @@ pub mod proxy;
 pub mod screencast;
 pub mod session;
 pub mod shared;
+pub mod signin;
 pub mod timing;
 pub mod tls;
 pub mod totp;

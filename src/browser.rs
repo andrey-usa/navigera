@@ -16,6 +16,7 @@ use crate::cdp::{
     SIDE_EFFECTS_RUN,
 };
 use crate::domains::{DomainPolicy, Hold};
+use crate::signin::{Asks, Login};
 
 /// Tokio runtime for the CDP engine: 2 workers is plenty for a sequential
 /// CLI, and keeps RSS/CPU far below a default multi-thread runtime.
@@ -3612,43 +3613,65 @@ impl BrowserSession {
         self.browser.shared().routes.lock().unwrap().get(&self.scope()).cloned().unwrap_or_default()
     }
 
-    /// HTTP auth credentials for every origin this session's tabs visit
-    /// (`None`: answer challenges the browser's way, i.e. fail them).
-    pub fn set_credentials(&mut self, credentials: Option<(String, String)>) -> Result<()> {
-        {
-            let mut all = self.browser.shared().credentials.lock().unwrap();
+    /// The name and password for any site that asks (`None`: no more
+    /// answers). True when the browser goes on with one it was given.
+    pub fn set_credentials(&mut self, credentials: Option<(String, String)>) -> Result<bool> {
+        let shared = self.browser.shared();
+        let asks = shared.asks();
+        let keeps = {
+            let mut all = shared.logins.lock().unwrap();
+            let logins = all.entry(self.scope()).or_default();
             match credentials {
-                Some(c) => all.insert(self.scope(), c),
-                None => all.remove(&self.scope()),
-            };
-        }
-        self.sync_fetch()
+                Some(_) if asks == Asks::Never => bail!(
+                    "{} does not say when a site asks: name the site too, `set credentials <user> <password> <site>`",
+                    shared.engine_name()
+                ),
+                Some((user, password)) => {
+                    logins.give(None, Login { user, password });
+                    false
+                }
+                None => logins.stop(asks),
+            }
+        };
+        self.sync_fetch()?;
+        Ok(keeps)
     }
 
-    /// Fetch interception on every tab, for exactly the URLs a rule names
-    /// (all of them once credentials are set): unrouted requests never wait
-    /// on navigera.
+    /// The name and password for one site ([`crate::signin::site`]).
+    pub fn sign_in(&mut self, site: &str, login: Login) -> Result<()> {
+        let shared = self.browser.shared();
+        let news = {
+            let mut all = shared.logins.lock().unwrap();
+            all.entry(self.scope()).or_default().give(Some(site), login)
+        };
+        if news {
+            self.sync_fetch()?;
+        }
+        Ok(())
+    }
+
+    /// Fetch interception on every tab, for exactly the URLs a rule or a
+    /// login names (all of them for a login that is for any site): other
+    /// requests never wait on navigera.
     fn sync_fetch(&mut self) -> Result<()> {
         let shared = self.browser.shared();
         let scope = self.scope();
-        let auth = shared.credentials.lock().unwrap().contains_key(&scope);
+        let logins = shared.logins.lock().unwrap().get(&scope).map(|s| s.patterns()).unwrap_or_default();
         // An allowlist pauses every request at the request stage, whatever
         // the routes say: removing all routes must not disable it.
         let allowlisted = shared.allow.lock().unwrap().contains_key(&scope);
-        // Modify rules pause at the response stage; the rest (and auth,
-        // which needs every request) at the request stage.
+        // Modify rules pause at the response stage; the rest at the request
+        // stage.
         let patterns: Vec<serde_json::Value> = {
             let routes = shared.routes.lock().unwrap();
             let rules = routes.get(&scope).into_iter().flatten();
-            let mut patterns: Vec<serde_json::Value> = if auth || allowlisted {
-                vec![serde_json::json!({ "urlPattern": "*" })]
-            } else {
-                rules
-                    .clone()
-                    .filter(|r| !r.action.at_response())
-                    .map(|r| serde_json::json!({ "urlPattern": r.pattern }))
-                    .collect()
-            };
+            let mut at_request: Vec<&str> =
+                rules.clone().filter(|r| !r.action.at_response()).map(|r| r.pattern.as_str()).collect();
+            at_request.extend(logins.iter().map(String::as_str));
+            if allowlisted || logins.iter().any(|p| p == "*") {
+                at_request = vec!["*"];
+            }
+            let mut patterns: Vec<_> = at_request.iter().map(|p| serde_json::json!({ "urlPattern": p })).collect();
             patterns.extend(
                 rules
                     .filter(|r| r.action.at_response())
@@ -3659,11 +3682,8 @@ impl BrowserSession {
         if patterns.is_empty() {
             return self.set_override("fetch", vec![], vec![("Fetch.disable", serde_json::json!({}))]);
         }
-        self.set_override(
-            "fetch",
-            vec![("Fetch.enable", serde_json::json!({ "patterns": patterns, "handleAuthRequests": auth }))],
-            vec![],
-        )
+        let enable = serde_json::json!({ "patterns": patterns, "handleAuthRequests": !logins.is_empty() });
+        self.set_override("fetch", vec![("Fetch.enable", enable)], vec![])
     }
 
     /// `set geo`'s permission (geolocation) for every origin, in this
@@ -4136,7 +4156,8 @@ impl BrowserSession {
     /// The parts of a [`cdp::page::tail_js`] read.
     fn tail_parts(v: &serde_json::Value) -> (String, String, Option<serde_json::Value>, Option<crate::docstatus::Doc>) {
         let get = |i: usize| v.get(i).and_then(|x| x.as_str()).unwrap_or_default().to_string();
-        (get(0), get(1), v.get(2).filter(|s| !s.is_null()).cloned(), v.get(3).and_then(crate::docstatus::Doc::parse))
+        let url = crate::signin::bare(&get(0)).into_owned();
+        (url, get(1), v.get(2).filter(|s| !s.is_null()).cloned(), v.get(3).and_then(crate::docstatus::Doc::parse))
     }
 
     /// The answer's fields and note for the active tab's document at `url`,
@@ -4162,6 +4183,12 @@ impl BrowserSession {
                 }
                 if u64::from(status) == code {
                     challenge = challenge.or(crate::docstatus::challenge_from_headers(code, &r.response_headers));
+                    if crate::docstatus::asks_for_login(code, &r.response_headers) {
+                        return Some(crate::docstatus::login_report(
+                            &crate::signin::site(url),
+                            self.login_refused(url),
+                        ));
+                    }
                 }
             }
             let still = crate::docstatus::Doc { status, origin: doc.origin, challenge };
@@ -4183,6 +4210,21 @@ impl BrowserSession {
             }
         }
         crate::docstatus::report(status, challenge)
+    }
+
+    /// The `Authorization` header for a request of navigera's own: the
+    /// login the session has for that site.
+    pub fn login_header(&self, url: &str) -> Option<String> {
+        let shared = self.browser.shared();
+        let logins = shared.logins.lock().unwrap();
+        logins.get(&self.scope())?.header(url)
+    }
+
+    /// Whether the site refused the name and password it got for `page`.
+    pub fn login_refused(&self, page: &str) -> bool {
+        let shared = self.browser.shared();
+        let logins = shared.logins.lock().unwrap();
+        logins.get(&self.scope()).is_some_and(|s| s.refused(shared.asks(), page))
     }
 
     /// Current page URL.
@@ -4227,13 +4269,9 @@ impl BrowserSession {
                     // turned into a download (saved: `downloads` lists it).
                     // Trying again would fetch it again: a download link
                     // downloaded the file four times.
-                    let status = || {
-                        self.requests(false)
-                            .into_iter()
-                            .filter(|r| r.n > requests_before && r.kind == "Document")
-                            .filter_map(|r| r.status)
-                            .next_back()
-                    };
+                    let documents =
+                        || self.requests(false).into_iter().filter(|r| r.n > requests_before && r.kind == "Document");
+                    let status = || documents().filter_map(|r| r.status).next_back();
                     if msg.contains("ERR_HTTP_RESPONSE_CODE_FAILURE") {
                         if let Some(code) = status() {
                             bail!(
@@ -4262,6 +4300,14 @@ impl BrowserSession {
                                  so the navigation was blocked (net::ERR_BLOCKED_BY_CLIENT)"
                             );
                         }
+                    }
+                    if msg.contains("ERR_INVALID_AUTH_CREDENTIALS") {
+                        // Where a redirect led, perhaps.
+                        let at = documents().next_back().map_or_else(|| url.to_string(), |r| r.url);
+                        if self.login_refused(&at) {
+                            bail!("the site refused the name and password given (net::ERR_INVALID_AUTH_CREDENTIALS)");
+                        }
+                        bail!("{msg}: {}", crate::docstatus::login_hint(&crate::signin::site(&at)));
                     }
                     if msg.contains("ERR_ABORTED") {
                         if let Some(code @ (204 | 205)) = status() {

@@ -4336,6 +4336,7 @@ fn net_error(code: &str, engine: &str) -> String {
             named = format!("{engine} refuses to open that port, one on its list of unsafe ports");
             &named
         }
+        "ERR_INVALID_AUTH_CREDENTIALS" => "the site asks for a name and password",
         "ERR_HTTP_RESPONSE_CODE_FAILURE" => {
             named = format!(
                 "the server answered with an error status and no page; the tab now shows {engine}'s error page"
@@ -4367,6 +4368,12 @@ fn not_found(e: &anyhow::Error) -> bool {
 /// reach" (see WAIT_TEXT).
 fn inexact(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains(": inexact match only for ")
+}
+
+/// The first line of a snapshot: the page's title and address (a login in
+/// it, from a link or a person's own tab, is not for an agent to read).
+fn page_line(title: &str, url: &str) -> String {
+    format!("page {} {}", serde_json::to_string(title).unwrap_or_default(), crate::signin::bare(url))
 }
 
 /// The page an evaluate ran in was replaced by a navigation before it
@@ -6529,7 +6536,7 @@ impl Page {
 
     pub fn url(&self, timeout: Duration) -> Result<String> {
         let value = self.evaluate_raw("location.href", timeout)?;
-        Ok(value.as_str().unwrap_or_default().to_string())
+        Ok(crate::signin::bare(value.as_str().unwrap_or_default()).into_owned())
     }
 
     /// Run `function (el, ...args)` on the element `target` names, waiting
@@ -10086,7 +10093,7 @@ impl Page {
         };
         let (origin, page) = ax::origin_and_page(&url);
         let started = std::time::Instant::now();
-        let header = format!("page {} {url}", serde_json::to_string(&title).unwrap_or_default());
+        let header = page_line(&title, &url);
         let mut render_opts = ax::Options {
             full_text: opts.full_text,
             all_refs: opts.all_refs,
@@ -10464,7 +10471,7 @@ impl Page {
         });
         let started = std::time::Instant::now();
         let (rendered, failed) = ax::render_lazy(
-            &format!("page {} {url}", serde_json::to_string(&title).unwrap_or_default()),
+            &page_line(&title, &url),
             &seed,
             &frames,
             &ax::Options {
@@ -10549,7 +10556,7 @@ impl Page {
         };
         let started = std::time::Instant::now();
         let rendered = ax::render(
-            &format!("page {} {url}", serde_json::to_string(&title).unwrap_or_default()),
+            &page_line(&title, &url),
             &nodes,
             &frames,
             &ax::Options {

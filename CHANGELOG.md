@@ -11,6 +11,12 @@ The docs are written anew, reads wait better for slow pages, and `--allow-domain
 - `--allow-domains` now covers every way a page has to reach another site: WebSocket, WebRTC, WebTransport, shared and service workers, and pages that Chrome loads ahead of time. Until now it checked only what a page opened and loaded, and Chrome still looked up the names of refused sites. [Where it covers less](https://navigera.dev/guides/allow-domains.html#where-it-covers-less), `start` and `status` say so.
 - `show`, `hide` and a browser crash dropped the list, so the session could then go anywhere. It keeps the list now.
 - `history` printed the passwords you had typed into a page. It shows `***` for a password or a one-time code, however you named the field. The error of a failed `batch` step no longer quotes the text the step was to type.
+- A password in an address, as in `https://ada:secret@staging.example.com`, was printed by `goto`, `url`, `ax`, `tab-list`, `network`, `history` and errors, and written to HAR files. It no longer is. `NAVIGERA_CDP_TRACE` leaves out passwords and typed text too.
+- A site behind basic auth that refused your password got it some 20 times, enough to lock an account. It gets it once now, and navigera says that it was refused.
+
+### Added
+
+- `set credentials <user> <password> <site>` signs in to one site behind basic auth, and no other site gets the login. Until now every site that asked got it, as it still does when you name none.
 
 ### Changed
 
@@ -32,6 +38,11 @@ The docs are written anew, reads wait better for slow pages, and `--allow-domain
 - `wait --gone` that gives up says what is still there.
 - `show` and `hide` keep the session's settings: mocks, device, time zone, dark mode, init scripts, the page's clock, the answer to dialogs, and `set credentials`. A browser crash keeps them all too. It lost the mocks, the answer to dialogs and the credentials.
 - After `state load`, a sign-out didn't hold: the next page had the token in `localStorage` again. Values from the file are put back once now, and win over older ones in the session, as its cookies do. They no longer come back after `reset`, or replace a newer value after a crash.
+- A page opened with a login in its address couldn't load its own data, because Chrome refuses a script's requests there. navigera signs in and then opens the plain address, on Lightpanda, Moli and chromedriver as well. Obscura signs in too, but not for a script's requests.
+- After a second `set credentials` for the same site, the browser stayed signed in as the first user.
+- `http` sends the login you set for a site. It got a 401 from a site the page was signed in to. It also takes an address without the beginning, such as `localhost:3000/api`, as `goto` does.
+- A page behind basic auth says so, and which command signs you in.
+- `route` did nothing on Obscura, though it said that the rule was set.
 - `init-script` listed the `localStorage` values that `state load` had put back, sign-in tokens included.
 - Stopping navigera stops the browser it started. Lightpanda, Moli, Obscura, and Chrome with `--transport ws` kept running after Ctrl-C or when an MCP client killed its server, and so did one whose start was refused. On macOS, `kill -9` still leaves it.
 - A browser leaves nothing in the temp folder. Moli's cookies and saved pages stayed there after every session. So did a lock folder from Chrome, a log from Lightpanda, Moli and Obscura, and an empty folder for downloads. What a killed session left goes at the next start, on macOS and Windows too.

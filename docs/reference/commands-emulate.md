@@ -34,7 +34,7 @@ $ navigera -s shop set device off
 | `set permissions grant camera` | A permission, with no question asked: `grant`, `deny` or `reset`. For geolocation, notifications, camera, microphone, clipboard and a few more |
 | `set headers 'Name: value'` | An extra header on every request |
 | `set ua <text>` | Another user agent |
-| `set credentials <user> <password>` | The name and password for the browser's own sign-in box (basic auth) |
+| `set credentials <user> <password> <site>` | The login for [a site behind basic auth](../guides/sign-in.md#open-a-site-behind-basic-auth). Without a site, every site that asks gets it |
 | `set network-quiet <ms>` | How long the network has to be quiet before `ax` reads the page (500) |
 
 `set <name> off` turns one off.

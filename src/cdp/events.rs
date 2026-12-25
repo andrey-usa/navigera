@@ -29,6 +29,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 use super::client::CdpClient;
+use crate::signin::{self, Asks, Carry, SignIn};
 
 /// How the watcher answers `alert` / `confirm` / `prompt` / `beforeunload`.
 #[derive(Clone, Debug, PartialEq)]
@@ -402,8 +403,8 @@ pub struct Shared {
     /// count, when most recently refused). Hosts only, never URLs: a
     /// refused URL's query is not recorded anywhere.
     pub denied: Mutex<Vec<(Scope, String, u64, std::time::Instant)>>,
-    /// `set credentials` per scope: answers HTTP auth challenges.
-    pub credentials: Mutex<HashMap<Scope, (String, String)>>,
+    /// Per scope, what a site that asks for a name and password gets.
+    pub logins: Mutex<HashMap<Scope, SignIn>>,
     /// Several sessions share this browser (`BrowserSession::fork`): each
     /// takes only the tabs its own tabs opened or closed.
     pub forked: std::sync::atomic::AtomicBool,
@@ -853,6 +854,32 @@ fn route_answer(
     }
 }
 
+/// A login for a paused request to take along (see [`SignIn::carry`]):
+/// what `Fetch.continueRequest` needs besides its id.
+fn login_for(shared: &Shared, session: &str, params: &Value) -> Option<(&'static str, Value)> {
+    let scope = shared.scope_of(session);
+    let mut logins = shared.logins.lock().unwrap();
+    let logins = logins.get_mut(&scope)?;
+    let text = |at: &str| params.pointer(at).and_then(Value::as_str).unwrap_or("");
+    let headers = params.pointer("/request/headers").and_then(Value::as_object)?;
+    // The page's own header comes first.
+    if headers.keys().any(|name| name.eq_ignore_ascii_case("authorization")) {
+        return None;
+    }
+    let url = text("/request/url");
+    // What a page loads with tags, a browser asks for with a login.
+    let by_tag = matches!(text("/resourceType"), "Document" | "Image" | "Stylesheet" | "Script" | "Media");
+    let strange = !by_tag && !shared.logs.lock().unwrap().is_by_its_site(session, text("/networkId"), url);
+    let asks = shared.asks();
+    Some(match logins.carry(asks, url, asks.request(text("/requestId"), url), strange)? {
+        Carry::Address(url) => ("url", json!(url)),
+        Carry::Header(login) => {
+            let all = headers.iter().map(|(k, v)| json!({ "name": k, "value": v }));
+            ("headers", all.chain([json!({ "name": "Authorization", "value": login })]).collect())
+        }
+    })
+}
+
 /// Every occurrence of `from` in `body` replaced by `to`.
 fn replace_bytes(body: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     if from.is_empty() {
@@ -939,6 +966,16 @@ impl Shared {
         self.engine.get().copied().unwrap_or("the browser")
     }
 
+    /// What this browser does when a site asks for a name and password.
+    pub fn asks(&self) -> Asks {
+        match self.engine_name() {
+            _ if self.is_single_target() => Asks::Anew,
+            "Moli" => Asks::Always,
+            "Obscura" => Asks::Never,
+            _ => Asks::Once,
+        }
+    }
+
     pub fn register(&self, session_id: &str, target_id: &str, scope: &str) {
         self.sessions.lock().unwrap().insert(session_id.to_string(), target_id.to_string());
         self.scopes.lock().unwrap().insert(session_id.to_string(), scope.to_string());
@@ -1008,7 +1045,10 @@ impl Shared {
             }
         }
         copy(&self.routes, &old.routes, from, to);
-        copy(&self.credentials, &old.credentials, from, to);
+        let logins = old.logins.lock().unwrap().get(from).map(|s| s.anew());
+        if let Some(logins) = logins {
+            self.logins.lock().unwrap().insert(to.to_string(), logins);
+        }
         copy(&self.policy, &old.policy, from, to);
         copy(&self.stored, &old.stored, from, to);
         // The new browser has had none of it yet.
@@ -1031,7 +1071,10 @@ impl Shared {
             }
         }
         mv(&self.routes, from, to, keep);
-        mv(&self.credentials, from, to, keep);
+        let logins = self.logins.lock().unwrap().remove(from).filter(|_| keep);
+        if let Some(logins) = logins {
+            self.logins.lock().unwrap().insert(to.to_string(), logins.anew());
+        }
         mv(&self.policy, from, to, keep);
         mv(&self.allow, from, to, keep);
         {
@@ -1138,7 +1181,7 @@ impl Shared {
     pub fn drop_scope(&self, scope: &str) {
         self.stored.lock().unwrap().remove(scope);
         self.routes.lock().unwrap().remove(scope);
-        self.credentials.lock().unwrap().remove(scope);
+        self.logins.lock().unwrap().remove(scope);
         self.policy.lock().unwrap().remove(scope);
         self.allow.lock().unwrap().remove(scope);
         self.denied.lock().unwrap().retain(|(s, _, _, _)| s != scope);
@@ -2068,10 +2111,12 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
             let id = params.get("requestId").and_then(Value::as_str).unwrap_or("").to_string();
             let url = params.pointer("/request/url").and_then(Value::as_str).unwrap_or("");
             let http_method = params.pointer("/request/method").and_then(Value::as_str).unwrap_or("GET");
-            let at_response = params.get("responseStatusCode").is_some() || params.get("responseErrorReason").is_some();
+            // Obscura writes `null` for what isn't there.
+            let there = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
+            let at_response = there("responseStatusCode") || there("responseErrorReason");
             let frame_id = params.get("frameId").and_then(Value::as_str).unwrap_or("").to_string();
             let resource_type = params.get("resourceType").and_then(Value::as_str).unwrap_or("").to_string();
-            let answer = if params.get("responseErrorReason").is_some() {
+            let answer = if there("responseErrorReason") {
                 // Nothing came back to change: the failure goes on as it is.
                 Answer::Send("Fetch.continueRequest", json!({ "requestId": id }))
             } else if session.is_empty() && shared.intercept_all.load(Ordering::Relaxed) != INTERCEPT_OFF {
@@ -2087,22 +2132,29 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
                     None => Answer::Send("Fetch.continueRequest", json!({ "requestId": id })),
                 }
             } else {
-                route_answer(shared, session, &id, http_method, url, at_response, &frame_id, &resource_type)
+                let mut answer =
+                    route_answer(shared, session, &id, http_method, url, at_response, &frame_id, &resource_type);
+                if let Answer::Send("Fetch.continueRequest", go_on) = &mut answer {
+                    if let Some((key, value)) = (!at_response).then(|| login_for(shared, session, &params)).flatten() {
+                        go_on[key] = value;
+                    }
+                }
+                answer
             };
             let client = client.clone();
             let session = session.to_string();
             let params = params.clone();
             tokio::spawn(async move {
                 let s = Some(session.as_str()).filter(|s| !s.is_empty());
-                let (sent, method, deny) = match answer {
+                // Whether it was done, or is past helping.
+                let done = match answer {
                     Answer::Send(method, answer) => {
-                        (client.send(method, answer, s, Duration::from_secs(10)).await.is_ok(), method, false)
+                        let as_it_is = answer.as_object().is_some_and(|a| a.len() == 1);
+                        client.send(method, answer, s, Duration::from_secs(10)).await.is_ok() || as_it_is
                     }
-                    Answer::Modify { set_headers, replace } => (
-                        modify_response(&client, s, &params, &set_headers, &replace).await.is_ok(),
-                        "Fetch.fulfillRequest",
-                        false,
-                    ),
+                    Answer::Modify { set_headers, replace } => {
+                        modify_response(&client, s, &params, &set_headers, &replace).await.is_ok()
+                    }
                     Answer::Deny { request_id, .. } => {
                         // Fail closed, twice: a denial that cannot be
                         // delivered must never fall through to continue.
@@ -2117,12 +2169,13 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
                                 Duration::from_secs(10),
                             )
                         };
-                        let ok = fail().await.is_ok() || fail().await.is_ok();
-                        (ok, "Fetch.failRequest", true)
+                        let _ = fail().await.is_ok() || fail().await.is_ok();
+                        true
                     }
                 };
-                if !sent && !deny && method != "Fetch.continueRequest" {
-                    // A rule the engine can't apply must not hang the request.
+                if !done {
+                    // A rule or a login the engine can't apply must not hang
+                    // the request.
                     let _ = client
                         .send("Fetch.continueRequest", json!({ "requestId": id }), s, Duration::from_secs(10))
                         .await;
@@ -2130,9 +2183,18 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
             });
         }
         "Fetch.authRequired" => {
-            let id = params.get("requestId").and_then(Value::as_str).unwrap_or("").to_string();
-            let response = match shared.credentials.lock().unwrap().get(&shared.scope_of(session)).cloned() {
-                Some((user, pass)) => json!({ "response": "ProvideCredentials", "username": user, "password": pass }),
+            let text = |at: &str| params.pointer(at).and_then(Value::as_str).unwrap_or("");
+            let (id, url) = (text("/requestId").to_string(), text("/request/url"));
+            // Lightpanda names no origin: it is the request's own.
+            let site = match text("/authChallenge/origin") {
+                "" => signin::site(url),
+                origin => signin::site(origin),
+            };
+            let site = (text("/authChallenge/source") != "Proxy").then_some(site.as_str());
+            let request = shared.asks().request(&id, url);
+            let scope = shared.scope_of(session);
+            let response = match shared.logins.lock().unwrap().get_mut(&scope) {
+                Some(logins) => logins.answer(site, request, url),
                 None => json!({ "response": "Default" }),
             };
             let client = client.clone();

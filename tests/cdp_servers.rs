@@ -438,6 +438,38 @@ fn error_pages(engine: &'static str) {
     agent.ok(&["quit"]);
 }
 
+/// `route` answers a request, and fails one, before it leaves.
+fn route_rules(engine: &'static str) {
+    let Some(bin) = binary(engine) else {
+        eprintln!("skipping: no {engine} binary");
+        return;
+    };
+    let Some(site) = edge_site() else {
+        eprintln!("skipping: python3 not available for the fixture site");
+        return;
+    };
+    let agent = Agent::new(engine, bin, "route");
+    let page = |query: &str| format!("{}/keys?{query}", site.base);
+    agent.ok(&["route", "*/keys?made", "--status", "200", "--body", "<title>Made up</title>"]);
+    agent.ok(&["route", "*/keys?none", "--abort"]);
+    assert_eq!(agent.ok(&["goto", &page("made")])["title"], "Made up", "{engine}");
+    let r = agent.run(&["goto", &page("none")]);
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("ERR_")), "{engine}: {r}");
+    agent.ok(&["unroute"]);
+    assert_ne!(agent.ok(&["goto", &page("made")])["title"], "Made up", "{engine}");
+    agent.ok(&["quit"]);
+}
+
+#[test]
+fn route_rules_on_obscura() {
+    route_rules("obscura");
+}
+
+#[test]
+fn route_rules_on_moli() {
+    route_rules("moli");
+}
+
 #[test]
 fn error_pages_on_obscura() {
     error_pages("obscura");

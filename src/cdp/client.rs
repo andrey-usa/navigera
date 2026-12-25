@@ -838,7 +838,8 @@ impl CdpClient {
 
 /// `NAVIGERA_CDP_TRACE=<file>`: append every CDP command this process sends as one
 /// JSON line `{"method", "params"}` with values reduced to their shape
-/// (short strings kept so enum values can be checked). CI validates the
+/// (short strings kept so enum values can be checked, but none that was
+/// typed or may be a secret). CI validates the
 /// trace against the running browser's own `/json/protocol`
 /// (`tools/cdp_check.py`), so a renamed method or parameter in a new Chrome
 /// fails a test run instead of an agent's session.
@@ -862,14 +863,19 @@ fn trace(method: &str, params: &Value) {
 /// A value's shape for the trace: objects/arrays recursed (bounded), short
 /// strings kept verbatim (enum candidates), everything else as a type tag.
 fn shape(value: &Value, depth: usize) -> Value {
+    let told = |key: &str, value: &Value| match (key, value) {
+        ("password" | "text" | "unmodifiedText" | "key" | "code" | "value", Value::String(_)) => "<string>".into(),
+        ("headers", Value::Object(_)) => "<object>".into(),
+        _ => shape(value, depth + 1),
+    };
     match value {
         Value::Object(map) if depth < 4 => {
-            Value::Object(map.iter().map(|(k, v)| (k.clone(), shape(v, depth + 1))).collect())
+            Value::Object(map.iter().map(|(key, value)| (key.clone(), told(key, value))).collect())
         }
         Value::Array(items) if depth < 4 => {
             Value::Array(items.first().map(|v| shape(v, depth + 1)).into_iter().collect())
         }
-        Value::String(s) if s.len() <= 40 && !s.contains(char::is_whitespace) => Value::String(s.clone()),
+        Value::String(s) if s.len() <= 40 && !s.contains(char::is_whitespace) => crate::signin::shown(s).into(),
         Value::String(_) => Value::String("<string>".into()),
         Value::Number(_) => Value::String("<number>".into()),
         Value::Bool(_) => Value::String("<boolean>".into()),
@@ -1300,6 +1306,23 @@ mod tests {
     use tokio::net::{TcpListener, UnixStream};
 
     const T: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn the_trace_has_no_password() {
+        let sent = json!({
+            "requestId": "job-1", "url": "http://ada:pw@site.test/", "text": "pw", "key": "p", "code": "KeyP",
+            "authChallengeResponse": { "response": "ProvideCredentials", "username": "ada", "password": "pw" },
+            "headers": { "X-Key": "pw" }, "arguments": [{ "value": "pw" }, { "value": 1 }], "urls": ["http://ada:p/w@h/"],
+            "cookies": [{ "name": "sid", "value": "pw", "url": "http://site.test/" }],
+        });
+        let kept = json!({
+            "requestId": "job-1", "url": "http://***@site.test/", "text": "<string>", "key": "<string>", "code": "<string>",
+            "authChallengeResponse": { "response": "ProvideCredentials", "username": "ada", "password": "<string>" },
+            "headers": "<object>", "arguments": [{ "value": "<string>" }], "urls": ["http://***@h/"],
+            "cookies": [{ "name": "sid", "value": "<string>", "url": "http://site.test/" }],
+        });
+        assert_eq!(shape(&sent, 0), kept);
+    }
 
     /// Read one NUL-terminated frame; the count of bytes read.
     async fn read_frame(read: &mut (impl AsyncReadExt + Unpin), buf: &mut Vec<u8>) -> Vec<u8> {
