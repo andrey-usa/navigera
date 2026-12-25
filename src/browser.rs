@@ -3980,6 +3980,11 @@ impl BrowserSession {
         self.active_tab().given_up(placeholder)
     }
 
+    /// [`cdp::Page::wait_answered`] on the active tab.
+    pub fn wait_answered(&self) {
+        self.active_tab().wait_answered();
+    }
+
     /// [`Page::action_settle_wait`] on the active tab, for its document
     /// `document`.
     pub fn action_settle_wait(&self, quiet: Duration, max: Duration, document: u64) -> (bool, Duration) {

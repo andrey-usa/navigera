@@ -5987,6 +5987,7 @@ impl Driver {
         let (placeholder, more) = self.session.placeholder_wait(budget.saturating_sub(waited));
         let mut waited = waited + more;
         if !more.is_zero() && !placeholder {
+            self.session.wait_answered();
             let window = window.min(AFTER_ACTION_QUIET);
             waited += self.session.quiet_or_left(window, budget.saturating_sub(waited), document).1;
         }

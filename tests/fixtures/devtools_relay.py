@@ -1,20 +1,27 @@
-"""A relay in front of a DevTools port that refuses a read when told to.
+"""A relay in front of a DevTools port that brings rare moments about.
 
-usage: refusing_relay.py <port>
+usage: devtools_relay.py <port>
 
 Prints LISTENING http://127.0.0.1:<port> and passes on every DevTools
-message. After `GET /refuse` it answers the next read of the page's address
-and title itself, with what Chrome says when the page is just being
-replaced. `GET /refused` says how many it has refused.
+message, and on request makes one of these happen:
+
+/refuse  the next read of the page's address and title is refused, with what
+         Chrome says when the page is just being replaced
+/refused says how many it has refused
+/lag     what Chrome says of the answers to a page's requests comes 60 ms
+         late, as it can on a slow machine
 """
 
 import json
+import queue
 import socket
 import sys
 import threading
+import time
 
 BROWSER = int(sys.argv[1])
-state = {"armed": 0, "refused": 0}
+ANSWERS = tuple(b'{"method":"Network.%s' % name for name in (b"response", b"data", b"loading"))
+state = {"armed": 0, "refused": 0, "lag": 0}
 
 
 def take(sock, n):
@@ -65,6 +72,8 @@ def serve(client):
     if b"Upgrade: websocket" not in head:
         if head.startswith(b"GET /refuse "):
             state["armed"] += 1
+        if head.startswith(b"GET /lag "):
+            state["lag"] = 0.06
         said = str(state["refused"]).encode()
         client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(said), said))
         return client.close()
@@ -75,22 +84,35 @@ def serve(client):
         answer += take(browser, 1)
     client.sendall(answer)
     turn = threading.Lock()
+    late = queue.Queue()
+
+    def send(raw):
+        with turn:
+            client.sendall(raw)
 
     def back():
         while True:
-            raw, _, _ = frame(browser)
-            with turn:
-                client.sendall(raw)
+            raw, _, data = frame(browser)
+            if state["lag"] and data.startswith(ANSWERS):
+                late.put((time.monotonic() + state["lag"], raw))
+            else:
+                send(raw)
 
-    threading.Thread(target=quiet, args=(back,), daemon=True).start()
+    def lag():
+        while True:
+            due, raw = late.get()
+            time.sleep(max(0, due - time.monotonic()))
+            send(raw)
+
+    for run in (back, lag):
+        threading.Thread(target=quiet, args=(run,), daemon=True).start()
     while True:
         raw, mask, data = frame(client)
         refused = refusal(mask, data)
         if refused is None:
             browser.sendall(raw)
         else:
-            with turn:
-                client.sendall(refused)
+            send(refused)
 
 
 def quiet(run, *args):

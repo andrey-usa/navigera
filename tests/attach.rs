@@ -702,7 +702,7 @@ impl Drop for Fixture {
 fn a_page_replaced_as_it_is_asked_for_its_address_is_asked_again() {
     let Some(exe) = chrome() else { return };
     let (_user, profile, port, _) = users_browser(&exe);
-    let relay = Fixture::start("refusing_relay.py", &[port.to_string()]);
+    let relay = Fixture::start("devtools_relay.py", &[port.to_string()]);
     let site = Fixture::start("again_site.py", &[]);
     let (_, path) = active_port(profile.path(), Duration::from_secs(5)).unwrap();
     let s = session_name("refused-read");
@@ -714,6 +714,26 @@ fn a_page_replaced_as_it_is_asked_for_its_address_is_asked_again() {
     assert_eq!(devtools_get(relay.1, "/refused").as_deref(), Some("1"));
     assert_eq!(answer["url"], page.as_str(), "{answer}");
     assert_eq!(answer["title"], "Cart", "{answer}");
+    ok(&s, &["quit"]);
+}
+
+/// A page can show what it was loading before the browser says that the
+/// request was answered. A read that waited for it does not call it open.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_request_whose_answer_the_page_shows_is_not_called_open() {
+    let Some(exe) = chrome() else { return };
+    let (_user, profile, port, _) = users_browser(&exe);
+    let relay = Fixture::start("devtools_relay.py", &[port.to_string()]);
+    let site = Fixture::start("interactions_site.py", &[]);
+    let (_, path) = active_port(profile.path(), Duration::from_secs(5)).unwrap();
+    let s = session_name("late-word");
+    ok(&s, &["start", "--attach", &format!("ws://127.0.0.1:{}{path}", relay.1)]);
+    devtools_get(relay.1, "/lag");
+    ok(&s, &["goto", &format!("http://127.0.0.1:{}/load-slow?ms=1500", site.1)]);
+    let (read, answer) = run(&s, &["ax"], &[]);
+    assert!(read && answer["result"].to_string().contains("Alpha"), "{answer}");
+    assert!(!answer["notes"].to_string().contains("still open"), "{answer}");
     ok(&s, &["quit"]);
 }
 

@@ -5347,18 +5347,18 @@ impl Page {
 
     /// The requests a read has given up on, each said once (see
     /// [`Shared::given_up`]).
-    ///
-    /// A page can show what a request brought a moment before the browser
-    /// says that it is done, so that word gets up to 100 ms more.
     pub fn given_up(&self, placeholder: bool) -> Vec<(String, Duration)> {
+        self.shared.given_up(&self.session_id, placeholder, true)
+    }
+
+    /// For a page that shows now what it was loading: the browser's word that
+    /// the request was answered can be a moment behind. Waits for it, up to
+    /// 100 ms.
+    pub fn wait_answered(&self) {
         let until = Instant::now() + Duration::from_millis(100);
-        while Instant::now() < until {
-            if self.shared.given_up(&self.session_id, placeholder, false).is_empty() {
-                return Vec::new();
-            }
+        while Instant::now() < until && !self.shared.given_up(&self.session_id, false, false).is_empty() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        self.shared.given_up(&self.session_id, placeholder, true)
     }
 
     /// The wait after an action's own requests, ended on proof instead of
