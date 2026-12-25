@@ -22,12 +22,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use super::client::CdpClient;
+use super::newtab::{Dressed, NewTab};
 use crate::signin::{self, Asks, Carry, SignIn};
 
 /// How the watcher answers `alert` / `confirm` / `prompt` / `beforeunload`.
@@ -342,8 +343,34 @@ pub struct StoredSite {
     pub scripts: Vec<(String, String)>,
 }
 
+impl StoredSite {
+    /// The script that puts the items into the site's first page.
+    pub fn script(&self) -> String {
+        format!(
+            "(() => {{ if (location.origin !== {}) return; try {{ for (const {{ name, value }} of {}) \
+             if (window === top || localStorage.getItem(name) === null) localStorage.setItem(name, value); \
+             }} catch (e) {{}} }})()",
+            json!(self.origin),
+            self.items
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct Shared {
+    /// The settings of each session, for the tabs its pages open (see
+    /// [`super::newtab`]).
+    pub new_tabs: Mutex<HashMap<Scope, Arc<NewTab>>>,
+    /// Tabs that got them as they opened and wait for their session to take
+    /// them in, by target.
+    pub dressed: Mutex<HashMap<String, Dressed>>,
+    /// Their windows until the first page is in: whether a script has run in
+    /// there, and what the tab got.
+    pub first_windows: Mutex<HashMap<String, (bool, Arc<NewTab>)>>,
+    /// The browser holds new tabs,
+    pub holding: AtomicBool,
+    /// for this session of the browser (none: the host of a shared one).
+    pub holder: OnceLock<String>,
     /// How dialogs are answered, per scope (the default when unset).
     pub policy: Mutex<HashMap<Scope, DialogPolicy>>,
     /// Dialogs answered since the last drain: (scope, `{type, message,
@@ -1096,6 +1123,7 @@ impl Shared {
     pub fn move_scope(&self, from: &str, to: &str, keep: bool) {
         // Storage to put back is storage from before, not a setting.
         self.stored.lock().unwrap().remove(from);
+        self.new_tabs.lock().unwrap().remove(from);
         fn mv<T>(map: &Mutex<HashMap<Scope, T>>, from: &str, to: &str, keep: bool) {
             let mut m = map.lock().unwrap();
             if let Some(v) = m.remove(from) {
@@ -1211,8 +1239,40 @@ impl Shared {
         });
     }
 
+    /// What puts back the items of the sites that `scope` has not been on
+    /// yet, for the tab of `session`, which may have some of it: (site,
+    /// script).
+    pub fn stored_scripts(&self, scope: &str, session: &str) -> Vec<(String, String)> {
+        let stored = self.stored.lock().unwrap();
+        let sites = stored.get(scope).into_iter().flatten();
+        sites
+            .filter(|site| !site.back && site.scripts.iter().all(|(tab, _)| tab != session))
+            .map(|site| (site.origin.clone(), site.script()))
+            .collect()
+    }
+
+    /// A tab has the script of [`Shared::stored_scripts`] for `origin`.
+    /// Returns it, to remove, when a tab has come to the site meanwhile.
+    pub fn stored_script_is_in(&self, scope: &str, origin: &str, script: (String, String)) -> Vec<(String, String)> {
+        let mut stored = self.stored.lock().unwrap();
+        match stored.get_mut(scope).and_then(|all| all.iter_mut().find(|s| s.origin == origin)) {
+            Some(site) if !site.back => {
+                site.scripts.push(script);
+                Vec::new()
+            }
+            _ => vec![script],
+        }
+    }
+
+    /// Whether the session `scope` has anything for a new tab.
+    pub fn gives(&self, scope: &str) -> bool {
+        self.new_tabs.lock().unwrap().contains_key(scope)
+            || self.stored.lock().unwrap().get(scope).is_some_and(|sites| sites.iter().any(|site| !site.back))
+    }
+
     /// A session closed (a fork): what its scope held goes with it.
     pub fn drop_scope(&self, scope: &str) {
+        self.new_tabs.lock().unwrap().remove(scope);
         self.stored.lock().unwrap().remove(scope);
         self.routes.lock().unwrap().remove(scope);
         self.logins.lock().unwrap().remove(scope);
@@ -1230,6 +1290,7 @@ impl Shared {
     }
 
     pub fn unregister(&self, session_id: &str) {
+        self.first_windows.lock().unwrap().remove(session_id);
         self.sessions.lock().unwrap().remove(session_id);
         self.scopes.lock().unwrap().remove(session_id);
         self.nav.lock().unwrap().remove(session_id);
@@ -1986,7 +2047,7 @@ fn note_network(shared: &Shared, method: &str, params: &Value, session: &str) {
     }
 }
 
-fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
+pub(super) fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
     let Some(method) = event.get("method").and_then(Value::as_str) else {
         return;
     };
@@ -2005,6 +2066,7 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
             });
         }
     }
+    super::newtab::first_window(client, shared, method, &params, session);
     shared.logs.lock().unwrap().on_event(method, &params, session);
     if method == "Network.loadingFailed" {
         if let Some(list) = shared.allow_policy(&shared.scope_of(session)) {
@@ -2290,8 +2352,14 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
                 }
             }
         }
+        "Target.attachedToTarget" => super::newtab::attached(client, shared, &params, session),
         "Target.targetDestroyed" => {
             if let Some(id) = params.get("targetId").and_then(Value::as_str) {
+                let held = shared.dressed.lock().unwrap().remove(id);
+                if let Some(tab) = held {
+                    // It closed before its session took it in.
+                    shared.unregister(&tab.session);
+                }
                 shared.openers.lock().unwrap().remove(id);
                 shared.destroyed.lock().unwrap().push(id.to_string());
             }

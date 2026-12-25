@@ -6270,7 +6270,7 @@ impl Driver {
         };
         // The tab closed while the op ran, or before its event was read.
         let mut result = match result {
-            Err(e) if format!("{e:#}").contains("Session with given id not found") => {
+            Err(e) if crate::cdp::session_gone(&e) => {
                 let before = self.session.page_targets().get(self.session.active_page()).cloned();
                 self.session.tab_gone();
                 let now = self.session.page_targets().get(self.session.active_page()).cloned();
@@ -6374,6 +6374,25 @@ impl Driver {
             (Ok(r), false) if r.get("tab").is_some() => Ok(self.state_json()),
             (r, _) => r,
         }?;
+        let mut there = self.still_there(&new_tabs);
+        // On Moli a tab without an address, such as one whose page its opener
+        // writes, is about to close.
+        let closed_by = Instant::now() + Duration::from_secs(2);
+        while !there.is_empty()
+            && result["url"] == ""
+            && self.session.engine_name() == "moli"
+            && Instant::now() < closed_by
+        {
+            std::thread::sleep(Duration::from_millis(10));
+            there = self.still_there(&new_tabs);
+        }
+        if there != new_tabs {
+            new_tabs = there;
+            // It told of a tab that is gone: say where the session is.
+            if result.get("tab").is_some() {
+                result = self.state_json();
+            }
+        }
         // The document the answer shows is an error page or a bot
         // challenge: its status and what to do, after the state.
         if let Some((fields, note)) = self.doc_said.take() {
@@ -6403,6 +6422,21 @@ impl Driver {
             notes.push(format!("waited {quiet_waited_ms}{QUIET_NOTE}"));
         }
         Ok(Outcome { result, dialogs, new_tabs, notes, recovered: None })
+    }
+
+    /// Those of `new_tabs` that are still open: a page may close a tab right
+    /// after it opened it (a file that is saved, a window its opener takes
+    /// back), and the session goes on where it was.
+    fn still_there(&mut self, new_tabs: &[usize]) -> Vec<usize> {
+        if new_tabs.is_empty() {
+            return Vec::new();
+        }
+        let targets = self.session.page_targets();
+        let mut opened: Vec<_> = new_tabs.iter().filter_map(|tab| targets.get(*tab).cloned()).collect();
+        let more = self.session.sync_tabs();
+        let targets = self.session.page_targets();
+        opened.extend(more.iter().filter_map(|tab| targets.get(*tab).cloned()));
+        opened.iter().filter_map(|tab| targets.iter().position(|t| t == tab)).collect()
     }
 
     /// The page as `ax --grep` sees it: the whole text tree.

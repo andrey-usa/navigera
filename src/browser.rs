@@ -2063,6 +2063,7 @@ impl BrowserSession {
                 let _ = self.browser.dispose_context(&old);
             }
         }
+        self.pass_on();
         if let Ok(mut a) = self.abandoned.lock() {
             *a = None;
         }
@@ -2460,10 +2461,15 @@ impl BrowserSession {
             if self.user_tabs.contains(&opener) {
                 self.user_tabs.insert(target_id.clone());
             }
-            match self.browser.attach_page(&target_id, &self.scope()) {
-                Ok(page) => {
-                    self.apply_overrides(&page);
-                    self.apply_init_scripts(&page);
+            match self.browser.attach_opened(&target_id, &self.scope()) {
+                Ok((page, got)) => {
+                    match got {
+                        Some(got) => self.has_settings(&page, got),
+                        None => {
+                            self.apply_overrides(&page);
+                            self.apply_init_scripts(&page);
+                        }
+                    }
                     let held = self.passkey_credentials();
                     self.apply_passkeys(&page, &held);
                     // An app's hidden window (a dropdown, a helper) is a tab,
@@ -2780,7 +2786,52 @@ impl BrowserSession {
         if kind == "ua" {
             self.ua_by_device = false;
         }
+        self.pass_on();
         Ok(())
+    }
+
+    /// The session's settings are others now: the tabs that its pages open
+    /// get these before their first request ([`cdp::newtab`]).
+    fn pass_on(&self) {
+        use crate::emulate::{without_rule, BY_RULE};
+        let no_rule = self.no_rule_call.load(std::sync::atomic::Ordering::Relaxed);
+        let calls = self.overrides.values().flatten().map(|(method, params)| {
+            let (method, params) =
+                if no_rule && *method == BY_RULE { without_rule(params) } else { (*method, params.clone()) };
+            (method.to_string(), params)
+        });
+        let tab = cdp::newtab::NewTab {
+            calls: calls.collect(),
+            init_scripts: self.init_scripts.clone(),
+            clock: self.clock.cfg.as_ref().map(crate::clock::install_script),
+        };
+        self.browser.new_tabs_get(&self.scope(), tab);
+    }
+
+    /// A tab that a page opened got the settings as it opened: what the
+    /// browser said to them.
+    fn has_settings(&mut self, page: &Page, got: cdp::newtab::Dressed) {
+        let (timeout, target) = (self.timeout(None), page.target_id().to_string());
+        let mut id = |posted| match self.browser.answer(posted, timeout) {
+            Ok(said) => said["identifier"].as_str().map(str::to_string),
+            // No such call in this browser: see `send_override`.
+            Err(e) if crate::emulate::method_missing(&format!("{e:#}")) => None,
+            Err(e) => {
+                eprintln!("[browser] a new tab: {e:#}");
+                None
+            }
+        };
+        got.calls.into_iter().for_each(|call| drop(id(call)));
+        let ids: Vec<String> = got.init_scripts.into_iter().filter_map(&mut id).collect();
+        if let Some(clock) = got.clock.and_then(&mut id) {
+            self.clock.ids.insert(target.clone(), clock);
+        }
+        if !ids.is_empty() {
+            self.init_ids.insert(target, ids);
+        }
+        if let Err(e) = self.put_stored_back(page) {
+            eprintln!("[browser] a new tab: {e:#}");
+        }
     }
 
     /// Whether a `set …` of this kind (`viewport`, `media`, …) is in force.
@@ -3148,6 +3199,7 @@ impl BrowserSession {
             }
         }
         self.init_scripts.push(source.to_string());
+        self.pass_on();
         Ok(self.init_scripts.len())
     }
 
@@ -3258,6 +3310,7 @@ impl BrowserSession {
             let pages = std::mem::take(&mut self.pages);
             let put = pages.iter().try_for_each(|page| self.put_stored_back(page));
             self.pages = pages;
+            self.pass_on();
             put?;
         }
         // Passkeys: the authenticator is on from here, holding them.
@@ -3286,24 +3339,14 @@ impl BrowserSession {
     /// frame has is the newer one, and is kept.
     fn put_stored_back(&self, page: &Page) -> Result<()> {
         let (timeout, scope, shared) = (self.timeout(None), self.scope(), self.browser.shared());
-        let mut sites = shared.stored.lock().unwrap().get(&scope).cloned().unwrap_or_default();
-        sites.retain(|site| !site.back && site.scripts.iter().all(|(tab, _)| tab != page.session_id()));
+        let sites = shared.stored_scripts(&scope, page.session_id());
         if sites.is_empty() {
             return Ok(());
         }
-        let script = |site: &cdp::StoredSite| {
-            let source = format!(
-                "(() => {{ if (location.origin !== {}) return; try {{ for (const {{ name, value }} of {}) \
-                 if (window === top || localStorage.getItem(name) === null) localStorage.setItem(name, value); \
-                 }} catch (e) {{}} }})()",
-                serde_json::json!(site.origin),
-                site.items
-            );
-            serde_json::json!({ "source": source, "runImmediately": true })
-        };
-        let added = page.send_all("Page.addScriptToEvaluateOnNewDocument", sites.iter().map(script), timeout);
+        let scripts = sites.iter().map(|(_, source)| serde_json::json!({ "source": source, "runImmediately": true }));
+        let added = page.send_all("Page.addScriptToEvaluateOnNewDocument", scripts, timeout);
         let mut failed = None;
-        for (site, added) in sites.iter().zip(added) {
+        for ((origin, _), added) in sites.iter().zip(added) {
             let id = match added {
                 Ok(added) => added["identifier"].as_str().unwrap_or_default().to_string(),
                 Err(e) => {
@@ -3312,13 +3355,7 @@ impl BrowserSession {
                 }
             };
             let script = (page.session_id().to_string(), id);
-            let mut stored = shared.stored.lock().unwrap();
-            let now = stored.get_mut(&scope).and_then(|all| all.iter_mut().find(|s| s.origin == site.origin));
-            match now {
-                Some(site) if !site.back => site.scripts.push(script),
-                // A tab came to the site meanwhile.
-                _ => self.browser.remove_scripts(vec![script]),
-            }
+            self.browser.remove_scripts(shared.stored_script_is_in(&scope, origin, script));
         }
         // The site this tab is on has its page already.
         let here = "(() => { try { localStorage.length; return location.origin; } catch (e) { return ''; } })()";
@@ -3340,7 +3377,9 @@ impl BrowserSession {
             }
         }
         self.init_ids.clear();
-        std::mem::take(&mut self.init_scripts).len()
+        let removed = std::mem::take(&mut self.init_scripts).len();
+        self.pass_on();
+        removed
     }
 
     pub fn init_scripts(&self) -> &[String] {
@@ -3410,6 +3449,7 @@ impl BrowserSession {
             }
             self.pages = pages;
         }
+        self.pass_on();
     }
 
     /// `screencast start <dir>` (see [`crate::screencast`]): record the
@@ -5232,6 +5272,7 @@ impl BrowserSession {
         if let Err(e) = self.sync_fetch() {
             eprintln!("[browser] the session's routes, in its new browser: {e:#}");
         }
+        self.pass_on();
     }
 
     /// Every tab's current URL, in tab order.

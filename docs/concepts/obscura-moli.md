@@ -40,9 +40,7 @@ A page's outline reads a little differently:
 - A dropdown shows the value its form sends (`featured`) and marks the chosen option `(selected)`.
 - A file field is called `file`, where Chrome says `button`.
 
-On [a site behind basic auth](../guides/sign-in.md#open-a-site-behind-basic-auth), a page that a link opens in a new tab isn't signed in. Open its address with `goto`.
-
-With [`--allow-domains`](../guides/allow-domains.md), Moli's WebSockets, shared and service workers, and pages that a link opens in a new tab aren't checked. If nothing may leave the list, use Chrome.
+With [`--allow-domains`](../guides/allow-domains.md), Moli's WebSockets and its shared and service workers aren't checked. If nothing may leave the list, use Chrome.
 
 Use Moli 1.1.28 or later. With an older release navigera has to ask for a tiny screenshot before each read, which takes longer on big pages.
 

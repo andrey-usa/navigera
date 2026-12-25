@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use super::client::CdpClient;
 use super::events::{self, DialogPolicy, Shared};
+use super::newtab::{self, Dressed, NewTab};
 use super::page::Page;
 use super::profile::Profile;
 use super::transport::{self, LaunchedChrome};
@@ -117,6 +118,8 @@ pub struct Browser {
     /// it once `eval --main` has connected.
     node_ws: Option<String>,
     node_client: Mutex<Option<CdpClient>>,
+    /// Reached through the host of a shared browser.
+    on_host: bool,
 }
 
 /// Start a CDP server engine and wait for its `/json/version` endpoint.
@@ -225,6 +228,7 @@ impl Browser {
             shared,
             node_ws: None,
             node_client: Mutex::new(None),
+            on_host: false,
         })
     }
 
@@ -362,7 +366,9 @@ impl Browser {
     /// A browser a shared-browser host keeps (see `crate::shared`),
     /// reached over `client`: navigera owns no process here either.
     pub fn on_host(handle: &tokio::runtime::Handle, client: CdpClient, label: String) -> Self {
-        Self::finish(handle, client, None, None, label)
+        let mut browser = Self::finish(handle, client, None, None, label);
+        browser.on_host = true;
+        browser
     }
 
     /// A sender of raw messages to the browser (see
@@ -437,6 +443,7 @@ impl Browser {
             stderr: None,
             node_ws: None,
             node_client: Mutex::new(None),
+            on_host: false,
         }
     }
 
@@ -629,22 +636,92 @@ impl Browser {
         }
     }
 
+    /// What the tabs that the pages of `scope` open get before their first
+    /// request, from now on (see [`super::newtab`]). The browser holds new
+    /// tabs since the first time there is something to give; not one that
+    /// navigera did not start, and not an app, whose windows are its own.
+    pub fn new_tabs_get(&self, scope: &str, tab: NewTab) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if tab.is_empty() {
+            self.shared.new_tabs.lock().unwrap().remove(scope);
+        } else {
+            self.shared.new_tabs.lock().unwrap().insert(scope.to_string(), Arc::new(tab));
+        }
+        let app = self.shared.adopt_windows.load(Relaxed);
+        let ours = self.on_host || (self.child.lock().unwrap().is_some() && !app && !self.shared.is_single_target());
+        if !ours || !self.shared.gives(scope) || self.shared.holding.swap(true, Relaxed) {
+            return;
+        }
+        let held = self.block_on(async {
+            if self.on_host {
+                return self.client.send(newtab::HOLD_NEW_TABS, json!({}), None, CMD_TIMEOUT).await;
+            }
+            // On a session of the browser of its own: it attaches to the
+            // tabs there are too, and says so as for a tab attached to on
+            // purpose.
+            let own = self.client.send("Target.attachToBrowserTarget", json!({}), None, CMD_TIMEOUT).await?;
+            let own = own["sessionId"].as_str().context("attachToBrowserTarget: no sessionId")?;
+            let own = self.shared.holder.get_or_init(|| own.to_string());
+            let hold = serde_json::from_str(newtab::HOLD)?;
+            self.client.send("Target.setAutoAttach", hold, Some(own), CMD_TIMEOUT).await
+        });
+        if let Err(e) = held {
+            eprintln!("[browser] a tab that a page opens gets the settings after its first page: {e:#}");
+        }
+    }
+
+    /// What the browser said to a command written before.
+    pub fn answer(&self, posted: super::client::Posted, timeout: Duration) -> Result<Value> {
+        self.block_on(posted.answer(timeout))
+    }
+
     /// Attach to a page target the browser opened on its own (a popup) and
     /// enable it like a tab we created. `scope`: the browser context of the
     /// session it belongs to ("" for the default one).
     pub fn attach_page(&self, target_id: &str, scope: &str) -> Result<Page> {
+        self.attach(target_id, scope, None)
+    }
+
+    /// [`Browser::attach_page`] for a tab that a page opened. With what it
+    /// got as it opened; none when that is not what the session has now, or
+    /// it got nothing: the caller gives it the settings then.
+    pub fn attach_opened(&self, target_id: &str, scope: &str) -> Result<(Page, Option<Dressed>)> {
+        let dressed = || self.shared.dressed.lock().unwrap().remove(target_id);
+        let mut tab = dressed();
+        if tab.is_none() && self.shared.holding.load(std::sync::atomic::Ordering::Relaxed) {
+            // That a tab is held comes right behind that it is there: an
+            // answer the browser gives now comes after both.
+            let about = json!({ "targetId": target_id });
+            let _ = self.block_on(self.client.send("Target.getTargetInfo", about, None, CMD_TIMEOUT));
+            self.caught_up();
+            tab = dressed();
+        }
+        let now = self.shared.new_tabs.lock().unwrap().get(scope).cloned();
+        if let Some(old) = tab.take_if(|tab| tab.tab.as_ref().map(Arc::as_ptr) != now.as_ref().map(Arc::as_ptr)) {
+            // Its settings go with its session.
+            self.shared.unregister(&old.session);
+            newtab::drop_session(&self.client, &self.shared, &old.session);
+        }
+        let page = self.attach(target_id, scope, tab.as_ref().map(|tab| tab.session.clone()))?;
+        Ok((page, tab))
+    }
+
+    /// The tab of a target, in the CDP session it has (`held`: enabled as
+    /// the tab opened) or a new one.
+    fn attach(&self, target_id: &str, scope: &str, held: Option<String>) -> Result<Page> {
+        let new = held.is_none();
         self.block_on(async {
-            let session = self
-                .client
-                .send("Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), None, CMD_TIMEOUT)
-                .await
-                .context("Target.attachToTarget")?;
-            let session_id = session
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("attachToTarget: no sessionId"))?
-                .to_string();
-            self.shared.register(&session_id, target_id, scope);
+            let session_id = match held {
+                Some(session) => session,
+                None => {
+                    let params = json!({ "targetId": target_id, "flatten": true });
+                    let session = self.client.send("Target.attachToTarget", params, None, CMD_TIMEOUT).await;
+                    let session = session.context("Target.attachToTarget")?;
+                    let session = session["sessionId"].as_str().context("attachToTarget: no sessionId")?;
+                    self.shared.register(session, target_id, scope);
+                    session.to_string()
+                }
+            };
             let page = Page::new(
                 self.handle.clone(),
                 self.client.clone(),
@@ -652,7 +729,9 @@ impl Browser {
                 target_id.to_string(),
                 Arc::clone(&self.shared),
             );
-            page.enable().await?;
+            if new {
+                page.enable().await?;
+            }
             events::arm_dialog(&self.client, &self.shared, &session_id).await;
             // The popup's navigation started before we attached: read where
             // it stands so the next op waits for it instead of reading the
@@ -664,17 +743,24 @@ impl Browser {
                 .ok()
                 .and_then(|i| i.pointer("/targetInfo/url").and_then(Value::as_str).map(str::to_string))
                 .unwrap_or_default();
-            let read = json!({ "expression": "[document.readyState, location.href]", "returnByValue": true });
-            let (tree, doc) = tokio::join!(
-                self.client.send("Page.getFrameTree", json!({}), Some(&session_id), CMD_TIMEOUT),
-                self.client.send("Runtime.evaluate", read, Some(&session_id), CMD_TIMEOUT),
-            );
-            let loader = tree.ok().and_then(|t| Some(t.pointer("/frameTree/frame/loaderId")?.as_str()?.to_string()));
-            let doc = doc.ok().and_then(|r| r.pointer("/result/value").cloned()).unwrap_or_default();
+            let tree = self.client.send("Page.getFrameTree", json!({}), Some(&session_id), CMD_TIMEOUT);
+            let (tree, doc) = tokio::join!(tree, async {
+                // The events of one that was held say the rest. A script
+                // run in its blank document would be the init scripts'
+                // first, and the page may go on in that same window.
+                if !new {
+                    return Value::Null;
+                }
+                let read = json!({ "expression": "[document.readyState, location.href]", "returnByValue": true });
+                let read = self.client.send("Runtime.evaluate", read, Some(&session_id), CMD_TIMEOUT).await;
+                read.ok().and_then(|r| r.pointer("/result/value").cloned()).unwrap_or_default()
+            });
+            let tree = tree.unwrap_or_default();
+            let frame = |key: &str| tree.pointer("/frameTree/frame").and_then(|f| f[key].as_str());
             let ready = doc.get(0).and_then(Value::as_str).unwrap_or("complete");
-            let href = doc.get(1).and_then(Value::as_str).unwrap_or("");
-            let pending = href == "about:blank" && !target_url.is_empty() && target_url != "about:blank";
-            self.shared.seed_nav(&session_id, ready, pending, loader.as_deref());
+            let href = if new { doc.get(1).and_then(Value::as_str) } else { frame("url") };
+            let pending = href == Some("about:blank") && !target_url.is_empty() && target_url != "about:blank";
+            self.shared.seed_nav(&session_id, ready, pending, frame("loaderId"));
             Ok(page)
         })
     }
@@ -1168,7 +1254,53 @@ fn wait_exit(child: &mut Owned, wait: Duration) -> Option<std::process::ExitStat
 
 #[cfg(test)]
 mod tests {
-    use super::TabView;
+    use super::*;
+    use crate::cdp::client::Codec;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The browser says that a tab is held right after it says that it is
+    /// there. A session that looks in between waits for that word: with a
+    /// second CDP session the tab would run each init script twice.
+    #[test]
+    fn a_tab_taken_in_early_waits_for_the_word_that_it_is_held() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let heard = Arc::clone(&asked);
+        // A browser that answers everything, and sends its word on the tab
+        // with the answer about it.
+        runtime.spawn(async move {
+            let (mut read, mut write) = tokio::io::split(theirs);
+            let (mut all, mut chunk) = (Vec::new(), [0; 4096]);
+            while let Ok(n @ 1..) = read.read(&mut chunk).await {
+                all.extend_from_slice(&chunk[..n]);
+                while let Some(end) = all.iter().position(|b| *b == 0) {
+                    let command: Value = serde_json::from_slice(&all[..end]).unwrap();
+                    all.drain(..=end);
+                    let method = command["method"].as_str().unwrap().to_string();
+                    let mut says = vec![json!({ "id": command["id"], "result": { "sessionId": "second" } })];
+                    if method == "Target.getTargetInfo" && !heard.lock().unwrap().contains(&method) {
+                        let tab = json!({ "targetId": "new", "type": "page", "openerId": "tab" });
+                        let held = json!({ "sessionId": "first", "targetInfo": tab, "waitingForDebugger": true });
+                        says.insert(0, json!({ "method": "Target.attachedToTarget", "params": held }));
+                    }
+                    heard.lock().unwrap().push(method);
+                    for message in says {
+                        write.write_all(format!("{message}\0").as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+        let (read, write) = tokio::io::split(ours);
+        let client = runtime.block_on(async { CdpClient::connect_framed(read, write, Codec::Json) });
+        let mut browser = Browser::finish(runtime.handle(), client, None, None, String::new());
+        browser.on_host = true;
+        browser.shared.register("opener", "tab", "mine");
+        browser.new_tabs_get("mine", NewTab { init_scripts: vec!["one".into()], ..Default::default() });
+        let (page, got) = browser.attach_opened("new", "mine").unwrap();
+        assert_eq!((page.session_id(), got.is_some()), ("first", true));
+        assert!(!asked.lock().unwrap().iter().any(|method| method == "Target.attachToTarget"));
+    }
 
     #[test]
     fn a_chrome_family_browser_is_named_by_its_executable() {
@@ -1207,8 +1339,6 @@ mod tests {
         let answer = serde_json::json!([true, false, 1.5e12]);
         assert_eq!(TabView::from_answer(&answer), view(true, false, 1.5e12));
     }
-
-    use super::*;
 
     #[test]
     fn lightpanda_serve_loads_iframes_and_stylesheets_without_telemetry() {

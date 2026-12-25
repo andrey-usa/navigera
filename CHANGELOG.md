@@ -40,6 +40,8 @@ The docs are written anew, reads wait better for slow pages, and `--allow-domain
 - A page that says it is loading is waited for, up to 3 s, on every visit.
 - A read that stops waiting says for which request: `still open after 3.0 s: GET /api/orders`.
 - `a11y` and `pdf` wait for the page's data, as `ax` and `screenshot` do. `a11y` could report no problems because it had checked a page that was still loading.
+- A tab that a link or a script opens has your settings from its first request: headers, user agent, device, language, time zone, dark mode, mocks, a login, init scripts, the clock. They came after its first page had loaded. On Moli, `--allow-domains` now covers these tabs too.
+- After a click that opens a tab which closes at once, as one for a file does, the output says where the session is. It could name the tab that was gone.
 - A page that sent hundreds of events at once could leave a request, a dialog or a new tab waiting for navigera for good.
 - `url` and `get url` always print the address. They said `ok` when the page hadn't moved.
 - `wait --gone` that gives up says what is still there.

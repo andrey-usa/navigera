@@ -368,6 +368,29 @@ fn a_tab_met_on_its_page_knows_it_again() {
     ok(&s, &["quit"]);
 }
 
+/// In a browser that navigera didn't start no tab is held: a person's own
+/// would wait for a program that may hang. A tab that a page of the session
+/// opens has the settings once it is there.
+#[test]
+fn no_tab_is_held_in_the_users_browser() {
+    let Some(exe) = chrome() else { return };
+    let (_user, profile, _, _) = users_browser(&exe);
+    let dir = profile.path().display().to_string();
+    let site = Fixture::start("newtab_site.py", &[]);
+    let (s, trace) = (session_name("held"), profile.path().join("sent.jsonl").display().to_string());
+    let (started, r) = run(&s, &["start", "--attach", &dir], &[("NAVIGERA_CDP_TRACE", &trace)]);
+    assert!(started, "{r}");
+    ok(&s, &["set", "headers", "X-Mine: 1"]);
+    ok(&s, &["goto", &format!("http://127.0.0.1:{}/", site.1)]);
+    ok(&s, &["click", "--text", "link"]);
+    ok(&s, &["reload"]);
+    assert_eq!(ok(&s, &["eval", "JSON.parse(first.textContent).header"]), "1");
+    ok(&s, &["quit"]);
+    let sent = std::fs::read_to_string(&trace).unwrap();
+    assert!(sent.contains("Network.setExtraHTTPHeaders"), "nothing was traced");
+    assert!(!sent.contains("AutoAttach") && !sent.contains("holdNewTabs"));
+}
+
 /// `set geo` grants the location permission only in a browser no person
 /// may be using. Chrome's permission is the browser context's: granted in
 /// the user's own browser, every site in their tabs could read where they

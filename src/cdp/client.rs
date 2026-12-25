@@ -79,6 +79,12 @@ impl Reply {
 /// command still waiting when its tab's session ends fails with.
 pub const SESSION_GONE: &str = "Session with given id not found";
 
+/// Whether an error says so. Moli has other words for it, and Chrome's code.
+pub fn session_gone(error: &anyhow::Error) -> bool {
+    let error = format!("{error:#}");
+    error.contains(SESSION_GONE) || error.contains(r#""code":-32001"#)
+}
+
 /// Start of the error for a command the browser did not answer in time.
 pub const NO_ANSWER: &str = "the browser did not answer";
 

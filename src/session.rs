@@ -1037,7 +1037,7 @@ pub fn start(config: &SessionConfig, name: &str, output: &mut dyn Write) -> Exit
                     if let Some(covers) = status["allow_domains"]["covers"].as_str() {
                         let ways = match status["engine"].as_str() {
                             Some("chrome") => "by WebSocket, by WebRTC or by a page loaded ahead of time",
-                            Some("moli") => "by WebSocket, in a new tab or from a worker",
+                            Some("moli") => "by WebSocket or from a worker",
                             _ => "by WebSocket",
                         };
                         let note =

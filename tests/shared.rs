@@ -42,9 +42,13 @@ impl Drop for Site {
 }
 
 fn site() -> Option<Site> {
+    site_of("interactions_site.py")
+}
+
+fn site_of(script: &str) -> Option<Site> {
     let python = if cfg!(windows) { "python" } else { "python3" };
     let mut child = Command::new(python)
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/interactions_site.py"))
+        .arg(format!("{}/tests/fixtures/{script}", env!("CARGO_MANIFEST_DIR")))
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -871,4 +875,71 @@ fn sessions_with_lists_keep_to_them_side_by_side_and_after_a_crash() {
         assert!(success && r["recovered"].is_object(), "{r}");
     }
     each_keeps_to_its_list("after the crash");
+}
+
+/// The page requests that `newtab_site.py` had since the last look, without
+/// the browser's name and the user.
+fn pages_asked_for(site: &Site) -> Vec<String> {
+    let log = ureq::get(format!("{}/log", site.url)).call().unwrap().body_mut().read_to_string().unwrap();
+    let log: Vec<String> = serde_json::from_str(&log).unwrap();
+    log.iter().map(|line| line.split(' ').take(2).collect::<Vec<_>>().join(" ")).collect()
+}
+
+/// The browser holds every new tab while a session wants its own held. Each
+/// is let go by its own session or by the host, never by one that hangs.
+#[cfg(unix)]
+#[test]
+fn a_session_that_hangs_holds_no_tab_of_another() {
+    let (true, Some(site)) = (chrome(), site_of("newtab_site.py")) else { return };
+    let browser = Browser::new("hangs", 5);
+    let [stopped, other, plain] = ["stopped", "other", "plain"].map(|name| browser.start(name, &[]));
+    stopped.ok(&["set", "headers", "X-Mine: stopped"]);
+    other.ok(&["set", "headers", "X-Mine: other"]);
+    for s in [&stopped, &other, &plain] {
+        s.ok(&["goto", &site.url]);
+    }
+    let server = processes().into_iter().find(|(_, cmd)| cmd.contains(&stopped.sock) && cmd.contains(" serve"));
+    let server = server.expect("the session's server").0.to_string();
+    let signal = |name: &str| assert!(Command::new("kill").args([name, &server]).status().unwrap().success());
+    // It hangs before its page opens a tab.
+    stopped.ok(&["click", "--text", "later"]);
+    signal("-STOP");
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut asked = Vec::new();
+    for s in [&other, &plain] {
+        s.ok(&["click", "--text", "link"]);
+        assert_eq!(s.ok(&["title"]), "page");
+        s.ok(&["tab-new", &format!("{}/page?new", site.url)]);
+        assert_eq!(s.ok(&["title"]), "page");
+        asked.append(&mut pages_asked_for(&site));
+    }
+    signal("-CONT");
+    assert_eq!(asked, ["/page?link other", "/page?new other", "/page?link None", "/page?new None"]);
+    // It goes on where it was, and its tab with its settings.
+    eventually("the tab of the session that hung", Duration::from_secs(10), || stopped.ok(&["title"]) == "page");
+    assert_eq!(pages_asked_for(&site), ["/page?later stopped"]);
+}
+
+/// The browser that replaces a crashed one holds new tabs too, and so does a
+/// session's new context.
+#[test]
+fn a_new_tab_has_the_settings_after_a_crash_and_a_reset() {
+    let (true, Some(site)) = (chrome(), site_of("newtab_site.py")) else { return };
+    let browser = Browser::new("tabs", 5);
+    let s = browser.start("s", &[]);
+    s.ok(&["set", "headers", "X-Mine: kept"]);
+    s.ok(&["goto", &site.url]);
+    kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
+    std::thread::sleep(Duration::from_millis(300));
+    let (success, r) = after_crash(&s, &["title"]);
+    assert!(success && r["recovered"].is_object(), "{r}");
+    for (reset, mine) in [(&[][..], "kept"), (&["reset"], "kept"), (&["reset", "--all"], "None")] {
+        if !reset.is_empty() {
+            s.ok(reset);
+            s.ok(&["goto", &site.url]);
+        }
+        s.ok(&["click", "--text", "link"]);
+        assert_eq!(s.ok(&["title"]), "page");
+        assert_eq!(pages_asked_for(&site), [format!("/page?link {mine}")], "{reset:?}");
+    }
 }

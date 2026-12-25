@@ -4298,7 +4298,7 @@ fn finder_expr_in(target: &Target, wait_ms: u128, what: &str, mode: TextMode) ->
 /// `e` if the tab's session is gone (the caller says so, in its words),
 /// else the caller's own error for what went wrong.
 fn or_gone(e: anyhow::Error, otherwise: impl FnOnce() -> anyhow::Error) -> anyhow::Error {
-    if format!("{e:#}").contains(super::client::SESSION_GONE) {
+    if super::client::session_gone(&e) {
         e
     } else {
         otherwise()
@@ -4374,6 +4374,17 @@ fn inexact(e: &anyhow::Error) -> bool {
 /// it, from a link or a person's own tab, is not for an agent to read).
 fn page_line(title: &str, url: &str) -> String {
     format!("page {} {}", serde_json::to_string(title).unwrap_or_default(), crate::signin::bare(url))
+}
+
+/// The commands that ask a tab for the events navigera reads. The first,
+/// Page, is required; the rest is best effort: Runtime and Log feed
+/// `console` and `errors` (console calls, uncaught exceptions, failed loads,
+/// CSP reports), Network feeds `network` and `network_quiet` (an engine
+/// without it just never waits for data). `NAVIGERA_NO_NETWORK=1`
+/// (diagnostic) leaves Network off.
+pub(super) fn domains() -> impl Iterator<Item = &'static str> {
+    let network = std::env::var_os("NAVIGERA_NO_NETWORK").is_none();
+    ["Page.enable", "Runtime.enable", "Log.enable"].into_iter().chain(network.then_some("Network.enable"))
 }
 
 /// The page an evaluate ran in was replaced by a navigation before it
@@ -4995,21 +5006,9 @@ impl Page {
     /// calls and uncaught errors, log entries, and requests.
     pub async fn enable(&self) -> Result<()> {
         let session = Some(self.session_id.as_str());
-        let send = |method: &'static str| self.client.send(method, json!({}), session, CMD_TIMEOUT);
-        // One round trip for all of them. Page is required; the rest is best
-        // effort: Runtime and Log feed `console`/`errors` (console calls,
-        // uncaught exceptions, failed loads, CSP reports), Network feeds
-        // `network` and `network_quiet` (an engine without it just never
-        // waits for data). `NAVIGERA_NO_NETWORK=1` (diagnostic) leaves
-        // Network off.
-        let network = async {
-            if std::env::var_os("NAVIGERA_NO_NETWORK").is_none() {
-                let _ = send("Network.enable").await;
-            }
-        };
-        let (page, _, _, _) = tokio::join!(send("Page.enable"), send("Runtime.enable"), send("Log.enable"), network);
-        page?;
-        Ok(())
+        // One round trip for all of them.
+        let sent = domains().map(|enable| self.client.send(enable, json!({}), session, CMD_TIMEOUT));
+        futures_util::future::join_all(sent).await.swap_remove(0).map(drop)
     }
 
     /// Wait (at most `max`) until the page has produced two animation
@@ -7406,7 +7405,7 @@ impl Page {
                     let expr = format!("window.__nvFx ? window.__nvFx.check({last}) : null");
                     let answer =
                         self.send("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true }), timeout);
-                    if answer.as_ref().is_err_and(|e| format!("{e:#}").contains("Session with given id not found")) {
+                    if answer.as_ref().is_err_and(super::client::session_gone) {
                         // The click closed its own tab (a Close button).
                         return Effect::Gone;
                     }

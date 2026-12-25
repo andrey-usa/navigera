@@ -39,7 +39,7 @@ $ navigera -s shop set device off
 
 `set <name> off` turns one off.
 
-When a link opens a new tab, that tab's first page can load before the settings reach it. `reload` shows the page with them.
+A tab that a link or a script opens has them from its first request. In [your own browser](../guides/your-browser.md), a profile and [an Electron app](../concepts/electron.md) they can come after its first page. `reload` shows that page with them.
 
 ## clock
 

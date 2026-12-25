@@ -25,6 +25,7 @@ mod events;
 mod fxhash;
 pub mod import;
 pub mod logs;
+pub mod newtab;
 pub(crate) mod page;
 pub(crate) mod procjob;
 mod profile;
@@ -36,7 +37,7 @@ pub(crate) use client::lone_surrogates_replaced;
 pub use client::CdpClient;
 pub use client::CLOSED as CONNECTION_CLOSED;
 pub use client::NEVER_REACHED;
-pub use client::SESSION_GONE;
+pub use client::{session_gone, SESSION_GONE};
 pub use client::{NeverReached, NEVER_REACHED_CODE};
 pub(crate) use events::ACTION_LONG_REQUEST;
 pub use events::{
