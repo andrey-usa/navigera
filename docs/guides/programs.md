@@ -26,14 +26,16 @@ The commands are the ones you know from the command line. `op` is the name, and 
 ## From Python
 
 ```python
-import json, subprocess
+import json
+from subprocess import DEVNULL, PIPE, Popen
 
-browser = subprocess.Popen(
+browser = Popen(
     ["navigera", "serve"], text=True, encoding="utf-8",
-    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    stdin=PIPE, stdout=PIPE, stderr=DEVNULL)
 
 def call(op, **fields):
-    browser.stdin.write(json.dumps({"id": 1, "op": op, **fields}) + "\n")
+    command = {"id": 1, "op": op, **fields}
+    browser.stdin.write(json.dumps(command) + "\n")
     browser.stdin.flush()
     answer = json.loads(browser.stdout.readline())
     if not answer["ok"]:

@@ -2,10 +2,10 @@
 
 Give your agent a browser that it drives with short commands and reads with few tokens. Pick the way that fits your agent.
 
-| Your agent | What to use |
+| What to use | Your agent |
 |---|---|
-| Runs shell commands: Claude Code, Codex, Gemini CLI, Cline CLI, Kilo | [The skill](skill.md), a short guide to the commands |
-| Takes its tools over MCP: Cursor, VS Code, Claude Desktop, Cline, Roo Code, Continue | [The MCP server](mcp.md) |
+| [The skill](skill.md), a short guide | Runs shell commands: Claude Code, Codex, Gemini CLI, Cline CLI, Kilo |
+| [The MCP server](mcp.md) | Takes its tools over MCP: Cursor, VS Code, Claude Desktop, Cline, Roo Code, Continue |
 
 ## What a session looks like
 

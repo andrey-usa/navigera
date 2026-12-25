@@ -39,6 +39,8 @@ $ navigera -s shop set device off
 
 `set <name> off` turns one off.
 
+When a link opens a new tab, that tab's first page can load before the settings reach it. `reload` shows the page with them.
+
 ## clock
 
 Puts the page's time in your hands. Test what happens at midnight, or after half an hour, without waiting for it.

@@ -27,7 +27,7 @@ if (toc && heads.length > 1) {
   });
   toc.append(list);
   toc.hidden = false;
-  const wide = matchMedia("(min-width:1240px)");
+  const wide = matchMedia("(min-width:1280px)");
   const opening = document.querySelector("main h1 + p") ?? document.querySelector("main h1");
   const place = () => {
     toc.open = wide.matches;

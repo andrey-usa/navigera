@@ -29,6 +29,7 @@ mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
 :is(#mdbook-sidebar,.shell>#toc){position:sticky;top:0;max-height:100vh;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
 #mdbook-sidebar{padding-block:40px;font-size:15.5px;line-height:1.4}
 #mdbook-sidebar ol,#toc ol{list-style:none;margin:0;padding:0}
+:is(#mdbook-sidebar,#toc) a{text-wrap:balance}
 #mdbook-sidebar a{display:block;position:relative;padding:6px 0 6px 20px;color:var(--soft);text-decoration:none}
 #mdbook-sidebar a:hover{color:var(--ink);text-decoration:underline}
 #mdbook-sidebar ol ol ol a{padding-left:36px}
@@ -101,10 +102,11 @@ mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
 .docs main .table-wrapper{margin-top:18px}
 /* borders of their own, or a column that stays in place while the table scrolls hides some */
 .docs main table{margin-top:0;border-collapse:separate;border-spacing:0;font-size:16px;line-height:1.5}
-.docs main :is(th,td){text-align:left;padding:10px 20px 10px 0;overflow-wrap:break-word}.docs main :is(th,td):last-child{padding-right:0}
+.docs main :is(th,td){text-align:left;padding:10px 20px 10px 0;overflow-wrap:break-word;text-wrap:pretty}.docs main :is(th,td):last-child{padding-right:0}
 .docs main thead th{padding-block:0 8px;border:0;vertical-align:bottom;font-size:14.5px;line-height:1.35}
 .docs main tbody tr:first-child :is(th,td){font-weight:400;color:inherit}
 .docs main tbody tr:last-child :is(th,td){border-bottom:1px solid var(--line)}
+.docs main tr:has(>:nth-child(6))>:not(:last-child){padding-right:14px}
 /* two columns: the first is as wide in every table of a page, so that they line up */
 .docs main :is(th,td):first-child{min-width:5em}
 .docs main tr:not(:has(>:nth-child(3)))>:first-child{width:34%}
@@ -137,18 +139,22 @@ mark{background:light-dark(#fbdccf,#6b3520);color:inherit;border-radius:3px}
 .turn a:hover{border-color:var(--teal);text-decoration:underline}.turn a[rel=next]{margin-left:auto;text-align:right}
 .turn span{display:block;color:var(--soft);font-size:15px;font-weight:400}
 
-@media(max-width:1239px){.shell{grid-template-columns:216px minmax(0,1fr);gap:0 40px}
+/* a laptop's window: the gaps and the list of sections give way first, so that the text keeps 690px, which every table needs */
+@media(max-width:1399px){.shell{grid-template-columns:232px minmax(0,1fr) 188px;gap:0 36px}}
+@media(max-width:1279px){.shell{grid-template-columns:232px minmax(0,1fr)}
 .docs main #toc{margin-top:20px;border:1.5px solid var(--line);border-radius:8px;font-size:16px}
 .docs main #toc summary{display:flex;justify-content:space-between;align-items:center;min-height:46px;padding:0 16px;cursor:pointer}
 .docs main #toc summary::after{content:"";width:8px;height:8px;margin-right:4px;border:solid var(--teal);border-width:0 2px 2px 0;transform:translateY(-2px) rotate(45deg)}
 .docs main #toc[open] summary::after{transform:translateY(2px) rotate(225deg)}
 .docs main #toc ol{padding:0 16px 12px;max-width:none}.docs main #toc li{margin:0}.docs main #toc a{padding-block:8px}}
-@media(max-width:900px){
+@media(max-width:1023px){
 .shell{display:block}.docs #pages-toggle{display:inline-flex;margin-top:20px;background:transparent;color:var(--teal);font:600 16px var(--ui);cursor:pointer}
 #mdbook-sidebar{display:none;position:static;max-height:none;padding-block:4px 20px;border-bottom:1px solid var(--line);font-size:16px}#mdbook-sidebar.open{display:block}
 html:not(.js) #mdbook-sidebar{display:block}#mdbook-sidebar a{padding-block:10px}#mdbook-sidebar a.active::before{top:17px}#mdbook-sidebar summary{padding-block:12px}
 #mdbook-content{padding-top:26px;max-width:none}}
-@media(max-width:640px){
+@media(max-width:740px){
+/* a shade at the edge of a table of numbers, until its last column is in view */
+.docs main .table-wrapper:has([style*=right],.amount){background:linear-gradient(to left,var(--paper) 45%,transparent) right/40px 100% no-repeat local,linear-gradient(to left,light-dark(rgb(16 42 47/.2),rgb(0 0 0/.6)),transparent) right/16px 100% no-repeat}
 .docs main .table-wrapper:not(:has([style*=right])) :is(table,tbody,tr,td){display:block}
 .docs main .table-wrapper:not(:has([style*=right])) thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 .docs main .table-wrapper:not(:has([style*=right])) tr{padding:11px 0;border-top:1px solid var(--line)}

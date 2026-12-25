@@ -26,7 +26,7 @@ const path_to_root = "{{ path_to_root }}";
 <script src="{{ resource "toc.js" }}"></script>
 </head>
 <body class="docs" data-page="{{ path }}">
-<a class="skip" href="#mdbook-content">Skip to the content</a>
+<a class="skip" href="{{#if base_url}}404.html{{/if}}#mdbook-content">Skip to the content</a>
 <header class="hero"><div class="wrap top"><a class="logo" href="{{ path_to_root }}index.html"><img class="lite" src="{{ path_to_root }}landing/wordmark.svg" alt="navigera" width="453" height="112"><img class="dark" src="{{ path_to_root }}landing/wordmark-dark.svg" alt="navigera" width="453" height="112"></a>
 {{#if search_enabled}}<button id="mdbook-search-toggle" class="find" type="button" aria-expanded="false" aria-controls="mdbook-search-wrapper" aria-keyshortcuts="/ s">Search <kbd>/</kbd></button>{{/if}}
 <nav aria-label="Main"><a href="{{ path_to_root }}docs.html">Docs</a><a href="{{ path_to_root }}benchmarks/results.html">Benchmarks</a><a href="{{ git_repository_url }}">GitHub</a></nav></div>
