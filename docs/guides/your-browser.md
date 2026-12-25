@@ -99,6 +99,6 @@ The browser runs on another machine, so a few things are different:
 | Downloads | Stay on the cloud machine |
 | `upload` | Doesn't work yet: the cloud browser can't read a file on your computer |
 
-navigera checks the server's certificate. When it shows the address, it hides what follows `?` and what stands before `@`. If you are behind a proxy, it uses `HTTPS_PROXY` and `NO_PROXY`, as curl does.
+navigera checks the server's certificate. When it shows the address, it hides every part that may hold the key. If you are behind a proxy, it uses `HTTPS_PROXY` and `NO_PROXY`, as curl does.
 
 Next: [limit where a session can go](allow-domains.md), before an agent works with your sign-ins.

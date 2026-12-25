@@ -215,9 +215,15 @@ pub fn discover() -> Result<(String, String)> {
     )
 }
 
+/// The words a browser's address has in its path. One with anything else in
+/// it may hold a key.
+const PATH_WORDS: &[&str] =
+    &["", "browser", "cdp", "chrome", "chromium", "connect", "devtools", "page", "session", "ws"];
+
 /// `url` fit to print: the values in its query (`?apiKey=…`, `?token=…`,
 /// how browsers in the cloud take their key), its fragment and any
-/// `user:password@` become `***`; scheme, host, port and path stay, so the
+/// `user:password@` become `***`, and so does the path on another machine,
+/// unless it is made of [`PATH_WORDS`]. Scheme, host and port stay, so the
 /// message still says where.
 pub fn shown(url: &str) -> String {
     let (head, fragment) = match url.split_once('#') {
@@ -225,14 +231,12 @@ pub fn shown(url: &str) -> String {
         None => (url, ""),
     };
     let (base, query) = head.split_once('?').map_or((head, None), |(b, q)| (b, Some(q)));
-    let base = match base.split_once("://") {
-        Some((scheme, rest)) => {
-            let end = rest.find('/').unwrap_or(rest.len());
-            let (authority, path) = rest.split_at(end);
-            match authority.rsplit_once('@') {
-                Some((_, host)) => format!("{scheme}://***@{host}{path}"),
-                None => base.to_string(),
-            }
+    let base = match address(base) {
+        Some((scheme, authority, path)) => {
+            let (login, host) = authority.rsplit_once('@').map_or(("", authority), |(_, host)| ("***@", host));
+            let plain = is_here(host) || path.split('/').all(|part| PATH_WORDS.contains(&part));
+            let path = if plain { path } else { "/***" };
+            format!("{scheme}{login}{host}{path}")
         }
         None => base.to_string(),
     };
@@ -249,6 +253,25 @@ pub fn shown(url: &str) -> String {
         format!("?{}", pairs.join("&"))
     });
     format!("{base}{query}{fragment}")
+}
+
+/// The scheme (`wss://`), the host with its port and the path of an address
+/// without its query; none for a folder or a browser's name. One written
+/// without its scheme counts: it may hold a key all the same.
+fn address(base: &str) -> Option<(&str, &str, &str)> {
+    let (scheme, rest) = base.split_at(base.find("://").map_or(0, |at| at + 3));
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let folder = host.len() < 3 || host.starts_with('.') || !host.contains(['.', ':']) || host.contains('\\');
+    (!scheme.is_empty() || !folder).then_some((scheme, host, path))
+}
+
+/// Whether `host`, with a port or without, is this machine.
+fn is_here(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(six) => six.split(']').next().unwrap_or_default(),
+        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+    };
+    crate::domains::of_this_computer(&name.to_ascii_lowercase())
 }
 
 pub fn resolve(spec: &str) -> Result<String> {
@@ -285,6 +308,13 @@ pub fn resolve(spec: &str) -> Result<String> {
             .and_then(|u| u.as_str())
             .context("/json/version has no webSocketDebuggerUrl")?;
         return Ok(url.to_string());
+    }
+    let base = spec.split(['?', '#']).next().unwrap_or(spec);
+    if address(base).is_some() && default_user_data_dir(spec).is_none() && !Path::new(spec).exists() {
+        bail!(
+            "--attach {}: there is no such folder here, and a browser's address starts with wss:// (in the cloud), ws:// or http://",
+            shown(spec)
+        );
     }
     let (dir, what) = match default_user_data_dir(spec) {
         Some(dir) => (dir, format!("{spec}'s default profile")),
@@ -423,7 +453,20 @@ mod tests {
             ("wss://user:pass@h.example:443/cdp", "wss://***@h.example:443/cdp"),
             ("wss://TOKEN@h.example/cdp?k=v#frag", "wss://***@h.example/cdp?k=***#***"),
             ("wss://h.example/cdp?SECRET", "wss://h.example/cdp?***"),
-            ("wss://h.example/a@b/cdp", "wss://h.example/a@b/cdp"),
+            ("wss://h.example/a@b/cdp", "wss://h.example/***"),
+            ("wss://h.example/S3CRETKEY-77/browser", "wss://h.example/***"),
+            ("wss://h.example/chrome/secretsecret?token=SECRET", "wss://h.example/***?token=***"),
+            ("wss://h.example/devtools/browser/", "wss://h.example/devtools/browser/"),
+            ("wss://h.example:443/SECRETsecret", "wss://h.example:443/***"),
+            ("h.example/SECRETsecret/cdp?token=SECRET", "h.example/***?token=***"),
+            ("\"wss://h.example?token=SECRET\"", "\"wss://h.example?token=***"),
+            (
+                "ws://localhost:9222/devtools/browser/8181BF44-334F",
+                "ws://localhost:9222/devtools/browser/8181BF44-334F",
+            ),
+            ("ws://[::1]:9222/devtools/browser/8181BF44", "ws://[::1]:9222/devtools/browser/8181BF44"),
+            ("C:/Users/me/Work9Profile", "C:/Users/me/Work9Profile"),
+            ("/home/me/Work9Profile", "/home/me/Work9Profile"),
         ] {
             assert_eq!(shown(url), want, "{url}");
             assert!(!shown(url).contains("SECRET") && !shown(url).contains("pass"), "{url}");
@@ -434,8 +477,18 @@ mod tests {
     fn a_secure_endpoint_is_taken_as_given_and_a_web_address_is_refused_with_the_fix() {
         assert_eq!(resolve("wss://h.example/cdp?token=t").unwrap(), "wss://h.example/cdp?token=t");
         assert_eq!(resolve("WSS://h.example/cdp").unwrap(), "WSS://h.example/cdp");
-        let err = format!("{:#}", resolve("https://h.example/?token=SECRET").unwrap_err());
-        assert!(err.contains("wss://") && !err.contains("SECRET"), "{err}");
+        for slip in [
+            "https://h.example/?token=SECRET",
+            "h.example?token=SECRET",
+            "h.example/SECRET99key/browser",
+            "wss:/h.example?token=SECRET",
+            "\"wss://h.example?token=SECRET\"",
+            "http://h.example:9222/SECRET99key",
+        ] {
+            let err = format!("{:#}", resolve(slip).unwrap_err());
+            assert!(err.contains(if slip.starts_with("http:") { "http://" } else { "wss://" }), "{err}");
+            assert!(!err.contains("SECRET"), "{err}");
+        }
     }
 
     #[test]

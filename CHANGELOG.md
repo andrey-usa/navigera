@@ -4,6 +4,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+### Security
+
+- A key in the path of a cloud browser's address, as in `wss://browser.example.com/KEY/session`, was printed by `start`, `status` and errors, and kept in the session's files. It no longer is. Neither is a key in an address with a slip in it, such as a missing `wss://`.
+
 ## [0.22.0] - 2026-12-25
 
 Passwords stay out of what navigera prints, `--allow-domains` covers what a page could still send, and clicks say more of what changed. The docs are written anew.
