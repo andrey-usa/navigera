@@ -335,6 +335,7 @@ const click = {
   search: (k) => slow(3600).then(() => show(k)),
   chain: (k) => slow(1500).then(() => ask(2500)).then(() => show(k)),
   save: (k) => fetch('/slow-echo?ms=600', { method: 'PUT', body: 'x' }).then(() => show(k)),
+  post: (k) => fetch('/save', { method: 'POST', body: '600' }).then(() => show(k)),
   parts: (k) => fetch('/stream?ms=2500').then((r) => r.text()).then(() => show(k)),
   poll: () => fetch(box, { method: 'POST' }),
   reopen: (k) => { stream.abort(); setTimeout(open, 50); slow(100).then(() => show(k)); },
@@ -1346,6 +1347,11 @@ class Handler(BaseHTTPRequestHandler):
         if urlparse(self.path).path == "/ask":
             time.sleep(int(body) / 1000)
             return self.send("ok", "text/plain")
+        if urlparse(self.path).path == "/save":
+            time.sleep(int(body) / 1000)
+            self.send_response(204)
+            self.end_headers()
+            return
         if urlparse(self.path).path == "/mailbox":
             self.mailbox().set()
             return self.send("ok", "text/plain")

@@ -132,6 +132,8 @@ pub struct Sent {
     pub target: String,
     /// The last action's own (see [`ACTION_REQUEST_WINDOW`]), not the page's.
     pub by_action: bool,
+    /// To the page's own site. Most analytics go to another.
+    pub own_site: bool,
     /// When its response began: headers in, the body still coming. For a
     /// stream that the page dropped and opened again, when the first one's
     /// did.
@@ -2239,9 +2241,12 @@ fn note_network(shared: &Shared, method: &str, params: &Value, session: &str) {
                             || !steady
                                 && (soon(state.action_request_ended)
                                     || state.pending.values().any(|s| s.by_action && !s.long()));
+                        let page = params.get("documentURL").and_then(Value::as_str).unwrap_or("");
+                        let own_site = params.pointer("/request/isSameSite").and_then(Value::as_bool);
+                        let own_site = own_site.unwrap_or_else(|| signin::site(page) == signin::site(url));
                         let target = target.clone();
                         let (answered, counted, told) = (None, false, false);
-                        Sent { started: now, since: now, target, by_action, answered, poll, counted, told }
+                        Sent { started: now, since: now, target, by_action, own_site, answered, poll, counted, told }
                     }
                 };
                 let background = steady || state.is_background(&target, sent.by_action);
@@ -2263,14 +2268,18 @@ fn note_network(shared: &Shared, method: &str, params: &Value, session: &str) {
             }
         }
         // No content back (202, 204): a beacon the page doesn't read, so
-        // that URL's requests are background traffic. A PUT, PATCH or DELETE
-        // is a save, and that is its usual answer.
+        // that URL's requests are background traffic. It is the usual answer
+        // to a save, too: a PUT, PATCH or DELETE, and what an action sends to
+        // the page's own site.
         "Network.responseReceived" => {
             let status = params.pointer("/response/status").and_then(Value::as_u64);
             let Some(id) = params.get("requestId").and_then(Value::as_str) else { return };
             let mut net = shared.net.lock().unwrap();
             let Some(state) = net.get_mut(session) else { return };
-            let saves = |s: &Sent| ["PUT ", "PATCH ", "DELETE "].iter().any(|method| s.target.starts_with(method));
+            let saves = |s: &Sent| {
+                let method = ["PUT ", "PATCH ", "DELETE "].iter().any(|method| s.target.starts_with(method));
+                method || (s.by_action && s.own_site)
+            };
             let sent = state.pending.get(id).or_else(|| state.background_pending.get(id));
             if !matches!(status, Some(202 | 204)) || sent.is_some_and(saves) {
                 let NetState { pending, background_pending, .. } = state;
@@ -2859,8 +2868,8 @@ mod tests {
     fn aged(age: Duration, by_action: bool) -> Sent {
         let started = std::time::Instant::now().checked_sub(age).expect("a clock older than the test");
         let target = "GET http://x.test/api".into();
-        let (answered, poll, counted, told) = (None, false, false, false);
-        Sent { started, since: started, target, by_action, answered, poll, counted, told }
+        let (own_site, answered, poll, counted, told) = (true, None, false, false, false);
+        Sent { started, since: started, target, by_action, own_site, answered, poll, counted, told }
     }
 
     /// An action's own request holds a read past the second one of the
@@ -3185,20 +3194,44 @@ mod tests {
         assert!(!skip_quiet_wait(Some(3), 3, 1));
     }
 
-    /// A save answered with no content is waited for each time; a POST so
-    /// answered is a beacon.
+    /// A save answered with no content is waited for each time. A POST so
+    /// answered is a save if an action sent it to the page's own site, and a
+    /// beacon if not.
     #[test]
     fn a_save_with_no_content_back_is_no_beacon() {
-        for (method, holds) in [("PUT", 1), ("PATCH", 1), ("DELETE", 1), ("POST", 0)] {
+        let page = Some("http://x.test/list");
+        for (method, by_action, page, same_site, holds) in [
+            ("PUT", false, page, None, 1),
+            ("PATCH", false, page, None, 1),
+            ("DELETE", false, page, None, 1),
+            ("POST", false, page, None, 0),
+            ("POST", true, page, None, 1),
+            ("POST", true, Some("http://shop.test/"), None, 0),
+            ("POST", true, Some("http://app.x.test/"), Some(true), 1),
+            ("POST", true, page, Some(false), 0),
+        ] {
             let shared = Shared::default();
             let ev = |event: &str, params: Value| note_network(&shared, event, &params, "s");
-            let sent = |id: &str| json!({ "requestId": id, "type": "Fetch", "request": { "url": "http://x.test/row/1", "method": method } });
+            let sent = |id: &str| {
+                let mut request = json!({ "url": "http://x.test/row/1", "method": method });
+                if let Some(same) = same_site {
+                    request["isSameSite"] = json!(same);
+                }
+                json!({ "requestId": id, "type": "Fetch", "documentURL": page, "request": request })
+            };
+            if by_action {
+                shared.mark_action("s", 0);
+            }
             ev("Network.requestWillBeSent", sent("1"));
             ev("Network.responseReceived", json!({ "requestId": "1", "response": { "status": 204 } }));
             ev("Network.loadingFinished", json!({ "requestId": "1" }));
             shared.mark_action("s", 0);
             ev("Network.requestWillBeSent", sent("2"));
-            assert_eq!(shared.net_state("s").0, holds, "{method}");
+            assert_eq!(
+                shared.net_state("s").0,
+                holds,
+                "{method} by an action: {by_action}, from {page:?} {same_site:?}"
+            );
         }
     }
 

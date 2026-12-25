@@ -19,7 +19,7 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 - One request that took over 3 seconds made navigera ignore its address for the rest of the session. A site that gets all its data from one address, as with GraphQL, was then read before the data came, and nothing said so. Slow data is waited for each time now.
 - A click or `ax` could show a page without its data and not say so: when the data came just as the wait ended, when one slow request followed another, and on the second read. The output now names the request that is still open each time.
-- Only the first save to an address was waited for when the server answers saves with no content. Every `PUT`, `PATCH` and `DELETE` is now.
+- Only the first save to an address was waited for when the server answers saves with no content. Every `PUT`, `PATCH` and `DELETE` is now, and every `POST` that a click sends to the page's own site.
 - `wait --download` and `downloads` gave no path for a file that your own browser saved. They do now.
 - A time below zero, as in `--timeout-ms -1`, ended the session. Now it is an error that says which times are taken: 0 to a day.
 - `downloads --dir` made every download fail in a browser that couldn't write to that folder. It saves in one of its own now, and `wait --download` brings the file into yours.

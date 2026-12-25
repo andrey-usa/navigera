@@ -2267,7 +2267,7 @@ fn an_answer_without_the_clicks_data_names_the_request_still_open() {
         }
     };
     std::thread::scope(|threads| {
-        for (name, clicks) in [("ask", 3), ("search", 3), ("chain", 2), ("save", 3), ("parts", 3)] {
+        for (name, clicks) in [("ask", 3), ("search", 3), ("chain", 2), ("save", 3), ("post", 3), ("parts", 3)] {
             threads.spawn(move || app(name, clicks));
         }
     });
