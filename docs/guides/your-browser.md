@@ -73,13 +73,32 @@ Without `--from`, `--profile work` is an empty browser that you sign in to once.
 
 ## Use a browser in the cloud
 
-A cloud service gives you an address that starts with `wss://`, often with a key in it. Put it in a variable, so the key stays off the command line:
+A cloud service gives you an address that starts with `wss://`, often with a key in it. Read it into a variable, so the key stays out of your shell's history. In CI, set the variable from your secrets.
 
 ```sh
-export NAVIGERA_ATTACH="wss://browser.example.com?token=…"
+read -rs NAVIGERA_ATTACH    # paste the address, press Enter
+export NAVIGERA_ATTACH
 navigera -s cloud start
 ```
 
-navigera checks the server's certificate and shows the address with its key hidden. If you are behind a proxy, it uses `HTTPS_PROXY` and `NO_PROXY`, as curl does.
+Then check the connection. The page is in the command, so no site is involved:
+
+<!-- run -->
+<!-- run: navigera -s cloud start -->
+```console
+$ navigera -s cloud goto "data:text/html,<title>Connected</title>"
+{"title":"Connected"}
+```
+
+The browser runs on another machine, so a few things are different:
+
+| | In the cloud |
+|---|---|
+| `localhost` | The cloud machine, not yours. A site on your computer needs an address the cloud can reach |
+| `quit` | Closes navigera's tabs. The browser runs on, and may cost money, until you end it at the service |
+| Downloads | Stay on the cloud machine |
+| `upload` | Doesn't work yet: the cloud browser can't read a file on your computer |
+
+navigera checks the server's certificate. When it shows the address, it hides what follows `?` and what stands before `@`. If you are behind a proxy, it uses `HTTPS_PROXY` and `NO_PROXY`, as curl does.
 
 Next: [limit where a session can go](allow-domains.md), before an agent works with your sign-ins.

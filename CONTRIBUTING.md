@@ -51,6 +51,8 @@ python3 docs-site/build.py --write --mdbook mdbook
 
 In a page, write `?` under a command, and `examples.py --write` puts in what the command prints.
 
+The docs link to no commercial service, not even as an example. Say what works with any of them.
+
 ## Change something for speed
 
 GitHub's machines differ from run to run by more than most changes gain. So compare two builds inside one run: `baseline_ref` builds a second navigera and measures it beside yours.
