@@ -68,6 +68,31 @@ pub struct NavState {
     /// `frameNavigated`): from then on the DOM is the new page, even if it
     /// is still being parsed.
     pub committed_at: Option<std::time::Instant>,
+    /// Which document the main frame shows, by [`document_id`]. A reload
+    /// changes it; a hash link, `pushState`, a download and a 204 don't,
+    /// though Chrome bumps `generation` there.
+    pub document: u64,
+}
+
+/// A document's id, from its loader's: each load has its own, and a page the
+/// browser brings back from its back/forward cache has the one it had.
+fn document_id(loader: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    loader.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl NavState {
+    /// The tab shows another document than `document`, or is on its way to
+    /// one: asked for, or started and not here yet.
+    pub fn left(&self, document: u64) -> bool {
+        // A request that never starts loading (cancelled, 204, download)
+        // stops counting after 2 s, as in [`crate::cdp::Page::settle`].
+        self.document != document
+            || self.requested_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+            || (self.loading && self.committed_at.is_none())
+    }
 }
 
 /// A fetch/XHR the page sent on its own (as it loaded, on a timer) and open
@@ -981,6 +1006,16 @@ impl Shared {
         self.scopes.lock().unwrap().insert(session_id.to_string(), scope.to_string());
     }
 
+    /// The tab a page event is about: navigera's session on it, and its main
+    /// frame. By the frame when the event's session is not navigera's:
+    /// Obscura has one of its own on each tab, and tells that one alone of a
+    /// load that comes between two commands (a form sent by a click).
+    fn tab_of(&self, session: &str, frame: Option<&str>) -> Option<(String, String)> {
+        let sessions = self.sessions.lock().unwrap();
+        let theirs = || sessions.iter().find(|(_, main)| Some(main.as_str()) == frame);
+        sessions.get_key_value(session).or_else(theirs).map(|(s, main)| (s.clone(), main.clone()))
+    }
+
     /// The scope a page session belongs to ("" when unknown).
     pub fn scope_of(&self, session_id: &str) -> Scope {
         self.scopes.lock().unwrap().get(session_id).cloned().unwrap_or_default()
@@ -1211,6 +1246,16 @@ impl Shared {
         self.net.lock().unwrap().get_mut(session_id).map(|n| (n.live_pending(), n.last)).unwrap_or((0, None))
     }
 
+    /// Take what the document before the tab's present one fetched out of its
+    /// quiet clock.
+    pub fn quiet_from_commit(&self, session_id: &str) {
+        let Some(committed) = self.nav_state(session_id).committed_at else { return };
+        if let Some(net) = self.net.lock().unwrap().get_mut(session_id) {
+            net.clock_moves.retain(|(at, ..)| *at > committed);
+            net.last = net.last.filter(|at| *at > committed);
+        }
+    }
+
     /// Data requests in flight that started in the last 10 s, long ones
     /// and those to URLs known as background included: whether a cover over
     /// the page may be a loading overlay about to go (a click waits for one;
@@ -1306,10 +1351,14 @@ impl Shared {
 
     /// Seed a freshly attached tab's navigation state: its load may have
     /// started before we attached (a popup), so no start event will come.
-    /// Events that arrive later update it as usual.
-    pub fn seed_nav(&self, session_id: &str, ready_state: &str, pending_url: bool) {
+    /// Events that arrive later update it as usual. `loader`: its document's
+    /// loader id.
+    pub fn seed_nav(&self, session_id: &str, ready_state: &str, pending_url: bool, loader: Option<&str>) {
         let mut nav = self.nav.lock().unwrap();
         let state = nav.entry(session_id.to_string()).or_default();
+        if state.document == 0 {
+            state.document = loader.map_or(0, document_id);
+        }
         if state.generation > 0 {
             return; // events already arrived after attach: they're newer
         }
@@ -2269,17 +2318,17 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
             if session.is_empty() {
                 return;
             }
-            let main_frame = shared.sessions.lock().unwrap().get(session).cloned();
-            let Some(main_frame) = main_frame else { return };
+            // domContentEventFired is page-level (main frame) and has no
+            // frameId; frameNavigated carries the frame object.
+            let frame =
+                params.get("frameId").or_else(|| params.get("frame").and_then(|f| f.get("id"))).and_then(Value::as_str);
+            let Some((session, main_frame)) = shared.tab_of(session, frame) else { return };
+            let session = session.as_str();
             if let Some(frame) = params.get("frame").filter(|f| f["id"] == main_frame.as_str()) {
                 let origin = frame["securityOrigin"].as_str().unwrap_or("");
                 let done = shared.stored_is_back(&shared.scope_of(session), origin);
                 remove_scripts(client, done);
             }
-            // domContentEventFired is page-level (main frame) and has no
-            // frameId; frameNavigated carries the frame object.
-            let frame =
-                params.get("frameId").or_else(|| params.get("frame").and_then(|f| f.get("id"))).and_then(Value::as_str);
             if let Some(frame) = frame {
                 if frame != main_frame {
                     return;
@@ -2319,6 +2368,8 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
                     // (a slow form POST) held the old URL, and nothing
                     // after the commit said it was stale.
                     state.url_seq += 1;
+                    let loader = params.pointer("/frame/loaderId").and_then(Value::as_str);
+                    state.document = loader.map_or(state.document.wrapping_add(1), document_id);
                 }
                 "Page.frameStoppedLoading" => {
                     state.loading = false;
@@ -2342,6 +2393,73 @@ mod tests {
 
     fn at(base: std::time::Instant, ms: u64) -> std::time::Instant {
         base + Duration::from_millis(ms)
+    }
+
+    /// A tab has left its document once another one is there or on its way.
+    /// A request that brings none (a download, a 204) counts for two seconds,
+    /// and a page that is there already while its pictures load does not.
+    #[test]
+    fn a_tab_leaves_its_document_when_the_next_is_asked_for() {
+        let ago = |ms| std::time::Instant::now().checked_sub(Duration::from_millis(ms));
+        let here = NavState { document: document_id("A"), ..NavState::default() };
+        let left = |nav: NavState| nav.left(document_id("A"));
+        assert!(!here.left(document_id("A")));
+        assert!(left(NavState { document: document_id("B"), ..here }));
+        assert!(left(NavState { requested_at: ago(1000), ..here }));
+        assert!(!left(NavState { requested_at: ago(2100), ..here }));
+        assert!(left(NavState { loading: true, ..here }));
+        assert!(!left(NavState { loading: true, committed_at: ago(10), ..here }));
+    }
+
+    /// An event names its tab by the session navigera has on it, or by the
+    /// tab's main frame when it came on another session (Obscura's own). One
+    /// about a frame in a page, or about none, says nothing there.
+    #[test]
+    fn a_page_event_finds_its_tab_by_session_or_by_frame() {
+        let shared = Shared::default();
+        shared.sessions.lock().unwrap().extend([("s1", "f1"), ("s2", "f2")].map(|(s, f)| (s.into(), f.into())));
+        let tab = |session: &str, frame: Option<&str>| shared.tab_of(session, frame);
+        let is = |s: &str, f: &str| Some((s.to_string(), f.to_string()));
+        for frame in [Some("f1"), Some("inner"), None] {
+            assert_eq!(tab("s1", frame), is("s1", "f1"), "{frame:?}");
+        }
+        assert_eq!(tab("theirs", Some("f2")), is("s2", "f2"));
+        assert_eq!((tab("theirs", Some("inner")), tab("theirs", None)), (None, None));
+    }
+
+    /// A tab met on its page knows which document that is; what an event
+    /// said before counts.
+    #[test]
+    fn a_tab_is_met_with_its_document() {
+        let shared = Shared::default();
+        shared.seed_nav("s", "complete", false, Some("A"));
+        assert_eq!(shared.nav_state("s").document, document_id("A"));
+        shared.nav.lock().unwrap().insert("t".into(), NavState { document: document_id("B"), ..NavState::default() });
+        shared.seed_nav("t", "complete", false, Some("A"));
+        assert_eq!(shared.nav_state("t").document, document_id("B"));
+    }
+
+    /// A read of a page that has just come waits for what that page fetches,
+    /// not for the quiet after the one before it.
+    #[test]
+    fn a_new_documents_quiet_starts_with_it() {
+        let shared = Shared::default();
+        let sent = |id: &str| {
+            let request = json!({ "url": format!("http://x.test/{id}"), "method": "GET" });
+            let sent = json!({ "requestId": id, "type": "Fetch", "request": request });
+            note_network(&shared, "Network.requestWillBeSent", &sent, "s");
+            note_network(&shared, "Network.loadingFinished", &json!({ "requestId": id }), "s");
+        };
+        sent("saves");
+        shared.quiet_from_commit("s");
+        assert!(shared.net_state("s").1.is_some(), "no page has come");
+        let committed = Some(std::time::Instant::now());
+        shared.nav.lock().unwrap().insert("s".into(), NavState { committed_at: committed, ..NavState::default() });
+        shared.quiet_from_commit("s");
+        assert!(shared.net_state("s").1.is_none(), "the one before it is over");
+        sent("loads");
+        shared.quiet_from_commit("s");
+        assert!(shared.net_state("s").1.is_some(), "its own counts");
     }
 
     #[test]

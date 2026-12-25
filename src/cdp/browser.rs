@@ -664,22 +664,17 @@ impl Browser {
                 .ok()
                 .and_then(|i| i.pointer("/targetInfo/url").and_then(Value::as_str).map(str::to_string))
                 .unwrap_or_default();
-            let doc = self
-                .client
-                .send(
-                    "Runtime.evaluate",
-                    json!({ "expression": "[document.readyState, location.href]", "returnByValue": true }),
-                    Some(&session_id),
-                    CMD_TIMEOUT,
-                )
-                .await
-                .ok()
-                .and_then(|r| r.pointer("/result/value").cloned())
-                .unwrap_or_default();
+            let read = json!({ "expression": "[document.readyState, location.href]", "returnByValue": true });
+            let (tree, doc) = tokio::join!(
+                self.client.send("Page.getFrameTree", json!({}), Some(&session_id), CMD_TIMEOUT),
+                self.client.send("Runtime.evaluate", read, Some(&session_id), CMD_TIMEOUT),
+            );
+            let loader = tree.ok().and_then(|t| Some(t.pointer("/frameTree/frame/loaderId")?.as_str()?.to_string()));
+            let doc = doc.ok().and_then(|r| r.pointer("/result/value").cloned()).unwrap_or_default();
             let ready = doc.get(0).and_then(Value::as_str).unwrap_or("complete");
             let href = doc.get(1).and_then(Value::as_str).unwrap_or("");
             let pending = href == "about:blank" && !target_url.is_empty() && target_url != "about:blank";
-            self.shared.seed_nav(&session_id, ready, pending);
+            self.shared.seed_nav(&session_id, ready, pending, loader.as_deref());
             Ok(page)
         })
     }

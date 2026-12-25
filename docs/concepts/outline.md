@@ -56,7 +56,9 @@ What is closed isn't in the outline: a menu that opens on hover, a folded sectio
 
 A ref is good for as long as its element is on the page, so one `ax` serves many commands. If the page draws the element again, navigera looks for the same kind of element with the same name in the same place and uses that. The output says when it did.
 
-If the element is really gone, the command stops and asks you to read again:
+Refs also survive an action that loads the page again, as a failed sign-in does: see [when the page loads again](../reference/output.md#when-the-page-loads-again).
+
+Another page has refs of its own. If the element is gone, or on a page you left, the command stops and asks you to read again:
 
 ```console
 $ navigera -s shop click 9999
@@ -109,7 +111,7 @@ $ navigera -s shop click --role button --name "Add Nickel Hinge to cart"
 + status: Added to cart
 ```
 
-`+` is a new line, `-` is a line that went away, and `~` is an element that now reads differently. `ok` means nothing in the outline changed. [Output](../reference/output.md) has the details, and one exception.
+`+` is a new line, `-` is a line that went away, and `~` is an element that now reads differently. `ok` means nothing in the outline changed. [Output](../reference/output.md) has the details.
 
 ## Pages in frames and web components
 

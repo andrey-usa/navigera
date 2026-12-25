@@ -16,7 +16,7 @@ error: click text "Buy now": no element with text "Buy now" within 500 ms (run `
 
 | Message | What to do |
 |---|---|
-| `no element has that ref now` | The page changed since you read it. Run `ax` and use the new number |
+| `no element has that ref now` | The element is gone, or the page changed too much to find it. Run `ax` and use the new number |
 | `no element matches selector …`, `no element with text …` | Run `ax` to see what is really there. If it comes later, wait longer: `--timeout-ms 15000` |
 | `the element is …, not a <select> …` | It's a dropdown the page made itself. `click` it, run `ax`, then click the option |
 

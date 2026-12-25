@@ -337,6 +337,37 @@ fn an_attached_session_works_in_the_users_tab_and_leaves_it_open() {
     drop(user);
 }
 
+/// A tab met on a page is on that page still when `back` brings it from the
+/// browser's cache: what an action changes there is said, and nothing of a
+/// load.
+#[test]
+fn a_tab_met_on_its_page_knows_it_again() {
+    let Some(exe) = chrome() else { return };
+    let (_user, profile, _, _) = users_browser(&exe);
+    let dir = profile.path().display().to_string();
+    let site = Fixture::start("again_site.py", &["0".into()]);
+    let s = session_name("met");
+    ok(&s, &["start", "--attach", &dir, "--tab", "current"]);
+    ok(&s, &["goto", &format!("http://127.0.0.1:{}/links", site.1)]);
+    ok(&s, &["quit"]);
+    ok(&s, &["start", "--attach", &dir, "--tab", "current"]);
+    let compact = |args: &[&str]| {
+        let mut cmd = Command::new(tool_exe());
+        cmd.env_remove("NAVIGERA_OUTPUT").arg("--session").arg(&s).args(args).stdin(Stdio::null());
+        let out = cmd.output().expect("run navigera");
+        format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout))
+    };
+    assert!(compact(&["ax"]).contains("button \"Mark\""));
+    assert_eq!(compact(&["click", "--text", "Mark"]), "+ paragraph: marks: x\n");
+    compact(&["click", "--text", "Other"]);
+    compact(&["back"]);
+    // Only a browser short of memory loads it anew.
+    if ok(&s, &["get", "text", "--selector", "#o"]) == "x" {
+        assert_eq!(compact(&["click", "--text", "Mark"]), "+ paragraph: marks: x x\n- paragraph: marks: x\n");
+    }
+    ok(&s, &["quit"]);
+}
+
 /// `set geo` grants the location permission only in a browser no person
 /// may be using. Chrome's permission is the browser context's: granted in
 /// the user's own browser, every site in their tabs could read where they
@@ -612,12 +643,10 @@ fn test_certs() -> Option<tempfile::TempDir> {
     Some(dir)
 }
 
-/// A fixture server (`tests/fixtures/<script>`) and the port it printed:
-/// the TLS front of a cloud browser, or a proxy.
-#[cfg(target_os = "linux")]
+/// A fixture server (`tests/fixtures/<script>`) and the port it printed: a
+/// site, the TLS front of a cloud browser, or a proxy.
 struct Fixture(Child, u16);
 
-#[cfg(target_os = "linux")]
 impl Fixture {
     fn start(script: &str, args: &[String]) -> Fixture {
         let mut child = Command::new(python())
@@ -630,12 +659,12 @@ impl Fixture {
             .unwrap_or_else(|e| panic!("start {script}: {e}"));
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-        let port = line.trim().parse().unwrap_or_else(|_| panic!("{script} prints its port, got {line:?}"));
+        let port = line.trim().rsplit(':').next().and_then(|port| port.parse().ok());
+        let port = port.unwrap_or_else(|| panic!("{script} prints its port, got {line:?}"));
         Fixture(child, port)
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = self.0.kill();

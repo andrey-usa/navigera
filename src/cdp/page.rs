@@ -4806,8 +4806,13 @@ struct SeenRef {
     of: usize,
     scope: Option<u64>,
     url: String,
-    generation: u64,
+    /// [`Page::document_id`] then.
+    document: u64,
 }
+
+/// What a command on a ref that names no element answers.
+pub(crate) const NO_SUCH_REF: &str =
+    "no element has that ref now (the page changed since `ax`, or the number is wrong); run `ax` for fresh refs";
 
 /// The refs one tab remembers, at most (oldest snapshot's dropped first).
 const SEEN_REFS_MAX: usize = 50_000;
@@ -4892,7 +4897,7 @@ impl Page {
     }
 
     fn remember_refs_inner(&self, refs: &[(u64, String, String)], url: &str, scope: Option<u64>) {
-        let generation = self.nav_generation();
+        let document = self.document_id();
         let mut counts: std::collections::HashMap<(&str, &str), usize> = std::collections::HashMap::new();
         for (_, role, name) in refs {
             *counts.entry((role, name)).or_default() += 1;
@@ -4913,7 +4918,7 @@ impl Page {
                     of: counts[&(role.as_str(), name.as_str())],
                     scope,
                     url: url.to_string(),
-                    generation,
+                    document,
                 },
             );
             *at += 1;
@@ -4927,7 +4932,7 @@ impl Page {
     /// the element reads (`button "Save"`). None when that isn't certain.
     pub fn refind(&self, node: u64, timeout: Duration) -> Option<(u64, String)> {
         let seen = self.seen_refs.lock().unwrap().get(&node).cloned()?;
-        if seen.generation != self.nav_generation() || self.url(timeout).ok()? != seen.url {
+        if seen.document != self.document_id() || self.url(timeout).ok()? != seen.url {
             return None;
         }
         let root = match seen.scope {
@@ -5262,9 +5267,18 @@ impl Page {
     /// [`network_quiet`], also reporting how long it waited, so a snapshot
     /// can say so (0 when it returned at once).
     pub fn network_quiet_waited(&self, quiet: Duration, max: Duration) -> (bool, Duration) {
+        self.quiet_or_left(quiet, max, None)
+    }
+
+    /// [`Self::network_quiet_waited`], over at once when the tab leaves
+    /// `document`: what the page fetched was not for this document's read.
+    pub fn quiet_or_left(&self, quiet: Duration, max: Duration, document: Option<u64>) -> (bool, Duration) {
         let started = std::time::Instant::now();
         let deadline = started + max;
         loop {
+            if document.is_some_and(|d| self.left(d)) {
+                return (true, started.elapsed());
+            }
             let (pending, last) = self.shared.net_state(&self.session_id);
             let idle_for = last.map(|t| t.elapsed()).unwrap_or(Duration::MAX);
             if pending == 0 && idle_for >= quiet {
@@ -5344,8 +5358,11 @@ impl Page {
     /// and a user's browser (launched without navigera's flags) throttles
     /// its timers, so the proof's own timeout would cost more than the
     /// window. Returns like [`Page::network_quiet_waited`].
-    pub fn action_settle_wait(&self, quiet: Duration, max: Duration) -> (bool, Duration) {
-        let out = self.action_settle_wait_inner(quiet, max);
+    ///
+    /// Over at once when the tab leaves `document`, as
+    /// [`Page::quiet_or_left`] is.
+    pub fn action_settle_wait(&self, quiet: Duration, max: Duration, document: u64) -> (bool, Duration) {
+        let out = self.action_settle_wait_inner(quiet, max, document);
         self.settle_unhook();
         out
     }
@@ -5367,7 +5384,7 @@ impl Page {
         );
     }
 
-    fn action_settle_wait_inner(&self, quiet: Duration, max: Duration) -> (bool, Duration) {
+    fn action_settle_wait_inner(&self, quiet: Duration, max: Duration, document: u64) -> (bool, Duration) {
         let started = std::time::Instant::now();
         let deadline = started + max;
         // A request that starts during the proof (a fetch the page defers
@@ -5376,6 +5393,9 @@ impl Page {
         let mut rounds = 0;
         'retry: loop {
             loop {
+                if self.left(document) {
+                    return (true, started.elapsed());
+                }
                 let (pending, _) = self.shared.net_state(&self.session_id);
                 if pending == 0 {
                     break;
@@ -5433,7 +5453,7 @@ impl Page {
         if left.is_zero() {
             return (false, started.elapsed());
         }
-        let (ok, _) = self.network_quiet_waited(quiet, left);
+        let (ok, _) = self.quiet_or_left(quiet, left, Some(document));
         (ok, started.elapsed())
     }
 
@@ -6418,6 +6438,40 @@ impl Page {
         }
     }
 
+    /// Which document the tab shows (see
+    /// [`NavState::document`](super::events::NavState::document)).
+    pub fn document_id(&self) -> u64 {
+        self.shared.nav_state(&self.session_id).document
+    }
+
+    /// The tab shows another document than `document`, or is on its way to
+    /// one (see [`NavState::left`](super::events::NavState::left)).
+    pub fn left(&self, document: u64) -> bool {
+        self.shared.nav_state(&self.session_id).left(document)
+    }
+
+    /// Give a document that has just come a moment to draw itself, before a
+    /// read of it: its `load` event, at most `max`, then two frames and the
+    /// task after them. A tab that draws no frames gets 50 ms instead. From
+    /// then on a read waits for what this document fetches, not for what the
+    /// one before it did.
+    pub fn first_drawn(&self, max: Duration) {
+        self.shared.quiet_from_commit(&self.session_id);
+        let end = Instant::now() + max;
+        while self.shared.nav_state(&self.session_id).loading && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let js = "new Promise((r) => { \
+             setTimeout(r, document.visibilityState === 'visible' ? 250 : 50); \
+             requestAnimationFrame(() => requestAnimationFrame(() => { \
+               const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(1); })); })";
+        let _ = self.send(
+            "Runtime.evaluate",
+            json!({ "expression": js, "awaitPromise": true, "returnByValue": true }),
+            Duration::from_secs(1),
+        );
+    }
+
     /// Navigation generation (bumped by every request / load start).
     pub fn nav_generation(&self) -> u64 {
         self.shared.nav_state(&self.session_id).generation
@@ -6869,13 +6923,7 @@ impl Page {
                     timeout,
                 )
                 .await
-                .map_err(|e| {
-                    or_gone(e, || {
-                        anyhow::anyhow!(
-                            "no element has that ref now (the page changed since `ax`, or the number is wrong); run `ax` for fresh refs"
-                        )
-                    })
-                })?;
+                .map_err(|e| or_gone(e, || anyhow::anyhow!(NO_SUCH_REF)))?;
             let object_id = resolved
                 .get("object")
                 .and_then(|o| o.get("objectId"))

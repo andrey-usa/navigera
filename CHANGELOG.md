@@ -1,6 +1,5 @@
 # Changelog
 
-- `screenshot --annotate` draws the ref of each element. It left out those with a state: a ticked box, an open menu, a disabled button.
 What changed in each release of navigera, newest first. A speed links to the benchmark run it comes from, unless it was measured on one computer. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
@@ -31,6 +30,12 @@ The docs are written anew, reads wait better for slow pages, and `--allow-domain
 
 ### Fixed
 
+- A click that brings the same page back, as a failed sign-in does or a cart after you remove an item, prints what changed. It printed `ok`. A note says that [the page loaded again](https://navigera.dev/reference/output.html#when-the-page-loads-again), and the refs from the last `ax` go on working.
+- An action whose answer comes before its page does, such as an order that is saved and then confirmed on the next page, prints where it led. It could print every line of the old page as gone.
+- After a link within the page, a download, or a script that changes only the address, the next action printed `ok` whatever it changed.
+- `click --until-gone` goes on when each batch changes the address. It stopped after the second click.
+- A ref names an element only on the page it was printed for. After you went on to another site, an old ref could press whatever had that number there.
+- `screenshot --annotate` draws the ref of each element. It left out those with a state: a ticked box, an open menu, a disabled button.
 - A read after a click waits up to 3 s for what the click asked for. It gave up after 1 s, and could print "Loading...", or `ok` as if nothing had changed ([run 51518579984](https://github.com/andrey-usa/navigera/actions/runs/51518579984)). When the click opens a request that the server holds open, one read takes 3 s, once for each address.
 - A page that says it is loading is waited for, up to 3 s, on every visit.
 - A read that stops waiting says for which request: `still open after 3.0 s: GET /api/orders`.

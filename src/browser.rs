@@ -1821,11 +1821,26 @@ impl BrowserSession {
         &self.pages[self.active]
     }
 
-    /// Which document the active tab shows: its target and how many
-    /// navigations it has made. Two reads of one document have the same.
+    /// Which document the active tab shows: its target and
+    /// [`cdp::Page::document_id`]. Two reads of one document have the same; a
+    /// hash link and `pushState` stay in it.
     pub fn page_identity(&self) -> (String, u64) {
         let tab = self.active_tab();
-        (tab.target_id().to_string(), tab.nav_generation())
+        (tab.target_id().to_string(), tab.document_id())
+    }
+
+    /// The active tab, still the one of `page` ([`Self::page_identity`]),
+    /// has left that document or is on its way to another, by every event
+    /// that has arrived.
+    pub fn left(&self, page: &(String, u64)) -> bool {
+        self.browser.caught_up();
+        let tab = self.active_tab();
+        tab.target_id() == page.0 && tab.left(page.1)
+    }
+
+    /// [`cdp::Page::first_drawn`] on the active tab.
+    pub fn first_drawn(&self, max: Duration) {
+        self.active_tab().first_drawn(max);
     }
 
     /// This session's downloads so far (`clear` empties its list afterwards).
@@ -3925,9 +3940,16 @@ impl BrowserSession {
         self.active_tab().given_up(placeholder)
     }
 
-    /// [`Page::action_settle_wait`] on the active tab.
-    pub fn action_settle_wait(&self, quiet: Duration, max: Duration) -> (bool, Duration) {
-        self.active_tab().action_settle_wait(quiet, max)
+    /// [`Page::action_settle_wait`] on the active tab, for its document
+    /// `document`.
+    pub fn action_settle_wait(&self, quiet: Duration, max: Duration, document: u64) -> (bool, Duration) {
+        self.active_tab().action_settle_wait(quiet, max, document)
+    }
+
+    /// [`Page::quiet_or_left`] on the active tab, for its document
+    /// `document`.
+    pub fn quiet_or_left(&self, quiet: Duration, max: Duration, document: u64) -> (bool, Duration) {
+        self.active_tab().quiet_or_left(quiet, max, Some(document))
     }
 
     /// Whether the next snapshot may skip the quiet wait (a `wait`
@@ -4893,14 +4915,14 @@ impl BrowserSession {
     /// outlined and labelled with its number, for a model that reads
     /// images: what it sees is what `click 12` acts on. The labels are
     /// drawn into the page for the capture only (`aria-hidden`, no pointer
-    /// events) and removed after it. Returns the image and how many refs
-    /// it labels.
+    /// events) and removed after it. Returns the image and the refs it
+    /// labels.
     pub fn screenshot_annotated(
         &self,
         full_page: bool,
         quality: Option<u8>,
         timeout_ms: Option<f64>,
-    ) -> Result<(Vec<u8>, usize)> {
+    ) -> Result<(Vec<u8>, Vec<u64>)> {
         let timeout = self.timeout(timeout_ms);
         let tree =
             self.ax(&cdp::AxOptions { limit: crate::protocol::DEFAULT_AX_LIMIT, ..Default::default() }, timeout_ms)?;
@@ -4999,7 +5021,7 @@ impl BrowserSession {
                  the page hides them: close it first. Otherwise take it again, or act on the refs `ax` prints"
             );
         }
-        Ok((shot, shown.len()))
+        Ok((shot, shown.iter().map(|mark| mark.0).collect()))
     }
 
     /// `a11y`: an accessibility audit of the active tab (see [`crate::a11y`]).
