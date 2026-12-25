@@ -10,7 +10,7 @@ See how your page behaves when an API fails, is slow or sends something odd, wit
 $ navigera -s shop route "*/api/products*" --status 500
 {"action":"fulfill 500","route":"*/api/products*"}
 $ navigera -s shop goto localhost:3000/shop
-note: the page threw Uncaught (in promise) SyntaxError: Unexpected end of JSON input; `errors` lists them
+note: the page threw … Unexpected end of JSON input; `errors` lists them
 {"title":"Shop — Acme Supply"}
 $ navigera -s shop ax --grep "products"
 page "Shop — Acme Supply" http://localhost:3000/shop
