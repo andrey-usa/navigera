@@ -71,15 +71,25 @@ struct Agent {
 
 impl Agent {
     fn new(name: &str, bin: PathBuf) -> Self {
+        Self::started_by(Command::new(tool_exe()), name, bin)
+    }
+
+    /// [`Agent::new`], with `navigera` the command that runs navigera.
+    fn started_by(navigera: Command, name: &str, bin: PathBuf) -> Self {
         let session =
             std::env::temp_dir().join(format!("nv-lp-{name}-{}.sock", std::process::id())).display().to_string();
         let agent = Agent { session, bin };
-        agent.ok(&["start", "--idle-timeout-s", "300"]);
+        let r = agent.run_by(navigera, &["start", "--idle-timeout-s", "300"]);
+        assert_eq!(r["ok"], true, "start failed: {r}");
         agent
     }
 
     fn run(&self, args: &[&str]) -> Value {
-        let out = Command::new(tool_exe())
+        self.run_by(Command::new(tool_exe()), args)
+    }
+
+    fn run_by(&self, mut navigera: Command, args: &[&str]) -> Value {
+        let out = navigera
             .args(["--session", &self.session, "--engine", "lightpanda", "--chromium"])
             .arg(&self.bin)
             .args(args)
@@ -395,6 +405,42 @@ fn acme_supply_on_lightpanda() {
 /// Lightpanda sends such an answer in one frame (30.6 MB for the bench's
 /// 60,051-element page), and the session read it instead of losing the
 /// connection ("the browser is gone").
+/// Lightpanda starts a navigation that a click's handler asks for only after
+/// it has answered the click, and the click still returns the page it leads
+/// to. With both programs on one processor core, 7 of 10 clicks returned the
+/// page being left.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_click_whose_handler_navigates_returns_the_new_page() {
+    let Some(bin) = lightpanda() else {
+        eprintln!("skipping: no lightpanda binary");
+        return;
+    };
+    let Some(site) = start_site("tests/fixtures/edge_site.py", &["0"]) else {
+        eprintln!("skipping: python3 not available for the fixture site");
+        return;
+    };
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let cores = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap().trim();
+    let mut one_core = Command::new("taskset");
+    one_core.args(["-c", cores.split([',', '-']).next().unwrap(), &tool_exe()]);
+    let agent = Agent::started_by(one_core, "turn", bin);
+    let button = |does: &str| {
+        agent.ok(&["goto", &format!("{}/slow?ms=0", site.base)]);
+        let add = "const b = document.createElement('button'); b.textContent = 'Go'; document.body.append(b);";
+        agent.ok(&["eval", &format!("() => {{ {add} {does} }}")]);
+        agent.ok_response(&["click", "--text", "Go"])
+    };
+    for _ in 0..12 {
+        let r = button("b.onclick = () => { location.href = '/slow?ms=1'; };");
+        let page = &r["result"];
+        assert!(page["url"].as_str().unwrap().ends_with("ms=1") && page.get("loading").is_none(), "{r}");
+    }
+    // It waits for no timer of a page that has put its own in their place.
+    let r = button("window.setTimeout = () => 1;");
+    assert!(r["elapsed_ms"].as_f64().unwrap() < 400.0, "{r}");
+}
+
 #[test]
 fn a_page_whose_tree_is_larger_than_a_websocket_frame_is_read() {
     let Some(bin) = lightpanda() else {

@@ -6679,20 +6679,27 @@ impl Page {
         }
     }
 
-    /// True while a navigation is requested or the document is still being
-    /// parsed (before DOMContentLoaded).
-    /// One round trip that runs nothing, on Lightpanda only. That engine
-    /// reports a navigation a script scheduled -- `location.href = ...` in a
-    /// click handler -- when it handles the next CDP message, so the events
-    /// trail the click's own reply, and a settle that looked right then found
-    /// nothing to wait for: the op returned the old page with `loading: true`.
-    /// This is that next message. Chrome reports them before the reply.
+    /// One turn of the engine's loop, on Lightpanda only. That engine starts
+    /// a navigation a script scheduled -- `location.href = ...` in a click
+    /// handler -- at the beginning of its next turn, so its events trail the
+    /// click's own reply, and a settle that looked right then found nothing to
+    /// wait for: the op returned the old page with `loading: true`.
+    /// The answer comes from a timer, because timers run only after that
+    /// start. A plain message can be answered in the same turn as the click
+    /// (a busy machine: 1 in 5 clicks). Chrome reports them before the reply.
     pub fn flush_events(&self, timeout: Duration) {
         if self.shared.is_single_target() {
-            let _ = self.send("Runtime.evaluate", json!({ "expression": "0", "returnByValue": true }), timeout);
+            // The engine's own timer, also where the page has put another in
+            // its place.
+            let turn =
+                "new Promise((r) => { (window.Window?.prototype?.setTimeout || setTimeout).call(window, r, 0); })";
+            let params = json!({ "expression": turn, "awaitPromise": true, "returnByValue": true });
+            let _ = self.send("Runtime.evaluate", params, timeout);
         }
     }
 
+    /// True while a navigation is requested or the document is still being
+    /// parsed (before DOMContentLoaded).
     pub fn is_loading(&self) -> bool {
         let state = self.shared.nav_state(&self.session_id);
         state.requested_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) || (state.loading && !state.dom_ready)

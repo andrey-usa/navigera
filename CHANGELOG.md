@@ -23,6 +23,7 @@ What changed in each release of navigera, newest first. A speed links to the ben
 - `wait --download` and `downloads` gave no path for a file that your own browser saved. They do now.
 - A time below zero, as in `--timeout-ms -1`, ended the session. Now it is an error that says which times are taken: 0 to a day.
 - `downloads --dir` made every download fail in a browser that couldn't write to that folder. It saves in one of its own now, and `wait --download` brings the file into yours.
+- On Lightpanda, a click whose script opens another page could return the page being left: 7 of 10 times when navigera and the browser shared one processor core. It returns the new page now.
 - With no locale set, as in many containers, Chrome lost a file whose name has an accent or isn't in Latin letters, and `upload` reported success.
 - `upload` reported success for two files in a field that takes one, and for a folder in a field that takes files. Both are errors now.
 - `upload` gives a link its own name, not that of the file it leads to.
