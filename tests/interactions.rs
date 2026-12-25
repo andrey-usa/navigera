@@ -116,6 +116,15 @@ impl Session {
     fn text(&self, args: &[&str]) -> String {
         self.ok(args).as_str().map(str::to_string).unwrap_or_else(|| self.ok(args).to_string())
     }
+
+    /// What an agent reads: compact output, in which an action says what it
+    /// changed, and the notes.
+    fn compact(&self, args: &[&str]) -> String {
+        let mut run = Command::new(tool_exe());
+        run.env_remove("NAVIGERA_OUTPUT").arg("--session").arg(&self.name).args(args).stdin(Stdio::null());
+        let out = run.output().expect("run navigera");
+        [out.stdout, out.stderr].map(|text| String::from_utf8_lossy(&text).trim().to_string()).join("\n")
+    }
 }
 
 /// What a failed `start` said: its stdout (navigera's JSON answer), its
@@ -2170,8 +2179,8 @@ fn fixture_stalled(s: &Session, stalls: u32, read: &Value) -> u32 {
 /// A read after a click waits for an answer that takes seconds, where it
 /// gave up after one and showed the placeholder or the old rows, and on the
 /// same URL's next request did not wait at all. A long poll the click opens
-/// holds one read, to its limit, and that read says what is still open; a
-/// body that keeps coming is let go after a second.
+/// holds a read to its limit, and that read says what is still open; the
+/// third one holds nothing. A body that keeps coming is let go after a second.
 #[test]
 fn a_read_after_a_click_waits_for_an_answer_that_takes_seconds() {
     let (true, Some(site)) = (chrome(), site()) else { return };
@@ -2197,18 +2206,12 @@ fn a_read_after_a_click_waits_for_an_answer_that_takes_seconds() {
         }
     }
 
-    // Compact output, as an agent runs it: the click itself says what came,
-    // where it said `ok` with the old rows standing.
-    let compact = |args: &[&str]| {
-        let mut run = Command::new(tool_exe());
-        run.env_remove("NAVIGERA_OUTPUT").arg("--session").arg(&s.name).args(args).stdin(Stdio::null());
-        let out = run.output().expect("run navigera");
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
+    // Compact output: the click itself says what came, where it said `ok`
+    // with the old rows standing.
     loop {
         s.ok(&["goto", &format!("{}/click-slow?ms=2000", site.url)]);
-        assert!(compact(&["ax"]).contains("Old row"));
-        let said = compact(&["click", "--role", "button", "--name", "Next"]);
+        assert!(s.compact(&["ax"]).contains("Old row"));
+        let said = s.compact(&["click", "--role", "button", "--name", "Next"]);
         if said.contains("Row 1") {
             break;
         }
@@ -2227,22 +2230,88 @@ fn a_read_after_a_click_waits_for_an_answer_that_takes_seconds() {
         assert!(ok, "{r}");
         (ms, r)
     };
-    let (ms, r) = read_after("Chat");
-    assert!(r["result"].to_string().contains("chat open"), "{r}");
-    assert!((2900.0..6000.0).contains(&ms), "the read after a click that opens a long poll took {ms} ms");
-    assert!(r["notes"].to_string().contains("GET /hold; if something is missing"), "{r}");
-    let (ms, r) = read_after("Chat");
+    // One long request is a long poll's or slow data's; two that brought
+    // nothing are a long poll's.
+    for _ in 0..2 {
+        let (ms, r) = read_after("Chat");
+        assert!(r["result"].to_string().contains("chat open"), "{r}");
+        assert!((2900.0..6000.0).contains(&ms), "the read after a click that opens a long poll took {ms} ms");
+        assert!(r["notes"].to_string().contains("GET /hold; if something is missing"), "{r}");
+    }
+    let (ms, _) = read_after("Chat");
     assert!(ms < 1500.0, "the URL is a long poll's now, but the read took {ms} ms");
-    assert!(!r.to_string().contains("still open"), "{r}");
     let (ms, r) = read_after("Stream");
     assert!(r["result"].to_string().contains("streamed"), "{r}");
     assert!(ms < 2500.0, "the read after a click that opens a stream took {ms} ms");
 }
 
+/// Whatever an app's requests are like, a click and the read after it have
+/// what the click brings, or name the request that is still open, each time.
+/// One slow answer made navigera deaf to its URL: later reads there neither
+/// waited nor said so, and with one address for all data that was every read.
+#[test]
+fn an_answer_without_the_clicks_data_names_the_request_still_open() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let app = |name: &str, clicks: usize| {
+        let s = Session::start(&format!("slow-{name}"), &[]);
+        s.ok(&["goto", &format!("{}/slow-apps?app={name}", site.url)]);
+        s.compact(&["ax"]);
+        // The first request of the page that has one for all is over.
+        std::thread::sleep(std::time::Duration::from_millis(if name == "ask" { 2500 } else { 0 }));
+        for row in (1..=clicks).map(|n| format!("row {n} is here")) {
+            for read in [&["click", "--text", "Go"][..], &["ax"]] {
+                let said = s.compact(read);
+                assert!(said.contains(&row) || said.contains("still open after"), "{name}, {row}, {read:?}: {said}");
+            }
+            s.ok(&["wait", "--text", &row, "--timeout-ms", "30000"]);
+        }
+    };
+    std::thread::scope(|threads| {
+        for (name, clicks) in [("ask", 3), ("search", 3), ("chain", 2), ("save", 3), ("parts", 3)] {
+            threads.spawn(move || app(name, clicks));
+        }
+    });
+}
+
+/// The same when an answer comes just as the read ends its wait for it, on
+/// a page with little time to draw it.
+#[test]
+fn a_read_that_ends_as_the_answer_comes_has_it_or_names_it() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("load-crossing", &[]);
+    for ms in (960..1060).step_by(10) {
+        s.ok(&["goto", &format!("{}/load-slow?plain&busy&ms={ms}", site.url)]);
+        let said = s.compact(&["ax"]);
+        assert!(said.contains("Alpha") || said.contains("still open after"), "{ms} ms: {said}");
+    }
+}
+
+/// A click waits for its own requests, not for what the page always keeps
+/// open: a long poll that each message answers, or a stream that the page
+/// opens again on every click.
+#[test]
+fn what_a_page_keeps_open_holds_no_click() {
+    let _alone = timed_alone();
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("kept-open", &[]);
+    for name in ["poll", "reopen"] {
+        s.ok(&["goto", &format!("{}/slow-apps?app={name}", site.url)]);
+        s.ok(&["ax"]);
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let batch = std::env::temp_dir().join(format!("nv-kept-open-{}-{name}.txt", std::process::id()));
+        std::fs::write(&batch, "click --text Go\nax\n").unwrap();
+        let clicks = (0..5).map(|_| timed(&s, &["batch", &batch.display().to_string()]).0);
+        let clicks: Vec<f64> = clicks.collect();
+        let _ = std::fs::remove_file(&batch);
+        assert!(median(clicks.clone()) < 900.0, "{name}: a click and a read took {clicks:?} ms");
+    }
+}
+
 /// A page's own request holds the first read for a second, a long poll's
 /// time; when the page says it is loading, the read waits on for the
 /// answer, on this visit and the next. A page that says nothing is read
-/// after the second, and the read names the request still open, once.
+/// after the second, and the read names the request still open, as the next
+/// one does.
 #[test]
 fn a_read_after_a_load_waits_on_while_the_page_says_it_is_loading() {
     let (true, Some(site)) = (chrome(), site()) else { return };
@@ -2274,7 +2343,7 @@ fn a_read_after_a_load_waits_on_while_the_page_says_it_is_loading() {
     assert!(r["result"].as_str().unwrap_or("").contains("connecting"), "{r}");
     assert!(r.to_string().contains("GET /hold; if something is missing"), "{r}");
     let (_, r) = s.run(&["ax"]);
-    assert!(!r.to_string().contains("still open"), "said once: {r}");
+    assert!(r.to_string().contains("GET /hold; if something is missing"), "nothing has come since: {r}");
 }
 
 /// A click on a link or a submit button waits for the page it loads only

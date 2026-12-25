@@ -37,7 +37,14 @@ getting wrong, one page each, built the way those sites behave:
                 "Loading..." line, Next with the old rows left standing; Chat
                 opens a long poll, Stream a body that keeps coming
 /load-slow      a list one fetch brings after ?ms= (2000), under "Loading..."
-                or (?plain) an empty page
+                or (?plain) an empty page; ?busy: the page has little time
+                to draw it, and the answer's end comes 40 ms after its start
+/slow-apps      one button, and what its click brings by the app's (?app=)
+                kind of requests: one address for all data (ask), slow each
+                time (search), one after the other (chain), a save answered
+                with no content (save), an answer in parts (parts), a long
+                poll that each click answers (poll), a stream that each
+                click opens again (reopen)
 /stream?ms=N    headers at once, then a line every 100 ms for N ms
 /rerender       a list whose rows and Save button are drawn again (new elements)
                 by Redraw; Add row adds a fourth, Route pushes a new URL
@@ -95,6 +102,8 @@ getting wrong, one page each, built the way those sites behave:
 
 Prints "LISTENING http://127.0.0.1:<port>" and serves until killed."""
 import sys
+import threading
+import time
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
@@ -306,13 +315,43 @@ at('stream').onclick = async () => {
 };
 </script>""")
 
+PAGES["/slow-apps"] = ("slow apps", "", """
+<button id=go>Go</button><p id=out>nothing yet</p>
+<script>
+const app = new URLSearchParams(location.search).get('app');
+const show = (n) => { document.getElementById('out').textContent = 'row ' + n + ' is here'; };
+const slow = (ms) => fetch('/slow-echo?ms=' + ms);
+const ask = (ms) => fetch('/ask', { method: 'POST', body: String(ms) });
+const box = '/mailbox?box=' + Math.random();
+let n = 0, shown = 0, stream;
+const poll = () => fetch(box).then(() => { if (shown < n) show(shown = n); poll(); });
+const open = () => {
+  stream = new AbortController();
+  fetch('/stream?ms=20000', { signal: stream.signal }).then((r) => r.text()).catch(() => {});
+};
+if (app === 'ask') ask(3300); else if (app === 'poll') poll(); else if (app === 'reopen') open();
+const click = {
+  ask: (k) => ask(1200).then(() => show(k)),
+  search: (k) => slow(3600).then(() => show(k)),
+  chain: (k) => slow(1500).then(() => ask(2500)).then(() => show(k)),
+  save: (k) => fetch('/slow-echo?ms=600', { method: 'PUT', body: 'x' }).then(() => show(k)),
+  parts: (k) => fetch('/stream?ms=2500').then((r) => r.text()).then(() => show(k)),
+  poll: () => fetch(box, { method: 'POST' }),
+  reopen: (k) => { stream.abort(); setTimeout(open, 50); slow(100).then(() => show(k)); },
+}[app];
+document.getElementById('go').onclick = () => { click(++n); };
+</script>""")
+
 PAGES["/load-slow"] = ("load slow", "", """
 <ul id=list></ul>
 <script>
 const q = new URLSearchParams(location.search);
 if (!q.has('plain')) document.getElementById('list').innerHTML = '<li>Loading...</li>';
+const busy = q.has('busy');
+if (busy) setInterval(() => { for (const end = performance.now() + 20; performance.now() < end;); }, 25);
 const t = window.__t = { clicked: performance.now() };
-fetch('/slow-echo?ms=' + (q.get('ms') || '2000')).then(() => {
+const ms = q.get('ms') || '2000';
+fetch(busy ? `/slow-echo/${ms}?ms=${ms}&gap=40` : '/slow-echo?ms=' + ms).then((r) => busy && r.text()).then(() => {
   document.getElementById('list').innerHTML = '<li>Alpha</li><li>Beta</li>';
   t.drawn = performance.now();
 });
@@ -1260,7 +1299,8 @@ setTimeout(() => {{
 
 
 BUMPS = 0
-BUMPS_LOCK = __import__("threading").Lock()
+BUMPS_LOCK = threading.Lock()
+MAILBOXES = {}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1286,12 +1326,29 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def mailbox(self):
+        # What the page's long poll waits for: a message to the same address.
+        with BUMPS_LOCK:
+            return MAILBOXES.setdefault(self.path, threading.Event())
+
+    def do_PUT(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        time.sleep(int(parse_qs(urlparse(self.path).query)["ms"][0]) / 1000)
+        self.send_response(204)
+        self.end_headers()
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
-        self.rfile.read(length)
+        body = self.rfile.read(length)
         if urlparse(self.path).path == "/bump":
             self.bump()
             return
+        if urlparse(self.path).path == "/ask":
+            time.sleep(int(body) / 1000)
+            return self.send("ok", "text/plain")
+        if urlparse(self.path).path == "/mailbox":
+            self.mailbox().set()
+            return self.send("ok", "text/plain")
         if urlparse(self.path).path == "/collect":
             self.send_response(204)
             self.end_headers()
@@ -1326,14 +1383,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(f"<!doctype html><html><body><div id=content>{t}</div></body></html>")
         if u.path.startswith("/event/"):
             return self.send("ok", "text/plain")
+        if u.path == "/mailbox":
+            self.mailbox().wait(20)
+            self.mailbox().clear()
+            return self.send("ok", "text/plain")
         if u.path == "/hold":
-            import time
             time.sleep(int(q.get("ms", ["2000"])[0]) / 1000)
             return self.send("{}", "application/json")
         if u.path == "/journal-import.css":
             return self.send(".itip{display:none} #imported:focus ~ .itip{display:inline}", "text/css")
         if u.path == "/stream":
-            import time
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -1347,20 +1406,26 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         if u.path == "/late-script":
-            import time
             time.sleep(int(q.get("ms", ["300"])[0]) / 1000)
             return self.send("wireGo();", "text/javascript")
-        if u.path == "/slow-echo":
-            import time
+        if u.path.startswith("/slow-echo"):
             time.sleep(int(q.get("ms", ["100"])[0]) / 1000)
-            return self.send("ok", "text/plain")
+            if "gap" not in q:
+                return self.send("ok", "text/plain")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            time.sleep(int(q["gap"][0]) / 1000)
+            self.wfile.write(b"ok")
+            return
         if u.path == "/file.csv":
             return self.send("id,name\n1,Ada\n2,Grace\n", "text/csv",
                              [("Content-Disposition", 'attachment; filename="report.csv"')])
         if u.path in ("/slow-file.csv", "/cut.csv"):
             # Half the file now; the rest after ms (slow), or never: the
             # connection is cut and the browser cancels the download.
-            import socket, time
+            import socket
             data = ("id,name\n" + "9,Slow\n" * 2000).encode()
             name = "slow.csv" if u.path == "/slow-file.csv" else "cut.csv"
             self.send_response(200)

@@ -105,26 +105,54 @@ const LONG_REQUEST: Duration = Duration::from_secs(1);
 /// An action's own request holds the snapshot after it this long: an answer
 /// in one to three seconds is an ordinary one for a search or a save, and a
 /// read before it shows the page as it was, or its placeholder. Past this a
-/// request is a long poll or a stream whoever sent it, and its URL's later
-/// requests hold nothing.
+/// request is a long poll, a stream or data slower than a read waits, and
+/// the read says that it is open. Which of them its URL's requests are shows
+/// in time (see [`Long`]).
 pub(crate) const ACTION_LONG_REQUEST: Duration = Duration::from_secs(3);
 
 /// A request that starts this soon after one of the action's own ended is
-/// the action's too: a page chains a token's fetch and the data's.
+/// the action's too: a page chains a token's fetch and the data's. One to
+/// the URL of a long one is that long poll again.
 const ACTION_CHAIN: Duration = Duration::from_millis(250);
+
+/// Data seldom takes longer than this. A request that a read has named is
+/// named by the next reads too until then (the last action's own as long as
+/// it is open): a read that said nothing would pass for the whole page. One
+/// that ends sooner without an answer was cut, and says nothing of how long
+/// its URL's answers take.
+const DATA_BY: Duration = Duration::from_secs(10);
 
 /// A fetch/XHR in flight.
 #[derive(Clone, Debug)]
 pub struct Sent {
     pub started: std::time::Instant,
+    /// When the long poll it goes on with began; any other's own start.
+    pub since: std::time::Instant,
     /// Its method and URL without the query (`POST /collect`).
     pub target: String,
     /// The last action's own (see [`ACTION_REQUEST_WINDOW`]), not the page's.
     pub by_action: bool,
-    /// When its response began: headers in, the body still coming.
+    /// When its response began: headers in, the body still coming. For a
+    /// stream that the page dropped and opened again, when the first one's
+    /// did.
     pub answered: Option<std::time::Instant>,
+    /// One of a poll's: [`SURE_POLL`] of them came at a steady pace.
+    pub poll: bool,
+    /// It is one of its URL's [`Long::times`].
+    pub counted: bool,
     /// A read that gave up on it has said so.
     pub told: bool,
+}
+
+/// How a read's wait for the page's requests ended.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Waited {
+    /// At its limit: a request that started late in that time is open too,
+    /// however short.
+    pub out: bool,
+    /// After the answers that were coming in (see [`Shared::late_answer`]):
+    /// one that still is counts as open.
+    pub answers: bool,
 }
 
 impl Sent {
@@ -137,8 +165,24 @@ impl Sent {
     /// Open past the time a read waits for it.
     fn long(&self) -> bool {
         let limit = if self.by_action { ACTION_LONG_REQUEST } else { LONG_REQUEST };
-        self.started.elapsed() >= limit || self.answered.is_some_and(|t| t.elapsed() >= LONG_REQUEST)
+        self.since.elapsed() >= limit || self.answered.is_some_and(|t| t.elapsed() >= LONG_REQUEST)
     }
+}
+
+/// What the requests to one method and URL (without the query) say of it once
+/// one was open past [`LONG_REQUEST`]. Slow data and a long poll look the same
+/// at first, and one URL can serve all of a page's data (GraphQL).
+#[derive(Clone, Debug)]
+pub struct Long {
+    /// How many in a row were open past [`ACTION_LONG_REQUEST`] without an
+    /// answer, or were sent again as soon as they had one. Two are a long
+    /// poll.
+    times: u8,
+    /// Only a request that started since then counts as the next of them.
+    from: std::time::Instant,
+    /// The last one answered, or the last stream dropped, and when. It was
+    /// data unless the page sends it again at once.
+    last: Option<(Sent, std::time::Instant)>,
 }
 
 /// A tab's in-flight `fetch`/XHR requests (`Network` events), so a read
@@ -147,17 +191,20 @@ impl Sent {
 pub struct NetState {
     /// The requests that may hold a snapshot, by request id.
     pub pending: HashMap<String, Sent>,
-    /// Methods and URLs (without the query) whose requests are background
-    /// traffic: one was a long poll or a stream (open past
-    /// [`ACTION_LONG_REQUEST`]), or the server answered 202/204, no content
-    /// (an analytics beacon). Their requests neither hold a snapshot nor
-    /// move the quiet clock.
+    /// Methods and URLs (without the query) that the server answered 202/204,
+    /// no content (an analytics beacon). Their requests neither hold a
+    /// snapshot nor move the quiet clock, as a long poll's don't.
     pub background: HashSet<String>,
+    /// Methods and URLs that had a long request (see [`Long`]).
+    pub long: HashMap<String, Long>,
     /// Methods and URLs one of whose requests, sent by the page itself, was
     /// open past [`LONG_REQUEST`]: a long poll or slow data, not known
     /// which. The page's own requests there are background traffic; an
     /// action's hold the snapshot after it as any other.
     pub slow: HashSet<String>,
+    /// When one of the page's own to a slow URL last ended. No read waited
+    /// for it, but the page may still be drawing what it brought.
+    pub slow_ended: Option<std::time::Instant>,
     /// Background requests in flight, by request id. No wait holds on them,
     /// but a cover over the page may be a loading overlay waiting on one
     /// (see [`Shared::fetching`]), and so may a placeholder (see
@@ -174,8 +221,11 @@ pub struct NetState {
     /// in.
     pub clock_moves: Vec<(std::time::Instant, String, bool)>,
     /// URL without its query string -> when its last requests started (the
-    /// last three), to tell a poll from data the page is waiting for.
+    /// last [`SURE_POLL`]), to tell a poll from data the page is waiting for.
     pub starts: HashMap<String, Vec<std::time::Instant>>,
+    /// When any request last ended. One that starts at once follows from its
+    /// answer: a page's next data, more often than a poll.
+    pub ended_at: Option<std::time::Instant>,
     /// When a `wait` last succeeded on this tab: the agent already synced
     /// with the page then, so a snapshot needs no quiet wait unless a
     /// new request has started since (see [`skip_quiet_wait`]).
@@ -190,14 +240,15 @@ pub struct NetState {
     /// action (a click, a key, a fill) started: requests after it, with no
     /// navigation since, are that action's own traffic.
     pub action: Option<(u64, u64)>,
-    /// When that action started: a request soon after it is the action's
-    /// own (a "load more"), however much it looks like a poll.
+    /// When that action started, or sent its last mouse or key event: it may
+    /// have waited for its element first. A request soon after it is the
+    /// action's own (a "load more"), however much it looks like a poll.
     pub action_at: Option<std::time::Instant>,
     /// When the last of the action's own requests ended: one that follows
     /// at once is its own too (see [`ACTION_CHAIN`]).
     pub action_request_ended: Option<std::time::Instant>,
-    /// Methods and URLs of this document's own requests a read has said it
-    /// gave up on: a refresh on a timer is not said again.
+    /// Methods and URLs of this document's own requests that a read says
+    /// no more: a slow poll's, said once, and one open past [`DATA_BY`].
     pub told: HashSet<String>,
 }
 
@@ -222,7 +273,11 @@ impl NetState {
     /// Whether requests to `target` are background traffic: anyone's to a
     /// long poll's or a beacon's URL, the page's own to a slow one.
     fn is_background(&self, target: &str, by_action: bool) -> bool {
-        self.background.contains(target) || (!by_action && self.slow.contains(target))
+        self.brings_nothing(target) || (!by_action && self.slow.contains(target))
+    }
+
+    fn brings_nothing(&self, target: &str) -> bool {
+        brings_nothing(&self.background, &self.long, target)
     }
 
     /// Requests in flight that may still bring data the page renders; one
@@ -230,9 +285,9 @@ impl NetState {
     /// its URL.
     fn live_pending(&mut self) -> usize {
         let mut live = 0;
-        for sent in self.pending.values() {
+        for sent in self.pending.values_mut() {
             if sent.long() {
-                learn(sent, &mut self.background, &mut self.slow);
+                learn(sent, false, &mut self.long, &mut self.slow);
             } else {
                 live += 1;
             }
@@ -248,7 +303,7 @@ impl NetState {
         let recent = |s: &Sent| s.started.elapsed() < ACTION_LONG_REQUEST;
         self.pending.values().any(recent)
             || self.background_pending.values().any(|s| {
-                recent(s) && (s.by_action || (self.slow.contains(&s.target) && !self.background.contains(&s.target)))
+                recent(s) && (s.by_action || (self.slow.contains(&s.target) && !self.brings_nothing(&s.target)))
             })
     }
 
@@ -256,32 +311,129 @@ impl NetState {
     /// are not the old one's polls nor its last action's, and a wait on the
     /// old document does not sync the new one.
     fn new_document(&mut self) {
-        for (_, sent) in self.pending.drain().chain(self.background_pending.drain()) {
-            learn(&sent, &mut self.background, &mut self.slow);
+        for (_, mut sent) in self.pending.drain().chain(self.background_pending.drain()) {
+            learn(&mut sent, true, &mut self.long, &mut self.slow);
         }
+        // Answered, and not sent again before the page went: data.
+        self.long.retain(|_, long| long.last.is_none());
+        self.slow_ended = None;
         self.starts.clear();
         self.synced = None;
         self.synced_seq = None;
         self.action_at = None;
         self.action_request_ended = None;
+        self.ended_at = None;
         self.told.clear();
+    }
+
+    /// A request ended, `whole` unless it was aborted or failed. `held`: it
+    /// was one that may hold a read.
+    fn ended(&mut self, mut sent: Sent, held: bool, whole: bool) {
+        let now = std::time::Instant::now();
+        self.ended_at = Some(now);
+        // A stream has no end of its own: the page drops it.
+        let stream = sent.answered.filter(|answered| !whole && answered.elapsed() >= LONG_REQUEST);
+        let cut = !whole && stream.is_none();
+        learn(&mut sent, cut, &mut self.long, &mut self.slow);
+        if held && sent.by_action {
+            self.action_request_ended = Some(now);
+        }
+        // A long poll's end is background too.
+        if self.is_background(&sent.target, sent.by_action) {
+            if !self.brings_nothing(&sent.target) {
+                self.slow_ended = Some(now);
+            }
+            self.recompute_last();
+        } else if held {
+            self.touch(&sent.target, sent.by_action);
+        }
+        if !sent.by_action && sent.since.elapsed() >= DATA_BY {
+            self.told.insert(sent.target.clone());
+        }
+        if cut || sent.answered.is_none() || sent.target.is_empty() {
+            return;
+        }
+        let others = self.pending.values().chain(self.background_pending.values());
+        let mut beside = others.filter(|s| s.target == sent.target).peekable();
+        if beside.peek().is_some() {
+            // The next one goes on with it, or it was data: a long poll is
+            // sent again once it is answered, not before.
+            if !beside.any(|s| s.since == sent.since) {
+                self.long.entry(sent.target).and_modify(|long| *long = Long { times: 0, from: now, last: None });
+            }
+            return;
+        }
+        let long = sent.since.elapsed() >= LONG_REQUEST;
+        let sent = Sent { answered: stream, ..sent };
+        if let Some(of) = self.long.get_mut(&sent.target) {
+            of.last = Some((sent, now));
+        } else if long {
+            self.long.insert(sent.target.clone(), Long { times: 0, from: now, last: Some((sent, now)) });
+        }
+    }
+
+    /// A request to `target` starts. The long poll it goes on with: the last
+    /// request there was long, and the page sends it again as soon as it was
+    /// answered (a stream, dropped). After any other start, that was data.
+    ///
+    /// An action's own first request can follow an answer as closely (its
+    /// button came with it), and so can the second of two that it chains. A
+    /// long poll's last one was answered after the action began, and was open
+    /// before it or for [`ACTION_LONG_REQUEST`].
+    fn goes_on(&mut self, target: &str) -> Option<Sent> {
+        let ended = self.long.get_mut(target).and_then(|long| long.last.take());
+        // A page that needs only the answer's start sends the next one
+        // before the last has ended.
+        let answered = || {
+            let sent = self.pending.values().chain(self.background_pending.values());
+            let last = sent.filter(|s| s.target == target && s.arriving()).max_by_key(|s| s.answered)?;
+            Some((Sent { answered: None, ..last.clone() }, last.answered?))
+        };
+        let (last, at) = ended.or_else(answered)?;
+        let open = at.duration_since(last.since);
+        let after = |action| at > action && (last.since < action || open >= ACTION_LONG_REQUEST);
+        if at.elapsed() <= ACTION_CHAIN && open >= LONG_REQUEST && self.action_at.is_none_or(after) {
+            return Some(last);
+        }
+        if let Some(long) = self.long.get_mut(target) {
+            (long.times, long.from) = (0, at);
+        }
+        None
     }
 }
 
-/// What a request's age says of its URL: past [`ACTION_LONG_REQUEST`] it
-/// was a long poll or a stream; one the page sent itself, past
-/// [`LONG_REQUEST`], may have been.
-fn learn(sent: &Sent, background: &mut HashSet<String>, slow: &mut HashSet<String>) {
+/// Whether `target` is known for a beacon's or a long poll's URL.
+fn brings_nothing(background: &HashSet<String>, long: &HashMap<String, Long>, target: &str) -> bool {
+    background.contains(target) || long.get(target).is_some_and(|long| long.times >= 2)
+}
+
+/// What a request's age says of its URL: one the page sent itself, open past
+/// [`LONG_REQUEST`], is slow; any past [`ACTION_LONG_REQUEST`] is one more of
+/// a long poll's in a row (see [`Long`]). Not one that was `cut`, aborted or
+/// its page gone, before [`DATA_BY`]: its answer may have been near.
+fn learn(sent: &mut Sent, cut: bool, long: &mut HashMap<String, Long>, slow: &mut HashSet<String>) {
     let age = sent.started.elapsed();
-    let of = if age >= ACTION_LONG_REQUEST {
-        background
-    } else if age >= LONG_REQUEST && !sent.by_action {
-        slow
-    } else {
+    let cut = cut && age < DATA_BY;
+    if sent.target.is_empty() || age < LONG_REQUEST || (sent.counted && !cut) {
         return;
-    };
-    if !sent.target.is_empty() && !of.contains(&sent.target) {
-        of.insert(sent.target.clone());
+    }
+    if !sent.by_action && !slow.contains(&sent.target) {
+        slow.insert(sent.target.clone());
+    }
+    if cut {
+        if let Some(long) = long.get_mut(&sent.target).filter(|_| sent.counted) {
+            long.times = long.times.saturating_sub(1);
+        }
+    } else if age >= ACTION_LONG_REQUEST {
+        if !long.contains_key(&sent.target) {
+            long.insert(sent.target.clone(), Long { times: 0, from: sent.started, last: None });
+        }
+        // Those sent side by side (a page's slow widgets) count as one.
+        if let Some(long) = long.get_mut(&sent.target).filter(|long| sent.started >= long.from) {
+            long.times = long.times.saturating_add(1);
+            long.from = sent.started + ACTION_LONG_REQUEST;
+            sent.counted = true;
+        }
     }
 }
 
@@ -297,16 +449,29 @@ pub(crate) fn skip_quiet_wait(synced_seq: Option<u64>, current_seq: u64, pending
 }
 
 /// A request to a URL that has already been requested twice or more, at a
-/// steady interval (this gap within half to double the one before, between
+/// steady interval (each gap within half to double the one before, between
 /// [`POLL_MIN_INTERVAL`] and [`POLL_MAX_INTERVAL`]), is a poll: it neither
 /// counts as pending nor moves the quiet clock. `starts` are the earlier
-/// starts of that URL, oldest first.
-fn is_poll(starts: &[std::time::Instant], now: std::time::Instant) -> bool {
-    let [.., a, b] = starts else { return false };
-    let before = b.duration_since(*a);
-    let gap = now.duration_since(*b);
-    (POLL_MIN_INTERVAL..=POLL_MAX_INTERVAL).contains(&before) && gap >= before / 2 && gap <= before * 2
+/// starts of that URL, oldest first; `run` is how many it takes, this one
+/// included.
+fn is_poll(starts: &[std::time::Instant], now: std::time::Instant, run: usize) -> bool {
+    let Some(from) = (starts.len() + 1).checked_sub(run) else { return false };
+    let at = |i: usize| starts.get(i).copied().unwrap_or(now);
+    let gap = |i: usize| at(i + 1).duration_since(at(i));
+    (from + 1..starts.len()).all(|i| {
+        let before = gap(i - 1);
+        (POLL_MIN_INTERVAL..=POLL_MAX_INTERVAL).contains(&before) && gap(i) >= before / 2 && gap(i) <= before * 2
+    })
 }
+
+/// So many requests at a steady pace are a poll for sure. Three may be data
+/// by chance: a read does not wait for the third, but names it when it is
+/// open, and waits for one that follows an answer at once.
+const SURE_POLL: usize = 6;
+
+/// A page that sends its next request on an answer does so this soon; a poll
+/// pauses longer.
+const AT_ONCE: Duration = Duration::from_millis(50);
 
 /// The shortest gap between requests that can make them a poll: a burst
 /// to one path (a `Promise.all`, a quick chain of pages) is loading, not
@@ -1340,34 +1505,65 @@ impl Shared {
         net.get(session_id).is_some_and(|n| n.pending.values().chain(n.background_pending.values()).any(Sent::arriving))
     }
 
+    /// What a read whose wait is over may have come too early for: whether an
+    /// answer is coming in, and when the last one ended that no wait counted,
+    /// or that came `since` the wait was over.
+    pub fn late_answer(
+        &self,
+        session_id: &str,
+        since: Option<std::time::Instant>,
+    ) -> (bool, Option<std::time::Instant>) {
+        let net = self.net.lock().unwrap();
+        let Some(state) = net.get(session_id) else { return (false, None) };
+        let slow = |s: &&Sent| state.slow.contains(&s.target) && !state.brings_nothing(&s.target);
+        let coming = state.pending.values().chain(state.background_pending.values().filter(slow)).any(Sent::arriving);
+        (coming, state.slow_ended.max(state.last.filter(|last| since.is_none_or(|since| *last > since))))
+    }
+
     /// The requests a read has given up on: (method and URL without the
-    /// query, how long it has been open), oldest first. An action's is said
-    /// once, the page's own once per URL and document.
-    /// The page's own to a URL that was slow before count, as no read waited
-    /// for them; an action's to a long poll's URL only while the page shows a
+    /// query, how long it has been open), oldest first, several to one URL
+    /// as one. `waited` is how its wait for them ended.
+    ///
+    /// The next read says them again: the last action's own as long as they
+    /// are open, others until [`DATA_BY`]. The page's own to a URL that was
+    /// slow before count, as no read waited for them; its slow polls once. An
+    /// action's to a long poll's URL count only while the page shows a
     /// `placeholder`.
     ///
     /// `tell`: they are said now. Else this only asks which would be.
-    pub fn given_up(&self, session_id: &str, placeholder: bool, tell: bool) -> Vec<(String, Duration)> {
+    pub fn given_up(&self, session_id: &str, placeholder: bool, waited: Waited, tell: bool) -> Vec<(String, Duration)> {
         let mut net = self.net.lock().unwrap();
-        let Some(NetState { pending, background_pending, background, slow, told, .. }) = net.get_mut(session_id) else {
-            return Vec::new();
+        let Some(state) = net.get_mut(session_id) else { return Vec::new() };
+        let NetState { pending, background_pending, background, long, slow, told, action_at, .. } = state;
+        let brings_nothing = |s: &Sent| brings_nothing(background, long, &s.target);
+        let awaited = |s: &Sent| match brings_nothing(s) {
+            true => placeholder && s.by_action,
+            false => s.by_action || !s.poll || slow.contains(&s.target),
         };
-        let awaited =
-            |s: &Sent| (placeholder && s.by_action) || (slow.contains(&s.target) && !background.contains(&s.target));
-        let mut open: Vec<(String, Duration)> = pending
+        let again = |s: &Sent| {
+            (s.by_action && action_at.is_some_and(|at| s.since >= at))
+                || (s.since.elapsed() < DATA_BY && (s.by_action || !brings_nothing(s)))
+        };
+        let mut open: Vec<&mut Sent> = pending
             .values_mut()
-            .filter(|s| s.long())
+            .filter(|s| waited.out || s.long())
             .chain(background_pending.values_mut().filter(|s| awaited(s)))
-            .filter(|s| !s.told && !s.target.is_empty() && !s.arriving())
-            .filter(|s| s.by_action || if tell { told.insert(s.target.clone()) } else { !told.contains(&s.target) })
-            .map(|s| {
-                s.told = tell;
-                (s.target.clone(), s.started.elapsed())
-            })
+            .filter(|s| !s.target.is_empty() && (waited.answers || !s.arriving()))
+            .filter(|s| if s.told { again(s) } else { s.by_action || !told.contains(&s.target) })
             .collect();
-        open.sort_by_key(|(_, age)| std::cmp::Reverse(*age));
-        open
+        open.sort_by_key(|s| s.started);
+        let mut seen = HashSet::new();
+        let mut said = Vec::new();
+        for sent in open {
+            sent.told |= tell;
+            if tell && sent.poll {
+                told.insert(sent.target.clone());
+            }
+            if seen.insert(sent.target.clone()) {
+                said.push((sent.target.clone(), sent.started.elapsed()));
+            }
+        }
+        said
     }
 
     /// (Requests started, requests in flight) on this tab, for the
@@ -1382,6 +1578,15 @@ impl Shared {
         let state = net.entry(session_id.to_string()).or_default();
         state.action = Some((state.seq, nav_generation));
         state.action_at = Some(std::time::Instant::now());
+    }
+
+    /// The action's mouse or key event goes out now (see
+    /// [`NetState::action_at`]).
+    pub fn action_acts(&self, session_id: &str) {
+        let mut net = self.net.lock().unwrap();
+        if let Some(at) = net.get_mut(session_id).and_then(|state| state.action_at.as_mut()) {
+            *at = std::time::Instant::now();
+        }
     }
 
     /// Has the last action's own traffic started (a request since it, no
@@ -1978,39 +2183,57 @@ fn note_network(shared: &Shared, method: &str, params: &Value, session: &str) {
                 let method = params.pointer("/request/method").and_then(Value::as_str).unwrap_or("GET");
                 let target = if key.is_empty() { String::new() } else { format!("{method} {key}") };
                 let direct = state.action_at.is_some_and(|t| now.duration_since(t) <= ACTION_REQUEST_WINDOW);
-                let by_action = direct
-                    || state.action_request_ended.is_some_and(|t| now.duration_since(t) <= ACTION_CHAIN)
-                    || state.pending.values().any(|s| s.by_action && !s.long());
-                let mut poll = state.is_background(&target, by_action);
+                let soon = |at: Option<std::time::Instant>| at.is_some_and(|t| now.duration_since(t) <= ACTION_CHAIN);
+                let starts = state.starts.get(&key).map_or(&[][..], Vec::as_slice);
+                let poll = !direct && is_poll(starts, now, SURE_POLL);
+                let at_once = state.ended_at.is_some_and(|t| now.duration_since(t) <= AT_ONCE);
+                let steady = poll || (!direct && !at_once && is_poll(starts, now, 3));
+                let sent = match state.goes_on(&target) {
+                    // Whose the long poll is, whatever the agent does
+                    // meanwhile.
+                    Some(last) => Sent { started: now, poll, counted: false, ..last },
+                    None => {
+                        let by_action = direct
+                            || !steady
+                                && (soon(state.action_request_ended)
+                                    || state.pending.values().any(|s| s.by_action && !s.long()));
+                        let target = target.clone();
+                        let (answered, counted, told) = (None, false, false);
+                        Sent { started: now, since: now, target, by_action, answered, poll, counted, told }
+                    }
+                };
+                let background = steady || state.is_background(&target, sent.by_action);
                 if !key.is_empty() {
-                    let starts = state.starts.entry(key.clone()).or_default();
-                    poll |= !direct && is_poll(starts, now);
+                    let starts = state.starts.entry(key).or_default();
                     starts.push(now);
-                    if starts.len() > 3 {
+                    if starts.len() > SURE_POLL {
                         starts.remove(0);
                     }
                 }
-                let sent = Sent { started: now, target: target.clone(), by_action, answered: None, told: false };
-                if poll {
+                if background {
                     state.background_pending.insert(id.to_string(), sent);
                 } else {
                     state.seq += 1;
+                    let by_action = sent.by_action;
                     state.pending.entry(id.to_string()).or_insert(sent);
                     state.touch(&target, by_action);
                 }
             }
         }
         // No content back (202, 204): a beacon the page doesn't read, so
-        // that URL's requests are background traffic.
+        // that URL's requests are background traffic. A PUT, PATCH or DELETE
+        // is a save, and that is its usual answer.
         "Network.responseReceived" => {
             let status = params.pointer("/response/status").and_then(Value::as_u64);
             let Some(id) = params.get("requestId").and_then(Value::as_str) else { return };
             let mut net = shared.net.lock().unwrap();
             let Some(state) = net.get_mut(session) else { return };
-            if !matches!(status, Some(202 | 204)) {
+            let saves = |s: &Sent| ["PUT ", "PATCH ", "DELETE "].iter().any(|method| s.target.starts_with(method));
+            let sent = state.pending.get(id).or_else(|| state.background_pending.get(id));
+            if !matches!(status, Some(202 | 204)) || sent.is_some_and(saves) {
                 let NetState { pending, background_pending, .. } = state;
                 if let Some(sent) = pending.get_mut(id).or_else(|| background_pending.get_mut(id)) {
-                    sent.answered = Some(std::time::Instant::now());
+                    sent.answered.get_or_insert_with(std::time::Instant::now);
                 }
             } else if let Some(Sent { target, .. }) = state.pending.remove(id) {
                 if !target.is_empty() {
@@ -2027,20 +2250,12 @@ fn note_network(shared: &Shared, method: &str, params: &Value, session: &str) {
             if let Some(id) = params.get("requestId").and_then(Value::as_str) {
                 let mut net = shared.net.lock().unwrap();
                 if let Some(state) = net.get_mut(session) {
+                    let whole = method == "Network.loadingFinished";
                     if let Some(sent) = state.background_pending.remove(id) {
-                        learn(&sent, &mut state.background, &mut state.slow);
+                        state.ended(sent, false, whole);
                     }
                     if let Some(sent) = state.pending.remove(id) {
-                        learn(&sent, &mut state.background, &mut state.slow);
-                        if sent.by_action {
-                            state.action_request_ended = Some(std::time::Instant::now());
-                        }
-                        // A long poll's end is background too.
-                        if state.is_background(&sent.target, sent.by_action) {
-                            state.recompute_last();
-                        } else {
-                            state.touch(&sent.target, sent.by_action);
-                        }
+                        state.ended(sent, true, whole);
                     }
                 }
             }
@@ -2522,6 +2737,7 @@ mod tests {
     #[test]
     fn a_steady_repeat_is_a_poll_and_the_first_two_are_not() {
         let t0 = std::time::Instant::now();
+        let is_poll = |starts: &[std::time::Instant], now| is_poll(starts, now, 3);
         assert!(!is_poll(&[], at(t0, 300)));
         assert!(!is_poll(&[t0], at(t0, 300)));
         // Third request, 300 ms after a second that came 300 ms after the first.
@@ -2535,6 +2751,37 @@ mod tests {
         // A burst to one path is loading: too quick to be a poll.
         assert!(!is_poll(&[t0, at(t0, 1)], at(t0, 2)));
         assert!(!is_poll(&[t0, at(t0, 120)], at(t0, 240)));
+        // Six in a row are one for sure, with no other pace among them.
+        let six =
+            |starts: &[u64]| super::is_poll(&starts.iter().map(|ms| at(t0, *ms)).collect::<Vec<_>>(), at(t0, 1500), 6);
+        assert!(six(&[0, 300, 600, 900, 1200]) && six(&[0, 10, 300, 600, 900, 1200]));
+        assert!(!six(&[300, 600, 900, 1200]) && !six(&[0, 100, 600, 900, 1200]));
+    }
+
+    /// A page's third request to one address at the pace of a poll may be its
+    /// next data (one address for all, one query after the other). A read
+    /// waits for it when it follows an answer at once, and names it when not.
+    /// The sixth is a poll's.
+    #[test]
+    fn a_steady_chain_of_requests_is_data() {
+        let url = "http://x.test/graphql";
+        // Whether the `nth` request holds a read, and whether one names it.
+        let sent = |nth: u32, at_once: bool| {
+            let now = std::time::Instant::now();
+            let ago = |ms: u32| now.checked_sub(Duration::from_millis(ms.into())).expect("a clock older than the test");
+            let starts = (1..nth).rev().map(|n| ago(300 * n)).collect();
+            let ended_at = Some(if at_once { now + Duration::from_secs(1) } else { ago(290) });
+            let state = NetState { starts: HashMap::from([(url.into(), starts)]), ended_at, ..NetState::default() };
+            let shared = Shared::default();
+            shared.net.lock().unwrap().insert("s".into(), state);
+            let request = json!({ "requestId": "1", "type": "Fetch", "request": { "url": url, "method": "POST" } });
+            note_network(&shared, "Network.requestWillBeSent", &request, "s");
+            let named = shared.given_up("s", false, Waited { out: true, answers: true }, true);
+            (shared.net_state("s").0 == 1, named.len() == 1)
+        };
+        let (data, maybe, poll) = ((true, true), (false, true), (false, false));
+        assert_eq!([1, 2, 3, 4, 5, 6].map(|nth| sent(nth, true)), [data, data, data, data, data, poll]);
+        assert_eq!([1, 2, 3, 4, 5, 6].map(|nth| sent(nth, false)), [data, data, maybe, maybe, maybe, poll]);
     }
 
     /// An agent pressing "Load more" every few seconds fetches one path at a
@@ -2565,7 +2812,9 @@ mod tests {
     /// `sent` as if it had been open for `age`.
     fn aged(age: Duration, by_action: bool) -> Sent {
         let started = std::time::Instant::now().checked_sub(age).expect("a clock older than the test");
-        Sent { started, target: "GET http://x.test/api".into(), by_action, answered: None, told: false }
+        let target = "GET http://x.test/api".into();
+        let (answered, poll, counted, told) = (None, false, false, false);
+        Sent { started, since: started, target, by_action, answered, poll, counted, told }
     }
 
     /// An action's own request holds a read past the second one of the
@@ -2625,14 +2874,138 @@ mod tests {
         ev("Network.requestWillBeSent", sent("e"));
         assert_eq!(shared.net_state("s").0, 1);
         ends("e");
-        // Open past three seconds, whoever sent it: background for all.
+        // Open past three seconds, it holds no read any more. The next
+        // action's does.
         put("f", aged(s(3.5), true));
         assert_eq!(shared.net_state("s").0, 0);
         assert!(!shared.may_bring_data("s"));
         shared.mark_action("s", 0);
         ev("Network.requestWillBeSent", sent("g"));
-        // `f` is still in flight and not counted; `g` is not either.
-        assert_eq!(shared.net_state("s").0, 0);
+        assert_eq!(shared.net_state("s").0, 1);
+    }
+
+    /// Data that is slow each time is waited for and said each time. Two in a
+    /// row that bring nothing, or that the page sends again at once, are a
+    /// long poll's.
+    #[test]
+    fn a_long_poll_shows_in_two_requests_and_slow_data_never_does() {
+        let request = json!({ "url": "http://x.test/api?q=1", "method": "GET" });
+        let ev = |shared: &Shared, method: &str, params: Value| note_network(shared, method, &params, "s");
+        let open = |shared: &Shared, id: &str, age: f64, by_action: bool| {
+            let sent = aged(Duration::from_secs_f64(age), by_action);
+            shared.net.lock().unwrap().entry("s".into()).or_default().pending.insert(id.into(), sent);
+            shared.net_state("s");
+        };
+        let ends = |shared: &Shared, id: &str, answered: bool| {
+            if answered {
+                ev(shared, "Network.responseReceived", json!({ "requestId": id, "response": { "status": 200 } }));
+            }
+            let end = if answered { "Network.loadingFinished" } else { "Network.loadingFailed" };
+            ev(shared, end, json!({ "requestId": id }));
+        };
+        // Whether the next request there holds a read.
+        let holds = |shared: &Shared, id: &str| {
+            ev(shared, "Network.requestWillBeSent", json!({ "requestId": id, "type": "Fetch", "request": request }));
+            shared.net_state("s").0 == 1
+        };
+        // A search that takes four seconds every time.
+        let search = Shared::default();
+        for id in ["1", "2", "3"] {
+            open(&search, id, 4.0, true);
+            ends(&search, id, true);
+            search.mark_action("s", 0);
+            assert!(holds(&search, "next"), "after {id}");
+            ends(&search, "next", true);
+        }
+        // Several of a page's own at once, slow as each other.
+        for id in ["left", "right", "below"] {
+            open(&search, id, 4.0, false);
+        }
+        search.mark_action("s", 0);
+        assert!(holds(&search, "click"));
+
+        // One that a second click drops had its answer near: it says nothing
+        // of the URL, and neither do two whose answers come after all.
+        let hasty = Shared::default();
+        for id in ["1", "2", "3"] {
+            open(&hasty, id, 3.5, true);
+            ends(&hasty, id, false);
+            hasty.mark_action("s", 0);
+            assert!(holds(&hasty, "next"), "after {id}, dropped");
+            ends(&hasty, "next", false);
+        }
+        let reports = Shared::default();
+        open(&reports, "first", 7.0, true);
+        open(&reports, "second", 3.5, true);
+        assert!(reports.net.lock().unwrap()["s"].brings_nothing("GET http://x.test/api"), "as far as it shows");
+        reports.mark_action("s", 0);
+        assert!(!holds(&reports, "third"));
+        let said = || reports.given_up("s", false, Waited { out: true, answers: true }, false).len();
+        reports.net.lock().unwrap().get_mut("s").unwrap().pending.remove("second");
+        ends(&reports, "first", true);
+        assert_eq!(said(), 1, "the third is data after all: one was answered with another on its way");
+        assert!(holds(&reports, "next"));
+
+        // A chat that each action opens anew: the third is known.
+        let chat = Shared::default();
+        for (id, age) in [("1", 20.0), ("2", 10.0)] {
+            assert!(!chat.net.lock().unwrap().get("s").is_some_and(|n| n.brings_nothing("GET http://x.test/api")));
+            open(&chat, id, age, true);
+            ends(&chat, id, false);
+        }
+        chat.mark_action("s", 0);
+        assert!(!holds(&chat, "3"));
+        assert!(chat.given_up("s", false, Waited { out: true, answers: true }, true).is_empty(), "nor is it said");
+
+        // The page's own long poll, answered because of what the action did:
+        // the next one is the page's too, and holds nothing.
+        let page = Shared::default();
+        open(&page, "poll", 2.0, false);
+        page.mark_action("s", 0);
+        ends(&page, "poll", true);
+        assert!(!holds(&page, "again"));
+        ends(&page, "again", true);
+        assert!(!holds(&page, "and again"), "a quick answer does not end it");
+        // The page can send the next one before the last has ended.
+        ev(&page, "Network.responseReceived", json!({ "requestId": "and again", "response": { "status": 200 } }));
+        page.mark_action("s", 0);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(holds(&page, "pressed"), "answered before the action: not because of it");
+        ends(&page, "pressed", true);
+        let early = Shared::default();
+        open(&early, "poll", 2.0, false);
+        for (last, next) in [("poll", "2"), ("2", "3")] {
+            early.mark_action("s", 0);
+            ev(&early, "Network.responseReceived", json!({ "requestId": last, "response": { "status": 200 } }));
+            assert!(!holds(&early, next), "sent at the headers: {next}");
+            ends(&early, last, true);
+        }
+        // Nor does a stream that the page drops and opens again on a click.
+        let stream = Shared::default();
+        let mut sent = aged(Duration::from_secs(20), false);
+        sent.answered = std::time::Instant::now().checked_sub(Duration::from_secs(19));
+        stream.net.lock().unwrap().entry("s".into()).or_default().pending.insert("0".into(), sent);
+        for (drops, id) in [("0", "1"), ("1", "2"), ("2", "3")] {
+            stream.mark_action("s", 0);
+            ends(&stream, drops, false);
+            assert!(!holds(&stream, id), "opened again: {id}");
+            ev(&stream, "Network.responseReceived", json!({ "requestId": id, "response": { "status": 200 } }));
+            assert!(!stream.late_answer("s", None).0, "it brings no answer that a read could wait for");
+        }
+        // Slow data that a second click asks for again is still data.
+        let filter = Shared::default();
+        open(&filter, "all", 2.0, false);
+        filter.mark_action("s", 0);
+        ends(&filter, "all", false);
+        assert!(holds(&filter, "some"));
+
+        // Not so when the answer brought the button that was pressed.
+        let list = Shared::default();
+        open(&list, "list", 2.0, false);
+        list.mark_action("s", 0);
+        ends(&list, "list", true);
+        list.action_acts("s");
+        assert!(holds(&list, "more"));
     }
 
     /// A request that follows the action's own is the action's too, a
@@ -2662,36 +3035,96 @@ mod tests {
         assert!(by_action("data"), "sent as the action's own ended");
     }
 
-    /// What a read gave up on is said once, the oldest first.
+    /// What a read gave up on is said, the oldest first, by each read as long
+    /// as it may be data.
     #[test]
-    fn a_request_given_up_on_is_said_once() {
+    fn a_request_given_up_on_is_said_while_it_may_be_data() {
         let shared = Shared::default();
-        {
-            let mut net = shared.net.lock().unwrap();
-            let state = net.entry("s".into()).or_default();
-            state.pending.insert("a".into(), aged(Duration::from_millis(1200), false));
-            state.pending.insert("b".into(), aged(Duration::from_millis(3200), true));
-            state.pending.insert("c".into(), aged(Duration::from_millis(1200), true));
-        }
-        let open = shared.given_up("s", false, true);
-        assert_eq!(open.len(), 2, "{open:?}");
-        assert!(open[0].1 > open[1].1);
-        assert!(shared.given_up("s", false, true).is_empty());
-        // The page asks there again (a refresh on a timer): said already. In
-        // a new document it is said anew, and an action's own always is.
-        let again = |by_action| {
-            let mut net = shared.net.lock().unwrap();
-            let state = net.get_mut("s").unwrap();
-            state.background.clear();
-            state.pending.insert("d".into(), aged(Duration::from_millis(3200), by_action));
+        let with = |f: &dyn Fn(&mut NetState)| f(shared.net.lock().unwrap().entry("s".into()).or_default());
+        let put = |sent: Sent| {
+            with(&|state| {
+                state.pending.clear();
+                state.pending.insert("1".into(), sent.clone());
+            })
         };
-        again(false);
-        assert!(shared.given_up("s", false, true).is_empty());
-        again(true);
-        assert_eq!(shared.given_up("s", false, true).len(), 1);
-        shared.net.lock().unwrap().get_mut("s").unwrap().new_document();
-        again(false);
-        assert_eq!(shared.given_up("s", false, true).len(), 1);
+        let ms = Duration::from_millis;
+        let said = |out: bool| {
+            let open = shared.given_up("s", false, Waited { out, ..Waited::default() }, true);
+            open.first().map_or(0, |(_, age)| age.as_secs())
+        };
+        let none = 0;
+        // Several to one URL are one, as old as the oldest.
+        put(aged(ms(1200), false));
+        with(&|state| {
+            state.pending.insert("2".into(), aged(ms(3200), true));
+        });
+        let open = shared.given_up("s", false, Waited::default(), true);
+        assert!(open.len() == 1 && open[0].1 >= ms(3200), "{open:?}");
+        assert_eq!(said(false), 3, "nothing has come since");
+        // One that started late in a wait is said when that ran out.
+        put(aged(ms(1300), true));
+        assert_eq!((said(false), said(true)), (none, 1));
+        // The last action's own is said as long as it is open, one before
+        // that until it is old.
+        put(aged(ms(12_000), true));
+        with(&|state| state.action_at = std::time::Instant::now().checked_sub(ms(12_500)));
+        assert_eq!((said(false), said(false)), (12, 12));
+        shared.mark_action("s", 0);
+        assert_eq!(said(false), none);
+        put(aged(ms(4000), true));
+        assert_eq!((said(false), said(false)), (4, 4));
+        // The page's own the same, and a later one to that URL too; not once
+        // one there was open for longer than data takes.
+        for age in [1200, 1400] {
+            put(aged(ms(age), false));
+            assert_eq!((said(false), said(false)), (1, 1));
+        }
+        put(aged(ms(11_000), false));
+        assert_eq!((said(false), said(false)), (11, none));
+        note_network(&shared, "Network.loadingFailed", &json!({ "requestId": "1" }), "s");
+        put(aged(ms(1200), false));
+        assert_eq!(said(false), none);
+        // In a new document it is said anew. A slow poll is said once.
+        with(&NetState::new_document);
+        for want in [1, none] {
+            put(Sent { poll: true, ..aged(ms(1200), false) });
+            assert_eq!(said(false), want);
+        }
+        // An answer that is still coming in counts once a read waited for it.
+        with(&NetState::new_document);
+        put(Sent { answered: Some(std::time::Instant::now()), ..aged(ms(3200), true) });
+        assert_eq!(said(true), none);
+        assert_eq!(shared.given_up("s", false, Waited { answers: true, out: false }, true).len(), 1);
+    }
+
+    /// An answer that came as the wait ended, or that no wait counts, is one
+    /// the page may still be drawing.
+    #[test]
+    fn a_read_knows_of_an_answer_that_came_just_now() {
+        let shared = Shared::default();
+        let now = std::time::Instant::now;
+        let with = |f: &dyn Fn(&mut NetState)| f(shared.net.lock().unwrap().entry("s".into()).or_default());
+        assert_eq!(shared.late_answer("s", None), (false, None));
+        // One that moved the clock: only after the wait was over, or when it
+        // ran out.
+        with(&|state| state.touch("GET http://x.test/a", true));
+        assert!(shared.late_answer("s", None).1.is_some());
+        assert!(shared.late_answer("s", Some(now())).1.is_none());
+        // The page's own slow one moves no clock.
+        let mut slow = aged(Duration::from_millis(1200), false);
+        let put = |sent: &Sent| {
+            with(&|state| {
+                state.pending.insert("slow".into(), sent.clone());
+            })
+        };
+        put(&slow);
+        assert_eq!(shared.late_answer("s", Some(now())), (false, None));
+        slow.answered = Some(now());
+        put(&slow);
+        assert!(shared.late_answer("s", Some(now())).0, "coming in");
+        note_network(&shared, "Network.loadingFinished", &json!({ "requestId": "slow" }), "s");
+        let (coming, ended) = shared.late_answer("s", Some(now()));
+        assert!(!coming && ended.is_some_and(|t| t.elapsed() < Duration::from_secs(1)));
     }
 
     #[test]
@@ -2704,6 +3137,23 @@ mod tests {
         assert!(!skip_quiet_wait(Some(3), 4, 0));
         // A request still in flight: do not skip.
         assert!(!skip_quiet_wait(Some(3), 3, 1));
+    }
+
+    /// A save answered with no content is waited for each time; a POST so
+    /// answered is a beacon.
+    #[test]
+    fn a_save_with_no_content_back_is_no_beacon() {
+        for (method, holds) in [("PUT", 1), ("PATCH", 1), ("DELETE", 1), ("POST", 0)] {
+            let shared = Shared::default();
+            let ev = |event: &str, params: Value| note_network(&shared, event, &params, "s");
+            let sent = |id: &str| json!({ "requestId": id, "type": "Fetch", "request": { "url": "http://x.test/row/1", "method": method } });
+            ev("Network.requestWillBeSent", sent("1"));
+            ev("Network.responseReceived", json!({ "requestId": "1", "response": { "status": 204 } }));
+            ev("Network.loadingFinished", json!({ "requestId": "1" }));
+            shared.mark_action("s", 0);
+            ev("Network.requestWillBeSent", sent("2"));
+            assert_eq!(shared.net_state("s").0, holds, "{method}");
+        }
     }
 
     /// Beacons whose 204s come back after the next beacon started leave

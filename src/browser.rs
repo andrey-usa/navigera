@@ -4022,8 +4022,13 @@ impl BrowserSession {
     }
 
     /// [`Page::given_up`] on the active tab.
-    pub fn given_up(&self, placeholder: bool) -> Vec<(String, Duration)> {
-        self.active_tab().given_up(placeholder)
+    pub fn given_up(&self, placeholder: bool, waited: cdp::Waited) -> Vec<(String, Duration)> {
+        self.active_tab().given_up(placeholder, waited)
+    }
+
+    /// [`Page::late_answer`] on the active tab.
+    pub fn late_answer(&self, since: Option<std::time::Instant>) -> Duration {
+        self.active_tab().late_answer(since)
     }
 
     /// [`cdp::Page::wait_answered`] on the active tab.

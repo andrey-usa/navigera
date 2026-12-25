@@ -3560,6 +3560,8 @@ pub struct Driver {
     /// the op's outcome takes it.
     doc_said: std::cell::RefCell<Option<(Value, String)>>,
     again: Again,
+    /// How the last read's wait for the page's requests ended.
+    waited: std::cell::Cell<crate::cdp::Waited>,
     /// The last report was compact: an agent reads what actions change.
     compact: bool,
     /// Reads are an agent's that reads again (the MCP server's), whatever
@@ -4611,6 +4613,7 @@ impl Driver {
                 doc_seen: Default::default(),
                 doc_said: Default::default(),
                 again: Again::default(),
+                waited: Default::default(),
                 compact: false,
                 agent_reads: false,
                 read_answer: None,
@@ -4643,6 +4646,7 @@ impl Driver {
                 doc_seen: Default::default(),
                 doc_said: Default::default(),
                 again: Again::default(),
+                waited: Default::default(),
                 compact: false,
                 agent_reads: false,
                 read_answer: None,
@@ -4683,6 +4687,7 @@ impl Driver {
             doc_seen: Default::default(),
             doc_said: Default::default(),
             again: Again::default(),
+            waited: Default::default(),
             compact: false,
             agent_reads: false,
             read_answer: None,
@@ -4726,6 +4731,7 @@ impl Driver {
             doc_seen: Default::default(),
             doc_said: Default::default(),
             again: Again::default(),
+            waited: Default::default(),
             compact: false,
             agent_reads: false,
             read_answer: None,
@@ -4782,6 +4788,7 @@ impl Driver {
             doc_seen: Default::default(),
             doc_said: Default::default(),
             again: Again::default(),
+            waited: Default::default(),
             compact: false,
             agent_reads: false,
             read_answer: None,
@@ -5355,7 +5362,7 @@ impl Driver {
     /// [`still_open_note`] for the page's requests no read has said yet;
     /// `placeholder`: the page still shows it is waiting for something.
     fn still_open(&self, placeholder: bool) -> Option<String> {
-        let open = self.session.given_up(placeholder);
+        let open = self.session.given_up(placeholder, self.waited.get());
         if open.is_empty() {
             return None;
         }
@@ -5977,20 +5984,30 @@ impl Driver {
         }
         // After an action's own requests, end the wait on proof of
         // a settled render rather than waiting out the window.
-        let (_, waited) = if after_action {
+        let (mut quiet, waited) = if after_action {
             self.session.action_settle_wait(window, budget, document)
         } else {
             self.session.quiet_or_left(window, budget, document)
         };
+        let over = std::time::Instant::now();
         // Slow data the wait gave up on, on a page that says it is
         // loading: its answer, and what it starts, are waited for too.
-        let (placeholder, more) = self.session.placeholder_wait(budget.saturating_sub(waited));
+        let (placeholder, mut more) = self.session.placeholder_wait(budget.saturating_sub(waited));
+        let answers = more.is_zero();
+        if answers {
+            // The page may not have drawn yet what came just now, and with
+            // nothing open any more, nothing would say so.
+            more = self.session.late_answer(quiet.then_some(over));
+        } else if !placeholder {
+            self.session.wait_answered();
+        }
         let mut waited = waited + more;
         if !more.is_zero() && !placeholder {
-            self.session.wait_answered();
             let window = window.min(AFTER_ACTION_QUIET);
-            waited += self.session.quiet_or_left(window, budget.saturating_sub(waited), document).1;
+            let last = self.session.quiet_or_left(window, budget.saturating_sub(waited), document);
+            (quiet, waited) = (last.0, waited + last.1);
         }
+        self.waited.set(crate::cdp::Waited { out: !quiet || placeholder, answers });
         let still_open = if self.inner_read { None } else { self.still_open(placeholder) };
         (waited.as_millis() as u64, still_open)
     }
@@ -6134,6 +6151,7 @@ impl Driver {
             self.session.settle_within(budget);
         }
         let mut read_of = self.session.page_identity();
+        self.waited.set(crate::cdp::Waited::default());
         if snapshot && !command.no_wait() && !self.session.quiet_synced() {
             (quiet_waited_ms, still_open) = self.quiet_before_read(budget, read_of.1);
         }

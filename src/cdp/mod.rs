@@ -41,7 +41,7 @@ pub use client::{session_gone, SESSION_GONE};
 pub use client::{NeverReached, NEVER_REACHED_CODE};
 pub(crate) use events::ACTION_LONG_REQUEST;
 pub use events::{
-    glob_match, DialogPolicy, HarEntry, Route, RouteAction, StoredSite, SIDE_EFFECTS_CHECKED, SIDE_EFFECTS_RUN,
+    glob_match, DialogPolicy, HarEntry, Route, RouteAction, StoredSite, Waited, SIDE_EFFECTS_CHECKED, SIDE_EFFECTS_RUN,
 };
 pub(crate) use page::PLACEHOLDER_WORDS;
 pub use page::{

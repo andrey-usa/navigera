@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use super::ax;
 use super::client::{CdpClient, RawResult};
 use super::domax;
-use super::events::Shared;
+use super::events::{Shared, Waited};
 use super::fxhash::{FxMap, FxSet};
 use super::logs::Report;
 use super::snap::{Child, Dirt, NewLayout, NewNode, Op, Snap, SnapDoc, CAPTURE_STYLES, STYLES};
@@ -5459,10 +5459,27 @@ impl Page {
         .unwrap_or(false)
     }
 
-    /// The requests a read has given up on, each said once (see
-    /// [`Shared::given_up`]).
-    pub fn given_up(&self, placeholder: bool) -> Vec<(String, Duration)> {
-        self.shared.given_up(&self.session_id, placeholder, true)
+    /// The requests a read has given up on (see [`Shared::given_up`]).
+    pub fn given_up(&self, placeholder: bool, waited: Waited) -> Vec<(String, Duration)> {
+        self.shared.given_up(&self.session_id, placeholder, waited, true)
+    }
+
+    /// Wait for what the page draws of an answer that came when the wait was
+    /// over (after `since`), or that no wait counts: the rest of it, for a
+    /// second at most, and a moment to draw it. Returns how long that took,
+    /// zero when there was none.
+    pub fn late_answer(&self, since: Option<Instant>) -> Duration {
+        let started = Instant::now();
+        let mut waited = false;
+        loop {
+            let (coming, ended) = self.shared.late_answer(&self.session_id, since);
+            let left = ended.map_or(Duration::ZERO, |ended| PLACEHOLDER_DRAW.saturating_sub(ended.elapsed()));
+            if (!coming && left.is_zero()) || started.elapsed() >= Duration::from_secs(1) {
+                return if waited { started.elapsed() } else { Duration::ZERO };
+            }
+            waited = true;
+            std::thread::sleep(if coming { Duration::from_millis(5) } else { left });
+        }
     }
 
     /// For a page that shows now what it was loading: the browser's word that
@@ -5470,7 +5487,9 @@ impl Page {
     /// 100 ms.
     pub fn wait_answered(&self) {
         let until = Instant::now() + Duration::from_millis(100);
-        while Instant::now() < until && !self.shared.given_up(&self.session_id, false, false).is_empty() {
+        while Instant::now() < until
+            && !self.shared.given_up(&self.session_id, false, Waited::default(), false).is_empty()
+        {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -5800,6 +5819,9 @@ impl Page {
 
     fn send_once(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         if !matches!(method, "Runtime.evaluate" | "Runtime.callFunctionOn") {
+            if method.starts_with("Input.") {
+                self.shared.action_acts(&self.session_id);
+            }
             return self.block_on(self.client.send(method, params, Some(&self.session_id), timeout));
         }
         // A script still running in a document a navigation replaced is
@@ -7856,6 +7878,7 @@ impl Page {
             // dispatch before the press goes out: one wait for the three.
             let session = Some(self.session_id.as_str());
             let send = |params: Value| self.client.send("Input.dispatchMouseEvent", params, session, timeout);
+            self.shared.action_acts(&self.session_id);
             let (moved, pressed, released) = self.block_on(async {
                 tokio::join!(
                     send(event("mouseMoved", "none", 0)),
