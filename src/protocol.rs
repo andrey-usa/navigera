@@ -1768,6 +1768,20 @@ fn parse_f64(raw: &str, flag: &str) -> Result<f64, String> {
     raw.parse::<f64>().map_err(|_| format!("{flag} must be a number, got {raw:?}"))
 }
 
+/// The longest time a command takes, in ms: a day.
+const MAX_TIME_MS: f64 = 86_400_000.0;
+
+/// `ms`, when it is a time to wait. One below zero, and one past what a clock
+/// counts, would end the session.
+fn time_ms(ms: f64, name: &str) -> Result<f64, String> {
+    let ok = (0.0..=MAX_TIME_MS).contains(&ms);
+    ok.then_some(ms).ok_or_else(|| format!("{name} takes 0 to {MAX_TIME_MS} ms (a day), got {ms:?}"))
+}
+
+fn parse_ms(raw: &str, flag: &str) -> Result<f64, String> {
+    time_ms(parse_f64(raw, flag)?, flag)
+}
+
 fn parse_index(raw: &str) -> Result<usize, String> {
     raw.parse::<usize>().map_err(|_| format!("tab index must be a number, got {raw:?}"))
 }
@@ -1898,7 +1912,7 @@ fn consume_globals(args: &mut std::collections::VecDeque<String>, config: &mut S
         config.from_profile = Some(from_profile);
     }
     if let Some(raw) = extract_value(args, "--wait-ms")? {
-        config.wait_ms = Some(parse_f64(&raw, "--wait-ms")?);
+        config.wait_ms = Some(parse_ms(&raw, "--wait-ms")?);
     }
     if let Some(dir) = extract_value(args, "--download-dir")? {
         config.download_dir = Some(caller_path(dir));
@@ -1943,6 +1957,10 @@ fn num_flag(args: &mut Args, flag: &str) -> Result<Option<f64>, ArgsError> {
         Some(raw) => Ok(Some(parse_f64(&raw, flag).map_err(ArgsError::Invalid)?)),
         None => Ok(None),
     }
+}
+
+fn ms_flag(args: &mut Args, flag: &str) -> Result<Option<f64>, ArgsError> {
+    str_flag(args, flag)?.map(|raw| parse_ms(&raw, flag)).transpose().map_err(ArgsError::Invalid)
 }
 
 /// `--selector` / `--ref` / `--text` flags, or a leading positional: a ref
@@ -2249,7 +2267,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
             "--bidi" => config.bidi = true,
             "--timeout-ms" => {
                 let raw = value("--timeout-ms")?;
-                config.timeout_ms = parse_f64(&raw, "--timeout-ms").map_err(ArgsError::Invalid)?;
+                config.timeout_ms = parse_ms(&raw, "--timeout-ms").map_err(ArgsError::Invalid)?;
             }
             "--pretty" => config.pretty = true,
             "--raw" => set_output(&mut config, "raw").map_err(ArgsError::Invalid)?,
@@ -2284,7 +2302,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
             "--download-dir" => config.download_dir = Some(caller_path(value("--download-dir")?)),
             "--wait-ms" => {
                 let raw = value("--wait-ms")?;
-                config.wait_ms = Some(parse_f64(&raw, "--wait-ms").map_err(ArgsError::Invalid)?);
+                config.wait_ms = Some(parse_ms(&raw, "--wait-ms").map_err(ArgsError::Invalid)?);
             }
             "--idle-timeout-s" => {
                 let raw = value("--idle-timeout-s")?;
@@ -2384,7 +2402,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
     match op.as_str() {
         "serve" | "start" => {
             if let Some(raw) = str_flag(&mut args, "--timeout-ms")? {
-                config.timeout_ms = parse_f64(&raw, "--timeout-ms").map_err(ArgsError::Invalid)?;
+                config.timeout_ms = parse_ms(&raw, "--timeout-ms").map_err(ArgsError::Invalid)?;
             }
             if let Some(raw) = str_flag(&mut args, "--idle")? {
                 config.idle_timeout_s = raw
@@ -2398,7 +2416,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
         }
         "mcp" => {
             if let Some(raw) = str_flag(&mut args, "--timeout-ms")? {
-                config.timeout_ms = parse_f64(&raw, "--timeout-ms").map_err(ArgsError::Invalid)?;
+                config.timeout_ms = parse_ms(&raw, "--timeout-ms").map_err(ArgsError::Invalid)?;
             }
             if let Some(extra) = args.front() {
                 return invalid(format!("unexpected argument {extra:?} after mcp"));
@@ -2493,7 +2511,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
         _ => {}
     }
 
-    let timeout_ms = num_flag(&mut args, "--timeout-ms")?;
+    let timeout_ms = ms_flag(&mut args, "--timeout-ms")?;
     let need = |name: &str, what: &str| {
         ArgsError::Invalid(format!("{op} needs {what}\n{}", op_usage(&program, name).unwrap_or_default()))
     };
@@ -2650,7 +2668,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
                 gone: str_flag(&mut args, "--gone")?,
                 js: str_flag(&mut args, "--js")?,
                 frame: str_flag(&mut args, "--frame")?,
-                ms: num_flag(&mut args, "--ms")?,
+                ms: ms_flag(&mut args, "--ms")?,
                 idle: extract_present(&mut args, "--idle")
                     || match str_flag(&mut args, "--load")?.as_deref() {
                         None => false,
@@ -3127,7 +3145,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
                     "cdp --listen takes event names, Domain.event or Domain.* (Network.requestWillBeSent), got {bad:?}"
                 ));
             }
-            let for_ms = num_flag(&mut args, "--for")?;
+            let for_ms = ms_flag(&mut args, "--for")?;
             if let Some(ms) = for_ms {
                 if !(0.0..=CDP_LISTEN_MAX_MS).contains(&ms) {
                     return invalid(format!("cdp --for takes 0 to {CDP_LISTEN_MAX_MS} ms, got {ms}"));
@@ -5582,6 +5600,7 @@ impl Driver {
     /// Run one op, after relaunching the shared browser if it died since the
     /// last one; its outcome says so, and what was lost.
     pub fn run_op(&mut self, command: &Command) -> anyhow::Result<Outcome> {
+        command.check_times()?;
         self.pre_read_before(command);
         self.whole_look_before(command);
         let mut recovered = if self.session.is_shared()
@@ -7763,6 +7782,17 @@ impl Driver {
 /// Anything with a scheme (http:, file:, data:, about:) is left alone.
 /// The op's own `timeout_ms`, if it carries one.
 impl Command {
+    /// The times it was given are ones to wait for (see [`time_ms`]).
+    pub(crate) fn check_times(&self) -> anyhow::Result<()> {
+        let fields = serde_json::to_value(self).unwrap_or_default();
+        for name in ["timeout_ms", "ms", "for_ms"] {
+            if let Some(ms) = fields.get(name).and_then(Value::as_f64) {
+                time_ms(ms, name).map_err(anyhow::Error::msg)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Every element it names.
     fn targets_mut(&mut self) -> Vec<&mut TargetArgs> {
         match self {
@@ -11543,6 +11573,30 @@ mod tests {
         {
             Some(Command::Wait { timeout_ms, ms, .. }) => assert_eq!((timeout_ms, ms), (None, Some(50.0))),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_time_is_zero_to_a_day() {
+        let parses = |words: &[&str]| parse_args(argv(&[&["navigera", "-s", "x"], words].concat())).is_ok();
+        for flag in [
+            &["click", "Go", "--timeout-ms"][..],
+            &["wait", "--ms"],
+            &["cdp", "Page.reload", "--listen", "Page.*", "--for"],
+            &["url", "--wait-ms"],
+            &["start", "--timeout-ms"],
+        ] {
+            for (ms, ok) in [
+                ("0", true),
+                ("1500.5", true),
+                ("60000", true),
+                ("-1", false),
+                ("1e300", false),
+                ("nan", false),
+                ("inf", false),
+            ] {
+                assert_eq!(parses(&[flag, &[ms]].concat()), ok, "{flag:?} {ms}");
+            }
         }
     }
 

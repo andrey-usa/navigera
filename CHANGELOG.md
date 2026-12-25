@@ -20,6 +20,7 @@ What changed in each release of navigera, newest first. A speed links to the ben
 - A click or `ax` could show a page without its data and not say so: when the data came just as the wait ended, when one slow request followed another, and on the second read. The output now names the request that is still open each time.
 - Only the first save to an address was waited for when the server answers saves with no content. Every `PUT`, `PATCH` and `DELETE` is now.
 - `wait --download` and `downloads` gave no path for a file that your own browser saved. They do now.
+- A time below zero, as in `--timeout-ms -1`, ended the session. Now it is an error that says which times are taken: 0 to a day.
 - `downloads --dir` made every download fail in a browser that couldn't write to that folder. It saves in one of its own now, and `wait --download` brings the file into yours.
 - With no locale set, as in many containers, Chrome lost a file whose name has an accent or isn't in Latin letters, and `upload` reported success.
 - `upload` reported success for two files in a field that takes one, and for a folder in a field that takes files. Both are errors now.

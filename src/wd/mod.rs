@@ -854,6 +854,7 @@ impl Driver {
     }
 
     pub fn run_op(&mut self, command: &Command) -> Result<Outcome> {
+        command.check_times()?;
         let mut result = self.dispatch(command)?;
         let dialogs = self.wire.dialogs();
         let mut notes = Vec::new();
