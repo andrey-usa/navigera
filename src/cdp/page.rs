@@ -6355,9 +6355,15 @@ impl Page {
             // unanswered (see STALLED_WAIT).
             if res.as_ref().is_err_and(|e| format!("{e:#}").contains(super::client::NO_ANSWER)) {
                 let stop = self.client.send("Page.stopLoading", json!({}), Some(&self.session_id), STALLED_WAIT).await;
-                if stop.is_err() {
-                    self.stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+                if stop.is_ok() {
+                    // It is the site that doesn't answer, not the browser.
+                    bail!(
+                        "no answer from the site within {} ms: the server may be stuck, or busy with another connection \
+                         (--timeout-ms waits longer)",
+                        timeout.as_millis()
+                    );
                 }
+                self.stalled.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             let res = res?;
             if let Some(error) = res.get("errorText").and_then(Value::as_str) {

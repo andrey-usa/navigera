@@ -163,6 +163,8 @@ fn a_goto_nobody_answers_leaves_the_tab_usable() {
     let s = Session::start("mute");
     let (r, took) = s.run(&["goto", &format!("http://127.0.0.1:{port}/x"), "--timeout-ms", "2000"]);
     assert_eq!(r["ok"], false, "{r}");
+    let said = r["error"].as_str().unwrap();
+    assert!(said.contains("no answer from the site within 2000 ms") && !said.contains("browser"), "{said}");
     assert!(took < Duration::from_secs(8), "goto took {took:?}");
     for op in [&["url"][..], &["ax"], &["eval", "document.title"]] {
         let (r, took) = s.run(op);
