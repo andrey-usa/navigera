@@ -4200,8 +4200,6 @@ struct Crash {
     tabs_fingerprint: Vec<(String, u64)>,
     active: usize,
     storage: Option<Value>,
-    /// The origins `storage` was read from, those that held nothing too.
-    storage_read: Vec<String>,
     /// When `storage` was taken.
     storage_at: Option<Instant>,
     /// When a snapshot was last tried, taken or not.
@@ -4229,7 +4227,6 @@ impl Default for Crash {
             tabs_fingerprint: Vec::new(),
             active: 0,
             storage: None,
-            storage_read: Vec::new(),
             storage_at: None,
             storage_tried: None,
             storage_missed: 0,
@@ -4764,7 +4761,7 @@ impl Driver {
             Some(_) => None,
             None => {
                 let read = self.session.storage_read_within(self.session.nav_timeout())?;
-                self.session.forget_stored(&read.read);
+                self.session.stored_holds(&read);
                 Some(read.state)
             }
         };
@@ -5390,6 +5387,7 @@ impl Driver {
         // storage and left for another site (a log-out) stays cleared.
         match self.session.storage_read_within(STORAGE_EVAL) {
             Ok(read) => {
+                self.session.stored_holds(&read);
                 let mut state = read.state;
                 if !read.unread.is_empty() {
                     if let Some(old) = &self.crash.storage {
@@ -5397,7 +5395,6 @@ impl Driver {
                     }
                 }
                 self.crash.storage = Some(state);
-                self.crash.storage_read = read.read;
                 self.crash.storage_at = Some(Instant::now());
                 self.crash.storage_missed = read.unread.len();
                 if read.unread.is_empty() {
@@ -5462,7 +5459,6 @@ impl Driver {
                 anyhow::bail!("the shared browser is gone and could not be relaunched ({e:#}); this session has ended: run `start` again");
             }
         };
-        self.session.forget_stored(&self.crash.storage_read);
         new.inherit_settings(&self.session);
         let (mut cookies, mut origins) = (0, 0);
         let mut stale_ms = None;

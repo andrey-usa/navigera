@@ -30,7 +30,7 @@ The docs are written anew, reads wait better for slow pages, and `--allow-domain
 - `url` and `get url` always print the address. They said `ok` when the page hadn't moved.
 - `wait --gone` that gives up says what is still there.
 - `show` and `hide` keep the session's settings: mocks, device, time zone, dark mode, init scripts, the page's clock, the answer to dialogs, and `set credentials`. A browser crash keeps them all too. It lost the mocks, the answer to dialogs and the credentials.
-- After a crash, an old `localStorage` value could replace a newer one, and values from `state load` came back after `reset`. Neither happens now.
+- After `state load`, a sign-out didn't hold: the next page had the token in `localStorage` again. Values from the file are put back once now, and win over older ones in the session, as its cookies do. They no longer come back after `reset`, or replace a newer value after a crash.
 - `init-script` listed the `localStorage` values that `state load` had put back, sign-in tokens included.
 - `network` says `not on --allow-domains` for a request the list refused. It said `route`.
 - `network` over chromedriver's BiDi with Chrome 159 could leave out a request that had just been answered.

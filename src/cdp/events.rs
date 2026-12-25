@@ -302,6 +302,21 @@ const ACTION_REQUEST_WINDOW: Duration = Duration::from_secs(1);
 /// or attached it.
 pub type Scope = String;
 
+/// localStorage to put back for one site ([`Shared::stored`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StoredSite {
+    pub origin: String,
+    /// `[{ name, value }, …]`, as a storage state has them.
+    pub items: Value,
+    /// The site has had a page since, and that page the items. They are
+    /// kept, as the site was last seen to hold them, for a new browser (a
+    /// crash, `show`), which starts without them.
+    pub back: bool,
+    /// The scripts that put them into the site's first page: (tab's
+    /// session id, script identifier).
+    pub scripts: Vec<(String, String)>,
+}
+
 #[derive(Default)]
 pub struct Shared {
     /// How dialogs are answered, per scope (the default when unset).
@@ -369,6 +384,12 @@ pub struct Shared {
     pub processed: std::sync::atomic::AtomicU64,
     /// Console, exceptions and network requests per tab.
     pub logs: Mutex<super::logs::Logs>,
+    /// localStorage to put back, per scope and site (`state load`, and a
+    /// session that goes on in another browser). Once for each site: its
+    /// first page gets the items by a script, and the scripts go when that
+    /// page is there. Left in place they would undo a sign-out, by putting
+    /// back on the next page what the last one had removed.
+    pub stored: Mutex<HashMap<Scope, Vec<StoredSite>>>,
     /// Files the pages downloaded (`downloads`, `wait --download`).
     pub downloads: Mutex<super::downloads::Downloads>,
     /// `route` rules per scope, first match wins; requests matching none
@@ -751,6 +772,14 @@ fn record_denial(shared: &Shared, scope: Scope, host: &str) {
     }
 }
 
+/// Remove scripts that run on new documents: (tab's session id, identifier).
+pub(crate) fn remove_scripts(client: &CdpClient, scripts: Vec<(String, String)>) {
+    for (session, id) in scripts {
+        let params = json!({ "identifier": id });
+        client.post_harmless("Page.removeScriptToEvaluateOnNewDocument", params, Some(&session));
+    }
+}
+
 /// A WebSocket or a WebTransport: Chrome announces it and never pauses it.
 /// Where the session's context is closed to its list ([`crate::domains`]),
 /// one to another host fails there, and counts as refused, so that `denied`
@@ -969,8 +998,8 @@ impl Shared {
     }
 
     /// A session goes on in another browser (a crash, `show`, `hide`): its
-    /// routes, credentials and dialog answer come along from `old`, what
-    /// was known on the connection to the one before.
+    /// routes, credentials, dialog answer and stored localStorage come along
+    /// from `old`, what was known on the connection to the one before.
     pub fn take_settings(&self, old: &Shared, from: &str, to: &str) {
         fn copy<T: Clone>(map: &Mutex<HashMap<Scope, T>>, old: &Mutex<HashMap<Scope, T>>, from: &str, to: &str) {
             let value = old.lock().unwrap().get(from).cloned();
@@ -981,11 +1010,18 @@ impl Shared {
         copy(&self.routes, &old.routes, from, to);
         copy(&self.credentials, &old.credentials, from, to);
         copy(&self.policy, &old.policy, from, to);
+        copy(&self.stored, &old.stored, from, to);
+        // The new browser has had none of it yet.
+        for site in self.stored.lock().unwrap().get_mut(to).into_iter().flatten() {
+            (site.back, site.scripts) = (false, Vec::new());
+        }
     }
 
     /// A session moved to a new browser context (`reset`): its routes,
     /// credentials and dialog answer go with it; `keep: false` drops them.
     pub fn move_scope(&self, from: &str, to: &str, keep: bool) {
+        // Storage to put back is storage from before, not a setting.
+        self.stored.lock().unwrap().remove(from);
         fn mv<T>(map: &Mutex<HashMap<Scope, T>>, from: &str, to: &str, keep: bool) {
             let mut m = map.lock().unwrap();
             if let Some(v) = m.remove(from) {
@@ -1054,8 +1090,53 @@ impl Shared {
         }
     }
 
+    /// `origins` of a storage state are to be put back, in place of what
+    /// earlier ones said of the same sites. Returns the scripts of those,
+    /// to remove.
+    pub fn store(&self, scope: &str, origins: &[Value]) -> Vec<(String, String)> {
+        let mut stored = self.stored.lock().unwrap();
+        let sites = stored.entry(scope.to_string()).or_default();
+        let mut gone = Vec::new();
+        for o in origins {
+            let origin = o["origin"].as_str().unwrap_or_default().to_string();
+            if let Some(at) = sites.iter().position(|s| s.origin == origin) {
+                gone.append(&mut sites.remove(at).scripts);
+            }
+            sites.push(StoredSite { origin, items: o["localStorage"].clone(), ..Default::default() });
+        }
+        gone
+    }
+
+    /// `scope` has a page of `origin`, so its stored items are back.
+    /// Returns the scripts that did it, to remove.
+    pub fn stored_is_back(&self, scope: &str, origin: &str) -> Vec<(String, String)> {
+        let mut stored = self.stored.lock().unwrap();
+        let site = stored.get_mut(scope).and_then(|sites| sites.iter_mut().find(|s| s.origin == origin));
+        site.map_or_else(Vec::new, |site| {
+            site.back = true;
+            std::mem::take(&mut site.scripts)
+        })
+    }
+
+    /// The sites that tabs of `scope` are on, and what these hold now: that
+    /// is what a new browser gets, for a site whose items are back. One that
+    /// holds nothing any more (a sign-out) gets nothing.
+    pub fn stored_holds(&self, scope: &str, read: &[String], origins: &[Value]) {
+        let mut stored = self.stored.lock().unwrap();
+        let Some(sites) = stored.get_mut(scope) else { return };
+        sites.retain_mut(|site| {
+            if !site.back || !read.contains(&site.origin) {
+                return true;
+            }
+            let now = origins.iter().find(|o| o["origin"] == site.origin.as_str());
+            site.items = now.map(|o| o["localStorage"].clone()).unwrap_or_default();
+            now.is_some()
+        });
+    }
+
     /// A session closed (a fork): what its scope held goes with it.
     pub fn drop_scope(&self, scope: &str) {
+        self.stored.lock().unwrap().remove(scope);
         self.routes.lock().unwrap().remove(scope);
         self.credentials.lock().unwrap().remove(scope);
         self.policy.lock().unwrap().remove(scope);
@@ -2128,6 +2209,11 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
             }
             let main_frame = shared.sessions.lock().unwrap().get(session).cloned();
             let Some(main_frame) = main_frame else { return };
+            if let Some(frame) = params.get("frame").filter(|f| f["id"] == main_frame.as_str()) {
+                let origin = frame["securityOrigin"].as_str().unwrap_or("");
+                let done = shared.stored_is_back(&shared.scope_of(session), origin);
+                remove_scripts(client, done);
+            }
             // domContentEventFired is page-level (main frame) and has no
             // frameId; frameNavigated carries the frame object.
             let frame =
@@ -2473,6 +2559,53 @@ mod tests {
             "",
             "Script"
         )));
+    }
+
+    /// Stored localStorage is put back once for each site, and again only
+    /// in a new browser or when it is loaded again. `reset` drops it.
+    #[test]
+    fn stored_items_are_put_back_once_for_each_site() {
+        let shared = Shared::default();
+        let state = |site: &str| json!({ "origin": site, "localStorage": [{ "name": "token", "value": "t" }] });
+        let script = |tab: &str, id: &str| (tab.to_string(), id.to_string());
+        let sites = |shared: &Shared, scope: &str| -> Vec<(String, bool)> {
+            let stored = shared.stored.lock().unwrap();
+            stored.get(scope).into_iter().flatten().map(|s| (s.origin.clone(), s.back)).collect()
+        };
+        let (a, b) = ("http://a.test".to_string(), "http://b.test".to_string());
+        shared.store("ctx", &[state(&a), state(&b)]);
+        shared.stored.lock().unwrap().get_mut("ctx").unwrap()[0].scripts = vec![script("1", "7"), script("2", "3")];
+        assert!(shared.stored_is_back("other", &a).is_empty(), "another session's page of that site");
+        assert_eq!(shared.stored_is_back("ctx", &a), [script("1", "7"), script("2", "3")], "in every tab");
+        assert!(shared.stored_is_back("ctx", &a).is_empty());
+        assert_eq!(sites(&shared, "ctx"), [(a.clone(), true), (b.clone(), false)]);
+
+        // What a tab was read to hold replaces what was loaded, once the
+        // site has had it; nothing, and nothing is put back.
+        let holds = |shared: &Shared, scope: &str| -> Vec<String> {
+            let stored = shared.stored.lock().unwrap();
+            stored.get(scope).into_iter().flatten().map(|s| s.items[0]["value"].as_str().unwrap().to_string()).collect()
+        };
+        let newer = |site: &str| json!({ "origin": site, "localStorage": [{ "name": "token", "value": "newer" }] });
+        shared.stored_holds("ctx", &[a.clone(), b.clone()], &[newer(&a), newer(&b)]);
+        assert_eq!(holds(&shared, "ctx"), ["newer", "t"], "b had no page yet");
+        shared.stored_holds("ctx", &["http://else.test".to_string()], &[]);
+        assert_eq!(holds(&shared, "ctx"), ["newer", "t"], "a tab somewhere else says nothing of them");
+        let signed_out = Shared::default();
+        signed_out.take_settings(&shared, "ctx", "");
+        signed_out.stored_is_back("", &a);
+        signed_out.stored_holds("", std::slice::from_ref(&a), &[]);
+        assert_eq!(sites(&signed_out, ""), [(b.clone(), false)]);
+
+        let new_browser = Shared::default();
+        new_browser.take_settings(&shared, "ctx", "");
+        assert_eq!(sites(&new_browser, ""), [(a.clone(), false), (b.clone(), false)]);
+
+        shared.stored.lock().unwrap().get_mut("ctx").unwrap()[1].scripts = vec![script("1", "8")];
+        assert_eq!(shared.store("ctx", &[state(&a), state(&b)]), [script("1", "8")], "replaced: its scripts go");
+        assert_eq!(sites(&shared, "ctx"), [(a, false), (b, false)]);
+        shared.move_scope("ctx", "next", true);
+        assert_eq!((sites(&shared, "ctx"), sites(&shared, "next")), (vec![], vec![]));
     }
 
     /// A WebSocket to a host that is not on the list counts as refused where

@@ -1102,16 +1102,6 @@ struct Clock {
     ids: std::collections::HashMap<String, String>,
 }
 
-/// localStorage to put back (`state load`, and a session that goes on in
-/// another browser): per origin its items, set in every document of that
-/// origin that doesn't have the key; and per tab (target id) the identifier
-/// of the script that does it.
-#[derive(Debug, Default, Clone)]
-struct Stored {
-    origins: Vec<serde_json::Value>,
-    ids: std::collections::HashMap<String, String>,
-}
-
 /// A state read written without waiting (see
 /// [`BrowserSession::post_url_title_and`]), and the tab it went to.
 pub struct PostedRead {
@@ -1189,7 +1179,6 @@ pub struct BrowserSession {
     /// The `clock` (see [`crate::clock`]), if installed: the script that
     /// starts it in a new document, and per tab the identifier to remove it by.
     clock: Clock,
-    stored: Stored,
     /// `screencast start`'s recording, following the active tab.
     screencast: std::sync::Mutex<Option<crate::screencast::Recording>>,
     /// Modifiers held with `keydown` (Shift, Control, Alt, Meta): later
@@ -1343,7 +1332,6 @@ impl BrowserSession {
             init_scripts: Vec::new(),
             init_ids: Default::default(),
             clock: Default::default(),
-            stored: Default::default(),
             screencast: Default::default(),
             held: Default::default(),
             steered: Default::default(),
@@ -1448,7 +1436,6 @@ impl BrowserSession {
             init_scripts: Vec::new(),
             init_ids: Default::default(),
             clock: Default::default(),
-            stored: Default::default(),
             screencast: Default::default(),
             held: Default::default(),
             steered: Default::default(),
@@ -1644,7 +1631,6 @@ impl BrowserSession {
             init_scripts: Vec::new(),
             init_ids: Default::default(),
             clock: Default::default(),
-            stored: Default::default(),
             screencast: Default::default(),
             held: Default::default(),
             steered: Default::default(),
@@ -1771,7 +1757,6 @@ impl BrowserSession {
             init_scripts: Vec::new(),
             init_ids: Default::default(),
             clock: Default::default(),
-            stored: Default::default(),
             screencast: Default::default(),
             held: Default::default(),
             steered: Default::default(),
@@ -2013,10 +1998,8 @@ impl BrowserSession {
             for permission in &self.granted {
                 let _ = self.browser.grant_permission(permission, Some(&context));
             }
-            // A clock belongs to the browser context, as the page's time;
-            // and storage put back is storage from before.
+            // A clock belongs to the browser context, as the page's time.
             self.clock = Clock::default();
-            self.stored = Stored::default();
             // In the user's own browser, behind their windows, as at start.
             let page = if self.in_users_browser() {
                 self.browser.new_window_in(Some("about:blank"), true, Some(&context))
@@ -2118,7 +2101,6 @@ impl BrowserSession {
             init_scripts: Vec::new(),
             init_ids: Default::default(),
             clock: Default::default(),
-            stored: Default::default(),
             screencast: Default::default(),
             held: std::sync::Mutex::new(Vec::new()),
             steered: Default::default(),
@@ -3224,13 +3206,11 @@ impl BrowserSession {
         Ok(StorageRead { state, read, unread })
     }
 
-    /// Put a [`BrowserSession::storage_state`] file back: its cookies now, and
-    /// each origin's localStorage into the tab already on that origin and,
-    /// through a script of navigera's ([`Stored`]), into any document of that
-    /// origin that does not have the key yet, and its passkeys
-    /// (`credentials`) into the authenticator. What it says of an origin
-    /// replaces what an earlier one said. Returns how many cookies, origins
-    /// and passkeys it read.
+    /// Put a [`BrowserSession::storage_state`] file back: its cookies and its
+    /// passkeys (`credentials`) now, and each site's localStorage into the
+    /// tabs that are on it, or into its next page (`put_stored_back`). What
+    /// it says of a site replaces what an earlier one said. Returns how many
+    /// cookies, sites and passkeys it read.
     pub fn load_storage_state(&mut self, state: &serde_json::Value) -> Result<(usize, usize, usize)> {
         let cookies = state.get("cookies").and_then(|c| c.as_array()).cloned().unwrap_or_default();
         for c in &cookies {
@@ -3252,8 +3232,7 @@ impl BrowserSession {
         }
         let origins = state.get("origins").and_then(|o| o.as_array()).cloned().unwrap_or_default();
         if !origins.is_empty() {
-            self.stored.origins.retain(|old| origins.iter().all(|new| new["origin"] != old["origin"]));
-            self.stored.origins.extend(origins.iter().cloned());
+            self.browser.remove_scripts(self.browser.shared().store(&self.scope(), &origins));
             let pages = std::mem::take(&mut self.pages);
             let put = pages.iter().try_for_each(|page| self.put_stored_back(page));
             self.pages = pages;
@@ -3270,44 +3249,60 @@ impl BrowserSession {
         Ok((cookies.len(), origins.len(), passkeys))
     }
 
-    /// Nothing is left to put back for these origins: what they hold was
-    /// read, or that they hold nothing any more (a log-out).
-    pub fn forget_stored(&mut self, origins: &[String]) {
-        self.stored.origins.retain(|o| origins.iter().all(|read| o["origin"] != read.as_str()));
+    /// What tabs were read to hold is what a new browser gets of it, not
+    /// what a storage state once said ([`cdp::Shared::stored_holds`]).
+    pub fn stored_holds(&self, read: &StorageRead) {
+        let origins = read.state["origins"].as_array().map_or(&[][..], Vec::as_slice);
+        self.browser.shared().stored_holds(&self.scope(), &read.read, origins);
     }
 
-    /// The script that puts [`Self::stored`] back into `page`'s documents,
-    /// those open now included, in place of the one before.
-    fn put_stored_back(&mut self, page: &Page) -> Result<()> {
-        let timeout = self.timeout(None);
-        if let Some(id) = self.stored.ids.remove(page.target_id()) {
-            let _ = page.send_cdp(
-                "Page.removeScriptToEvaluateOnNewDocument",
-                serde_json::json!({ "identifier": id }),
-                timeout,
-            );
-        }
-        if self.stored.origins.is_empty() {
+    /// Stored localStorage ([`cdp::Shared::stored`]) into `page`: into the
+    /// document it has, and by a script into the first one of each other
+    /// site. As with its cookies, what was loaded wins over what the
+    /// session had there; other items stay. A frame inside another page can
+    /// load many times before its site has a page, so there an item the
+    /// frame has is the newer one, and is kept.
+    fn put_stored_back(&self, page: &Page) -> Result<()> {
+        let (timeout, scope, shared) = (self.timeout(None), self.scope(), self.browser.shared());
+        let mut sites = shared.stored.lock().unwrap().get(&scope).cloned().unwrap_or_default();
+        sites.retain(|site| !site.back && site.scripts.iter().all(|(tab, _)| tab != page.session_id()));
+        if sites.is_empty() {
             return Ok(());
         }
-        let data = serde_json::to_string(&self.stored.origins)?;
-        // Set-if-absent: what the page itself stores later is kept.
-        let source = format!(
-            "(() => {{ for (const o of {data}) {{ if (o.origin !== location.origin) continue; \
-             try {{ for (const {{ name, value }} of o.localStorage || []) \
-             if (localStorage.getItem(name) === null) localStorage.setItem(name, value); }} catch (e) {{}} }} }})()"
-        );
-        let added = page
-            .send_cdp(
-                "Page.addScriptToEvaluateOnNewDocument",
-                serde_json::json!({ "source": source, "runImmediately": true }),
-                timeout,
-            )
-            .context("the stored localStorage")?;
-        if let Some(id) = added.get("identifier").and_then(|i| i.as_str()) {
-            self.stored.ids.insert(page.target_id().to_string(), id.to_string());
+        let script = |site: &cdp::StoredSite| {
+            let source = format!(
+                "(() => {{ if (location.origin !== {}) return; try {{ for (const {{ name, value }} of {}) \
+                 if (window === top || localStorage.getItem(name) === null) localStorage.setItem(name, value); \
+                 }} catch (e) {{}} }})()",
+                serde_json::json!(site.origin),
+                site.items
+            );
+            serde_json::json!({ "source": source, "runImmediately": true })
+        };
+        let added = page.send_all("Page.addScriptToEvaluateOnNewDocument", sites.iter().map(script), timeout);
+        let mut failed = None;
+        for (site, added) in sites.iter().zip(added) {
+            let id = match added {
+                Ok(added) => added["identifier"].as_str().unwrap_or_default().to_string(),
+                Err(e) => {
+                    failed = Some(e);
+                    continue;
+                }
+            };
+            let script = (page.session_id().to_string(), id);
+            let mut stored = shared.stored.lock().unwrap();
+            let now = stored.get_mut(&scope).and_then(|all| all.iter_mut().find(|s| s.origin == site.origin));
+            match now {
+                Some(site) if !site.back => site.scripts.push(script),
+                // A tab came to the site meanwhile.
+                _ => self.browser.remove_scripts(vec![script]),
+            }
         }
-        Ok(())
+        // The site this tab is on has its page already.
+        let here = "(() => { try { localStorage.length; return location.origin; } catch (e) { return ''; } })()";
+        let here = page.evaluate(here, timeout).unwrap_or_default();
+        self.browser.remove_scripts(shared.stored_is_back(&scope, here.as_str().unwrap_or_default()));
+        failed.map_or(Ok(()), |e| Err(e.context("the stored localStorage")))
     }
 
     /// Remove every `init-script`; returns how many there were.
@@ -5151,9 +5146,6 @@ impl BrowserSession {
         }
         self.set_network_quiet_window(*old.network_quiet_ms.lock().unwrap());
         self.init_scripts = old.init_scripts.clone();
-        // What it had still to put back; the state it saved, loaded next,
-        // says better for the origins it was on.
-        self.stored = Stored { ids: Default::default(), ..old.stored.clone() };
         // Its passkeys come back with that state too, if any.
         self.passkeys = crate::passkey::Passkeys { ids: Default::default(), ..old.passkeys.clone() };
         self.clock.cfg = old.clock.cfg.clone();

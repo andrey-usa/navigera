@@ -7,7 +7,7 @@
 //! `NAVIGERA_REQUIRE_BROWSER=1` / `NAVIGERA_REQUIRE_LIGHTPANDA=1` turn a
 //! missing one into a failure.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
@@ -257,7 +257,8 @@ fn cookies_storage_pdf_init_scripts_and_routes() {
 
 /// `state save` in one session and `state load` in a fresh one: the cookies
 /// (HttpOnly included) and the page's localStorage come back, in the
-/// `{cookies, origins}` storage-state format.
+/// `{cookies, origins}` storage-state format. They come back once: what the
+/// page removes afterwards, as a sign-out does, stays removed.
 #[test]
 fn state_saved_in_one_session_loads_in_another() {
     let Some(site) = edge_site() else { return };
@@ -285,7 +286,82 @@ fn state_saved_in_one_session_loads_in_another() {
         b.ok(&["goto", &format!("{base}/form")]);
         assert!(b.text(&["cookies", "--values"]).contains("sid=s3cret"), "[{engine}]");
         assert_eq!(b.ok(&["storage", "get", "cart"]), "[1,2]", "[{engine}]");
+        for again in [false, true] {
+            if again {
+                // Into the tab that is on the site: the file's items win.
+                b.ok(&["storage", "set", "cart", "[3]"]);
+                b.ok(&["storage", "set", "theme", "dark"]);
+                b.ok(&["state", "load", file]);
+                assert_eq!(b.ok(&["storage", "get", "cart"]), "[1,2]", "[{engine}]");
+                assert_eq!(b.ok(&["storage", "get", "theme"]), "dark", "[{engine}]");
+            }
+            b.ok(&["eval", "localStorage.clear(); 1"]);
+            b.ok(&["goto", &format!("{base}/form?signed-out")]);
+            assert_eq!(b.ok(&["eval", "localStorage.length"]), 0, "[{engine}] it came back (loaded again: {again})");
+        }
+        if engine == "chrome" {
+            b.ok(&["tab-new", &format!("{base}/form")]);
+            assert_eq!(b.ok(&["eval", "localStorage.length"]), 0, "it came back in a new tab");
+        }
         assert!(b.err(&["state", "load", "/nonexistent/state.json"]).contains("state load"), "[{engine}]");
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// Loaded localStorage waits for the site's first page: one that failed to
+/// open (the server is not up yet) is not it, and one opened with a
+/// password in its address is. A frame that comes before it gets the items
+/// too, and keeps what it changed since.
+#[test]
+fn loaded_storage_waits_for_the_first_page_of_its_site() {
+    for (engine, bin) in engines() {
+        // A port nothing listens on yet.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let home = format!("http://127.0.0.1:{port}");
+        let file = std::env::temp_dir().join(format!("nv-first-{engine}-{}.json", std::process::id()));
+        let file = file.to_str().unwrap();
+        let state =
+            json!({ "origins": [{ "origin": home, "localStorage": [{ "name": "token", "value": "loaded" }] }] });
+        std::fs::write(file, state.to_string()).unwrap();
+        let a = Agent::new("first", engine, bin);
+        a.ok(&["state", "load", file]);
+        a.err(&["goto", &home]);
+
+        let page = "<!doctype html><title>shop</title><script>\
+             if (location.pathname === '/around') {\
+               onmessage = e => { window.token = e.data; };\
+               document.write(`<iframe src=\"http://127.0.0.1:${location.port}/frame\"></iframe>`);\
+             } else if (location.pathname === '/frame') {\
+               parent.postMessage(localStorage.token, '*');\
+               localStorage.token = 'newer';\
+             }</script>";
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    let mut request = BufReader::new(stream.try_clone().unwrap());
+                    while request.read_line(&mut line).is_ok_and(|n| n > 2) {
+                        line.clear();
+                    }
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close";
+                    let _ = write!(stream, "{head}\r\nContent-Length: {}\r\n\r\n{page}", page.len());
+                });
+            }
+        });
+        // Lightpanda has one storage for a site, in a frame or not.
+        if engine == "chrome" {
+            for expected in ["loaded", "newer"] {
+                a.ok(&["goto", &format!("http://localhost:{port}/around?{expected}")]);
+                a.ok(&["wait", "--js", "window.token"]);
+                assert_eq!(a.ok(&["eval", "window.token"]), expected);
+            }
+        }
+        a.ok(&["goto", &home.replace("//", "//ada:pw@")]);
+        assert_eq!(a.ok(&["storage", "get", "token"]), "loaded", "[{engine}]");
+        a.ok(&["eval", "localStorage.clear(); 1"]);
+        a.ok(&["goto", &format!("{home}/signed-out")]);
+        assert_eq!(a.ok(&["eval", "localStorage.length"]), 0, "[{engine}] it came back");
         let _ = std::fs::remove_file(file);
     }
 }

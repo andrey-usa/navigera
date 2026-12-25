@@ -764,8 +764,8 @@ fn a_host_nobody_can_reach_closes_and_leaves_the_next_hosts_files() {
 /// What a session had set is still set after a crash: its routes, or a test
 /// with a mocked API would go on against the live one, its credentials and
 /// its answer to dialogs. Stored state comes back as the page last had it,
-/// not as `state load` first gave it: newer, or cleared by a sign-out. A
-/// site not opened yet gets its own.
+/// not as `state load` first gave it: newer, or cleared by a sign-out, also
+/// on a site that no tab is on any more. A site not opened yet gets its own.
 #[test]
 fn a_crash_keeps_what_the_session_had_set() {
     let (true, Some(site)) = (chrome(), site()) else { return };
@@ -774,6 +774,7 @@ fn a_crash_keeps_what_the_session_had_set() {
     let page = format!("{}/effects", site.url);
     let second = page.replace("127.0.0.1", "localhost");
     let signed_out = page.replace("127.0.0.1", "third.localhost");
+    let left = page.replace("127.0.0.1", "fourth.localhost");
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("state.json").display().to_string();
     let origin = |url: &str| url.trim_end_matches("/effects").to_string();
@@ -782,12 +783,17 @@ fn a_crash_keeps_what_the_session_had_set() {
         { "origin": origin(&page), "localStorage": item("first") },
         { "origin": origin(&second), "localStorage": item("second site") },
         { "origin": origin(&signed_out), "localStorage": item("signed in") },
+        { "origin": origin(&left), "localStorage": item("signed in there") },
     ] });
     std::fs::write(&file, state.to_string()).unwrap();
     s.ok(&["state", "load", &file]);
     s.ok(&["route", "**/api/*", "--body", "mocked"]);
     s.ok(&["dialog", "--accept", "--prompt-text", "Ada"]);
     s.ok(&["set", "timezone", "Asia/Tokyo"]);
+    s.ok(&["goto", &left]);
+    assert_eq!(s.ok(&["eval", "localStorage.token"]), "signed in there");
+    s.ok(&["eval", "localStorage.clear(); 1"]);
+    snapshot_missing(0, Instant::now(), &s);
     s.ok(&["goto", &page]);
     assert_eq!(s.ok(&["init-script"]), "(no init scripts)", "stored state is not the user's script");
     s.ok(&["eval", "localStorage.token = 'newest'; 1"]);
@@ -795,10 +801,7 @@ fn a_crash_keeps_what_the_session_had_set() {
     assert_eq!(s.ok(&["eval", "localStorage.token"]), "signed in");
     s.ok(&["eval", "localStorage.clear(); 1"]);
     s.ok(&["tab-select", "0"]);
-    let done = Instant::now();
-    eventually("a storage snapshot after the last command", Duration::from_secs(20), || {
-        snapshot_since(done, &s).is_some()
-    });
+    snapshot_missing(0, Instant::now(), &s);
     kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
     std::thread::sleep(Duration::from_millis(300));
     let (success, r) = after_crash(&s, &["eval", "localStorage.token"]);
@@ -812,6 +815,12 @@ fn a_crash_keeps_what_the_session_had_set() {
     s.ok(&["tab-close"]);
     s.ok(&["goto", &second]);
     assert_eq!(s.ok(&["eval", "localStorage.token"]), "second site");
+    s.ok(&["goto", &left]);
+    assert_eq!(
+        s.ok(&["eval", "localStorage.token ?? 'none'"]),
+        "none",
+        "nor does one on a site left since come undone"
+    );
     // A clean slate has none of it left, and keeps the settings.
     s.ok(&["reset"]);
     s.ok(&["goto", &page]);

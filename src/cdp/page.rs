@@ -5688,6 +5688,14 @@ impl Page {
         Ok(RawCdp { result, events, dropped, lagged })
     }
 
+    /// The same command with each of `all`, written together: they wait for
+    /// one round trip, not for one each.
+    pub fn send_all(&self, method: &str, all: impl Iterator<Item = Value>, timeout: Duration) -> Vec<Result<Value>> {
+        let session = Some(self.session_id.as_str());
+        let posted: Vec<_> = all.map(|params| self.client.post_kept(method, params, session)).collect();
+        posted.into_iter().map(|posted| self.block_on(posted.answer(timeout))).collect()
+    }
+
     /// Send one CDP command to this tab's session.
     pub fn send_cdp(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         self.send(method, params, timeout)

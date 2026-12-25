@@ -654,6 +654,12 @@ impl Browser {
         &self.shared
     }
 
+    /// See [`Shared::stored`]: the scripts of a site whose items are back,
+    /// or are replaced.
+    pub fn remove_scripts(&self, scripts: Vec<(String, String)>) {
+        super::events::remove_scripts(&self.client, scripts);
+    }
+
     /// How dialogs in `scope` (a session's browser context, "" for the
     /// default one) are answered from now on.
     pub fn set_dialog_policy(&self, scope: &str, policy: DialogPolicy) {
