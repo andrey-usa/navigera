@@ -695,6 +695,28 @@ impl Drop for Fixture {
     }
 }
 
+/// Asked for the page's address and title just as the page is replaced,
+/// Chrome refuses. The answer has them all the same, not an empty address.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_replaced_as_it_is_asked_for_its_address_is_asked_again() {
+    let Some(exe) = chrome() else { return };
+    let (_user, profile, port, _) = users_browser(&exe);
+    let relay = Fixture::start("refusing_relay.py", &[port.to_string()]);
+    let site = Fixture::start("again_site.py", &[]);
+    let (_, path) = active_port(profile.path(), Duration::from_secs(5)).unwrap();
+    let s = session_name("refused-read");
+    ok(&s, &["start", "--attach", &format!("ws://127.0.0.1:{}{path}", relay.1)]);
+    let page = format!("http://127.0.0.1:{}/cart?id=refused", site.1);
+    ok(&s, &["goto", &page]);
+    devtools_get(relay.1, "/refuse");
+    let answer = ok(&s, &["url"]);
+    assert_eq!(devtools_get(relay.1, "/refused").as_deref(), Some("1"));
+    assert_eq!(answer["url"], page.as_str(), "{answer}");
+    assert_eq!(answer["title"], "Cart", "{answer}");
+    ok(&s, &["quit"]);
+}
+
 /// The test's Chrome behind a TLS front, as a cloud browser is reached:
 /// the front, and the `wss://` endpoint with `key` in its query.
 #[cfg(target_os = "linux")]

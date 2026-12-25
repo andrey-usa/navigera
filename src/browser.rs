@@ -2823,7 +2823,7 @@ impl BrowserSession {
         };
         got.calls.into_iter().for_each(|call| drop(id(call)));
         let ids: Vec<String> = got.init_scripts.into_iter().filter_map(&mut id).collect();
-        if let Some(clock) = got.clock.and_then(&mut id) {
+        if let Some(clock) = got.clock.and_then(id) {
             self.clock.ids.insert(target.clone(), clock);
         }
         if !ids.is_empty() {
@@ -4192,7 +4192,7 @@ impl BrowserSession {
         &self,
         also: &str,
     ) -> (String, String, Option<serde_json::Value>, Option<crate::docstatus::Doc>) {
-        let v = self.active_tab().evaluate(&cdp::page::tail_js(also), self.timeout(None)).unwrap_or_default();
+        let v = self.active_tab().read_page(&cdp::page::tail_js(also), self.timeout(None)).unwrap_or_default();
         Self::tail_parts(&v)
     }
 

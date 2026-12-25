@@ -4391,9 +4391,14 @@ pub(super) fn domains() -> impl Iterator<Item = &'static str> {
 /// answered.
 fn navigated_away(e: &anyhow::Error) -> bool {
     let m = format!("{e:#}");
-    ["Inspected target navigated or closed", "Execution context was destroyed", "Cannot find context with specified id"]
-        .iter()
-        .any(|s| m.contains(s))
+    [
+        "Inspected target navigated or closed",
+        "Execution context was destroyed",
+        "Cannot find context with specified id",
+        "Cannot find default execution context",
+    ]
+    .iter()
+    .any(|s| m.contains(s))
 }
 
 /// A script text's key among a document's kept functions.
@@ -5342,8 +5347,18 @@ impl Page {
 
     /// The requests a read has given up on, each said once (see
     /// [`Shared::given_up`]).
+    ///
+    /// A page can show what a request brought a moment before the browser
+    /// says that it is done, so that word gets up to 100 ms more.
     pub fn given_up(&self, placeholder: bool) -> Vec<(String, Duration)> {
-        self.shared.given_up(&self.session_id, placeholder)
+        let until = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < until {
+            if self.shared.given_up(&self.session_id, placeholder, false).is_empty() {
+                return Vec::new();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.shared.given_up(&self.session_id, placeholder, true)
     }
 
     /// The wait after an action's own requests, ended on proof instead of
@@ -5782,6 +5797,24 @@ impl Page {
     /// evaluate to their value.
     pub fn evaluate(&self, expression: &str, timeout: Duration) -> Result<Value> {
         self.evaluate_raw(&call_if_function(expression), timeout)
+    }
+
+    /// [`Self::evaluate`] for a read of the page as it is. Asked just as the
+    /// page is replaced, the browser refuses: then the page that comes is
+    /// asked, once it is there.
+    pub fn read_page(&self, expression: &str, timeout: Duration) -> Result<Value> {
+        let asked = Instant::now();
+        let e = match self.evaluate(expression, timeout) {
+            Err(e) => e,
+            read => return read,
+        };
+        let refused = self.is_loading() && asked.elapsed() < Duration::from_secs(2);
+        if super::client::session_gone(&e) || !(navigated_away(&e) || refused) {
+            return Err(e);
+        }
+        self.flush_events(Duration::from_millis(100));
+        let _ = self.settle(POST_COMMIT_WAIT);
+        self.evaluate(expression, timeout)
     }
 
     /// Whether this engine refuses, under `throwOnSideEffect`, what would

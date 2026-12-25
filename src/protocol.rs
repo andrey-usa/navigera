@@ -3985,6 +3985,12 @@ fn page_head(tree: &str) -> (Option<(&str, &str)>, &str) {
     }
 }
 
+/// Whether the state an answer tells of was read as a new page came, before
+/// its title did: the head of its tree has one.
+fn read_early(state: &Value, head: Option<(&str, &str)>) -> bool {
+    state.get("title").is_some_and(|title| title == "") && head.is_some_and(|(title, _)| title != "\"\"")
+}
+
 /// Where the elements of a page are after it loaded again: the refs in
 /// `before` (its tree then) of lines that are the same element in `after`.
 /// Those are the lines of a block (a line and what is nested in it) that is
@@ -5507,7 +5513,11 @@ impl Driver {
         }
         // A reload, a redirect or a new title that came after the state was
         // read, with what the action asked for: read it again.
-        let moved_on = page != shown || page_head(&tree).0 != page_head(&look.tree).0 || short.get("loading").is_some();
+        let head = page_head(&tree).0;
+        let moved_on = page != shown
+            || head != page_head(&look.tree).0
+            || read_early(short, head)
+            || short.get("loading").is_some();
         let short = &if moved_on { self.state_again(command, short) } else { short.clone() };
         let address = self.reported.as_ref().and_then(|r| r["url"].as_str()).unwrap_or_default();
         if !look.is_of(&page, address) || short.get("loading").is_some() || short.get("tab").is_some() {
@@ -11104,6 +11114,15 @@ mod tests {
             let e = batch_steps(line).unwrap_err();
             assert!(e.contains(says) && !e.contains("hunter2"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_title_read_before_the_page_had_it_is_read_again() {
+        let head = |tree| page_head(tree).0;
+        assert!(read_early(&json!({ "title": "" }), head("page \"Cart\" http://h/a\n- heading \"Cart\"")));
+        assert!(!read_early(&json!({ "title": "" }), head("page \"\" http://h/a\n- heading \"Cart\"")));
+        assert!(!read_early(&json!({ "title": "Basket" }), head("page \"Cart\" http://h/a")));
+        assert!(!read_early(&json!({}), head("page \"Cart\" http://h/a")));
     }
 
     #[test]

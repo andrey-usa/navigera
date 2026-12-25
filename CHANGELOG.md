@@ -46,6 +46,7 @@ Passwords stay out of what navigera prints, `--allow-domains` covers what a page
 - After a click that opens a tab which closes at once, as one for a file does, the output says where the session is. It could name the tab that was gone.
 - A page that sent hundreds of events at once could leave a request, a dialog or a new tab waiting for navigera for good.
 - `url` and `get url` always print the address. They said `ok` when the page hadn't moved.
+- An answer read just as one page took the place of another could have an empty address and title. It has the new page's now.
 - `wait --gone` that gives up says what is still there.
 - `show` and `hide` keep the session's settings: mocks, device, time zone, dark mode, init scripts, the page's clock, the answer to dialogs, and `set credentials`. A browser crash keeps them all too. It lost the mocks, the answer to dialogs and the credentials.
 - After `state load`, a sign-out didn't hold: the next page had the token in `localStorage` again. Values from the file are put back once now, and win over older ones in the session, as its cookies do. They no longer come back after `reset`, or replace a newer value after a crash.

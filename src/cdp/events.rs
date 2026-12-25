@@ -1346,7 +1346,9 @@ impl Shared {
     /// The page's own to a URL that was slow before count, as no read waited
     /// for them; an action's to a long poll's URL only while the page shows a
     /// `placeholder`.
-    pub fn given_up(&self, session_id: &str, placeholder: bool) -> Vec<(String, Duration)> {
+    ///
+    /// `tell`: they are said now. Else this only asks which would be.
+    pub fn given_up(&self, session_id: &str, placeholder: bool, tell: bool) -> Vec<(String, Duration)> {
         let mut net = self.net.lock().unwrap();
         let Some(NetState { pending, background_pending, background, slow, told, .. }) = net.get_mut(session_id) else {
             return Vec::new();
@@ -1358,9 +1360,9 @@ impl Shared {
             .filter(|s| s.long())
             .chain(background_pending.values_mut().filter(|s| awaited(s)))
             .filter(|s| !s.told && !s.target.is_empty() && !s.arriving())
-            .filter(|s| s.by_action || told.insert(s.target.clone()))
+            .filter(|s| s.by_action || if tell { told.insert(s.target.clone()) } else { !told.contains(&s.target) })
             .map(|s| {
-                s.told = true;
+                s.told = tell;
                 (s.target.clone(), s.started.elapsed())
             })
             .collect();
@@ -2671,10 +2673,10 @@ mod tests {
             state.pending.insert("b".into(), aged(Duration::from_millis(3200), true));
             state.pending.insert("c".into(), aged(Duration::from_millis(1200), true));
         }
-        let open = shared.given_up("s", false);
+        let open = shared.given_up("s", false, true);
         assert_eq!(open.len(), 2, "{open:?}");
         assert!(open[0].1 > open[1].1);
-        assert!(shared.given_up("s", false).is_empty());
+        assert!(shared.given_up("s", false, true).is_empty());
         // The page asks there again (a refresh on a timer): said already. In
         // a new document it is said anew, and an action's own always is.
         let again = |by_action| {
@@ -2684,12 +2686,12 @@ mod tests {
             state.pending.insert("d".into(), aged(Duration::from_millis(3200), by_action));
         };
         again(false);
-        assert!(shared.given_up("s", false).is_empty());
+        assert!(shared.given_up("s", false, true).is_empty());
         again(true);
-        assert_eq!(shared.given_up("s", false).len(), 1);
+        assert_eq!(shared.given_up("s", false, true).len(), 1);
         shared.net.lock().unwrap().get_mut("s").unwrap().new_document();
         again(false);
-        assert_eq!(shared.given_up("s", false).len(), 1);
+        assert_eq!(shared.given_up("s", false, true).len(), 1);
     }
 
     #[test]
