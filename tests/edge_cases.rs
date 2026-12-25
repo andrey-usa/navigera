@@ -435,6 +435,75 @@ fn relative_paths_resolve_in_the_callers_directory() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The browser takes a file from the disk itself: one too large to be sent
+/// to it, under any name, also when no locale is set. The page hears of it as
+/// when a person picks one, and a field gets nothing it doesn't take.
+#[test]
+fn an_upload_of_any_name_and_size_arrives() {
+    if !chrome_available() {
+        return;
+    }
+    let name = std::env::temp_dir().join(format!("nv-edge-names-{}.sock", std::process::id()));
+    let s = Session { name: name.display().to_string() };
+    let start = Command::new(tool_exe())
+        .args(["--session", &s.name, "start", "--own-browser", "--idle-timeout-s", "120"])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output();
+    assert!(start.as_ref().is_ok_and(|out| out.status.success()), "{start:?}");
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).display().to_string();
+    let (scan, folder) = (path("r\u{e9}sum\u{e9}.bin"), path("\u{e9}t\u{e9}"));
+    std::fs::File::create(&scan).unwrap().set_len(60_000_000).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(dir.path().join("\u{e9}t\u{e9}/note.txt"), "in it").unwrap();
+    s.ok(&["goto", "data:text/html,<input type=file id=one><input type=file id=folder webkitdirectory><p>Text</p>"]);
+    s.ok(&[
+        "eval",
+        "() => { window.heard = []; \
+         for (const e of ['input', 'change']) document.addEventListener(e, (e) => heard.push(e.type, e.isTrusted), true); \
+         window.held = (id) => Promise.all([...document.getElementById(id).files].map((f) => \
+           f.slice(-1).arrayBuffer().then((end) => [f.webkitRelativePath || f.name, f.size, end.byteLength], () => 'unreadable'))) }",
+    ]);
+    let held = |id: &str| s.ok(&["eval", &format!("held('{id}')")]);
+    s.ok(&["upload", "--selector", "#one", &scan]);
+    assert_eq!(held("one"), serde_json::json!([["r\u{e9}sum\u{e9}.bin", 60_000_000, 1]]));
+    assert_eq!(s.ok(&["eval", "heard"]), serde_json::json!(["input", true, "change", true]));
+    s.ok(&["upload", "--selector", "#folder", &folder]);
+    assert_eq!(held("folder"), serde_json::json!([["\u{e9}t\u{e9}/note.txt", 5, 1]]));
+
+    let note = path("\u{e9}t\u{e9}/note.txt");
+    for (field, files, why) in [
+        ("#one", &[&note, &scan][..], "takes one file (no `multiple`), got 2"),
+        ("#one", &[&folder], "takes files, and \u{e9}t\u{e9} is a folder"),
+        ("#folder", &[&note], "takes one folder"),
+        ("p", &[&note], "not an <input type=file> (it is <p>)"),
+    ] {
+        let args: Vec<&str> =
+            ["upload", "--selector", field].into_iter().chain(files.iter().map(|f| f.as_str())).collect();
+        let (r, _) = s.run(&args);
+        assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.contains(why)), "{field}: {r}");
+    }
+    assert_eq!(held("one"), serde_json::json!([["r\u{e9}sum\u{e9}.bin", 60_000_000, 1]]));
+}
+
+/// A link to a file is uploaded under its own name.
+#[cfg(unix)]
+#[test]
+fn an_uploaded_link_keeps_its_name() {
+    if !chrome_available() {
+        return;
+    }
+    let site = start_site();
+    let s = Session::start("link");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("2026-12-24.csv"), "a,b").unwrap();
+    std::os::unix::fs::symlink("2026-12-24.csv", dir.path().join("latest.csv")).unwrap();
+    s.ok(&["goto", &format!("{}/upload", site.base)]);
+    s.ok(&["upload", "--selector", "#f", dir.path().join("latest.csv").to_str().unwrap()]);
+    assert_eq!(s.text("document.getElementById('o').textContent"), "latest.csv:3");
+}
+
 /// `wait --selector` / `--gone` look at every match, not just the first.
 #[test]
 fn wait_considers_every_match() {

@@ -79,6 +79,20 @@ pub fn electron_exit_note(status: Option<std::process::ExitStatus>) -> String {
 pub const HEADLESS_MOUSE: &str =
     "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4";
 
+/// Without a locale, as in many containers, Chrome on Linux can't open a
+/// file whose name isn't ASCII, and an upload of one is lost without a word.
+/// This gives it a locale that changes neither its language nor its formats.
+pub fn any_file_name() -> Option<(&'static str, &'static str)> {
+    // The first one set counts.
+    let locale = ["LC_ALL", "LC_CTYPE", "LANG"].into_iter().find_map(|var| {
+        let locale = std::env::var(var).ok().filter(|locale| !locale.is_empty())?;
+        Some((var, locale))
+    });
+    let (var, locale) = locale.unwrap_or(("LANG", "C".to_string()));
+    let none = cfg!(target_os = "linux") && matches!(locale.as_str(), "C" | "POSIX");
+    none.then_some((if var == "LC_ALL" { var } else { "LC_CTYPE" }, "C.UTF-8"))
+}
+
 /// Launch `exe` headless (or headed) with a fresh profile; return the child,
 /// the profile dir (deleted on drop), and the browser-level WS debugger URL.
 pub fn launch_chrome(
@@ -90,6 +104,7 @@ pub fn launch_chrome(
     let profile_dir = super::profile::temp_profile()?;
 
     let mut cmd = Command::new(exe);
+    cmd.envs(any_file_name());
     if headless {
         cmd.arg("--headless=new").arg(HEADLESS_MOUSE);
     }
@@ -342,6 +357,7 @@ pub fn launch_chrome_pipe(
     let child_out = reply_write.as_raw_fd();
 
     let mut cmd = Command::new(exe);
+    cmd.envs(any_file_name());
     if headless {
         cmd.arg("--headless=new").arg(HEADLESS_MOUSE);
     }

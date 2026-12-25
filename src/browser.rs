@@ -1854,6 +1854,13 @@ impl BrowserSession {
         std::fs::create_dir_all(dir).with_context(|| format!("download directory {}", dir.display()))?;
         // Not `canonicalize` (see `download_dir`).
         let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+        // A browser on another machine saves in a folder there, and
+        // `wait --download` brings the files to this one.
+        let far = self.is_attached() && !self.active_tab().sees_folder(&dir).unwrap_or(true);
+        self.browser.shared().downloads.lock().unwrap().there = far.then(|| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            format!("/tmp/navigera-downloads-{:x}", now.as_micros())
+        });
         self.browser.enable_downloads_in(Some(&dir), self.context.as_deref())?;
         self.downloads_dir = Some(dir.clone());
         Ok(dir)
@@ -1872,8 +1879,13 @@ impl BrowserSession {
     /// `wait --download`: the oldest download whose file name matches `glob`
     /// (`*`, `?`; empty: any) that no earlier wait took, once it finishes
     /// (see [`cdp::downloads::next_for_wait`]). A canceled one is an error,
-    /// and the next wait takes the one after it.
-    pub fn wait_download(&self, glob: &str, timeout_ms: Option<f64>) -> Result<cdp::downloads::Download> {
+    /// and the next wait takes the one after it. One that isn't on this
+    /// machine is brought here; if that can't be, a note says where it is.
+    pub fn wait_download(
+        &self,
+        glob: &str,
+        timeout_ms: Option<f64>,
+    ) -> Result<(cdp::downloads::Download, Option<String>)> {
         let (wait, _) = self.element_budget(timeout_ms.or(Some(self.timeout_ms)));
         let deadline = std::time::Instant::now() + wait;
         loop {
@@ -1884,15 +1896,49 @@ impl BrowserSession {
                 let d = &items[i];
                 self.take_download(d.n);
                 if d.state == "canceled" {
-                    bail!("{}", cdp::downloads::canceled_text(d));
+                    let own = if d.dir.is_none() {
+                        ". A headless browser of yours may save nothing until `downloads --dir <folder>` says where"
+                    } else {
+                        ""
+                    };
+                    bail!("{}{own}", cdp::downloads::canceled_text(d));
                 }
-                return Ok(d.clone());
+                let mut d = d.clone();
+                if d.path.is_some() {
+                    return Ok((d, None));
+                }
+                let Some(there) = d.there.clone() else {
+                    let note = format!("the browser kept {} in its own download folder", d.suggested);
+                    return Ok((d, Some(note)));
+                };
+                return Ok(match self.bring_download(&mut d, &there) {
+                    Ok(()) => (d, None),
+                    Err(e) => {
+                        let note = format!("{} is on the browser's machine, at {there}: {e:#}", d.suggested);
+                        (d, Some(note))
+                    }
+                });
             }
             if std::time::Instant::now() >= deadline {
                 bail!("{}", cdp::downloads::none_text(&items, glob, wait));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Bring a finished download here from the browser's machine, to the
+    /// folder it would be in had the browser been on this one.
+    fn bring_download(&self, d: &mut cdp::downloads::Download, there: &str) -> Result<()> {
+        let dir = d.dir.clone().map_or_else(download_dir, Ok)?;
+        std::fs::create_dir_all(&dir).with_context(|| format!("download directory {}", dir.display()))?;
+        self.active_tab().bring_file(there, d.received.max(d.total), &dir.join(&d.guid))?;
+        let mut all = self.browser.shared().downloads.lock().unwrap();
+        let taken: Vec<_> = all.items.iter().filter_map(|x| x.path.clone()).collect();
+        d.path = cdp::downloads::settle(&dir, &d.guid, &d.suggested, &taken);
+        if let Some(item) = all.items.iter_mut().find(|x| x.n == d.n) {
+            item.path = d.path.clone();
+        }
+        Ok(())
     }
 
     /// A download a wait answered with is not the answer to the next one.

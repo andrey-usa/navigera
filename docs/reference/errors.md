@@ -27,6 +27,7 @@ error: click text "Buy now": no element with text "Buy now" within 500 ms (run `
 | `the element is covered by …` | Something is in front of it. The message names it, with its buttons. [More on this](../concepts/clicks-and-waits.md#something-covers-the-element) |
 | `the element is disabled …` | The page wants something else first, often a field you haven't filled in |
 | `it has no box on screen …` | It's hidden. Open the menu or the section it is in |
+| `the element is not an <input type=file> …` | A button often only opens the file picker. Name the field behind it: `upload --selector "input[type=file]" --file <path>` |
 | `the field is …; a user can't type into it` | It's read-only or disabled. A button or another field may turn it on |
 
 ## Opening a page and waiting

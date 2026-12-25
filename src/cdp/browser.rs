@@ -553,7 +553,9 @@ impl Browser {
     pub fn enable_downloads_in(&self, dir: Option<&std::path::Path>, context: Option<&str>) -> Result<()> {
         let mut params = match dir {
             Some(d) => {
-                json!({ "behavior": "allowAndName", "downloadPath": d.display().to_string(), "eventsEnabled": true })
+                let there = self.shared.downloads.lock().unwrap().there.clone();
+                let path = there.unwrap_or_else(|| d.display().to_string());
+                json!({ "behavior": "allowAndName", "downloadPath": path, "eventsEnabled": true })
             }
             None => json!({ "behavior": "default", "eventsEnabled": true }),
         };

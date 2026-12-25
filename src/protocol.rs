@@ -6817,7 +6817,8 @@ impl Driver {
                 }
                 if let Some(glob) = download {
                     let started = std::time::Instant::now();
-                    let d = s.wait_download(glob, *timeout_ms).map_err(|e| e.context("wait"))?;
+                    let (d, note) = s.wait_download(glob, *timeout_ms).map_err(|e| e.context("wait"))?;
+                    self.aside.notes.extend(note);
                     if [selector, text, url, gone, js].iter().all(|c| c.is_none()) && !*idle {
                         let mut state = self.state_json();
                         state["download"] = d.to_json();
@@ -6899,7 +6900,12 @@ impl Driver {
                 Ok(json!({ "dir": dir.display().to_string() }))
             }
             Command::Downloads { clear, format, dir: None } => {
-                Ok(downloads_answer(&s.downloads(*clear), format.as_deref() == Some("json")))
+                let all = s.downloads(*clear);
+                if let Some(d) = all.iter().find(|d| d.there.is_some() && d.path.is_none() && !d.taken && !*clear) {
+                    let note = format!("{} is on the browser's machine; `wait --download` brings it here", d.suggested);
+                    self.aside.notes.push(note);
+                }
+                Ok(downloads_answer(&all, format.as_deref() == Some("json")))
             }
             Command::Dialog { accept, prompt_text } => {
                 let accept = accept.unwrap_or(true);

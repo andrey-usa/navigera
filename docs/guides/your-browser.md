@@ -96,8 +96,14 @@ The browser runs on another machine, so a few things are different:
 |---|---|
 | `localhost` | The cloud machine, not yours. A site on your computer needs an address the cloud can reach |
 | `quit` | Closes navigera's tabs. The browser runs on, and may cost money, until you end it at the service |
-| Downloads | Stay on the cloud machine |
-| `upload` | Doesn't work yet: the cloud browser can't read a file on your computer |
+| `upload` | Sends what is in your files, up to 50 MB. A folder can't be sent |
+| `wait --download` | Brings the file to your computer, up to 50 MB |
+
+Some cloud browsers save no downloads until you name a folder. Do it once, before the first download:
+
+```sh
+navigera -s cloud downloads --dir .
+```
 
 navigera checks the server's certificate. When it shows the address, it hides every part that may hold the key. If you are behind a proxy, it uses `HTTPS_PROXY` and `NO_PROXY`, as curl does.
 

@@ -38,7 +38,7 @@ Only what you, or the agent you run, direct:
   you install from there.
 - **A remote browser or WebDriver server** you name with `--attach` or
   `--webdriver` (a cloud browser service, a Selenium grid) receives the
-  session's traffic under its own terms.
+  session's traffic, and the files you upload, under its own terms.
 
 ## The AI model you use
 

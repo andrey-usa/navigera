@@ -394,6 +394,7 @@ fn start_profile_browser(
     // A file left by a crashed browser would be read as the new endpoint.
     let _ = std::fs::remove_file(dir.join("DevToolsActivePort"));
     let mut cmd = Command::new(exe);
+    cmd.envs(super::transport::any_file_name());
     // `navigator.webdriver` stays false, as in navigera's own launches: a
     // signed-in profile is the one place a site's bot check matters most.
     // `--no-startup-window`: the session opens its own window, so Chrome's

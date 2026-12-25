@@ -3229,8 +3229,6 @@ fn at_offset(mut p: Value, at: Option<[f64; 2]>) -> Value {
     p
 }
 
-const IDENTITY: &str = "function (el) { return el; }";
-
 /// Auto-wait: resolve the first match for `sel`, polling every 50 ms for up
 /// to `ms` (SPAs render after load; an agent shouldn't have to poll). The
 /// top document first, then open shadow roots and same-origin frames.
@@ -4237,6 +4235,122 @@ pub(crate) fn clickables_of(snap: &Snap) -> ax::Clickables {
 
 fn finder_expr(target: &Target, wait_ms: u128, what: &str) -> String {
     finder_expr_in(target, wait_ms, what, TextMode::Best)
+}
+
+/// How much a browser that can't read this machine's disk is sent for one
+/// upload, and how much of it in one message.
+const SEND_FILES_MAX: u64 = 50_000_000;
+const SEND_FILES_PART: usize = 512 * 1024;
+
+const UPLOAD_GONE: &str = "upload: the element is gone from the page; run `ax` for fresh refs";
+
+/// The field of an `upload`, if it takes what it is given: `count` files, or
+/// a folder of that name.
+const UPLOAD_FIELD: &str = r#"function (el, count, folder) {
+    const no = (why) => { throw new Error('upload: ' + why); };
+    if (el.localName !== 'input' || el.type !== 'file')
+        no('the element is not an <input type=file> (it is <' + el.localName + '>); if it only opens the file picker, name the field behind it: --selector "input[type=file]" --file <path>');
+    if (el.hasAttribute('webkitdirectory')) {
+        if (!folder || count > 1) no('the file input takes one folder (`webkitdirectory`)');
+    } else if (folder) no('the file input takes files, and ' + folder + ' is a folder');
+    else if (count > 1 && !el.hasAttribute('multiple')) no('the file input takes one file (no `multiple`), got ' + count);
+    return el;
+}"#;
+
+/// Whether an input's files are the ones known here (`[size, time of change]`
+/// each) and can be read, and the type the browser gives each.
+const UPLOAD_SEEN: &str = r#"async function (known) {
+    const files = [...this.files];
+    const same = await Promise.all(files.map((f, i) => {
+        const [size, time] = known[i] || [];
+        if (f.size !== size || Math.abs(f.lastModified - time) > 1) return false;
+        return (size ? f.slice(0, 1) : f).arrayBuffer().then(() => true, () => false);
+    }));
+    return { read: files.length === known.length && same.every(Boolean), types: files.map((f) => f.type) };
+}"#;
+
+/// One more part of file `i`, kept as a blob: the browser holds it, not the
+/// page's memory.
+const UPLOAD_PART: &str = r#"function (i, part) {
+    const text = atob(part), bytes = new Uint8Array(text.length);
+    for (let k = 0; k < text.length; k++) bytes[k] = text.charCodeAt(k);
+    (this[i] ||= []).push(new Blob([bytes]));
+}"#;
+
+/// Make the files of their parts and give them to the field, as the file
+/// picker does: `input`, then `change`. Answers how many bytes it holds.
+const UPLOAD_GIVE: &str = r#"function (parts, files) {
+    if (!this.isConnected) throw new Error('upload: the field left the page while the files were being sent; run `ax` and try again');
+    const w = this.ownerDocument.defaultView, list = new w.DataTransfer();
+    files.forEach((f, i) => list.items.add(new w.File(parts[i] || [], f.name, { type: f.type, lastModified: f.time })));
+    this.files = list.files;
+    const size = [...this.files].reduce((sum, f) => sum + f.size, 0);
+    this.dispatchEvent(new w.Event('input', { bubbles: true, composed: true }));
+    this.dispatchEvent(new w.Event('change', { bubbles: true }));
+    return size;
+}"#;
+
+/// Bytes `at` to `ends` of an input's file, as base64; none when the browser
+/// can't read it.
+const BRING_PART: &str = r#"async function (at, ends) {
+    const reader = new FileReader(), file = this.files[0];
+    const url = await new Promise((done) => {
+        if (!file) return done('');
+        reader.onloadend = () => done(reader.result || '');
+        reader.readAsDataURL(file.slice(at, ends));
+    });
+    return url.slice(url.indexOf(',') + 1);
+}"#;
+
+/// A file on this machine that an `upload` hands over.
+#[derive(Clone)]
+struct Handed {
+    /// Where it is, and its name (a link's own, not that of the file it
+    /// leads to).
+    path: String,
+    name: String,
+    size: u64,
+    /// When it was last changed, in ms since 1970.
+    time: i64,
+    folder: bool,
+}
+
+impl Handed {
+    fn of(file: &str) -> Result<Self> {
+        let at = |e: std::io::Error| anyhow::anyhow!("upload: {file}: {e}");
+        let given = std::path::Path::new(file);
+        let path = match (given.parent(), given.file_name()) {
+            (Some(folder), Some(name)) if given.is_symlink() => {
+                let folder = if folder.as_os_str().is_empty() { std::path::Path::new(".") } else { folder };
+                std::fs::canonicalize(folder).map_err(at)?.join(name)
+            }
+            _ => std::fs::canonicalize(given).map_err(at)?,
+        };
+        let about = std::fs::metadata(&path).map_err(at)?;
+        let time = match about.modified().map_err(at)?.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => after.as_millis() as i64,
+            Err(before) => -(before.duration().as_millis() as i64),
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        Ok(Self { path: path.display().to_string(), name, size: about.len(), time, folder: about.is_dir() })
+    }
+
+    /// A file in this folder or below it, if one is soon found.
+    fn file_in(&self) -> Option<Self> {
+        let mut folders = vec![std::path::PathBuf::from(&self.path)];
+        for _ in 0..100 {
+            for entry in std::fs::read_dir(folders.pop()?).ok()?.flatten() {
+                let kind = entry.file_type().ok()?;
+                if kind.is_file() {
+                    return Self::of(&entry.path().display().to_string()).ok();
+                }
+                if kind.is_dir() {
+                    folders.push(entry.path());
+                }
+            }
+        }
+        None
+    }
 }
 
 /// The document a `--frame` chain (`#outer >> #inner`, each an iframe or
@@ -8552,42 +8666,225 @@ impl Page {
         Ok(secret)
     }
 
-    /// Set the files of an `<input type=file>`.
+    /// Set the files of an `<input type=file>`. The browser takes them from
+    /// this machine's disk by their path. One that can't read them there (in
+    /// the cloud, in a container, in a package that keeps to a folder of its
+    /// own) is sent what is in them.
     pub fn upload(&self, target: &Target, files: &[String], wait: Duration, timeout: Duration) -> Result<()> {
-        let files: Vec<String> = files
-            .iter()
-            .map(|f| {
-                std::fs::canonicalize(f)
-                    .map(|p| p.display().to_string())
-                    .map_err(|e| anyhow::anyhow!("upload: {f}: {e}"))
-            })
-            .collect::<Result<_>>()?;
-        let mut params = json!({ "files": files });
-        match target {
-            Target::Ref(node) => params["backendNodeId"] = json!(node),
+        let files: Vec<Handed> = files.iter().map(|f| Handed::of(f)).collect::<Result<_>>()?;
+        let result = self.hand_over(target, &files, wait, timeout);
+        for group in ["nv-upload", "nv-ref"] {
+            self.post("Runtime.releaseObjectGroup", json!({ "objectGroup": group }));
+        }
+        result
+    }
+
+    fn hand_over(&self, target: &Target, files: &[Handed], wait: Duration, timeout: Duration) -> Result<()> {
+        // The field, if it takes these files, as a remote object.
+        let folder = files.iter().find(|f| f.folder).map(|f| f.name.as_str());
+        let asked = [json!(files.len()), json!(folder)];
+        let field = match target {
+            Target::Ref(node) => {
+                let look = format!("function (...asked) {{ return ({UPLOAD_FIELD})(this, ...asked); }}");
+                self.call_on_ref(*node, &look, &asked, false, timeout)?.1.context(UPLOAD_GONE)?
+            }
             _ => {
-                // Find the element (auto-wait), keep it as a remote object.
                 let finder = finder_expr(target, wait_budget_ms(wait, timeout), "upload");
-                let res = self.send(
-                    "Runtime.evaluate",
-                    json!({ "expression": format!("(async () => {{ const el = await {finder}; return ({IDENTITY})(el); }})()"),
-                            "awaitPromise": true, "objectGroup": "nv-upload" }),
+                let [count, folder] = &asked;
+                self.kept(
+                    &format!("(async () => ({UPLOAD_FIELD})(await {finder}, {count}, {folder}))()"),
+                    None,
                     timeout,
-                )?;
-                if let Some(details) = res.get("exceptionDetails") {
-                    bail!("{}", exception_message(details));
-                }
-                let object =
-                    res.get("result").and_then(|r| r.get("objectId")).and_then(Value::as_str).ok_or_else(|| {
-                        anyhow::anyhow!("upload: the element is gone from the page; run `ax` for fresh refs")
-                    })?;
-                params["objectId"] = json!(object);
+                )?
+            }
+        };
+        let (read, types) = self.reads_files(files, timeout)?;
+        if !read {
+            return self.send_files(&field, files, &types);
+        }
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        self.send("DOM.setFileInputFiles", json!({ "files": paths, "objectId": field }), timeout)
+            .map_err(|e| anyhow::anyhow!("upload: {e:#}"))?;
+        Ok(())
+    }
+
+    /// Whether the browser reads these files where they are, and the type it
+    /// gives each, if it gives any. Asked on a file input that isn't in the
+    /// page, so the page hears nothing of it. For a path that isn't there,
+    /// Chrome makes a `File` too, of size 0 and with the time of now, and
+    /// the other engines refuse the command. Not every engine makes one of a
+    /// folder, so a file in it stands for it.
+    fn reads_files(&self, files: &[Handed], timeout: Duration) -> Result<(bool, Vec<String>)> {
+        let asked: Vec<Handed> =
+            files.iter().filter_map(|f| if f.folder { f.file_in() } else { Some(f.clone()) }).collect();
+        if asked.is_empty() {
+            return Ok((true, Vec::new()));
+        }
+        let paths: Vec<&str> = asked.iter().map(|f| f.path.as_str()).collect();
+        let input = match self.files_there(&paths, timeout).map_err(|e| format!("{e:#}")) {
+            Ok(input) => input,
+            // -32601: the browser has no such command, for no file.
+            Err(e) if e.contains("the browser refused DOM.setFileInputFiles") && !e.contains("-32601") => {
+                return Ok((false, Vec::new()));
+            }
+            Err(e) => bail!("upload: {e}"),
+        };
+        let known: Vec<Value> = asked.iter().map(|f| json!([f.size, f.time])).collect();
+        let seen = self.call_on(&input, UPLOAD_SEEN, json!([{ "value": known }]), timeout)?;
+        let types = seen["types"].as_array().into_iter().flatten();
+        Ok((seen["read"] == true, types.map(|t| t.as_str().unwrap_or_default().to_string()).collect()))
+    }
+
+    /// Give the field files made in the page of what is in ours: for a
+    /// browser that can't read them on this machine's disk.
+    fn send_files(&self, field: &str, files: &[Handed], types: &[String]) -> Result<()> {
+        if let Some(folder) = files.iter().find(|f| f.folder) {
+            bail!(
+                "upload: the browser can't read this machine's disk, and a folder can't be sent to it: {}",
+                folder.name
+            );
+        }
+        let size: u64 = files.iter().map(|f| f.size).sum();
+        if size > SEND_FILES_MAX {
+            let what = match files {
+                [one] => format!("{} ({} MB) is", one.name, size.div_ceil(1_000_000)),
+                _ => format!("these {} files ({} MB) are", files.len(), size.div_ceil(1_000_000)),
+            };
+            bail!(
+                "upload: the browser can't read this machine's disk, and {what} too much to send to it: \
+                 {} MB at most",
+                SEND_FILES_MAX / 1_000_000
+            );
+        }
+        // The parts wait in an array that only this call knows of.
+        let object = self.send(
+            "Runtime.callFunctionOn",
+            json!({ "objectId": field, "functionDeclaration": "function () { return []; }", "objectGroup": "nv-upload" }),
+            CMD_TIMEOUT,
+        )?;
+        let parts = object.pointer("/result/objectId").and_then(Value::as_str).unwrap_or_default().to_string();
+        for (i, f) in files.iter().enumerate() {
+            use base64::Engine as _;
+            use std::io::Read as _;
+            let at = |e: std::io::Error| anyhow::anyhow!("upload: {}: {e}", f.path);
+            let mut file = std::fs::File::open(&f.path).map_err(at)?;
+            let mut left = f.size;
+            while left > 0 {
+                // A file that has shrunk ends too early: that is an error.
+                let mut part = vec![0; left.min(SEND_FILES_PART as u64) as usize];
+                file.read_exact(&mut part).map_err(at)?;
+                left -= part.len() as u64;
+                let part = base64::engine::general_purpose::STANDARD.encode(&part);
+                self.call_on(&parts, UPLOAD_PART, json!([{ "value": i }, { "value": part }]), CMD_TIMEOUT)?;
             }
         }
-        let result = self.send("DOM.setFileInputFiles", params, timeout);
-        let _ = self.send("Runtime.releaseObjectGroup", json!({ "objectGroup": "nv-upload" }), timeout);
-        result.map_err(|e| anyhow::anyhow!("upload: {e:#} (is it an <input type=file>?)"))?;
+        let kind = |i: usize| match types.get(i) {
+            Some(told) if types.len() == files.len() => told,
+            _ => crate::http::media_type(&files[i].name).unwrap_or_default(),
+        };
+        let about: Vec<Value> =
+            files.iter().enumerate().map(|(i, f)| json!({ "name": f.name, "type": kind(i), "time": f.time })).collect();
+        let given =
+            self.call_on(field, UPLOAD_GIVE, json!([{ "objectId": parts }, { "value": about }]), CMD_TIMEOUT)?;
+        if given.as_u64() != Some(size) {
+            bail!("upload: the page didn't take the files (its field holds {given} bytes of {size})");
+        }
         Ok(())
+    }
+
+    /// A file input with files of the browser's own disk, as a remote object
+    /// of the group `nv-upload`. It is in no page, and in a world of
+    /// navigera's own where there is one, so the page can't look into them.
+    fn files_there(&self, paths: &[&str], timeout: Duration) -> Result<String> {
+        let world = self.send(
+            "Page.createIsolatedWorld",
+            json!({ "frameId": self.target_id, "worldName": "navigera" }),
+            timeout,
+        );
+        let world = world.ok().and_then(|w| w["executionContextId"].as_i64());
+        let input = self.kept(
+            "(() => { const i = document.createElementNS('http://www.w3.org/1999/xhtml', 'input'); \
+             i.type = 'file'; i.multiple = true; return i; })()",
+            world,
+            timeout,
+        )?;
+        self.send("DOM.setFileInputFiles", json!({ "files": paths, "objectId": input }), timeout)?;
+        Ok(input)
+    }
+
+    /// Whether the browser sees what is in `folder` on this machine.
+    pub fn sees_folder(&self, folder: &std::path::Path) -> Result<bool> {
+        let file = folder.join(format!(".navigera-{}", std::process::id()));
+        std::fs::write(&file, "?")?;
+        let sees = Handed::of(&file.display().to_string()).and_then(|f| self.reads_files(&[f], CMD_TIMEOUT));
+        let _ = std::fs::remove_file(&file);
+        self.post("Runtime.releaseObjectGroup", json!({ "objectGroup": "nv-upload" }));
+        Ok(sees?.0)
+    }
+
+    /// Copy a file of `size` bytes from the browser's disk, where it is
+    /// `there`, to `to` on this one.
+    pub fn bring_file(&self, there: &str, size: u64, to: &std::path::Path) -> Result<()> {
+        if size > SEND_FILES_MAX {
+            bail!(
+                "{} MB is too much to bring here ({} MB at most)",
+                size.div_ceil(1_000_000),
+                SEND_FILES_MAX / 1_000_000
+            );
+        }
+        let copy = || -> Result<()> {
+            use base64::Engine as _;
+            use std::io::Write as _;
+            let input = self.files_there(&[there], CMD_TIMEOUT)?;
+            let mut file = std::fs::File::create(to)?;
+            let mut at = 0;
+            while at < size {
+                let ends = (at + SEND_FILES_PART as u64).min(size);
+                let part =
+                    self.call_on(&input, BRING_PART, json!([{ "value": at }, { "value": ends }]), CMD_TIMEOUT)?;
+                let part = base64::engine::general_purpose::STANDARD.decode(part.as_str().unwrap_or_default())?;
+                if part.len() as u64 != ends - at {
+                    bail!("the browser can't read it");
+                }
+                file.write_all(&part)?;
+                at = ends;
+            }
+            Ok(())
+        };
+        let copied = copy();
+        self.post("Runtime.releaseObjectGroup", json!({ "objectGroup": "nv-upload" }));
+        if copied.is_err() {
+            let _ = std::fs::remove_file(to);
+        }
+        copied
+    }
+
+    /// Evaluate `expression` (in `world`, or the page's own) and keep what
+    /// it gives there, as a remote object of the group `nv-upload`.
+    fn kept(&self, expression: &str, world: Option<i64>, timeout: Duration) -> Result<String> {
+        let mut params = json!({ "expression": expression, "awaitPromise": true, "objectGroup": "nv-upload" });
+        if let Some(world) = world {
+            params["contextId"] = json!(world);
+        }
+        let res = self.send("Runtime.evaluate", params, timeout)?;
+        if let Some(details) = res.get("exceptionDetails") {
+            bail!("{}", exception_message(details));
+        }
+        let object = res.pointer("/result/objectId").and_then(Value::as_str);
+        object.map(str::to_string).ok_or_else(|| anyhow::anyhow!(UPLOAD_GONE))
+    }
+
+    /// Call `function` on a kept object; `args` as the protocol has them.
+    fn call_on(&self, object: &str, function: &str, args: Value, timeout: Duration) -> Result<Value> {
+        let res = self.send(
+            "Runtime.callFunctionOn",
+            json!({ "objectId": object, "functionDeclaration": function, "arguments": args, "returnByValue": true, "awaitPromise": true }),
+            timeout,
+        )?;
+        if let Some(details) = res.get("exceptionDetails") {
+            bail!("{}", exception_message(details));
+        }
+        Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
     }
 
     /// First matching element's textContent, if present.

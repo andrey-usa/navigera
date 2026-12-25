@@ -7,6 +7,20 @@ What changed in each release of navigera, newest first. A speed links to the ben
 ### Security
 
 - A key in the path of a cloud browser's address, as in `wss://browser.example.com/KEY/session`, was printed by `start`, `status` and errors, and kept in the session's files. It no longer is. Neither is a key in an address with a slip in it, such as a missing `wss://`.
+- A hostile browser that you attached to could name a download so that another file of yours was moved into your download folder. No such name leads out of the folder now.
+
+### Added
+
+- `upload` works in a browser that can't read your disk: one in the cloud, on another machine or in a container. navigera sends it what is in the files, up to 50 MB. Until now a page in Chrome got an empty file, and `upload` reported success.
+- `wait --download` brings the file here when the browser saved it on another machine, up to 50 MB.
+
+### Fixed
+
+- `wait --download` and `downloads` gave no path for a file that your own browser saved. They do now.
+- `downloads --dir` made every download fail in a browser that couldn't write to that folder. It saves in one of its own now, and `wait --download` brings the file into yours.
+- With no locale set, as in many containers, Chrome lost a file whose name has an accent or isn't in Latin letters, and `upload` reported success.
+- `upload` reported success for two files in a field that takes one, and for a folder in a field that takes files. Both are errors now.
+- `upload` gives a link its own name, not that of the file it leads to.
 
 ## [0.22.0] - 2026-12-25
 

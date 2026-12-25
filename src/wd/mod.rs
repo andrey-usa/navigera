@@ -355,7 +355,7 @@ pub const PICKED: &str = "window[Symbol.for('navigera.picked')]";
 /// Keep a file input for [`PICKED`], after checking it can take `count`
 /// files.
 const PICK_FILE_INPUT: &str = r#"function (el, count) {
-    if (!(el instanceof el.ownerDocument.defaultView.HTMLInputElement) || el.type !== 'file') throw new Error('the element is not an <input type=file> (it is <' + el.localName + '>); `ax` shows the file input, or click what opens the chooser');
+    if (!(el instanceof el.ownerDocument.defaultView.HTMLInputElement) || el.type !== 'file') throw new Error('the element is not an <input type=file> (it is <' + el.localName + '>); if it only opens the file picker, name the field behind it: --selector "input[type=file]" --file <path>');
     if (count > 1 && !el.multiple) throw new Error('the file input takes one file (no `multiple`), got ' + count);
     window[Symbol.for('navigera.picked')] = el;
     return true;
