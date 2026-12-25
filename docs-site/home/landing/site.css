@@ -2,7 +2,8 @@
 :root{color-scheme:light dark;
 --paper:light-dark(#fff,#0a1d21);--tile:light-dark(#f0eee6,#0f282d);--ink:light-dark(#0e2a30,#eef2ee);--soft:light-dark(#475d61,#a9bdbd);
 --teal:light-dark(#03787e,#58bfc3);--on-teal:light-dark(#fff,#0a1d21);--line:light-dark(#d3d1c6,#29464b);
---signal:#ee6c3e;--term:#0e2a30;--term-ink:#dfe9e6;--term-soft:#93abab;--term-new:#7fd6d0;
+--signal:#ee6c3e;--term:#0e2a30;--term-ink:#dfe9e6;--term-soft:#93abab;--term-new:#7fd6d0;--term-word:#f2b48f;--term-line:#3d5c61;--term-over:#1b3d43;
+--note:light-dark(#eaf4f4,#10313a);--warn:light-dark(#fdf0e9,#37231a);--warn-edge:light-dark(#d9541f,#f08a62);
 --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
