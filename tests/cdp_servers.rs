@@ -475,3 +475,42 @@ fn a_refused_start_leaves_no_obscura() {
     let running = String::from_utf8_lossy(&ps.stdout);
     assert_eq!(running.lines().find(|l| l.contains(own.to_str().unwrap())), None, "still running");
 }
+
+/// What an engine keeps in the temp directory goes with it: Moli has the
+/// cookies and pages of a session there, and leaves them however it ends.
+#[cfg(unix)]
+fn leaves_nothing(engine: &'static str) {
+    let Some(bin) = binary(engine) else {
+        eprintln!("skipping: no {engine} binary");
+        return;
+    };
+    let Some(site) = acme() else {
+        eprintln!("skipping: no python for the fixture site");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let page = Command::new(tool_exe())
+        .args(["--engine", engine, "--chromium"])
+        .arg(bin)
+        .args(["goto", &site.base])
+        .env("TMPDIR", temp.path())
+        .env("NAVIGERA_PROFILE_DIR", temp.path())
+        .output()
+        .expect("run navigera");
+    assert!(page.status.success(), "{page:?}");
+    // `navigera-<uid>` itself is for sessions.
+    let find = Command::new("find").arg(temp.path()).args(["-mindepth", "1", "!", "-name", "navigera-[0-9]*"]).output();
+    assert_eq!(String::from_utf8_lossy(&find.expect("run find").stdout), "", "left behind");
+}
+
+#[cfg(unix)]
+#[test]
+fn obscura_leaves_nothing_in_the_temp_directory() {
+    leaves_nothing("obscura");
+}
+
+#[cfg(unix)]
+#[test]
+fn moli_leaves_nothing_in_the_temp_directory() {
+    leaves_nothing("moli");
+}

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use super::client::CdpClient;
 use super::events::{self, DialogPolicy, Shared};
 use super::page::Page;
+use super::profile::Profile;
 use super::transport::{self, LaunchedChrome};
 use crate::browser::CdpServer;
 use crate::owned::Owned;
@@ -102,11 +103,12 @@ pub struct Browser {
     handle: tokio::runtime::Handle,
     client: CdpClient,
     child: Mutex<Option<Owned>>,
-    /// Kept alive for the session; the temp profile is deleted by `close`
-    /// (or on drop). `None` for engines that need no profile (Lightpanda).
-    profile_dir: Mutex<Option<tempfile::TempDir>>,
+    /// Kept alive for the session; deleted by `close` (or on drop). `None`
+    /// for an Electron app and for a browser someone else runs.
+    profile_dir: Mutex<Option<Profile>>,
     ws_url: String,
-    /// Chrome's stderr tail (pipe launches), for "why did it die" errors.
+    /// The tail of its stderr (not for Chrome on a WebSocket), for "why did
+    /// it die" errors.
     stderr: Option<transport::StderrTail>,
     /// Dialog log, popups and per-tab navigation state (see `events`).
     shared: Arc<Shared>,
@@ -116,59 +118,38 @@ pub struct Browser {
     node_client: Mutex<Option<CdpClient>>,
 }
 
-/// The last lines of a server's output file, for "why did it die" errors.
-fn log_tail(path: &std::path::Path) -> String {
-    std::fs::read_to_string(path)
-        .map(|s| {
-            let lines: Vec<&str> = s.lines().collect();
-            let start = lines.len().saturating_sub(30);
-            lines[start..].join("\n")
-        })
-        .unwrap_or_default()
-}
-
-/// Spawn a CDP server engine and wait for its `/json/version` endpoint.
-/// If the server process exits before it listens, fail at once with its
-/// exit status and the last lines of its output — no 60 s wait for a
-/// process that is already dead. That is the whole point: a bad flag (an
-/// old Moli rejecting `--realtime`) or a missing library shows up in under
-/// a second instead of after the full timeout.
+/// Start a CDP server engine and wait for its `/json/version` endpoint.
+/// One that exits before it listens fails at once, with its exit status and
+/// the last lines it printed: a bad flag (an old Moli rejecting
+/// `--realtime`) or a missing library shows up in under a second instead
+/// of after the full timeout. Its temp directory is `temp`.
 fn try_launch_server(
     program: &str,
     args: &[String],
     server: CdpServer,
     port: u16,
-    log_path: &std::path::Path,
-) -> Result<(Owned, String)> {
-    let log_file = crate::session::create_log(log_path).ok();
-    let log_file_err = log_file.as_ref().and_then(|f| f.try_clone().ok());
+    temp: &std::path::Path,
+) -> Result<(Owned, transport::StderrTail, String)> {
+    let line = format!("`{program} {}`", args.join(" "));
     let mut cmd = std::process::Command::new(program);
     cmd.args(args)
         .envs(serve_env(server).iter().copied())
-        .stdin(std::process::Stdio::null())
-        .stdout(log_file.map(std::process::Stdio::from).unwrap_or(std::process::Stdio::null()))
-        .stderr(log_file_err.map(std::process::Stdio::from).unwrap_or(std::process::Stdio::null()));
-    let mut child = Owned::spawn_tied(&mut cmd).with_context(|| format!("spawn `{program} {}`", args.join(" ")))?;
+        .envs(TEMP_VARS.iter().map(|var| (var, temp)))
+        // Its last lines go into error messages.
+        .env("NO_COLOR", "1");
+    let (mut child, output) = transport::spawn_server(cmd).with_context(|| format!("spawn {line}"))?;
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
-        match transport::poll_ws_url_standalone(port, Duration::from_millis(250)) {
-            Ok(url) => return Ok((child, url)),
-            Err(e) => {
-                if let Some(status) = child.exited() {
-                    let tail = log_tail(log_path);
-                    anyhow::bail!(
-                        "`{program} {}` exited ({status}) before listening on 127.0.0.1:{port}\nlog tail ({log_path:?}):\n{tail}",
-                        args.join(" ")
-                    );
-                }
-                if std::time::Instant::now() >= deadline {
-                    let tail = log_tail(log_path);
-                    anyhow::bail!(
-                        "`{program} {}` did not come up on 127.0.0.1:{port}: {e:#}\nlog tail ({log_path:?}):\n{tail}",
-                        args.join(" ")
-                    );
-                }
-            }
+        let e = match transport::poll_ws_url_standalone(port, Duration::from_millis(250)) {
+            Ok(url) => return Ok((child, output, url)),
+            Err(e) => e,
+        };
+        if let Some(status) = child.exited() {
+            let said = output.last_words();
+            anyhow::bail!("{line} exited ({status}) before listening on 127.0.0.1:{port}; it said:\n{said}");
+        }
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!("{line} did not come up on 127.0.0.1:{port}: {e:#}; it said:\n{}", output.tail());
         }
     }
 }
@@ -186,20 +167,14 @@ impl Browser {
         let port = free_port().with_context(|| format!("pick a free port for {name} serve"))?;
         let program = bin.to_string();
         let args = serve_args(server, port);
-        // Write child output to a temp file for diagnostics (not piped to avoid
-        // the pipe-buffer deadlock). The file is read only on poll failure.
-        // In this user's own temp directory and never through a link: the
-        // name is guessable, and the shared temp directory is anyone's.
-        let log_path = crate::session::private_temp_dir()
-            .unwrap_or_else(|_| std::env::temp_dir())
-            .join(format!("{name}-serve-{port}.log"));
+        let temp = super::profile::temp_profile()?;
         // Old Moli (before 1.1.28) rejects --realtime at startup: run it
         // once more with --layout only. It still works; the probe falls
         // back to the 1x1 refresh for layout.
-        let (child, ws_url) = match try_launch_server(&program, &args, server, port, &log_path) {
+        let (child, output, ws_url) = match try_launch_server(&program, &args, server, port, temp.path()) {
             Ok(v) => v,
             Err(e) => {
-                if server == CdpServer::Moli && rejects_realtime(&log_tail(&log_path)) {
+                if server == CdpServer::Moli && rejects_realtime(&format!("{e:#}")) {
                     let version = moli_version(&program);
                     let who = if version.is_empty() { "Moli".to_string() } else { format!("Moli {version}") };
                     // Unconditional, not timing::log: this is a one-time
@@ -210,12 +185,13 @@ impl Browser {
                         "[browser] {who} has no --realtime: started with --layout; layouts are refreshed by a 1x1 screenshot; update Moli to 1.1.28+"
                     );
                     let fallback = moli_serve_args_layout_only(port);
-                    try_launch_server(&program, &fallback, server, port, &log_path)?
+                    try_launch_server(&program, &fallback, server, port, temp.path())?
                 } else {
                     return Err(e);
                 }
             }
         };
+        temp.record_browser(child.id());
         crate::timing::log(&format!("[browser] {name} serve on 127.0.0.1:{port} -> {ws_url}"));
         let client = handle.block_on(CdpClient::connect(&ws_url)).with_context(|| format!("connect to {name}"))?;
         if !server.single_target() {
@@ -225,7 +201,8 @@ impl Browser {
             // dialogs are announced, whether its layout follows the page,
             // whether its tree holds shadow roots and whether its press
             // reaches into them is asked with its first tab.
-            let browser = Self::finish(handle, client, Some(child), None, ws_url);
+            let mut browser = Self::finish(handle, client, Some(child), Some(temp), ws_url);
+            browser.stderr = Some(output);
             let _ = browser.shared.engine.set(server_title(server));
             browser.shared.dialogs_mode.store(events::DIALOGS_ASK, std::sync::atomic::Ordering::Relaxed);
             browser.shared.layout_mode.store(events::LAYOUT_ASK, std::sync::atomic::Ordering::Relaxed);
@@ -241,9 +218,9 @@ impl Browser {
             handle: handle.clone(),
             client,
             child: Mutex::new(Some(child)),
-            profile_dir: Mutex::new(None),
+            profile_dir: Mutex::new(Some(temp)),
             ws_url,
-            stderr: None,
+            stderr: Some(output),
             shared,
             node_ws: None,
             node_client: Mutex::new(None),
@@ -433,7 +410,7 @@ impl Browser {
         handle: &tokio::runtime::Handle,
         client: CdpClient,
         child: Option<Owned>,
-        profile_dir: Option<tempfile::TempDir>,
+        profile_dir: Option<Profile>,
         ws_url: String,
     ) -> Self {
         let shared = Arc::new(Shared::default());
@@ -1055,7 +1032,7 @@ impl Browser {
             return;
         };
         child.end();
-        let deleted = cfg!(unix) && profile.as_ref().is_none_or(|p| std::fs::remove_dir_all(p.path()).is_ok());
+        let deleted = cfg!(unix) && profile.as_ref().is_none_or(Profile::delete);
         if deleted {
             std::thread::spawn(move || drop(child));
         } else {
@@ -1077,6 +1054,9 @@ impl Drop for Browser {
         }
     }
 }
+
+/// Where a program is told to put its temporary files.
+const TEMP_VARS: &[&str] = if cfg!(windows) { &["TMP", "TEMP"] } else { &["TMPDIR"] };
 
 /// Environment for `lightpanda serve`: no usage telemetry.
 const LIGHTPANDA_ENV: &[(&str, &str)] = &[("LIGHTPANDA_DISABLE_TELEMETRY", "1")];
@@ -1129,8 +1109,8 @@ fn moli_serve_args_layout_only(port: u16) -> Vec<String> {
 
 /// clap's rejection of an unknown `--realtime` flag, as Moli before 1.1.28
 /// prints it: `error: unexpected argument '--realtime' found`.
-fn rejects_realtime(log_tail: &str) -> bool {
-    log_tail.contains("unexpected argument '--realtime'")
+fn rejects_realtime(said: &str) -> bool {
+    said.contains("unexpected argument '--realtime'")
 }
 
 /// Moli's version (`moli 1.1.27` -> `1.1.27`); best effort, empty when the
@@ -1295,8 +1275,8 @@ mod tests {
     fn a_server_that_exits_before_listening_fails_at_once() {
         let bin = fake_engine(
             "fake-engine-exits",
-            "#!/bin/sh\necho 'fake engine: cannot start (test)' >&2\nexit 2\n",
-            "@echo off\r\necho fake engine: cannot start (test) 1>&2\r\nexit /b 2\r\n",
+            "#!/bin/sh\necho \"fake engine: cannot start in <$TMPDIR>\" >&2\nexit 2\n",
+            "@echo off\r\necho fake engine: cannot start in ^<%TEMP%^> 1>&2\r\nexit /b 2\r\n",
         );
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let started = std::time::Instant::now();
@@ -1308,7 +1288,13 @@ mod tests {
         // for a slow Windows runner (cmd.exe spawn measured 2.02 s).
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
         let msg = format!("{err:#}");
-        assert!(msg.contains("fake engine: cannot start (test)"), "{msg}");
+        let temp = msg.split("fake engine: cannot start in <").nth(1).and_then(|m| m.split('>').next());
+        let temp = std::path::Path::new(temp.unwrap_or_else(|| panic!("{msg}")));
+        assert!(
+            temp.display().to_string().contains(super::super::profile::PREFIX),
+            "a temp directory of its own: {msg}"
+        );
+        assert!(!temp.exists(), "left behind: {}", temp.display());
         // ExitStatus displays as "exit status: 2" on Unix, "exit code: 2"
         // on Windows.
         assert!(msg.contains("exit status: 2") || msg.contains("exit code: 2"), "{msg}");

@@ -131,6 +131,52 @@ fn server_state(base: &str) -> Value {
     serde_json::from_str(&body[body.find("\r\n\r\n").expect("http body") + 4..]).expect("state json")
 }
 
+/// A crash says what Lightpanda printed last. `NAVIGERA_CHROME_LOG` keeps all
+/// of it, and nothing stays in the temp directory.
+#[cfg(unix)]
+#[test]
+fn a_crash_of_lightpanda_is_quoted() {
+    use std::io::Write as _;
+    let Some(bin) = lightpanda() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let mut serve = Command::new(tool_exe())
+        .args(["serve", "--engine", "lightpanda", "--chromium"])
+        .arg(&bin)
+        .env("TMPDIR", temp.path())
+        .env("NAVIGERA_PROFILE_DIR", temp.path())
+        .env("NAVIGERA_CHROME_LOG", log.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut answers = BufReader::new(serve.stdout.take().unwrap());
+    let mut ask = |serve: &mut Child| {
+        writeln!(serve.stdin.as_mut().unwrap(), r#"{{"id":1,"op":"eval","expression":"document.title"}}"#).unwrap();
+        let mut answer = String::new();
+        answers.read_line(&mut answer).unwrap();
+        answer
+    };
+    ask(&mut serve);
+    let ps = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output().expect("run ps");
+    let ps = String::from_utf8(ps.stdout).unwrap();
+    let us = serve.id().to_string();
+    let engine = ps.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|p| p[1] == us).unwrap()[0];
+    assert!(Command::new("kill").args(["-SEGV", engine]).status().unwrap().success());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let answer: Value = serde_json::from_str(&ask(&mut serve)).unwrap();
+    let error = answer["error"].as_str().unwrap_or_else(|| panic!("{answer}"));
+    let said = error.split("its stderr ends with:\n").nth(1).unwrap_or_else(|| panic!("{error}"));
+    let last = said.lines().last().unwrap().split(");").next().unwrap();
+    let all = std::fs::read_to_string(log.path()).unwrap();
+    assert!(!last.is_empty() && all.trim_end().ends_with(last), "{error}\n\nThe log:\n{all}");
+    drop(serve.stdin.take());
+    serve.wait().unwrap();
+    let find = Command::new("find").arg(temp.path()).args(["-mindepth", "1", "!", "-name", "navigera-[0-9]*"]).output();
+    assert_eq!(String::from_utf8_lossy(&find.expect("run find").stdout), "", "left behind");
+}
+
 /// Lightpanda listens on a port, so it doesn't notice that navigera is gone,
 /// as Chrome notices its closed pipe. It ends with it all the same: after
 /// Ctrl-C, or an MCP client that ends its server, and on Linux however

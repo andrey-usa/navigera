@@ -33,6 +33,8 @@ The docs are written anew, reads wait better for slow pages, and `--allow-domain
 - After `state load`, a sign-out didn't hold: the next page had the token in `localStorage` again. Values from the file are put back once now, and win over older ones in the session, as its cookies do. They no longer come back after `reset`, or replace a newer value after a crash.
 - `init-script` listed the `localStorage` values that `state load` had put back, sign-in tokens included.
 - Stopping navigera stops the browser it started. Lightpanda, Moli, Obscura, and Chrome with `--transport ws` kept running after Ctrl-C or when an MCP client killed its server, and so did one whose start was refused. On macOS, `kill -9` still leaves it.
+- A browser leaves nothing in the temp folder. Moli's cookies and saved pages stayed there after every session. So did a lock folder from Chrome, a log from Lightpanda, Moli and Obscura, and an empty folder for downloads. What a killed session left goes at the next start, on macOS and Windows too.
+- The error after a crash of Lightpanda, Moli or Obscura quotes the last lines the browser printed, as it does for Chrome. `NAVIGERA_CHROME_LOG` keeps all of them.
 - `network` says `not on --allow-domains` for a request the list refused. It said `route`.
 - `network` over chromedriver's BiDi with Chrome 159 could leave out a request that had just been answered.
 - On Obscura 0.2.9, `ax` printed a page with a frame inside itself, again and again.
