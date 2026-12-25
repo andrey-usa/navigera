@@ -225,6 +225,21 @@ fn snapshot_since(done: Instant, s: &Session) -> Option<Value> {
     (u128::from(age) < since).then_some(status)
 }
 
+/// Wait for a storage snapshot taken after `done` that missed `missed` tabs. On
+/// a loaded machine a tab can be slower than a snapshot waits for it, and after
+/// a few such misses the session tries no more until its next command: give it
+/// one now and then.
+fn snapshot_missing(missed: u64, done: Instant, s: &Session) {
+    let mut asked = Instant::now();
+    eventually(&format!("a storage snapshot that missed {missed} tab(s)"), Duration::from_secs(20), || {
+        if asked.elapsed() > Duration::from_secs(4) {
+            s.ok(&["eval", "1"]);
+            asked = Instant::now();
+        }
+        snapshot_since(done, s).is_some_and(|status| status["storage_snapshot_missed_tabs"] == missed)
+    });
+}
+
 /// Wait until `f` holds, or fail with `what`.
 fn eventually(what: &str, within: Duration, mut f: impl FnMut() -> bool) {
     let deadline = Instant::now() + within;
@@ -370,11 +385,9 @@ fn a_killed_shared_browser_is_relaunched_and_sessions_carry_on() {
     let b_done = Instant::now();
     // The storage snapshot is taken once a session has been idle for 1 s
     // (a slow runner takes longer; `status` does not count as a command):
-    // wait for one newer than each session's last command.
+    // wait for one of every tab, newer than each session's last command.
     for (s, done) in [(&a, a_done), (&b, b_done)] {
-        eventually("a storage snapshot after the last command", Duration::from_secs(20), || {
-            snapshot_since(done, s).is_some()
-        });
+        snapshot_missing(0, done, s);
     }
     let pids = browser.wait_browsers(1, Duration::from_secs(5));
     assert_eq!(pids.len(), 1);
@@ -452,19 +465,14 @@ fn a_tab_the_storage_snapshot_cannot_read_keeps_its_last_localstorage() {
     a.ok(&["goto", &format!("{other}/download")]);
     a.ok(&["eval", "localStorage.setItem('who', 'a'); 1"]);
     a.ok(&["tab-new", &format!("{}/download", site.url)]);
-    let snapshot_after = |done: Instant| {
-        eventually("a storage snapshot after the last command", Duration::from_secs(20), || {
-            snapshot_since(done, &a).is_some()
-        });
-    };
-    snapshot_after(Instant::now());
+    // What is kept later comes from a snapshot that read both tabs.
+    snapshot_missing(0, Instant::now(), &a);
     // Tab 0 runs a script for longer than every try of the next snapshot
     // waits on it, starting once tab 1 is active again.
     a.ok(&["tab-select", "0"]);
     a.ok(&["eval", "setTimeout(() => { const t = Date.now(); while (Date.now() - t < 15000); }, 500); 1"]);
     a.ok(&["tab-select", "1"]);
-    snapshot_after(Instant::now());
-    assert_eq!(a.ok(&["status"])["storage_snapshot_missed_tabs"], 1);
+    snapshot_missing(1, Instant::now(), &a);
     let pids = browser.wait_browsers(1, Duration::from_secs(5));
     kill(pids[0]);
     std::thread::sleep(Duration::from_millis(300));
@@ -488,16 +496,11 @@ fn a_cleared_origin_no_tab_shows_is_not_restored() {
     let other = site.url.replace("127.0.0.1", "localhost");
     a.ok(&["goto", &format!("{}/download", site.url)]);
     a.ok(&["eval", "localStorage.setItem('token', 't'); 1"]);
-    let snapshot_after = |done: Instant| {
-        eventually("a storage snapshot of every tab after that", Duration::from_secs(20), || {
-            snapshot_since(done, &a).is_some_and(|status| status["storage_snapshot_missed_tabs"] == 0)
-        });
-    };
-    snapshot_after(Instant::now());
+    snapshot_missing(0, Instant::now(), &a);
     // Cleared and gone in one go: no snapshot between the two.
     a.ok(&["eval", "localStorage.clear(); 1"]);
     a.ok(&["goto", &format!("{other}/download")]);
-    snapshot_after(Instant::now());
+    snapshot_missing(0, Instant::now(), &a);
     let pids = browser.wait_browsers(1, Duration::from_secs(5));
     kill(pids[0]);
     std::thread::sleep(Duration::from_millis(300));
@@ -521,10 +524,7 @@ fn a_storage_snapshot_that_missed_a_tab_is_tried_again() {
     a.ok(&["eval", "localStorage.setItem('who', 'a'); 1"]);
     a.ok(&["tab-new", &format!("{}/download", site.url)]);
     a.ok(&["eval", "localStorage.setItem('gone', 'yes'); 1"]);
-    let snapshot_after = |done: Instant| {
-        eventually("a storage snapshot after that", Duration::from_secs(20), || snapshot_since(done, &a).is_some());
-    };
-    snapshot_after(Instant::now());
+    snapshot_missing(0, Instant::now(), &a);
     // Tab 1's origin now holds nothing; tab 0 writes a new value and is
     // busy for 1.5 s from 0.5 s on: the first try (1 s after the last
     // command) misses it, a later one reads it.
@@ -538,7 +538,8 @@ fn a_storage_snapshot_that_missed_a_tab_is_tried_again() {
     let done = Instant::now();
     a.ok(&["tab-select", "1"]);
     // A snapshot taken while tab 0 was busy says it missed a tab; wait for
-    // one that read every tab (a try that came after the script ended).
+    // one that read every tab (a try that came after the script ended). With
+    // no command meanwhile, which would start the tries anew.
     eventually("a storage snapshot of every tab after that", Duration::from_secs(20), || {
         snapshot_since(done, &a).is_some_and(|status| status["storage_snapshot_missed_tabs"] == 0)
     });
