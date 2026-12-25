@@ -26,7 +26,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
 
 use super::client::CdpClient;
 use crate::signin::{self, Asks, Carry, SignIn};
@@ -1889,24 +1888,12 @@ fn note_popup(shared: &Shared, method: &str, params: &Value, session: &str) -> O
 
 /// Spawn the watcher on the engine runtime. It lives as long as the runtime.
 pub fn spawn(handle: &tokio::runtime::Handle, client: &CdpClient, shared: Arc<Shared>) {
-    let mut rx = client.subscribe();
+    let mut rx = client.watch();
     let client = client.clone();
     handle.spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    on_event(&client, &shared, &event);
-                    shared.processed.fetch_add(1, Ordering::SeqCst);
-                }
-                Err(broadcast::error::RecvError::Lagged(missed)) => {
-                    // What those events said (a download, a dialog, a
-                    // navigation) is lost to the session: say so.
-                    crate::timing::log(&format!("[events] the event watcher fell behind: {missed} events dropped"));
-                    shared.processed.fetch_add(missed, Ordering::SeqCst);
-                    continue;
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
+        while let Some(event) = rx.recv().await {
+            on_event(&client, &shared, &event);
+            shared.processed.fetch_add(1, Ordering::SeqCst);
         }
     });
 }

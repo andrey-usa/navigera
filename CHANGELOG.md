@@ -40,6 +40,7 @@ The docs are written anew, reads wait better for slow pages, and `--allow-domain
 - A page that says it is loading is waited for, up to 3 s, on every visit.
 - A read that stops waiting says for which request: `still open after 3.0 s: GET /api/orders`.
 - `a11y` and `pdf` wait for the page's data, as `ax` and `screenshot` do. `a11y` could report no problems because it had checked a page that was still loading.
+- A page that sent hundreds of events at once could leave a request, a dialog or a new tab waiting for navigera for good.
 - `url` and `get url` always print the address. They said `ok` when the page hadn't moved.
 - `wait --gone` that gives up says what is still there.
 - `show` and `hide` keep the session's settings: mocks, device, time zone, dark mode, init scripts, the page's clock, the answer to dialogs, and `set credentials`. A browser crash keeps them all too. It lost the mocks, the answer to dialogs and the credentials.

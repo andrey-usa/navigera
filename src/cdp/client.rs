@@ -209,6 +209,10 @@ pub enum Frame<'a> {
 pub type RawHandler = Box<dyn FnMut(Frame<'_>) + Send>;
 type RawTap = Arc<Mutex<Option<RawHandler>>>;
 
+/// The queue of the one reader that must not miss an event (see
+/// [`CdpClient::watch`]).
+type Watch = Arc<Mutex<Option<mpsc::UnboundedSender<Value>>>>;
+
 pub struct CdpClient {
     inner: Arc<Inner>,
 }
@@ -237,6 +241,7 @@ struct Inner {
     /// answered, maybe-written, or timed out. A typed never-reached
     /// request does not count - it positively did not run.
     effects_uncertain: Arc<AtomicU64>,
+    watch: Watch,
     raw: RawTap,
     on_close: OnClose,
     /// A raw (routed) frame whose write failed, plus everything queued
@@ -254,8 +259,10 @@ type OnClose = Arc<Mutex<Vec<Box<dyn Fn() + Send + 'static>>>>;
 /// run. Requests still waiting are answered by [`drain_closed`] - by the
 /// task that owns the writes, after it has classified the frame it was
 /// writing, so a write failure's proof is not raced away.
-fn close_all(closed: &AtomicBool, raw: &RawTap, on_close: &OnClose) {
+fn close_all(closed: &AtomicBool, watch: &Watch, raw: &RawTap, on_close: &OnClose) {
     closed.store(true, Ordering::SeqCst);
+    // The watcher ends once it has read what came before.
+    watch.lock().unwrap().take();
     for hook in std::mem::take(&mut *on_close.lock().unwrap()) {
         hook();
     }
@@ -372,7 +379,9 @@ impl CdpClient {
         let sent_pump = Arc::clone(&events_sent);
         let closed = Arc::new(AtomicBool::new(false));
         let closed_pump = Arc::clone(&closed);
+        let watch: Watch = Arc::default();
         let raw: RawTap = Arc::default();
+        let watch_pump = Arc::clone(&watch);
         let raw_pump = Arc::clone(&raw);
         let on_close: OnClose = Arc::default();
         let on_close_pump = Arc::clone(&on_close);
@@ -398,7 +407,13 @@ impl CdpClient {
                     incoming = stream.next() => {
                         match incoming {
                             Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
-                                let route = Route { pending: &pending_pump, events: &event_tx_pump, sent: &sent_pump, raw: &raw_pump };
+                                let route = Route {
+                                    pending: &pending_pump,
+                                    events: &event_tx_pump,
+                                    sent: &sent_pump,
+                                    watch: &watch_pump,
+                                    raw: &raw_pump,
+                                };
                                 route.json(&text);
                             }
                             Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => break,
@@ -413,7 +428,7 @@ impl CdpClient {
             }
             // Connection lost: messages never attempted positively never
             // went out; everything else stays merely unanswered.
-            close_all(&closed_pump, &raw_pump, &on_close_pump);
+            close_all(&closed_pump, &watch_pump, &raw_pump, &on_close_pump);
             while let Ok(unsent) = rx.try_recv() {
                 if let Some(id) = framed_id(&unsent, Codec::Json) {
                     if let Some((_, _, responder)) = pending_pump.lock().unwrap().remove(&id) {
@@ -434,6 +449,7 @@ impl CdpClient {
                 events_sent,
                 closed,
                 effects_uncertain: Arc::new(AtomicU64::new(0)),
+                watch,
                 raw,
                 on_close,
                 write_failed: Arc::new(Mutex::new(None)),
@@ -482,9 +498,11 @@ impl CdpClient {
         let (event_tx, _) = broadcast::channel::<Value>(512);
         let pending: Arc<Mutex<Pending>> = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
+        let watch: Watch = Arc::default();
         let raw: RawTap = Arc::default();
         let on_close: OnClose = Arc::default();
         let on_close_w = Arc::clone(&on_close);
+        let watch_w = Arc::clone(&watch);
         let write_failed: WriteFailed = Arc::new(Mutex::new(None));
 
         let (closed_w, pending_w, raw_w) = (Arc::clone(&closed), Arc::clone(&pending), Arc::clone(&raw));
@@ -530,7 +548,7 @@ impl CdpClient {
                     if let Some(hook) = write_failed_w.lock().unwrap().take() {
                         hook(bytes, unsent);
                     }
-                    close_all(&closed_w, &raw_w, &on_close_w);
+                    close_all(&closed_w, &watch_w, &raw_w, &on_close_w);
                     break;
                 }
             }
@@ -546,10 +564,17 @@ impl CdpClient {
         let events_sent = Arc::new(AtomicU64::new(0));
         let sent_pump = Arc::clone(&events_sent);
         let closed_pump = Arc::clone(&closed);
+        let watch_pump = Arc::clone(&watch);
         let raw_pump = Arc::clone(&raw);
         let on_close_pump = Arc::clone(&on_close);
         tokio::spawn(async move {
-            let route = Route { pending: &pending_pump, events: &event_tx_pump, sent: &sent_pump, raw: &raw_pump };
+            let route = Route {
+                pending: &pending_pump,
+                events: &event_tx_pump,
+                sent: &sent_pump,
+                watch: &watch_pump,
+                raw: &raw_pump,
+            };
             let ended = match codec {
                 Codec::Json => read_nul_framed(reader, max, &route).await,
                 Codec::Cbor => read_enveloped(reader, max, &route).await,
@@ -557,7 +582,7 @@ impl CdpClient {
             if let Some(why) = ended {
                 eprintln!("[cdp] {why}");
             }
-            close_all(&closed_pump, &raw_pump, &on_close_pump);
+            close_all(&closed_pump, &watch_pump, &raw_pump, &on_close_pump);
             // Ending the writer task ends the connection: it classifies
             // the frame it was writing, then answers the rest CLOSED.
             writer_end.lock().unwrap().take();
@@ -572,6 +597,7 @@ impl CdpClient {
                 events_sent,
                 closed,
                 effects_uncertain: Arc::new(AtomicU64::new(0)),
+                watch,
                 raw,
                 on_close,
                 write_failed,
@@ -804,6 +830,18 @@ impl CdpClient {
         self.inner.next_id.load(Ordering::SeqCst) - 1
     }
 
+    /// Every event from now on, for the one reader that must not miss any:
+    /// a request that is paused, a dialog, a new tab wait for its answer.
+    /// It may fall behind ([`CdpClient::subscribe`] then drops events).
+    pub fn watch(&self) -> mpsc::UnboundedReceiver<Value> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        // Of a connection that has ended, nothing comes any more.
+        if !self.is_closed() {
+            *self.inner.watch.lock().unwrap() = Some(tx);
+        }
+        rx
+    }
+
     /// Subscribe to CDP events (method-keyed messages without `id`).
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.inner.events.subscribe()
@@ -891,6 +929,7 @@ struct Route<'a> {
     pending: &'a Mutex<Pending>,
     events: &'a broadcast::Sender<Value>,
     sent: &'a AtomicU64,
+    watch: &'a Watch,
     raw: &'a RawTap,
 }
 
@@ -1134,7 +1173,15 @@ impl Route<'_> {
                 }
             }
             self.sent.fetch_add(1, Ordering::SeqCst);
-            let _ = self.events.send(value);
+            match &*self.watch.lock().unwrap() {
+                None => drop(self.events.send(value)),
+                Some(watcher) => {
+                    if self.events.receiver_count() > 0 {
+                        let _ = self.events.send(value.clone());
+                    }
+                    let _ = watcher.send(value);
+                }
+            }
         }
     }
 }
@@ -1341,6 +1388,30 @@ mod tests {
         let (a, b) = UnixStream::pair().unwrap();
         let (r, w) = a.into_split();
         (CdpClient::connect_framed(r, w, Codec::Json), b)
+    }
+
+    /// The one that watches gets every event, however far it is behind;
+    /// other readers lose the oldest. It ends with the connection, after
+    /// what came before.
+    #[tokio::test]
+    async fn a_watcher_that_falls_behind_misses_nothing() {
+        const EVENTS: usize = 5000;
+        let (client, mut peer) = framed_pair();
+        let (mut watch, mut other) = (client.watch(), client.subscribe());
+        for n in 0..EVENTS {
+            let event = format!("{{\"method\":\"Network.dataReceived\",\"params\":{{\"n\":{n}}}}}\0");
+            peer.write_all(event.as_bytes()).await.unwrap();
+        }
+        drop(peer);
+        for n in 0..EVENTS {
+            let event = tokio::time::timeout(T, watch.recv()).await.unwrap().unwrap();
+            assert_eq!(event["params"]["n"], n);
+        }
+        assert_eq!(tokio::time::timeout(T, watch.recv()).await.unwrap(), None);
+        assert_eq!(client.events_sent(), EVENTS as u64);
+        assert!(matches!(other.recv().await, Err(broadcast::error::RecvError::Lagged(_))));
+        // Nothing is kept for one that would come now.
+        assert_eq!(tokio::time::timeout(T, client.watch().recv()).await.unwrap(), None);
     }
 
     /// A NUL-framed message is bounded as on a WebSocket: one of exactly
