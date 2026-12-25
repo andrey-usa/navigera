@@ -479,8 +479,9 @@ pub trait Wire: Send {
         None
     }
     /// What the `requests` just before it should say with its list: that
-    /// the log started then (WebDriver BiDi starts it at the first `network`).
-    fn requests_note(&mut self) -> Option<&'static str> {
+    /// the log started then (WebDriver BiDi starts it at the first
+    /// `network`), or what the page fetched and the list lacks.
+    fn requests_note(&mut self) -> Option<String> {
         None
     }
     /// A logged request's response body: (body, base64-encoded?).

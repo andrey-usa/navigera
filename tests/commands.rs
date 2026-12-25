@@ -1097,6 +1097,10 @@ fn compact_output_says_only_what_changed() {
         // It opened where it was sent: the title says so.
         assert_eq!((ok, out.as_str()), (true, r#"{"title":"form"}"#), "[{engine}]");
         assert_eq!(compact(&["fill", "--label", "Email address", "a@b.c"]).1, "ok", "[{engine}]");
+        // `url` asks where the page is, and says it though nothing moved.
+        for ask in [&["url"][..], &["get", "url"]] {
+            assert_eq!(compact(ask).1, format!(r#"{{"title":"form","url":"{base}/form"}}"#), "[{engine}] {ask:?}");
+        }
         // A box that flipped is what `check` asked for: `ok`; one already
         // checked says so.
         assert_eq!(compact(&["check", "--label", "I accept the terms"]).1, "ok", "[{engine}]");

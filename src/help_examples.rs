@@ -57,7 +57,7 @@ pub const EXAMPLES: &[Help] = &[
             ("--selector <css>", "scope the tree to the first CSS match"),
             ("--text <text>", "scope the tree to the element with this text"),
             ("<locator>", "scope via --role/--name/--label/--testid/--near/--nth"),
-            ("--limit <lines>", "most lines to print; default 2000"),
+            ("--limit <lines>", "most lines to print, a table's cells counted too; default 2000"),
             ("--grep <words>", "only the lines that mention the words, under their containers (--limit: matching lines, 30)"),
             ("--max-depth <n>", "stop the tree at this depth"),
             ("--all", "every node of the accessibility tree, as a JSON list"),

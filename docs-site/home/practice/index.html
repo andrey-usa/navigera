@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Practice shop</title>
+<meta name="description" content="A small shop to try navigera on. Nothing here is for sale, and nothing you type leaves your browser.">
+<meta name="robots" content="noindex">
+<link rel="icon" href="../landing/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../landing/site.css">
+<style>
+.shop{padding-block:32px 72px;max-width:760px}.shop>*+*{margin-top:20px}
+.shop h1{font-size:38px;line-height:1.1}.shop h2{font-size:24px;margin-top:40px}
+.goods{list-style:none;margin:0;padding:0}.goods li{display:flex;flex-wrap:wrap;align-items:center;gap:6px 18px;padding:12px 0;border-bottom:1px solid var(--line)}
+.goods span{flex:1 1 200px}.shop button{min-height:44px;padding:0 18px;border:1.5px solid var(--teal);border-radius:6px;background:none;color:var(--teal);font:600 16px system-ui,sans-serif;cursor:pointer}
+.shop form{display:grid;gap:14px;max-width:420px}.shop label{display:grid;gap:4px}.shop label.row{display:flex;align-items:center;gap:10px}
+.shop :is(input:not([type=checkbox]),select){min-height:44px;padding:0 12px;border:1.5px solid var(--line);border-radius:6px;background:var(--paper);color:var(--ink);font:16px system-ui,sans-serif}
+.shop [role=status]{min-height:1.6em}
+</style>
+</head>
+<body>
+<header class="hero"><div class="wrap top"><a class="logo" href="../index.html"><img class="lite" src="../landing/wordmark.svg" alt="navigera" width="453" height="112"><img class="dark" src="../landing/wordmark-dark.svg" alt="navigera" width="453" height="112"></a>
+<nav aria-label="Main"><a href="../start/tutorial.html">Back to the docs</a></nav></div></header>
+<main class="wrap shop">
+<h1>Practice shop</h1>
+<p>A page to try navigera on. Nothing here is for sale, and nothing you type leaves your browser.</p>
+<p id="cart" role="status">Your cart is empty</p>
+<ul class="goods">
+<li><span>Blue mug</span> <b>$14</b> <button aria-label="Add to cart: Blue mug">Add to cart</button></li>
+<li><span>Desk lamp</span> <b>$39</b> <button aria-label="Add to cart: Desk lamp">Add to cart</button></li>
+<li><span>Wool blanket</span> <b>$62</b> <button aria-label="Add to cart: Wool blanket">Add to cart</button></li>
+</ul>
+<h2>Your order</h2>
+<form>
+<label>Name <input name="name" autocomplete="name" required></label>
+<label>Delivery <select name="delivery"><option>Standard</option><option>Express</option></select></label>
+<label class="row"><input type="checkbox" name="gift"> Wrap it as a gift</label>
+<div><button>Place order</button></div>
+<p id="done" role="status"></p>
+</form>
+</main>
+<script>
+let count = 0;
+document.querySelector(".goods").addEventListener("click", (e) => {
+  if (!e.target.closest("button")) return;
+  count += 1;
+  document.getElementById("cart").textContent = `In your cart: ${count} ${count === 1 ? "item" : "items"}`;
+});
+document.querySelector("form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const order = new FormData(e.target);
+  document.getElementById("done").textContent = count
+    ? `Thank you, ${order.get("name")}. Your practice order is placed.`
+    : "Your cart is empty. Add something first.";
+});
+</script>
+</body>
+</html>

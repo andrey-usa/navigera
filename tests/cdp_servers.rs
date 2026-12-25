@@ -5,7 +5,7 @@
 //! screenshot, and cleanup: after `quit` the engine's CDP server is gone.
 //! The pages are rendered by the server, so the pass does not lean on what
 //! an engine does with content its scripts add later (the differences
-//! that remain are listed in docs/navigera.md).
+//! that remain are listed in docs/concepts/obscura-moli.md).
 //!
 //! Each engine runs when `$OBSCURA_BIN` / `$MOLI_BIN` or the binary on PATH
 //! is found; with `NAVIGERA_REQUIRE_OBSCURA=1` / `NAVIGERA_REQUIRE_MOLI=1`
@@ -384,6 +384,9 @@ fn frames_and_shadow_roots(engine: &'static str) {
     for want in ["textbox \"Message\"", "radio \"High\"", "button \"Submit request\""] {
         assert!(support.contains(want), "{engine}: {want} missing from the support page's tree:\n{support}");
     }
+    // The page is not in its own iframe: Obscura 0.2.9 answers for the frame
+    // with the page's tree, which printed itself 166 deep, 1 MB of it.
+    assert!(support.len() < 3000, "{engine}: {} bytes for a small form:\n{:.3000}", support.len(), support);
     // Each element once: listed from the page only where the tree has none.
     assert_eq!(support.matches("textbox \"Message\"").count(), 1, "{engine}:\n{support}");
     assert_eq!(cart.matches("button \"Apply coupon\"").count(), 1, "{engine}:\n{cart}");

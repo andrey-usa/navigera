@@ -7,7 +7,7 @@ name: vendor
 #
 #   git fetch origin refs/cache/vendor:refs/cache/vendor
 #   git worktree add ../nv-vendor refs/cache/vendor   # or: git archive | tar x
-#   # then point cargo at it, see CONTRIBUTING.md "Offline builds"
+#   # then point cargo at it, see CONTRIBUTING.md "Build without the network"
 
 on:
   push:

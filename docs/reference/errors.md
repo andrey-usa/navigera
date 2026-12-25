@@ -1,0 +1,63 @@
+# Errors
+
+What navigera's error messages mean, and what to do about each. Search this page for the words you see.
+
+An error starts with `error:` and ends the command with exit code 1. Most of them already say what to try:
+
+<!-- run -->
+<!-- run: navigera -s shop start -->
+<!-- run: navigera -s shop goto localhost:3000/shop -->
+```console
+$ navigera -s shop click --text "Buy now" --timeout-ms 500
+error: click text "Buy now": no element with text "Buy now" within 500 ms (run `ax` to see the page and act on a ref from it)
+```
+
+## Finding an element
+
+| Message | What to do |
+|---|---|
+| `no element has that ref now` | The page changed since you read it. Run `ax` and use the new number |
+| `no element matches selector …`, `no element with text …` | Run `ax` to see what is really there. If it comes later, wait longer: `--timeout-ms 15000` |
+| `the element is …, not a <select> …` | It's a dropdown the page made itself. `click` it, run `ax`, then click the option |
+
+## Using an element
+
+| Message | What to do |
+|---|---|
+| `the element is covered by …` | Something is in front of it. The message names it, with its buttons. [More on this](../concepts/clicks-and-waits.md#something-covers-the-element) |
+| `the element is disabled …` | The page wants something else first, often a field you haven't filled in |
+| `it has no box on screen …` | It's hidden. Open the menu or the section it is in |
+| `the field is …; a user can't type into it` | It's read-only or disabled. A button or another field may turn it on |
+
+## Opening a page and waiting
+
+| Message | What to do |
+|---|---|
+| `net::ERR_CONNECTION_REFUSED` | Nothing answers there. Check that your server runs, and on which port |
+| `net::ERR_NAME_NOT_RESOLVED` | The name is wrong, or there's no network |
+| `net::ERR_CERT_AUTHORITY_INVALID` | The browser doesn't trust the site's certificate, for example a self-signed one. For your own test server, start the session with `NAVIGERA_EXTRA_FLAGS=--ignore-certificate-errors` |
+| `refused by --allow-domains …` | The site isn't on [the session's list](../guides/allow-domains.md) |
+| `timed out after … waiting for …` | The page is slow, or never finishes. Try `goto <url> --wait domcontentloaded`, then `wait --text` |
+| `… not seen within …`, `… still there after …` | A `wait` ran out of time. Look at the page with `ax`, or give it longer with `--timeout-ms` |
+
+## Sessions and browsers
+
+| Message | What to do |
+|---|---|
+| `no navigera session at …` | It ended, or you haven't started it. Run `start`. The last lines of its log, below the message, say why it stopped |
+| `session … is already running the … engine …` | Quit that session first, or use another name |
+| `… binary not found …` | Run `navigera install-browser`, or name your browser with `--chromium <path>` |
+| `browser launch failed …` | The browser didn't start. Its own message is at the end |
+| `no running browser serves remote debugging …` | Turn it on in Chrome: [work in your running browser](../guides/your-browser.md#work-in-your-running-browser) |
+| `the lightpanda engine has no …` | [Lightpanda](../concepts/lightpanda.md) leaves this out. Use Chrome for this step |
+
+## Over MCP
+
+| Message | What to do |
+|---|---|
+| `… is outside the working directory …` | The tools can only use files in the folder your app has open. [Why, and how to change it](../agents/mcp.md#what-it-cant-touch) |
+| `local files are not opened over MCP …` | The same, for `file:` pages. Serve the file from a local web server |
+
+## Still stuck?
+
+[Open an issue](https://github.com/andrey-usa/navigera/issues) with the command, its output, and what `navigera --version` says. A [log of the browser's start](../concepts/internals.md#switches-for-debugging) helps when it doesn't start.

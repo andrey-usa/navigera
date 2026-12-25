@@ -1106,7 +1106,7 @@ pub struct SessionConfig {
 /// A snapshot's network-quiet wait runs at most this long (long polls,
 /// chatty analytics). The window itself is the session's
 /// (`set network-quiet <ms>`, default 500 ms).
-const NETWORK_QUIET_MAX: std::time::Duration = std::time::Duration::from_secs(3);
+const NETWORK_QUIET_MAX: std::time::Duration = crate::cdp::ACTION_LONG_REQUEST;
 
 /// An op failed because its ref's element left the page (or the node is
 /// gone): the case a re-rendered element is found again for.
@@ -1413,7 +1413,7 @@ const OPS: &[(&str, &str, &str)] = &[
     ("tab-close", "[<index>]", "close a tab (default: active)"),
     ("dialog", "--accept [--prompt-text <t>] | --dismiss", "how alert/confirm/prompt are answered (default: accept; every dialog is reported)"),
     ("quit", "[--close-browser] [--keep-tabs]", "close the browser and the session server; attached (--attach/--profile): close only navigera's own tabs and disconnect (--keep-tabs: leave them open too; --close-browser: close the browser)"),
-    ("serve", "", "for programs: read one JSON command per line on stdin (`{\"id\":1,\"op\":\"goto\",\"url\":\"…\"}`) and answer each on stdout; the protocol is in docs/navigera.md"),
+    ("serve", "", "for programs: read one JSON command per line on stdin (`{\"id\":1,\"op\":\"goto\",\"url\":\"…\"}`) and answer each on stdout; the protocol: https://navigera.dev/guides/programs.html"),
     ("mcp", "[--headed] [--profile <name> | --attach [<where>] [--tab current] | --auto-connect | --electron <app>] [--allow-domains <list>] [--allow-domains-docs-only]", "serve the Model Context Protocol on stdio (for Cline, Roo, Kilo, Continue, VS Code, Claude Desktop, Cursor); the browser starts on the first tool call; --allow-domains works as for `start`"),
     ("batch", "[<file> | -] [--keep-going]", "run several steps in one call (one process, one connection): one command per line (`goto /form`, `fill --label Email a@b.c`; # comments) or JSON ops as `serve` takes them; stops at the first failure (--keep-going runs the rest); prints what the steps read and the page state once; reads stdin without a file"),
     ("sessions", "[--clean [--all] [--idle <s>]]", "list the named sessions (pid, idle time, browser, memory) and the shared browsers; --clean quits the ones idle 5 min or more and drops dead ones, --all quits every one"),
@@ -3419,6 +3419,10 @@ pub struct Driver {
     /// What the page did during a read of navigera's own (see
     /// [`Driver::read_for`]), for the answer of the command it was for.
     aside: Aside,
+    /// The op running is a look of navigera's own, for an action's report:
+    /// what it did not wait for is the report's to say, once, after its
+    /// last look.
+    inner_read: bool,
     /// What the page says ([`PAGE_SAYS`]), read with the URL and title of
     /// a recorded command's state, for its history entry: `None` inside
     /// while the command recorded asks for it and no state was read yet.
@@ -3855,6 +3859,33 @@ fn change_journal() -> bool {
 /// quiet`).
 const QUIET_NOTE: &str = " ms for network quiet";
 
+/// How the note of what a read did not wait for starts (`still open after
+/// 3.0 s: GET /api/orders`).
+const STILL_OPEN: &str = "still open after ";
+
+/// What a read gave up waiting for, so that a page without its data is not
+/// taken for the whole answer: the requests still open, at most two named.
+fn still_open_note(open: &[(String, Duration)], page: &str) -> Option<String> {
+    let (_, age) = open.first()?;
+    let origin = page.split('/').take(3).collect::<Vec<_>>().join("/");
+    let name = |target: &str| {
+        let short = target.replacen(&origin, "", 1);
+        let cut: String = short.chars().take(80).collect();
+        if cut.len() < short.len() {
+            cut + "…"
+        } else {
+            cut
+        }
+    };
+    let named: Vec<String> = open.iter().take(2).map(|(target, _)| name(target)).collect();
+    let more = if open.len() > 2 { format!(" (+{} more)", open.len() - 2) } else { String::new() };
+    Some(format!(
+        "{STILL_OPEN}{:.1} s: {}{more}; if something is missing, `ax` again",
+        age.as_secs_f64(),
+        named.join(", ")
+    ))
+}
+
 /// Whether compact output prints a note: not that a read waited, which is
 /// over and asks nothing of the reader, unless it gave up waiting.
 fn note_to_print(note: &str, config: &SessionConfig) -> bool {
@@ -3881,18 +3912,6 @@ const TRANSITION_WAIT: Duration = Duration::from_millis(1500);
 /// A line the action added or changed shows the page between states: a
 /// placeholder's words ("Loading…", "Saving") or a progress bar.
 fn shows_transition(change: &str) -> bool {
-    const WORDS: &[&str] = &[
-        "loading",
-        "please wait",
-        "saving",
-        "submitting",
-        "processing",
-        "searching",
-        "updating",
-        "sending",
-        "signing in",
-        "logging in",
-    ];
     let word_at = |l: &str, w: &str| {
         l.match_indices(w).any(|(i, _)| {
             let before = l[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
@@ -3902,7 +3921,7 @@ fn shows_transition(change: &str) -> bool {
     };
     change.lines().filter_map(|l| l.strip_prefix("+ ").or_else(|| l.strip_prefix("~ "))).any(|l| {
         let l = l.trim_start().to_lowercase();
-        l.starts_with("progressbar") || WORDS.iter().any(|w| word_at(&l, w))
+        l.starts_with("progressbar") || crate::cdp::PLACEHOLDER_WORDS.iter().any(|w| word_at(&l, w))
     })
 }
 
@@ -4315,6 +4334,7 @@ impl Driver {
                 defer: None,
                 owed: None,
                 aside: Aside::default(),
+                inner_read: false,
                 said: Default::default(),
                 turn_wanted: Default::default(),
                 doc_seen: Default::default(),
@@ -4344,6 +4364,7 @@ impl Driver {
                 defer: None,
                 owed: None,
                 aside: Aside::default(),
+                inner_read: false,
                 said: Default::default(),
                 turn_wanted: Default::default(),
                 doc_seen: Default::default(),
@@ -4380,6 +4401,7 @@ impl Driver {
             defer: None,
             owed: None,
             aside: Aside::default(),
+            inner_read: false,
             said: Default::default(),
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
@@ -4418,6 +4440,7 @@ impl Driver {
             defer: None,
             owed: None,
             aside: Aside::default(),
+            inner_read: false,
             said: Default::default(),
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
@@ -4471,6 +4494,7 @@ impl Driver {
             defer: None,
             owed: None,
             aside: Aside::default(),
+            inner_read: false,
             said: Default::default(),
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
@@ -4924,6 +4948,8 @@ impl Driver {
         let (own, state) = split_state(value);
         let Some(state) = state else { return };
         let before = self.reported.replace(state.clone());
+        // `url` asks where the page is: that is its answer, moved or not.
+        let before = before.filter(|_| !matches!(command, Command::Url {}));
         if compact {
             // `check` and `uncheck` echo the state they were asked for, and a
             // box that flipped is what was asked: `ok`, as a click says. One
@@ -4981,7 +5007,10 @@ impl Driver {
     /// page did meanwhile (an exception, a dialog, a new tab) is said once,
     /// so it is kept for that command's answer.
     fn read_for(&mut self, ax: &Command) -> Option<String> {
-        let read = self.run_op_inner(ax).ok()?;
+        self.inner_read = true;
+        let read = self.run_op_inner(ax);
+        self.inner_read = false;
+        let read = read.ok()?;
         self.aside.dialogs.extend(read.dialogs);
         self.aside.new_tabs.extend(read.new_tabs);
         self.aside.notes.extend(read.notes.into_iter().filter(|n| n.starts_with(THREW)));
@@ -4989,6 +5018,16 @@ impl Driver {
             Value::String(tree) => Some(tree),
             _ => None,
         }
+    }
+
+    /// [`still_open_note`] for the page's requests no read has said yet;
+    /// `placeholder`: the page still shows it is waiting for something.
+    fn still_open(&self, placeholder: bool) -> Option<String> {
+        let open = self.session.given_up(placeholder);
+        if open.is_empty() {
+            return None;
+        }
+        still_open_note(&open, &self.session.url())
     }
 
     /// What the page did that no answer has said yet and the running
@@ -5120,6 +5159,8 @@ impl Driver {
         }
         let journal = self.session.journal_id();
         self.look = Some(Look { tree, journal, typed: Vec::new(), ..look });
+        let placeholder = change.as_deref().is_some_and(shows_transition);
+        self.aside.notes.extend(self.still_open(placeholder));
         Some(Value::String(with_change(command, short, change?)))
     }
 
@@ -5509,6 +5550,7 @@ impl Driver {
         // How long this op's snapshot quiet wait took (ms), for its note;
         // 0 when it skipped the wait or returned at once.
         let mut quiet_waited_ms = 0u64;
+        let mut still_open = None;
         let reads_page = !matches!(
             command,
             Command::Quit { .. }
@@ -5562,8 +5604,16 @@ impl Driver {
             // `wait` just synced with the page and no request has happened
             // since: the agent already waited for what it needed, and
             // re-waiting costs the whole quiet window again.
-            if matches!(command, Command::Ax { .. } | Command::Screenshot { .. } | Command::Grep { .. })
-                && !command.no_wait()
+            // What takes the whole page in waits: an audit or a PDF of the
+            // placeholder would say as little as a picture of it.
+            if matches!(
+                command,
+                Command::Ax { .. }
+                    | Command::Screenshot { .. }
+                    | Command::Grep { .. }
+                    | Command::A11y { .. }
+                    | Command::Pdf { .. }
+            ) && !command.no_wait()
                 && !self.session.quiet_synced()
             {
                 // After an action whose requests have started (a click's
@@ -5582,7 +5632,19 @@ impl Driver {
                 } else {
                     self.session.network_quiet_waited(window, budget.min(NETWORK_QUIET_MAX))
                 };
+                // Slow data the wait gave up on, on a page that says it is
+                // loading: its answer, and what it starts, are waited for too.
+                let budget = budget.min(NETWORK_QUIET_MAX);
+                let (placeholder, more) = self.session.placeholder_wait(budget.saturating_sub(waited));
+                let mut waited = waited + more;
+                if !more.is_zero() && !placeholder {
+                    let window = window.min(AFTER_ACTION_QUIET);
+                    waited += self.session.network_quiet_waited(window, budget.saturating_sub(waited)).1;
+                }
                 quiet_waited_ms = waited.as_millis() as u64;
+                if !self.inner_read {
+                    still_open = self.still_open(placeholder);
+                }
             }
         }
         // An action goes in `history`; one on a ref with the locators of its
@@ -5839,7 +5901,9 @@ impl Driver {
                 );
             }
         }
-        if quiet_waited_ms > 0 {
+        if let Some(note) = still_open {
+            notes.push(note);
+        } else if quiet_waited_ms > 0 {
             notes.push(format!("waited {quiet_waited_ms}{QUIET_NOTE}"));
         }
         Ok(Outcome { result, dialogs, new_tabs, notes, recovered: None })
@@ -9176,6 +9240,30 @@ mod tests {
         let kept = state["origins"].as_array().unwrap();
         assert_eq!(kept.len(), super::STORAGE_KEPT_ORIGINS);
         assert_eq!(kept[0]["origin"], "https://0");
+    }
+
+    #[test]
+    fn a_read_names_the_requests_it_gave_up_on() {
+        let page = "https://shop.test/orders?page=2";
+        let s = Duration::from_millis;
+        let of = |open: &[(&str, u64)]| {
+            let open: Vec<_> = open.iter().map(|(t, ms)| (t.to_string(), s(*ms))).collect();
+            super::still_open_note(&open, page)
+        };
+        assert_eq!(of(&[]), None);
+        assert_eq!(
+            of(&[("GET https://shop.test/api/orders", 3004)]).unwrap(),
+            "still open after 3.0 s: GET /api/orders; if something is missing, `ax` again"
+        );
+        // Another site's keeps its host; the third and later are counted.
+        let three = of(&[
+            ("GET https://api.test/a", 3000),
+            ("POST https://shop.test/b", 1000),
+            ("GET https://shop.test/c", 1000),
+        ]);
+        assert!(three.unwrap().contains(": GET https://api.test/a, POST /b (+1 more);"));
+        let long = of(&[(&format!("GET https://shop.test/{}", "é".repeat(500)), 3000)]).unwrap();
+        assert!(long.contains("éé…;") && long.chars().count() < 200, "{long}");
     }
 
     #[test]

@@ -71,7 +71,7 @@ code{font:.9em/1.5 var(--mono);overflow-wrap:anywhere}
 .bars{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:36px 64px;margin-top:8px}
 .bar{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 14px;margin-top:14px;align-items:baseline}.bar strong{font:500 26px/1.2 Poppins,system-ui,sans-serif;font-variant-numeric:tabular-nums}
 .bar span:last-child{grid-column:1/-1;height:10px;margin-top:5px;background:var(--line);width:var(--w)}.bar.us span:last-child{background:var(--teal)}
-table{border-collapse:collapse;width:100%;margin-top:14px;font-variant-numeric:tabular-nums}caption{text-align:left;color:var(--soft);font-size:15px;padding-bottom:6px}
+table{border-collapse:collapse;width:100%;margin-top:14px}:is(th,td)+td{font-variant-numeric:tabular-nums}caption{text-align:left;color:var(--soft);font-size:15px;padding-bottom:6px}
 th,td{text-align:right;padding:11px 0 11px 14px;border-top:1px solid var(--line);vertical-align:top}th:first-child{text-align:left;padding-left:0}thead th{font-size:15px;font-weight:600;color:var(--soft);border:0}tbody th{font-weight:400}tbody tr:first-child :is(th,td){font-weight:650;color:var(--teal)}
 .foot{background:var(--tile);padding-block:36px;font-size:16px}.foot .wrap{display:grid;grid-template-columns:auto minmax(0,1fr);gap:16px 56px;align-items:start}.foot nav{display:flex;flex-wrap:wrap;gap:0 24px}.foot nav a{padding:8px 0;color:var(--ink)}.foot p{grid-column:1/-1;color:var(--soft);font-size:15px}
 .dark{display:none}

@@ -33,6 +33,12 @@ getting wrong, one page each, built the way those sites behave:
 /beacons        analytics POSTs at irregular 100-900 ms intervals, answered 204
 /one-fetch      "Loading..." until one fetch, which the server holds 400 ms, brings a list
 /click-fetch    a button that starts a 200 ms fetch, then brings a list
+/click-slow     buttons whose fetch the server holds (?ms=, 2000): Load with a
+                "Loading..." line, Next with the old rows left standing; Chat
+                opens a long poll, Stream a body that keeps coming
+/load-slow      a list one fetch brings after ?ms= (2000), under "Loading..."
+                or (?plain) an empty page
+/stream?ms=N    headers at once, then a line every 100 ms for N ms
 /rerender       a list whose rows and Save button are drawn again (new elements)
                 by Redraw; Add row adds a fourth, Route pushes a new URL
 /legal          a 1,500-clause agreement (~130 KB of text), every 10th
@@ -272,6 +278,41 @@ document.getElementById('go').onclick = () => {
     window.__t.drawn = performance.now();
   });
 };
+</script>""")
+
+PAGES["/click-slow"] = ("click slow", "", """
+<button id=load>Load</button><button id=next>Next</button><button id=chat>Chat</button><button id=stream>Stream</button>
+<p id=status>idle</p><ul id=list><li>Old row</li></ul>
+<script>
+const at = (id) => document.getElementById(id);
+const ms = () => new URLSearchParams(location.search).get('ms') || '2000';
+// window.__t: when the last fetch was sent and drawn, on the page's clock.
+const t = window.__t = {};
+let n = 0;
+const load = (placeholder, want = ms()) => {
+  t.clicked = performance.now(); t.drawn = null;
+  if (placeholder) at('list').innerHTML = '<li>Loading...</li>';
+  fetch('/slow-echo?ms=' + want).then(() => { at('list').innerHTML = '<li>Row ' + (++n) + '</li>'; t.drawn = performance.now(); });
+};
+at('load').onclick = () => load(true);
+at('next').onclick = () => load(false);
+at('chat').onclick = () => { at('status').textContent = 'chat open'; fetch('/hold?ms=20000'); };
+at('stream').onclick = async () => {
+  const body = (await fetch('/stream?ms=20000')).body.getReader();
+  for (let k = 1; !(await body.read()).done; k++) at('status').textContent = 'streamed ' + k;
+};
+</script>""")
+
+PAGES["/load-slow"] = ("load slow", "", """
+<ul id=list></ul>
+<script>
+const q = new URLSearchParams(location.search);
+if (!q.has('plain')) document.getElementById('list').innerHTML = '<li>Loading...</li>';
+const t = window.__t = { clicked: performance.now() };
+fetch('/slow-echo?ms=' + (q.get('ms') || '2000')).then(() => {
+  document.getElementById('list').innerHTML = '<li>Alpha</li><li>Beta</li>';
+  t.drawn = performance.now();
+});
 </script>""")
 
 # A sign-up form with five fields the browser checks: a labelled required
@@ -1263,6 +1304,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.send("{}", "application/json")
         if u.path == "/journal-import.css":
             return self.send(".itip{display:none} #imported:focus ~ .itip{display:inline}", "text/css")
+        if u.path == "/stream":
+            import time
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                for _ in range(int(q.get("ms", ["2000"])[0]) // 100):
+                    self.wfile.write(b"data: x\n\n")
+                    self.wfile.flush()
+                    time.sleep(0.1)
+            except OSError:
+                pass  # the page left
+            self.close_connection = True
+            return
         if u.path == "/late-script":
             import time
             time.sleep(int(q.get("ms", ["300"])[0]) / 1000)

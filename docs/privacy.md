@@ -1,6 +1,6 @@
 # Privacy policy
 
-Last updated: 17 November 2026.
+Last updated: 24 December 2026.
 
 This policy covers navigera: the command-line tool, its MCP server, and the
 navigera plugin for Claude Code (the skill in this repository). It is
@@ -30,7 +30,8 @@ Only what you, or the agent you run, direct:
 - **The browser itself** (Chrome, Edge, Firefox, Safari) makes its own
   requests, such as updates and safe-browsing checks, under its maker's
   policy. navigera turns several of Chrome's start-up requests off, not all
-  of them (see the [changelog](../CHANGELOG.md)).
+  of them (the [changelog](../CHANGELOG.md) names them under 0.13.1 and
+  0.13.0).
 - **Downloads you start:** `navigera install-browser` fetches Chrome for
   Testing from Google; the installers and the plugin's first-run step fetch
   navigera's release from GitHub, or from npm, PyPI, Homebrew or Scoop if
@@ -49,9 +50,13 @@ may not share with your provider.
 
 ## Credentials
 
-navigera takes credentials from environment variables or files, never from
-its command line, and masks them in what it prints and writes (see
-[Security](../SECURITY.md)).
+A password you write in a command stays in your shell's history. Keep it in an
+environment variable instead ([how](guides/sign-in.md)). navigera reads a
+two-factor key only from there. Wherever it prints a cloud browser's address, it
+hides the key: what follows `?`, and what stands before `@`.
+
+`navigera history` lists what was typed into the page, passwords included. It
+is kept in memory and gone when the session ends.
 
 ## Children
 
