@@ -109,7 +109,7 @@ $ navigera -s shop click --role button --name "Add Nickel Hinge to cart"
 + status: Added to cart
 ```
 
-`+` is a new line, `-` is a line that went away, and `~` is an element that now reads differently. `ok` means nothing in the outline changed. [Output](../reference/output.md) has the details.
+`+` is a new line, `-` is a line that went away, and `~` is an element that now reads differently. `ok` means nothing in the outline changed. [Output](../reference/output.md) has the details, and one exception.
 
 ## Pages in frames and web components
 

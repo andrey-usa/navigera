@@ -47,7 +47,8 @@ Every turn costs, and so does every line you read:
 2. **Don't look again after an action.** Its output is the look: the lines
    that are new (`+`), gone (`-`) or different (`~`), with refs you can act
    on; `ok` means nothing you could see changed. A new `ax` is for a new
-   page, or when the change was too long to show (it says so).
+   page, a form that came back (it may say only `ok`), or a change too long
+   to show (it says so).
 3. **Read narrowly.** `ax --selector main` once you know the site's header,
    `ax <ref>`, `ax --grep "<word>"` for the lines that mention it with their
    refs, `text --grep "<word>"` for passages of text, `get value <ref>` for

@@ -74,7 +74,7 @@ $ navigera -s first check --label "Wrap it as a gift"
 ~ checkbox "Wrap it as a gift" [checked, ref=7]
 ```
 
-A line with `~` is something that was there before and now reads differently. A plain `ok` means it's done, and nothing else changed.
+A line with `~` is something that was there before and now reads differently. A plain `ok` means it's done, with nothing more to show.
 
 ## 5. Place it
 

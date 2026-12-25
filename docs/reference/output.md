@@ -24,6 +24,9 @@ $ navigera -s shop click --role button --name "Add Nickel Hinge to cart"
 
 `ok` means nothing in the outline changed. After `fill`, it means the field took your text.
 
+> [!NOTE]
+> A form that comes back at the same address, such as a failed sign-in, prints `ok` too. Run `ax` to see what it says.
+
 An action that leads to another page prints that page's title and address:
 
 ```console
