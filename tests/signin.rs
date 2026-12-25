@@ -381,7 +381,10 @@ fn show_and_hide_keep_the_logins() {
     let s = Session::start(&[]);
     s.ok(&["set", "credentials", "ada", PASSWORD[0]]);
     assert_eq!(s.open(&site.at("bob:pw-of-bob@", "/")), BOB);
-    for to in ["show", "hide"] {
+    // A Chrome build with no window can't show, only start again.
+    let version = s.ok(&["cdp", "--browser", "Browser.getVersion"]).to_string();
+    let shows = !version.contains("\"HeadlessChrome/");
+    for to in ["show", "hide"].into_iter().filter(|to| shows || *to == "hide") {
         s.ok(&[to]);
         assert_eq!(s.greeting(), BOB, "the page {to} opens again");
         assert_eq!(s.open(&site.other("/")), ADA, "after {to}, any other site");

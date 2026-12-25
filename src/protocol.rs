@@ -136,11 +136,12 @@ pub struct TargetArgs {
 
 impl TargetArgs {
     pub(crate) fn target(&self, op: &str) -> anyhow::Result<Target> {
-        self.optional(op)?.ok_or_else(|| {
-            anyhow::anyhow!(
-                "{op} needs a target: a ref from `ax` (`{op} 12`), --selector <css> or --text <visible text>"
-            )
-        })
+        self.optional(op)?.ok_or_else(|| anyhow::anyhow!("{op} needs {}", TargetArgs::what(op)))
+    }
+
+    /// What a command without its element is told to name.
+    fn what(op: &str) -> String {
+        format!("a target: a ref from `ax` (`{op} 12`), --selector <css> or --text <visible text>")
     }
 
     fn locator(&self) -> bool {
@@ -1990,22 +1991,32 @@ fn target_args(args: &mut Args, positional_target: bool) -> Result<TargetArgs, A
         frame: str_flag(args, "--frame")?,
         no_wait: extract_present(args, "--no-wait"),
     };
-    // A bare first word is the target when no flag names one; `--nth`,
-    // `--near` and `--frame` only narrow it (`click .row --nth 2`).
-    let named = t.node_ref.is_some() || t.text.is_some() || t.selector.is_some() || t.locator();
-    if positional_target && !named {
-        if let Some(first) = args.front().filter(|a| !a.starts_with("--")).cloned() {
-            args.pop_front();
-            match parse_ref(&first) {
-                Some(r) => t.node_ref = Some(r),
-                None => t.selector = Some(first),
-            }
-        }
+    if positional_target {
+        first_word_target(args, &mut t);
     }
+    role_word(&mut t);
+    Ok(t)
+}
+
+/// A bare first word is the target when no flag names one; `--nth`,
+/// `--near` and `--frame` only narrow it (`click .row --nth 2`).
+fn first_word_target(args: &mut Args, t: &mut TargetArgs) {
+    let named = t.node_ref.is_some() || t.text.is_some() || t.selector.is_some() || t.locator();
+    if let Some(first) = args.front().filter(|a| !named && !a.starts_with("--")).cloned() {
+        args.pop_front();
+        match parse_ref(&first) {
+            Some(r) => t.node_ref = Some(r),
+            None => t.selector = Some(first),
+        }
+        role_word(t);
+    }
+}
+
+/// `click button --name Save`: a role where a selector may stand.
+fn role_word(t: &mut TargetArgs) {
     if t.role.is_none() && t.selector.as_deref().is_some_and(|s| ROLE_WORDS.contains(&s)) {
         t.role = t.selector.take();
     }
-    Ok(t)
 }
 
 /// An `eval` error, with what to do instead when it is the page's `fetch`
@@ -2610,18 +2621,20 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
             Command::Select { target, value, timeout_ms, add }
         }
         "press" => {
+            let target = target_args(&mut args, false)?;
             let key = match str_flag(&mut args, "--key")? {
                 Some(k) => k,
                 None => positional(&mut args).ok_or_else(|| need("press", "a key (Enter, Tab, Control+a, …)"))?,
             };
-            Command::Press { key, target: target_args(&mut args, false)?, timeout_ms }
+            Command::Press { key, target, timeout_ms }
         }
         "type" => {
+            let target = target_args(&mut args, false)?;
             let value = match str_flag(&mut args, "--value")? {
                 Some(v) => v,
                 None => positional(&mut args).ok_or_else(|| need("type", "the text to type"))?,
             };
-            Command::Type { value, target: target_args(&mut args, false)?, timeout_ms }
+            Command::Type { value, target, timeout_ms }
         }
         "scroll" => {
             let mut by = num_flag(&mut args, "--by")?;
@@ -2813,11 +2826,13 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
             }
         }
         "insert-text" => {
+            let mut target = target_args(&mut args, false)?;
             let value = match str_flag(&mut args, "--value")? {
                 Some(v) => v,
                 None => positional(&mut args).ok_or_else(|| need("insert-text", "the text"))?,
             };
-            Command::InsertText { value, target: target_args(&mut args, true)?, timeout_ms }
+            first_word_target(&mut args, &mut target);
+            Command::InsertText { value, target, timeout_ms }
         }
         "eval" | "evaluate" => {
             let main = extract_present(&mut args, "--main");
@@ -3244,16 +3259,17 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
                 }
                 t
             },
-            path: match str_flag(&mut args, "--path")? {
-                Some(p) => Some(p),
-                None => positional(&mut args),
-            },
+            // Before the path, which may come after it.
             quality: match str_flag(&mut args, "--quality")? {
                 Some(q) => match q.parse::<u8>() {
                     Ok(n) if (1..=100).contains(&n) => Some(n),
                     _ => return invalid(format!("screenshot --quality takes 1 to 100, not {q:?}")),
                 },
                 None => None,
+            },
+            path: match str_flag(&mut args, "--path")? {
+                Some(p) => Some(p),
+                None => positional(&mut args),
             },
             timeout_ms,
         },
@@ -3279,6 +3295,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
     }
     if let Some(m) = command.clone().target_mut().and_then(|t| t.conflict()) {
         return invalid(format!("{op}: {m}"));
+    }
+    if command.lacks_target() {
+        return Err(need(&op, &TargetArgs::what(&op)));
     }
     // `--wait-ms` on one command: that op's element wait, unless it names
     // its own timeout. `wait` for a condition counts: accepted and ignored,
@@ -5046,6 +5065,12 @@ impl Driver {
             state["visible"] = json!(true);
             state["note"] = json!("this tab is in front of the user now, and theirs: quit leaves it open");
             return Ok(state);
+        }
+        if visible && !self.session.can_show() {
+            anyhow::bail!(
+                "show: this build of Chrome has no window (chrome-headless-shell); \
+                 start the session with CHROME_BIN set to a full Chrome or Chromium"
+            );
         }
         let urls = self.session.tab_urls();
         let active = self.session.active_page();
@@ -7790,9 +7815,6 @@ impl Driver {
     }
 }
 
-/// `example.com` -> `https://example.com`; `localhost:3000` -> `http://…`.
-/// Anything with a scheme (http:, file:, data:, about:) is left alone.
-/// The op's own `timeout_ms`, if it carries one.
 impl Command {
     /// The times it was given are ones to wait for (see [`time_ms`]).
     pub(crate) fn check_times(&self) -> anyhow::Result<()> {
@@ -7803,6 +7825,21 @@ impl Command {
             }
         }
         Ok(())
+    }
+
+    /// Whether it needs an element and none is named.
+    fn lacks_target(&self) -> bool {
+        let without = matches!(
+            self,
+            Command::Press { .. }
+                | Command::Type { .. }
+                | Command::Scroll { .. }
+                | Command::InsertText { .. }
+                | Command::Screenshot { .. }
+                | Command::Mouse { .. }
+                | Command::Ax { .. }
+        );
+        !without && self.clone().targets_mut().iter().any(|t| matches!(t.unframed(""), Ok(None)))
     }
 
     /// Every element it names.
@@ -7828,6 +7865,7 @@ impl Command {
             | Command::Is { target, .. }
             | Command::Dblclick { target, .. }
             | Command::Focus { target, .. }
+            | Command::Locate { target, .. }
             | Command::SetChecked { target, .. }
             | Command::InsertText { target, .. }
             | Command::Screenshot { target, .. } => Some(target),
@@ -8029,11 +8067,14 @@ fn op_name(command: &Command) -> String {
     }
 }
 
+/// The op's own `timeout_ms`, if it carries one.
 fn op_timeout_ms(command: &Command) -> Option<f64> {
     let v = serde_json::to_value(command).ok()?;
     v.get("timeout_ms").and_then(Value::as_f64)
 }
 
+/// `example.com` -> `https://example.com`; `localhost:3000` -> `http://…`.
+/// Anything with a scheme (http:, file:, data:, about:) is left alone.
 pub fn normalize_url(url: &str) -> String {
     let u = url.trim();
     // Schemes whose addresses may have an `@` right after the colon. In any
@@ -8513,8 +8554,6 @@ fn elapsed_ms(started: Instant) -> f64 {
     (started.elapsed().as_secs_f64() * 1_000_000.0).round() / 1000.0
 }
 
-/// `click ref 12: …`, naming the op once: the finder's own `click: ` at the
-/// start of its error goes.
 /// What a submit the browser held back says (a click, or Enter on the
 /// WebDriver engines): the fields that failed their checks, each with the
 /// browser's own message, and what to do.
@@ -8532,6 +8571,8 @@ pub(crate) fn not_submitted(bad: &Value) -> String {
     format!("the browser did not submit the form: {}{more}. Fill in {them}, then submit again", fields.join("; "))
 }
 
+/// `click ref 12: …`, naming the op once: the finder's own `click: ` at the
+/// start of its error goes.
 fn on_target(op: &str, t: &Target, e: anyhow::Error) -> anyhow::Error {
     let msg = format!("{e:#}");
     let word = op.split(' ').next().unwrap_or(op);
@@ -11481,6 +11522,50 @@ mod tests {
         );
     }
 
+    /// An option may stand before the word it doesn't belong to.
+    #[test]
+    fn options_may_come_first() {
+        for (last, first) in [
+            (&["type", "ada", "--label", "Name"][..], &["type", "--label", "Name", "ada"][..]),
+            (&["press", "End", "--selector", "#n"], &["press", "--selector", "#n", "End"]),
+            (&["insert-text", "ada", "--label", "Name"], &["insert-text", "--label", "Name", "ada"]),
+            (&["insert-text", "ada", "--nth", "1", "#n"], &["insert-text", "--nth", "1", "ada", "#n"]),
+            (&["screenshot", "a.jpg", "--quality", "60"], &["screenshot", "--quality", "60", "a.jpg"]),
+        ] {
+            assert_eq!(cmd(last), cmd(first));
+        }
+        assert!(matches!(cmd(&["insert-text", "12", "7"]), Command::InsertText { value, target, .. }
+            if value == "12" && target.node_ref == Some(7)));
+    }
+
+    /// Without its element a command is refused with its usage, before
+    /// anything is sent.
+    #[test]
+    fn a_command_without_its_element_is_refused() {
+        for words in [
+            &["click"][..],
+            &["click", "--timeout-ms", "50"],
+            &["dblclick"],
+            &["hover"],
+            &["focus"],
+            &["check"],
+            &["uncheck"],
+            &["locate"],
+            &["get", "text"],
+            &["get", "attr", "href"],
+            &["is", "visible"],
+            &["fill", "--value", "ada"],
+        ] {
+            let all = [&["navigera"][..], words].concat();
+            let Err(ArgsError::Invalid(said)) = parse_args(argv(&all)) else { panic!("{words:?} was taken") };
+            let op = words[0];
+            assert!(said.starts_with(&format!("{op} needs a target: ")) && said.contains("usage: "), "{said}");
+        }
+        for words in [&["press", "Enter"][..], &["type", "ada"], &["scroll", "300"], &["ax"], &["screenshot"]] {
+            cmd(words);
+        }
+    }
+
     #[test]
     fn urls_get_a_scheme() {
         assert_eq!(normalize_url("example.com"), "https://example.com");
@@ -11874,10 +11959,7 @@ mod tests {
         assert!(driver_free.target("click").is_err(), "selector and ref are mutually exclusive");
         driver_free = TargetArgs::default();
         assert!(driver_free.target("click").is_err(), "a target is required");
-        assert!(parse_args(argv(&["navigera", "fill", "--value", "x"])).is_ok_and(|p| matches!(
-            p.command,
-            Some(Command::Fill { ref target, .. }) if *target == TargetArgs::default()
-        )));
+        assert!(invalid(&["navigera", "fill", "--value", "x"]).contains("fill needs a target"));
     }
 
     #[test]

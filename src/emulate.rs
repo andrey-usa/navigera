@@ -558,8 +558,17 @@ pub fn plan(
             }
             Plan {
                 kind: "locale",
-                calls: if off(first) { vec![] } else { vec![("Emulation.setLocaleOverride", json!({ "locale": first }))] },
-                reset: if off(first) { vec![("Emulation.setLocaleOverride", json!({}))] } else { vec![] },
+                calls: if off(first) {
+                    vec![]
+                } else {
+                    let asked = json!({ "userAgent": "", "acceptLanguage": languages(first) });
+                    vec![("Emulation.setLocaleOverride", json!({ "locale": first })), (AGENT, asked)]
+                },
+                reset: if off(first) {
+                    vec![("Emulation.setLocaleOverride", json!({})), (AGENT, json!({ "userAgent": "" }))]
+                } else {
+                    vec![]
+                },
                 grant: None,
                 result: json!({ "locale": if off(first) { "default" } else { first } }),
             }
@@ -578,6 +587,40 @@ pub fn plan(
         }
         other => bail!("set: unknown setting {other:?}; settings: viewport, device, media, geo, offline, network, cpu, headers, ua, locale, timezone"),
     })
+}
+
+/// What sets the user agent and the languages of a page and its requests.
+pub const AGENT: &str = "Emulation.setUserAgentOverride";
+
+/// The languages a browser set to `tag` asks a site for: `de-DE,de`, sent
+/// as `de-DE,de;q=0.9`.
+fn languages(tag: &str) -> String {
+    let tag = tag.replace('_', "-");
+    match tag.split_once('-') {
+        Some((language, _)) => format!("{tag},{language}"),
+        None => tag,
+    }
+}
+
+/// `set ua` and `set locale` go to the browser with one call, and it keeps
+/// the last it got: each has what the other set.
+pub fn agent_with_languages(
+    overrides: &mut std::collections::BTreeMap<&'static str, Vec<(&'static str, Value)>>,
+    reset: &mut [(&'static str, Value)],
+) {
+    let set = |kind: &str, key: &str| {
+        let call = overrides.get(kind)?.iter().find(|(method, _)| *method == AGENT)?;
+        call.1.get(key).cloned()
+    };
+    let mut both = json!({ "userAgent": set("ua", "userAgent").unwrap_or_else(|| json!("")) });
+    if let Some(languages) = set("locale", "acceptLanguage") {
+        both["acceptLanguage"] = languages;
+    }
+    for (method, params) in overrides.values_mut().flatten().chain(reset) {
+        if *method == AGENT {
+            *params = both.clone();
+        }
+    }
 }
 
 /// One WebDriver BiDi `emulation.*` command for a `set` (Firefox 160:
@@ -661,6 +704,34 @@ pub fn bidi_plan(what: &str, values: &[String], engine: &str) -> Result<BidiPlan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One call sets the user agent and the languages: each `set` keeps what
+    /// the other did, in any order, and `off` takes only its own.
+    #[test]
+    fn the_user_agent_and_the_language_keep_each_other() {
+        let mut overrides = std::collections::BTreeMap::new();
+        let mut set = |what: &str, value: &str| {
+            let plan = plan(what, &[value.to_string()], None, false, None, false).unwrap();
+            let mut reset = plan.reset;
+            match plan.calls.is_empty() {
+                true => drop(overrides.remove(plan.kind)),
+                false => drop(overrides.insert(plan.kind, plan.calls)),
+            }
+            agent_with_languages(&mut overrides, &mut reset);
+            let sent = reset.iter().chain(overrides.get(plan.kind).into_iter().flatten()).cloned();
+            let of_both = sent.filter(|(method, _)| *method == AGENT).map(|(_, params)| params).next_back().unwrap();
+            // A new tab gets every setting: they say the same.
+            assert!(overrides.values().flatten().all(|(method, params)| *method != AGENT || *params == of_both));
+            of_both
+        };
+        assert_eq!(set("locale", "de-DE"), json!({ "userAgent": "", "acceptLanguage": "de-DE,de" }));
+        assert_eq!(set("ua", "Mine/1.0"), json!({ "userAgent": "Mine/1.0", "acceptLanguage": "de-DE,de" }));
+        assert_eq!(set("locale", "pt_BR"), json!({ "userAgent": "Mine/1.0", "acceptLanguage": "pt-BR,pt" }));
+        assert_eq!(set("ua", "off"), json!({ "userAgent": "", "acceptLanguage": "pt-BR,pt" }));
+        assert_eq!(set("ua", "Mine/2.0"), json!({ "userAgent": "Mine/2.0", "acceptLanguage": "pt-BR,pt" }));
+        assert_eq!(set("locale", "off"), json!({ "userAgent": "Mine/2.0" }));
+        assert_eq!(set("locale", "fr"), json!({ "userAgent": "Mine/2.0", "acceptLanguage": "fr" }));
+    }
 
     fn v(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()

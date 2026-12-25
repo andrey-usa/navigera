@@ -2984,7 +2984,12 @@ const FILL_EL: &str = concat!(
         return secret;
     }
     if (el.tagName === 'SELECT') throw new Error('fill: this is a <select>; use `select --value`');
-    if (!('value' in el)) throw new Error('fill: element is not an input, textarea or contenteditable (' + el.tagName.toLowerCase() + ')');
+    if (el.tagName === 'INPUT' && /^(checkbox|radio)$/.test(el.type)) throw new Error('fill: this is a ' + el.type + '; use `check` or `uncheck`');
+    // A button has a value too, which nobody sees. A custom element's own
+    // `value` is its text.
+    const holds = el.tagName === 'INPUT' ? !/^(button|submit|reset|image)$/.test(el.type)
+        : el.tagName === 'TEXTAREA' || (el.tagName.includes('-') && 'value' in el);
+    if (!holds) throw new Error('fill: element is not an input, textarea or contenteditable (' + el.tagName.toLowerCase() + ')');
     // The setter of the element's own window: an element in a frame is
     // not an instance of this window's classes.
     const view = el.ownerDocument.defaultView || window;
@@ -6696,6 +6701,16 @@ impl Page {
             let params = json!({ "expression": turn, "awaitPromise": true, "returnByValue": true });
             let _ = self.send("Runtime.evaluate", params, timeout);
         }
+    }
+
+    /// One turn of the page's loop, 100 ms at most: what it was about to
+    /// report is in the log then. After keys were typed Chrome holds back a
+    /// page's other work for some ms, and with it an error of the next
+    /// click's handler.
+    pub fn one_turn(&self) {
+        let turn = "new Promise((r) => { const c = new MessageChannel(); c.port1.onmessage = () => r(); c.port2.postMessage(0); })";
+        let params = json!({ "expression": turn, "awaitPromise": true, "returnByValue": true });
+        let _ = self.send("Runtime.evaluate", params, Duration::from_millis(100));
     }
 
     /// True while a navigation is requested or the document is still being
@@ -11000,7 +11015,7 @@ impl Page {
         let started = std::time::Instant::now();
         if let Ok(Value::Array(found)) = self.evaluate_raw(&format!("({SHADOW_AX})({scope}, {frames})"), timeout) {
             let shadow = ax::render_shadow(&found);
-            if !shadow.is_empty() {
+            if !shadow.is_empty() && !ax::lists_all(&text, &found) {
                 if !text.ends_with('\n') {
                     text.push('\n');
                 }

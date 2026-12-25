@@ -350,13 +350,18 @@ fn a_state_file_has_the_sites_no_tab_is_on() {
     let count = pages.clone();
     std::thread::spawn(move || {
         for mut asks in server.incoming().flatten() {
-            let head: Vec<String> =
-                BufReader::new(&asks).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
-            if head.first().is_some_and(|line| line.starts_with("GET / ")) {
-                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-            let page = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 19\r\nConnection: close\r\n\r\n<title>site</title>";
-            let _ = asks.write_all(page.as_bytes());
+            let count = count.clone();
+            // Each in its own thread: Chrome opens a connection ahead of
+            // time and may send nothing on it for long.
+            std::thread::spawn(move || {
+                let head: Vec<String> =
+                    BufReader::new(&asks).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                if head.first().is_some_and(|line| line.starts_with("GET / ")) {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let page = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 19\r\nConnection: close\r\n\r\n<title>site</title>";
+                let _ = asks.write_all(page.as_bytes());
+            });
         }
     });
     let (one, two) = (format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"));

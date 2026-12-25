@@ -41,7 +41,7 @@ first.textContent = JSON.stringify({
   header: HEADER,
   script: window.mine > 0,
   zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-  locale: Intl.DateTimeFormat().resolvedOptions().locale,
+  locale: [Intl.DateTimeFormat().resolvedOptions().locale, navigator.languages, ASKED].join(" "),
   year: new Date().getFullYear(),
   dark: matchMedia('(prefers-color-scheme: dark)').matches,
   width: innerWidth,
@@ -93,7 +93,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(200, "a file", 'Content-Disposition: attachment; filename="file.txt"')
         if path == "/":
             return self.answer(200, OPENER)
-        page = PAGE.replace("HEADER", json.dumps(self.headers.get("X-Mine")))
+        page = PAGE.replace("HEADER", json.dumps(self.headers.get("X-Mine"))).replace("ASKED", json.dumps(self.headers.get("Accept-Language")))
         self.answer(200 if path in ("/page", "/private") else 404, page)
 
 

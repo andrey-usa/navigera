@@ -2273,6 +2273,50 @@ fn an_answer_without_the_clicks_data_names_the_request_still_open() {
     });
 }
 
+/// Chrome holds back a page's other work for some ms after keys were typed,
+/// an error of the next click's handler with it. `errors` has it all the
+/// same, where it said that there were none.
+#[test]
+fn an_error_right_after_typing_is_in_errors() {
+    if !chrome() {
+        return;
+    }
+    let s = Session::start("late-error", &[]);
+    let save = "Promise.reject(new Error('number ' + document.querySelector('input').value.length))";
+    s.ok(&["goto", &format!("data:text/html,<input><button onclick=\"{save}\">Save</button>")]);
+    let steps = std::env::temp_dir().join(format!("nv-late-error-{}.txt", std::process::id()));
+    std::fs::write(&steps, "type a --selector input\nclick --text Save\nerrors --clear\n").unwrap();
+    for n in 1..=5 {
+        let said = s.compact(&["batch", &steps.display().to_string()]);
+        assert!(said.contains(&format!("[exception] Error: number {n}")), "{said}");
+    }
+    let _ = std::fs::remove_file(&steps);
+}
+
+/// `fill` answered `ok` for a button and a checkbox, where nobody sees the
+/// value it set. An element of the page's own kind that has a value takes it.
+#[test]
+fn fill_refuses_what_takes_no_text() {
+    if !chrome() {
+        return;
+    }
+    let s = Session::start("fill-no-text", &[]);
+    let page = "<button>Save</button><input type=submit value=Send><input type=checkbox aria-label=Agree>\
+                <my-field style=display:block;height:20px></my-field><script>customElements.define('my-field', class extends HTMLElement \
+                { get value() { return this.textContent } set value(v) { this.textContent = v } })</script>";
+    s.ok(&["goto", &format!("data:text/html,{page}")]);
+    for (field, why) in [
+        (["--text", "Save"], "not an input, textarea or contenteditable (button)"),
+        (["--selector", "[type=submit]"], "not an input, textarea or contenteditable (input)"),
+        (["--label", "Agree"], "this is a checkbox; use `check` or `uncheck`"),
+    ] {
+        let (ok, r) = s.run(&["fill", field[0], field[1], "--value", "ada"]);
+        assert!(!ok && r["error"].as_str().is_some_and(|e| e.contains(why)), "{r}");
+    }
+    s.ok(&["fill", "--selector", "my-field", "--value", "ada"]);
+    assert_eq!(s.text(&["get", "text", "--selector", "my-field"]), "ada");
+}
+
 /// The same when an answer comes just as the read ends its wait for it, on
 /// a page with little time to draw it.
 #[test]

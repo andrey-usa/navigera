@@ -152,11 +152,14 @@ impl Session {
     }
 }
 
+/// `set locale de-DE`: number formats, the page's languages, the header.
+const GERMAN: &str = "de-DE de-DE,de de-DE,de;q=0.9";
+
 /// What the page of [`Session::set_all`] sees, with `stored` in its
 /// localStorage.
 fn all(stored: Value) -> Value {
     json!({
-        "header": "1", "script": true, "zone": "Asia/Tokyo", "locale": "de-DE", "year": 2001, "dark": true, "width": 700,
+        "header": "1", "script": true, "zone": "Asia/Tokyo", "locale": GERMAN, "year": 2001, "dark": true, "width": 700,
         "agent": "Mine/1.0", "stored": stored,
     })
 }
@@ -210,7 +213,7 @@ fn each_setting_comes_and_goes_alone() {
         ("stored", json!("yes"), &["state", "load", &stored][..], &["eval", "localStorage.clear()"][..]),
         ("header", json!("1"), &["set", "headers", "X-Mine: 1"], &["set", "headers", "off"]),
         ("agent", json!("Mine/1.0"), &["set", "ua", "Mine/1.0"], &["set", "ua", "off"]),
-        ("locale", json!("de-DE"), &["set", "locale", "de-DE"], &["set", "locale", "off"]),
+        ("locale", json!(GERMAN), &["set", "locale", "de-DE"], &["set", "locale", "off"]),
         ("zone", json!("Asia/Tokyo"), &["set", "timezone", "Asia/Tokyo"], &["set", "timezone", "off"]),
         ("dark", json!(true), &["set", "media", "dark"], &["set", "media", "off"]),
         ("width", json!(700), &["set", "viewport", "700", "500"], &["set", "viewport", "off"]),

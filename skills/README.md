@@ -42,7 +42,7 @@ driving each tool through its own skill
 
 Per-operation timings, the method, and the operations where another tool
 is faster are published with every release:
-[Benchmarks](https://andrey-usa.github.io/navigera/benchmarks/results.html).
+[Benchmarks](https://navigera.dev/benchmarks/results.html).
 
 ## Install
 
@@ -84,14 +84,14 @@ Also on crates.io, npm and PyPI as `navigera`.
 navigera collects nothing: it runs on your machine, with no account,
 telemetry or server of its own. What the agent reads through it goes to
 the model provider you use, under that provider's policy.
-[Privacy policy](https://andrey-usa.github.io/navigera/project/privacy.html)
-· [Terms of use](https://andrey-usa.github.io/navigera/project/terms.html)
+[Privacy policy](https://navigera.dev/project/privacy.html)
+· [Terms of use](https://navigera.dev/project/terms.html)
 
 ## More
 
-- [Documentation](https://andrey-usa.github.io/navigera/)
-- [Skill, as a page](https://andrey-usa.github.io/navigera/agents/skill.html)
-- [MCP server](https://andrey-usa.github.io/navigera/agents/mcp.html), for
+- [Documentation](https://navigera.dev/)
+- [Skill, as a page](https://navigera.dev/agents/skill.html)
+- [MCP server](https://navigera.dev/agents/mcp.html), for
   clients without a shell
 - [Issues](https://github.com/andrey-usa/navigera/issues)
 

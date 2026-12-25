@@ -323,12 +323,12 @@ fn acme_supply_on_lightpanda() {
     agent.ok(&["click", "--text", "Add Brass Sprocket to cart"]);
     agent.ok(&["wait", "--js", "document.querySelector('#cart-count').textContent === '1'"]);
     agent.ok(&["goto", &url("/cart")]);
-    // Lightpanda's tree stops at the shadow root; the snapshot still shows
-    // what is inside it, and how to reach it.
+    // What is inside the shadow root is there once: in its place, or at the
+    // end where Lightpanda's tree stops at the root (before 1.0.10).
     let cart = agent.ax(&[]);
-    assert!(cart.contains("- shadow root of <acme-coupon>"), "{cart}");
-    assert!(cart.contains("  - textbox \"Coupon code\"\n"), "{cart}");
-    assert!(cart.contains("  - button \"Apply coupon\""), "{cart}");
+    for line in ["- textbox \"Coupon code\"", "- button \"Apply coupon\""] {
+        assert_eq!(cart.matches(line).count(), 1, "{line}: {cart}");
+    }
     assert!(!agent.ax(&["--selector", "table"]).contains("shadow root"), "a scope leaves it out");
     agent.ok(&["fill", "--text", "Coupon code", "SAVE10"]);
     let started = std::time::Instant::now();

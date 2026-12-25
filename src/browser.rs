@@ -2710,8 +2710,16 @@ impl BrowserSession {
         vec![note]
     }
 
+    /// Whether the browser is a build that has windows. One that names itself
+    /// `HeadlessChrome` as its product has none; a Chrome that only runs
+    /// headless doesn't.
+    pub fn can_show(&self) -> bool {
+        !self.browser.product().is_ok_and(|product| product.starts_with("Headless"))
+    }
+
     /// The active tab's console log, oldest first (`clear` empties it).
     pub fn console(&self, clear: bool) -> Vec<cdp::logs::ConsoleEntry> {
+        self.active_tab().one_turn();
         self.browser.caught_up();
         let mut logs = self.browser.shared().logs.lock().unwrap();
         match logs.tabs.get_mut(self.active_tab().session_id()) {
@@ -2843,19 +2851,22 @@ impl BrowserSession {
         &mut self,
         kind: &'static str,
         calls: Vec<(&'static str, serde_json::Value)>,
-        reset: Vec<(&'static str, serde_json::Value)>,
+        mut reset: Vec<(&'static str, serde_json::Value)>,
     ) -> Result<()> {
         let timeout = self.timeout(None);
+        let mut overrides = self.overrides.clone();
+        if calls.is_empty() {
+            overrides.remove(kind);
+        } else {
+            overrides.insert(kind, calls);
+        }
+        crate::emulate::agent_with_languages(&mut overrides, &mut reset);
         for page in &self.pages {
-            for (method, params) in reset.iter().chain(calls.iter()) {
+            for (method, params) in reset.iter().chain(overrides.get(kind).into_iter().flatten()) {
                 self.send_override(page, method, params, timeout)?;
             }
         }
-        if calls.is_empty() {
-            self.overrides.remove(kind);
-        } else {
-            self.overrides.insert(kind, calls);
-        }
+        self.overrides = overrides;
         if kind == "ua" {
             self.ua_by_device = false;
         }
@@ -2917,7 +2928,7 @@ impl BrowserSession {
     /// tab has, open or new.
     pub fn set_device_ua(&mut self, ua: Option<&'static str>) -> Result<()> {
         use crate::emulate::UaStep;
-        let call = "Emulation.setUserAgentOverride";
+        let call = crate::emulate::AGENT;
         match crate::emulate::device_ua_step(ua, self.ua_by_device) {
             UaStep::Set(ua) => {
                 self.set_override("ua", vec![(call, serde_json::json!({ "userAgent": ua }))], vec![])?;

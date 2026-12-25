@@ -84,6 +84,18 @@ fn ok(session: &str, args: &[&str]) -> Value {
     r["result"].clone()
 }
 
+/// Whether this Chrome is a build with no window. `show` says so then, and
+/// the session goes on.
+fn refused_without_a_window(session: &str) -> bool {
+    let none = chrome().is_some_and(|path| path.contains("headless-shell"));
+    if none {
+        let (shown, r) = run(session, &["show"]);
+        assert!(!shown && r["error"].as_str().is_some_and(|e| e.contains("has no window")), "{r}");
+        ok(session, &["goto", "about:blank"]);
+    }
+    none
+}
+
 /// Quits the session (and its browser) however the test ends.
 struct Session {
     name: String,
@@ -214,6 +226,9 @@ fn show_and_hide_keep_the_tabs_and_the_sign_in() {
     {
         let s = Session { name: session_name(&format!("show-{label}")), close_browser: label == "profile" };
         ok(&s.name, &start);
+        if refused_without_a_window(&s.name) {
+            continue;
+        }
         // A site that no tab is on any more, too.
         let left = format!("{}/login", site.url.replace("127.0.0.1", "localhost"));
         ok(&s.name, &["goto", &left]);
@@ -256,6 +271,9 @@ fn show_and_hide_keep_the_list() {
         let s = Session { name: session_name(&format!("list-{own}")), close_browser: false };
         let start: &[&str] = &["start", "--allow-domains", "127.0.0.1", "--own-browser"];
         ok(&s.name, if own { start } else { &start[..3] });
+        if refused_without_a_window(&s.name) {
+            continue;
+        }
         ok(&s.name, &["goto", &format!("{}/whoami", site.url)]);
         for to in ["show", "hide"] {
             ok(&s.name, &[to]);
@@ -289,6 +307,9 @@ fn show_and_hide_keep_what_the_session_had_set() {
     std::fs::write(&file, state.to_string()).unwrap();
     let s = Session { name: session_name("settings"), close_browser: false };
     ok(&s.name, &["start"]);
+    if refused_without_a_window(&s.name) {
+        return;
+    }
     ok(&s.name, &["state", "load", &file]);
     ok(&s.name, &["route", "**/api/*", "--body", "mocked"]);
     ok(&s.name, &["dialog", "--accept", "--prompt-text", "Ada"]);

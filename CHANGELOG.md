@@ -24,6 +24,13 @@ What changed in each release of navigera, newest first. A speed links to the ben
 - A time below zero, as in `--timeout-ms -1`, ended the session. Now it is an error that says which times are taken: 0 to a day.
 - `downloads --dir` made every download fail in a browser that couldn't write to that folder. It saves in one of its own now, and `wait --download` brings the file into yours.
 - On Lightpanda, a click whose script opens another page could return the page being left: 7 of 10 times when navigera and the browser shared one processor core. It returns the new page now.
+- `set locale` changed number and date formats only. A site now also hears that you want the page in that language, through `navigator.language` and the `Accept-Language` header.
+- `errors`, right after you typed and clicked, could say `(no errors)` although the click's script had failed: Chrome tells of it some milliseconds later. `errors` and `console` wait for that now.
+- `fill` on a button or a checkbox did nothing and said `ok`. It is an error now, and for a checkbox it names `check`.
+- `type`, `press`, `insert-text` and `screenshot` took their options only after the text, the key or the file. `type --label Name Ada` works now.
+- On Lightpanda 1.0.10, `ax` listed what a web component holds twice.
+- `show` with a Chrome build that has no window (`chrome-headless-shell`) restarted the browser and said `visible: true`. It says now that there is no window, and leaves the session as it is.
+- A command without its element, such as a bare `click`, ends with exit code 2 and its usage, as other incomplete commands do.
 - `state save` kept the localStorage of the sites in open tabs only. If you were signed in to two sites through localStorage, the file lost one of them, and nothing said so. It keeps every site the session has been on now. So do `show` and `hide`.
 - With no locale set, as in many containers, Chrome lost a file whose name has an accent or isn't in Latin letters, and `upload` reported success.
 - `upload` reported success for two files in a field that takes one, and for a folder in a field that takes files. Both are errors now.

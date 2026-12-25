@@ -62,7 +62,7 @@ Three commands need a page drawn in full, so they stop with an error here: `a11y
 
 - A click goes through even when something covers the button. Chrome sessions [stop and name the cover](clicks-and-waits.md#something-covers-the-element).
 - If one script opens two dialogs in a row, the first gets the answer you chose and the second is dismissed. The output reports both.
-- `ax` lists what a web component holds at the end of the page, under `shadow root of <tag>`. Click those elements by name, with `--text`.
+- An older Lightpanda leaves out what a web component holds. `ax` then lists it at the end of the page, under `shadow root of <tag>`: click those elements by name, with `--text`.
 
 ## With an allowlist
 

@@ -7,9 +7,9 @@
     "name": "andrey-usa",
     "url": "https://github.com/andrey-usa"
   },
-  "homepage": "https://andrey-usa.github.io/navigera/",
+  "homepage": "https://navigera.dev/",
   "repository": "https://github.com/andrey-usa/navigera",
-  "documentationUrl": "https://andrey-usa.github.io/navigera/agents/skill.html",
+  "documentationUrl": "https://navigera.dev/agents/skill.html",
   "supportUrl": "https://github.com/andrey-usa/navigera/issues",
   "license": "MIT",
   "icon": "./.claude-plugin/icon.png",
