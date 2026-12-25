@@ -426,13 +426,13 @@ fn screenshot_of_one_element() {
         assert!(w < 200 && h < 120 && w > 10, "[{engine}] a bare number is a ref: {w}x{h}");
         assert!(a.err(&["screenshot", file, "--full-page", "--selector", "#card"]).contains("not both"));
         // --annotate: each ref outlined and numbered for the capture only.
-        a.ok(&["goto", "data:text/html,<button>One</button> <a href=%23x>Two</a> <input aria-label=Three>"]);
+        a.ok(&["goto", "data:text/html,<button>One</button> <a href=%23x>Two</a> <input aria-label=Three> <input type=checkbox checked aria-label=Four> <button aria-expanded=true>Five</button>"]);
         let before = a.text(&["ax"]);
         a.ok(&["screenshot", file]);
         let plain = std::fs::read(file).unwrap();
         assert!(!blank(&plain), "[{engine}] the page's controls are in the image");
         let r = a.ok(&["screenshot", file, "--annotate"]);
-        assert_eq!(r["refs"], 3, "[{engine}] {r}");
+        assert_eq!(r["refs"], 5, "[{engine}] {r}");
         assert_ne!(std::fs::read(file).unwrap(), plain, "[{engine}] the labels are in the image");
         assert_eq!(a.ok(&["eval", "!!document.getElementById('__nv_marks')"]), false, "[{engine}] and gone after");
         assert_eq!(a.text(&["ax"]), before, "[{engine}] the page reads as before");

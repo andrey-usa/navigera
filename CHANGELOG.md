@@ -1,5 +1,6 @@
 # Changelog
 
+- `screenshot --annotate` draws the ref of each element. It left out those with a state: a ticked box, an open menu, a disabled button.
 What changed in each release of navigera, newest first. A speed links to the benchmark run it comes from, unless it was measured on one computer. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]

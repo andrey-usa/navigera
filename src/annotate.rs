@@ -6,18 +6,21 @@
 
 use serde_json::json;
 
-/// The refs an `ax` text tree shows (`[ref=12]`), in order, each once.
+/// The refs an `ax` text tree shows, in order, each once.
 pub fn refs_in(tree: &str) -> Vec<u64> {
-    let mut out = Vec::new();
-    for part in tree.split("[ref=").skip(1) {
-        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
-        if let Ok(n) = digits.parse::<u64>() {
-            if part[digits.len()..].starts_with(']') && !out.contains(&n) {
-                out.push(n);
-            }
-        }
-    }
-    out
+    let mut seen = std::collections::HashSet::new();
+    ref_tags(tree).filter(|r| seen.insert(*r)).collect()
+}
+
+/// The refs in the lines of a tree or a report, in order: `[ref=12]`,
+/// `[checked, ref=12]`, and not an address's `?ref=12`.
+pub(crate) fn ref_tags(text: &str) -> impl Iterator<Item = u64> + '_ {
+    text.match_indices("ref=").filter_map(|(at, tag)| {
+        let rest = &text[at + tag.len()..];
+        let end = rest.find(|c: char| !c.is_ascii_digit())?;
+        let tagged = text[..at].ends_with(['[', ' ']) && rest[end..].starts_with([']', ',']);
+        rest[..end].parse().ok().filter(|_| tagged)
+    })
 }
 
 /// The script that draws the marks: `(ref, x, y, width, height)` in
@@ -270,6 +273,8 @@ mod tests {
         let tree = "page \"Shop\"\n- button \"Buy\" [ref=12]\n- link \"Cart\" [ref=7]\n- text: [ref=x] not one\n- button \"Buy\" [ref=12]";
         assert_eq!(refs_in(tree), vec![12, 7]);
         assert!(refs_in("no refs here").is_empty());
+        let states = "- checkbox \"A\" [checked, ref=3]\n- link \"é\" [ref=4, current] url=/a?ref=5&b= ref=6 [ref=7";
+        assert_eq!(refs_in(states), vec![3, 4], "whatever else the tag says; not an address");
     }
 
     /// A PNG as a browser writes one: every filter type, RGB and RGBA,
