@@ -1051,14 +1051,19 @@ fn a_ref_of_another_page_names_nothing_on_this_one() {
 
             // So is the number a note gives an element the page made again.
             let (others, _) = a.compact(&["ax", "--refs", "all"]);
-            a.ok(&["goto", "data:text/html,<p id=l></p><script>function go(){l.innerHTML='<button onclick=go()>Go</button>'} go()</script>"]);
+            // On the first site, which has a process of its own in every Chrome.
+            a.ok(&["goto", &format!("{}/links", site.base)]);
+            a.ok(&[
+                "eval",
+                "o.innerHTML = '<p id=l></p>'; go = () => { l.innerHTML = '<button onclick=go()>Go</button>' }; go()",
+            ]);
             let go = refs_of(&a.compact(&["ax"]).0, "\"Go\"").remove(0);
             a.compact(&["click", &go]);
             let given = |_| {
                 let (_, notes) = a.compact(&["click", &go]);
                 notes.concat().rsplit(' ').next().map(str::to_string).filter(|r| others.contains(&format!("ref={r}]")))
             };
-            let now = (0..20).find_map(given).unwrap_or_else(|| panic!("[{engine}] none is in {others}"));
+            let now = (0..40).find_map(given).unwrap_or_else(|| panic!("[{engine}] none is in {others}"));
             let (out, notes) = a.compact(&["click", &now]);
             assert_eq!(out, "ok", "[{engine}] {go} {now}: {notes:?}");
         }

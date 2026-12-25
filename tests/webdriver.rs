@@ -95,7 +95,7 @@ const REFS: &str = r#"<!doctype html><html><head><title>Refs</title></head><body
 /// A file the server sends as a download.
 const CSV: &str = "a,b\n1,2\n";
 
-const MORE: &str = r#"<!doctype html><html><head><title>More</title></head><body style="margin:0;user-select:none;-webkit-user-select:none">
+const MORE: &str = r#"<!doctype html><html><head><link rel=icon href=data:,><title>More</title></head><body style="margin:0;user-select:none;-webkit-user-select:none">
 <input type="file" id="one"> <input type="file" id="many" multiple>
 <div id="card" draggable="true" style="width:80px;height:30px;background:#cde">Card</div>
 <div id="zone" style="width:120px;height:40px;background:#eee">Drop here</div>

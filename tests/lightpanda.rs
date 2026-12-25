@@ -164,6 +164,17 @@ fn a_crash_of_lightpanda_is_quoted() {
     let us = serve.id().to_string();
     let engine = ps.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|p| p[1] == us).unwrap()[0];
     assert!(Command::new("kill").args(["-SEGV", engine]).status().unwrap().success());
+    // Where the system writes a core dump, the crash takes some seconds.
+    let ended = || {
+        let state = Command::new("ps").args(["-o", "stat=", "-p", engine]).output().unwrap().stdout;
+        state.is_empty() || state.starts_with(b"Z")
+    };
+    for _ in 0..300 {
+        if ended() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     std::thread::sleep(std::time::Duration::from_millis(300));
     let answer: Value = serde_json::from_str(&ask(&mut serve)).unwrap();
     let error = answer["error"].as_str().unwrap_or_else(|| panic!("{answer}"));
