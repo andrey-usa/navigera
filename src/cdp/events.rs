@@ -22,13 +22,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
 
 use super::client::CdpClient;
+use super::newtab::{Dressed, NewTab};
+use crate::signin::{self, Asks, Carry, SignIn};
 
 /// How the watcher answers `alert` / `confirm` / `prompt` / `beforeunload`.
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +68,31 @@ pub struct NavState {
     /// `frameNavigated`): from then on the DOM is the new page, even if it
     /// is still being parsed.
     pub committed_at: Option<std::time::Instant>,
+    /// Which document the main frame shows, by [`document_id`]. A reload
+    /// changes it; a hash link, `pushState`, a download and a 204 don't,
+    /// though Chrome bumps `generation` there.
+    pub document: u64,
+}
+
+/// A document's id, from its loader's: each load has its own, and a page the
+/// browser brings back from its back/forward cache has the one it had.
+fn document_id(loader: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    loader.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl NavState {
+    /// The tab shows another document than `document`, or is on its way to
+    /// one: asked for, or started and not here yet.
+    pub fn left(&self, document: u64) -> bool {
+        // A request that never starts loading (cancelled, 204, download)
+        // stops counting after 2 s, as in [`crate::cdp::Page::settle`].
+        self.document != document
+            || self.requested_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+            || (self.loading && self.committed_at.is_none())
+    }
 }
 
 /// A fetch/XHR the page sent on its own (as it loaded, on a timer) and open
@@ -302,8 +328,49 @@ const ACTION_REQUEST_WINDOW: Duration = Duration::from_secs(1);
 /// or attached it.
 pub type Scope = String;
 
+/// localStorage to put back for one site ([`Shared::stored`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StoredSite {
+    pub origin: String,
+    /// `[{ name, value }, …]`, as a storage state has them.
+    pub items: Value,
+    /// The site has had a page since, and that page the items. They are
+    /// kept, as the site was last seen to hold them, for a new browser (a
+    /// crash, `show`), which starts without them.
+    pub back: bool,
+    /// The scripts that put them into the site's first page: (tab's
+    /// session id, script identifier).
+    pub scripts: Vec<(String, String)>,
+}
+
+impl StoredSite {
+    /// The script that puts the items into the site's first page.
+    pub fn script(&self) -> String {
+        format!(
+            "(() => {{ if (location.origin !== {}) return; try {{ for (const {{ name, value }} of {}) \
+             if (window === top || localStorage.getItem(name) === null) localStorage.setItem(name, value); \
+             }} catch (e) {{}} }})()",
+            json!(self.origin),
+            self.items
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct Shared {
+    /// The settings of each session, for the tabs its pages open (see
+    /// [`super::newtab`]).
+    pub new_tabs: Mutex<HashMap<Scope, Arc<NewTab>>>,
+    /// Tabs that got them as they opened and wait for their session to take
+    /// them in, by target.
+    pub dressed: Mutex<HashMap<String, Dressed>>,
+    /// Their windows until the first page is in: whether a script has run in
+    /// there, and what the tab got.
+    pub first_windows: Mutex<HashMap<String, (bool, Arc<NewTab>)>>,
+    /// The browser holds new tabs,
+    pub holding: AtomicBool,
+    /// for this session of the browser (none: the host of a shared one).
+    pub holder: OnceLock<String>,
     /// How dialogs are answered, per scope (the default when unset).
     pub policy: Mutex<HashMap<Scope, DialogPolicy>>,
     /// Dialogs answered since the last drain: (scope, `{type, message,
@@ -369,6 +436,12 @@ pub struct Shared {
     pub processed: std::sync::atomic::AtomicU64,
     /// Console, exceptions and network requests per tab.
     pub logs: Mutex<super::logs::Logs>,
+    /// localStorage to put back, per scope and site (`state load`, and a
+    /// session that goes on in another browser). Once for each site: its
+    /// first page gets the items by a script, and the scripts go when that
+    /// page is there. Left in place they would undo a sign-out, by putting
+    /// back on the next page what the last one had removed.
+    pub stored: Mutex<HashMap<Scope, Vec<StoredSite>>>,
     /// Files the pages downloaded (`downloads`, `wait --download`).
     pub downloads: Mutex<super::downloads::Downloads>,
     /// `route` rules per scope, first match wins; requests matching none
@@ -381,8 +454,8 @@ pub struct Shared {
     /// count, when most recently refused). Hosts only, never URLs: a
     /// refused URL's query is not recorded anywhere.
     pub denied: Mutex<Vec<(Scope, String, u64, std::time::Instant)>>,
-    /// `set credentials` per scope: answers HTTP auth challenges.
-    pub credentials: Mutex<HashMap<Scope, (String, String)>>,
+    /// Per scope, what a site that asks for a name and password gets.
+    pub logins: Mutex<HashMap<Scope, SignIn>>,
     /// Several sessions share this browser (`BrowserSession::fork`): each
     /// takes only the tabs its own tabs opened or closed.
     pub forked: std::sync::atomic::AtomicBool,
@@ -751,6 +824,26 @@ fn record_denial(shared: &Shared, scope: Scope, host: &str) {
     }
 }
 
+/// Remove scripts that run on new documents: (tab's session id, identifier).
+pub(crate) fn remove_scripts(client: &CdpClient, scripts: Vec<(String, String)>) {
+    for (session, id) in scripts {
+        let params = json!({ "identifier": id });
+        client.post_harmless("Page.removeScriptToEvaluateOnNewDocument", params, Some(&session));
+    }
+}
+
+/// A WebSocket or a WebTransport: Chrome announces it and never pauses it.
+/// Where the session's context is closed to its list ([`crate::domains`]),
+/// one to another host fails there, and counts as refused, so that `denied`
+/// names what to add for the page to work.
+fn note_unpaused(shared: &Shared, params: &Value, session: &str) {
+    let url = params.get("url").and_then(Value::as_str).unwrap_or("");
+    let scope = shared.scope_of(session);
+    if shared.allow_policy(&scope).is_some_and(|list| list.closed && !list.allows_url(url)) {
+        record_denial(shared, scope, &crate::domains::refusal_host(url));
+    }
+}
+
 /// The answer to a paused request. `at_response`: paused at the response
 /// stage (only `Modify` rules ask for that).
 // The paused request's fields, not a bundle worth naming: the callers are
@@ -810,6 +903,32 @@ fn route_answer(
             Answer::Modify { set_headers: set_headers.clone(), replace: replace.clone() }
         }
     }
+}
+
+/// A login for a paused request to take along (see [`SignIn::carry`]):
+/// what `Fetch.continueRequest` needs besides its id.
+fn login_for(shared: &Shared, session: &str, params: &Value) -> Option<(&'static str, Value)> {
+    let scope = shared.scope_of(session);
+    let mut logins = shared.logins.lock().unwrap();
+    let logins = logins.get_mut(&scope)?;
+    let text = |at: &str| params.pointer(at).and_then(Value::as_str).unwrap_or("");
+    let headers = params.pointer("/request/headers").and_then(Value::as_object)?;
+    // The page's own header comes first.
+    if headers.keys().any(|name| name.eq_ignore_ascii_case("authorization")) {
+        return None;
+    }
+    let url = text("/request/url");
+    // What a page loads with tags, a browser asks for with a login.
+    let by_tag = matches!(text("/resourceType"), "Document" | "Image" | "Stylesheet" | "Script" | "Media");
+    let strange = !by_tag && !shared.logs.lock().unwrap().is_by_its_site(session, text("/networkId"), url);
+    let asks = shared.asks();
+    Some(match logins.carry(asks, url, asks.request(text("/requestId"), url), strange)? {
+        Carry::Address(url) => ("url", json!(url)),
+        Carry::Header(login) => {
+            let all = headers.iter().map(|(k, v)| json!({ "name": k, "value": v }));
+            ("headers", all.chain([json!({ "name": "Authorization", "value": login })]).collect())
+        }
+    })
 }
 
 /// Every occurrence of `from` in `body` replaced by `to`.
@@ -898,9 +1017,29 @@ impl Shared {
         self.engine.get().copied().unwrap_or("the browser")
     }
 
+    /// What this browser does when a site asks for a name and password.
+    pub fn asks(&self) -> Asks {
+        match self.engine_name() {
+            _ if self.is_single_target() => Asks::Anew,
+            "Moli" => Asks::Always,
+            "Obscura" => Asks::Never,
+            _ => Asks::Once,
+        }
+    }
+
     pub fn register(&self, session_id: &str, target_id: &str, scope: &str) {
         self.sessions.lock().unwrap().insert(session_id.to_string(), target_id.to_string());
         self.scopes.lock().unwrap().insert(session_id.to_string(), scope.to_string());
+    }
+
+    /// The tab a page event is about: navigera's session on it, and its main
+    /// frame. By the frame when the event's session is not navigera's:
+    /// Obscura has one of its own on each tab, and tells that one alone of a
+    /// load that comes between two commands (a form sent by a click).
+    fn tab_of(&self, session: &str, frame: Option<&str>) -> Option<(String, String)> {
+        let sessions = self.sessions.lock().unwrap();
+        let theirs = || sessions.iter().find(|(_, main)| Some(main.as_str()) == frame);
+        sessions.get_key_value(session).or_else(theirs).map(|(s, main)| (s.clone(), main.clone()))
     }
 
     /// The scope a page session belongs to ("" when unknown).
@@ -925,16 +1064,6 @@ impl Shared {
             Some(p) => allow.insert(scope.to_string(), p),
             None => allow.remove(scope),
         };
-    }
-
-    /// A crash-recovered session takes over its predecessor's allowlist:
-    /// the recovered tabs keep the Fetch override, so they must keep the
-    /// policy with it, or the override would run with no policy at all.
-    pub fn copy_allow_policy(&self, from: &str, to: &str) {
-        let policy = self.allow.lock().unwrap().get(from).cloned();
-        if let Some(p) = policy {
-            self.allow.lock().unwrap().insert(to.to_string(), p);
-        }
     }
 
     /// The host most recently refused for `scope` at or after `since`,
@@ -966,9 +1095,35 @@ impl Shared {
         out
     }
 
+    /// A session goes on in another browser (a crash, `show`, `hide`): its
+    /// routes, credentials, dialog answer and stored localStorage come along
+    /// from `old`, what was known on the connection to the one before.
+    pub fn take_settings(&self, old: &Shared, from: &str, to: &str) {
+        fn copy<T: Clone>(map: &Mutex<HashMap<Scope, T>>, old: &Mutex<HashMap<Scope, T>>, from: &str, to: &str) {
+            let value = old.lock().unwrap().get(from).cloned();
+            if let Some(value) = value {
+                map.lock().unwrap().insert(to.to_string(), value);
+            }
+        }
+        copy(&self.routes, &old.routes, from, to);
+        let logins = old.logins.lock().unwrap().get(from).map(|s| s.anew());
+        if let Some(logins) = logins {
+            self.logins.lock().unwrap().insert(to.to_string(), logins);
+        }
+        copy(&self.policy, &old.policy, from, to);
+        copy(&self.stored, &old.stored, from, to);
+        // The new browser has had none of it yet.
+        for site in self.stored.lock().unwrap().get_mut(to).into_iter().flatten() {
+            (site.back, site.scripts) = (false, Vec::new());
+        }
+    }
+
     /// A session moved to a new browser context (`reset`): its routes,
     /// credentials and dialog answer go with it; `keep: false` drops them.
     pub fn move_scope(&self, from: &str, to: &str, keep: bool) {
+        // Storage to put back is storage from before, not a setting.
+        self.stored.lock().unwrap().remove(from);
+        self.new_tabs.lock().unwrap().remove(from);
         fn mv<T>(map: &Mutex<HashMap<Scope, T>>, from: &str, to: &str, keep: bool) {
             let mut m = map.lock().unwrap();
             if let Some(v) = m.remove(from) {
@@ -978,7 +1133,10 @@ impl Shared {
             }
         }
         mv(&self.routes, from, to, keep);
-        mv(&self.credentials, from, to, keep);
+        let logins = self.logins.lock().unwrap().remove(from).filter(|_| keep);
+        if let Some(logins) = logins {
+            self.logins.lock().unwrap().insert(to.to_string(), logins.anew());
+        }
         mv(&self.policy, from, to, keep);
         mv(&self.allow, from, to, keep);
         {
@@ -1037,10 +1195,87 @@ impl Shared {
         }
     }
 
+    /// `origins` of a storage state are to be put back, in place of what
+    /// earlier ones said of the same sites. Returns the scripts of those,
+    /// to remove.
+    pub fn store(&self, scope: &str, origins: &[Value]) -> Vec<(String, String)> {
+        let mut stored = self.stored.lock().unwrap();
+        let sites = stored.entry(scope.to_string()).or_default();
+        let mut gone = Vec::new();
+        for o in origins {
+            let origin = o["origin"].as_str().unwrap_or_default().to_string();
+            if let Some(at) = sites.iter().position(|s| s.origin == origin) {
+                gone.append(&mut sites.remove(at).scripts);
+            }
+            sites.push(StoredSite { origin, items: o["localStorage"].clone(), ..Default::default() });
+        }
+        gone
+    }
+
+    /// `scope` has a page of `origin`, so its stored items are back.
+    /// Returns the scripts that did it, to remove.
+    pub fn stored_is_back(&self, scope: &str, origin: &str) -> Vec<(String, String)> {
+        let mut stored = self.stored.lock().unwrap();
+        let site = stored.get_mut(scope).and_then(|sites| sites.iter_mut().find(|s| s.origin == origin));
+        site.map_or_else(Vec::new, |site| {
+            site.back = true;
+            std::mem::take(&mut site.scripts)
+        })
+    }
+
+    /// The sites that tabs of `scope` are on, and what these hold now: that
+    /// is what a new browser gets, for a site whose items are back. One that
+    /// holds nothing any more (a sign-out) gets nothing.
+    pub fn stored_holds(&self, scope: &str, read: &[String], origins: &[Value]) {
+        let mut stored = self.stored.lock().unwrap();
+        let Some(sites) = stored.get_mut(scope) else { return };
+        sites.retain_mut(|site| {
+            if !site.back || !read.contains(&site.origin) {
+                return true;
+            }
+            let now = origins.iter().find(|o| o["origin"] == site.origin.as_str());
+            site.items = now.map(|o| o["localStorage"].clone()).unwrap_or_default();
+            now.is_some()
+        });
+    }
+
+    /// What puts back the items of the sites that `scope` has not been on
+    /// yet, for the tab of `session`, which may have some of it: (site,
+    /// script).
+    pub fn stored_scripts(&self, scope: &str, session: &str) -> Vec<(String, String)> {
+        let stored = self.stored.lock().unwrap();
+        let sites = stored.get(scope).into_iter().flatten();
+        sites
+            .filter(|site| !site.back && site.scripts.iter().all(|(tab, _)| tab != session))
+            .map(|site| (site.origin.clone(), site.script()))
+            .collect()
+    }
+
+    /// A tab has the script of [`Shared::stored_scripts`] for `origin`.
+    /// Returns it, to remove, when a tab has come to the site meanwhile.
+    pub fn stored_script_is_in(&self, scope: &str, origin: &str, script: (String, String)) -> Vec<(String, String)> {
+        let mut stored = self.stored.lock().unwrap();
+        match stored.get_mut(scope).and_then(|all| all.iter_mut().find(|s| s.origin == origin)) {
+            Some(site) if !site.back => {
+                site.scripts.push(script);
+                Vec::new()
+            }
+            _ => vec![script],
+        }
+    }
+
+    /// Whether the session `scope` has anything for a new tab.
+    pub fn gives(&self, scope: &str) -> bool {
+        self.new_tabs.lock().unwrap().contains_key(scope)
+            || self.stored.lock().unwrap().get(scope).is_some_and(|sites| sites.iter().any(|site| !site.back))
+    }
+
     /// A session closed (a fork): what its scope held goes with it.
     pub fn drop_scope(&self, scope: &str) {
+        self.new_tabs.lock().unwrap().remove(scope);
+        self.stored.lock().unwrap().remove(scope);
         self.routes.lock().unwrap().remove(scope);
-        self.credentials.lock().unwrap().remove(scope);
+        self.logins.lock().unwrap().remove(scope);
         self.policy.lock().unwrap().remove(scope);
         self.allow.lock().unwrap().remove(scope);
         self.denied.lock().unwrap().retain(|(s, _, _, _)| s != scope);
@@ -1055,6 +1290,7 @@ impl Shared {
     }
 
     pub fn unregister(&self, session_id: &str) {
+        self.first_windows.lock().unwrap().remove(session_id);
         self.sessions.lock().unwrap().remove(session_id);
         self.scopes.lock().unwrap().remove(session_id);
         self.nav.lock().unwrap().remove(session_id);
@@ -1068,6 +1304,16 @@ impl Shared {
     /// the page is about to render: they don't count.
     pub fn net_state(&self, session_id: &str) -> (usize, Option<std::time::Instant>) {
         self.net.lock().unwrap().get_mut(session_id).map(|n| (n.live_pending(), n.last)).unwrap_or((0, None))
+    }
+
+    /// Take what the document before the tab's present one fetched out of its
+    /// quiet clock.
+    pub fn quiet_from_commit(&self, session_id: &str) {
+        let Some(committed) = self.nav_state(session_id).committed_at else { return };
+        if let Some(net) = self.net.lock().unwrap().get_mut(session_id) {
+            net.clock_moves.retain(|(at, ..)| *at > committed);
+            net.last = net.last.filter(|at| *at > committed);
+        }
     }
 
     /// Data requests in flight that started in the last 10 s, long ones
@@ -1100,7 +1346,9 @@ impl Shared {
     /// The page's own to a URL that was slow before count, as no read waited
     /// for them; an action's to a long poll's URL only while the page shows a
     /// `placeholder`.
-    pub fn given_up(&self, session_id: &str, placeholder: bool) -> Vec<(String, Duration)> {
+    ///
+    /// `tell`: they are said now. Else this only asks which would be.
+    pub fn given_up(&self, session_id: &str, placeholder: bool, tell: bool) -> Vec<(String, Duration)> {
         let mut net = self.net.lock().unwrap();
         let Some(NetState { pending, background_pending, background, slow, told, .. }) = net.get_mut(session_id) else {
             return Vec::new();
@@ -1112,9 +1360,9 @@ impl Shared {
             .filter(|s| s.long())
             .chain(background_pending.values_mut().filter(|s| awaited(s)))
             .filter(|s| !s.told && !s.target.is_empty() && !s.arriving())
-            .filter(|s| s.by_action || told.insert(s.target.clone()))
+            .filter(|s| s.by_action || if tell { told.insert(s.target.clone()) } else { !told.contains(&s.target) })
             .map(|s| {
-                s.told = true;
+                s.told = tell;
                 (s.target.clone(), s.started.elapsed())
             })
             .collect();
@@ -1165,10 +1413,14 @@ impl Shared {
 
     /// Seed a freshly attached tab's navigation state: its load may have
     /// started before we attached (a popup), so no start event will come.
-    /// Events that arrive later update it as usual.
-    pub fn seed_nav(&self, session_id: &str, ready_state: &str, pending_url: bool) {
+    /// Events that arrive later update it as usual. `loader`: its document's
+    /// loader id.
+    pub fn seed_nav(&self, session_id: &str, ready_state: &str, pending_url: bool, loader: Option<&str>) {
         let mut nav = self.nav.lock().unwrap();
         let state = nav.entry(session_id.to_string()).or_default();
+        if state.document == 0 {
+            state.document = loader.map_or(0, document_id);
+        }
         if state.generation > 0 {
             return; // events already arrived after attach: they're newer
         }
@@ -1699,24 +1951,12 @@ fn note_popup(shared: &Shared, method: &str, params: &Value, session: &str) -> O
 
 /// Spawn the watcher on the engine runtime. It lives as long as the runtime.
 pub fn spawn(handle: &tokio::runtime::Handle, client: &CdpClient, shared: Arc<Shared>) {
-    let mut rx = client.subscribe();
+    let mut rx = client.watch();
     let client = client.clone();
     handle.spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    on_event(&client, &shared, &event);
-                    shared.processed.fetch_add(1, Ordering::SeqCst);
-                }
-                Err(broadcast::error::RecvError::Lagged(missed)) => {
-                    // What those events said (a download, a dialog, a
-                    // navigation) is lost to the session: say so.
-                    crate::timing::log(&format!("[events] the event watcher fell behind: {missed} events dropped"));
-                    shared.processed.fetch_add(missed, Ordering::SeqCst);
-                    continue;
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
+        while let Some(event) = rx.recv().await {
+            on_event(&client, &shared, &event);
+            shared.processed.fetch_add(1, Ordering::SeqCst);
         }
     });
 }
@@ -1809,7 +2049,7 @@ fn note_network(shared: &Shared, method: &str, params: &Value, session: &str) {
     }
 }
 
-fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
+pub(super) fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
     let Some(method) = event.get("method").and_then(Value::as_str) else {
         return;
     };
@@ -1828,7 +2068,13 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
             });
         }
     }
+    super::newtab::first_window(client, shared, method, &params, session);
     shared.logs.lock().unwrap().on_event(method, &params, session);
+    if method == "Network.loadingFailed" {
+        if let Some(list) = shared.allow_policy(&shared.scope_of(session)) {
+            shared.logs.lock().unwrap().refused_by(&list, &params, session);
+        }
+    }
     // Subframes, with the scope of the tab they are in.
     match method {
         "Page.frameAttached" => {
@@ -1965,10 +2211,12 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
             let id = params.get("requestId").and_then(Value::as_str).unwrap_or("").to_string();
             let url = params.pointer("/request/url").and_then(Value::as_str).unwrap_or("");
             let http_method = params.pointer("/request/method").and_then(Value::as_str).unwrap_or("GET");
-            let at_response = params.get("responseStatusCode").is_some() || params.get("responseErrorReason").is_some();
+            // Obscura writes `null` for what isn't there.
+            let there = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
+            let at_response = there("responseStatusCode") || there("responseErrorReason");
             let frame_id = params.get("frameId").and_then(Value::as_str).unwrap_or("").to_string();
             let resource_type = params.get("resourceType").and_then(Value::as_str).unwrap_or("").to_string();
-            let answer = if params.get("responseErrorReason").is_some() {
+            let answer = if there("responseErrorReason") {
                 // Nothing came back to change: the failure goes on as it is.
                 Answer::Send("Fetch.continueRequest", json!({ "requestId": id }))
             } else if session.is_empty() && shared.intercept_all.load(Ordering::Relaxed) != INTERCEPT_OFF {
@@ -1984,22 +2232,29 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
                     None => Answer::Send("Fetch.continueRequest", json!({ "requestId": id })),
                 }
             } else {
-                route_answer(shared, session, &id, http_method, url, at_response, &frame_id, &resource_type)
+                let mut answer =
+                    route_answer(shared, session, &id, http_method, url, at_response, &frame_id, &resource_type);
+                if let Answer::Send("Fetch.continueRequest", go_on) = &mut answer {
+                    if let Some((key, value)) = (!at_response).then(|| login_for(shared, session, &params)).flatten() {
+                        go_on[key] = value;
+                    }
+                }
+                answer
             };
             let client = client.clone();
             let session = session.to_string();
             let params = params.clone();
             tokio::spawn(async move {
                 let s = Some(session.as_str()).filter(|s| !s.is_empty());
-                let (sent, method, deny) = match answer {
+                // Whether it was done, or is past helping.
+                let done = match answer {
                     Answer::Send(method, answer) => {
-                        (client.send(method, answer, s, Duration::from_secs(10)).await.is_ok(), method, false)
+                        let as_it_is = answer.as_object().is_some_and(|a| a.len() == 1);
+                        client.send(method, answer, s, Duration::from_secs(10)).await.is_ok() || as_it_is
                     }
-                    Answer::Modify { set_headers, replace } => (
-                        modify_response(&client, s, &params, &set_headers, &replace).await.is_ok(),
-                        "Fetch.fulfillRequest",
-                        false,
-                    ),
+                    Answer::Modify { set_headers, replace } => {
+                        modify_response(&client, s, &params, &set_headers, &replace).await.is_ok()
+                    }
                     Answer::Deny { request_id, .. } => {
                         // Fail closed, twice: a denial that cannot be
                         // delivered must never fall through to continue.
@@ -2014,12 +2269,13 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
                                 Duration::from_secs(10),
                             )
                         };
-                        let ok = fail().await.is_ok() || fail().await.is_ok();
-                        (ok, "Fetch.failRequest", true)
+                        let _ = fail().await.is_ok() || fail().await.is_ok();
+                        true
                     }
                 };
-                if !sent && !deny && method != "Fetch.continueRequest" {
-                    // A rule the engine can't apply must not hang the request.
+                if !done {
+                    // A rule or a login the engine can't apply must not hang
+                    // the request.
                     let _ = client
                         .send("Fetch.continueRequest", json!({ "requestId": id }), s, Duration::from_secs(10))
                         .await;
@@ -2027,9 +2283,18 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
             });
         }
         "Fetch.authRequired" => {
-            let id = params.get("requestId").and_then(Value::as_str).unwrap_or("").to_string();
-            let response = match shared.credentials.lock().unwrap().get(&shared.scope_of(session)).cloned() {
-                Some((user, pass)) => json!({ "response": "ProvideCredentials", "username": user, "password": pass }),
+            let text = |at: &str| params.pointer(at).and_then(Value::as_str).unwrap_or("");
+            let (id, url) = (text("/requestId").to_string(), text("/request/url"));
+            // Lightpanda names no origin: it is the request's own.
+            let site = match text("/authChallenge/origin") {
+                "" => signin::site(url),
+                origin => signin::site(origin),
+            };
+            let site = (text("/authChallenge/source") != "Proxy").then_some(site.as_str());
+            let request = shared.asks().request(&id, url);
+            let scope = shared.scope_of(session);
+            let response = match shared.logins.lock().unwrap().get_mut(&scope) {
+                Some(logins) => logins.answer(site, request, url),
                 None => json!({ "response": "Default" }),
             };
             let client = client.clone();
@@ -2052,6 +2317,7 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
         | "Network.loadingFailed" => {
             note_network(shared, method, &params, session);
         }
+        "Network.webSocketCreated" | "Network.webTransportCreated" => note_unpaused(shared, &params, session),
         "Target.targetCreated" => {
             let info = params.get("targetInfo").cloned().unwrap_or(Value::Null);
             let kind = info.get("type").and_then(Value::as_str);
@@ -2088,8 +2354,14 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
                 }
             }
         }
+        "Target.attachedToTarget" => super::newtab::attached(client, shared, &params, session),
         "Target.targetDestroyed" => {
             if let Some(id) = params.get("targetId").and_then(Value::as_str) {
+                let held = shared.dressed.lock().unwrap().remove(id);
+                if let Some(tab) = held {
+                    // It closed before its session took it in.
+                    shared.unregister(&tab.session);
+                }
                 shared.openers.lock().unwrap().remove(id);
                 shared.destroyed.lock().unwrap().push(id.to_string());
             }
@@ -2103,12 +2375,17 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
             if session.is_empty() {
                 return;
             }
-            let main_frame = shared.sessions.lock().unwrap().get(session).cloned();
-            let Some(main_frame) = main_frame else { return };
             // domContentEventFired is page-level (main frame) and has no
             // frameId; frameNavigated carries the frame object.
             let frame =
                 params.get("frameId").or_else(|| params.get("frame").and_then(|f| f.get("id"))).and_then(Value::as_str);
+            let Some((session, main_frame)) = shared.tab_of(session, frame) else { return };
+            let session = session.as_str();
+            if let Some(frame) = params.get("frame").filter(|f| f["id"] == main_frame.as_str()) {
+                let origin = frame["securityOrigin"].as_str().unwrap_or("");
+                let done = shared.stored_is_back(&shared.scope_of(session), origin);
+                remove_scripts(client, done);
+            }
             if let Some(frame) = frame {
                 if frame != main_frame {
                     return;
@@ -2148,6 +2425,8 @@ fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) {
                     // (a slow form POST) held the old URL, and nothing
                     // after the commit said it was stale.
                     state.url_seq += 1;
+                    let loader = params.pointer("/frame/loaderId").and_then(Value::as_str);
+                    state.document = loader.map_or(state.document.wrapping_add(1), document_id);
                 }
                 "Page.frameStoppedLoading" => {
                     state.loading = false;
@@ -2171,6 +2450,73 @@ mod tests {
 
     fn at(base: std::time::Instant, ms: u64) -> std::time::Instant {
         base + Duration::from_millis(ms)
+    }
+
+    /// A tab has left its document once another one is there or on its way.
+    /// A request that brings none (a download, a 204) counts for two seconds,
+    /// and a page that is there already while its pictures load does not.
+    #[test]
+    fn a_tab_leaves_its_document_when_the_next_is_asked_for() {
+        let ago = |ms| std::time::Instant::now().checked_sub(Duration::from_millis(ms));
+        let here = NavState { document: document_id("A"), ..NavState::default() };
+        let left = |nav: NavState| nav.left(document_id("A"));
+        assert!(!here.left(document_id("A")));
+        assert!(left(NavState { document: document_id("B"), ..here }));
+        assert!(left(NavState { requested_at: ago(1000), ..here }));
+        assert!(!left(NavState { requested_at: ago(2100), ..here }));
+        assert!(left(NavState { loading: true, ..here }));
+        assert!(!left(NavState { loading: true, committed_at: ago(10), ..here }));
+    }
+
+    /// An event names its tab by the session navigera has on it, or by the
+    /// tab's main frame when it came on another session (Obscura's own). One
+    /// about a frame in a page, or about none, says nothing there.
+    #[test]
+    fn a_page_event_finds_its_tab_by_session_or_by_frame() {
+        let shared = Shared::default();
+        shared.sessions.lock().unwrap().extend([("s1", "f1"), ("s2", "f2")].map(|(s, f)| (s.into(), f.into())));
+        let tab = |session: &str, frame: Option<&str>| shared.tab_of(session, frame);
+        let is = |s: &str, f: &str| Some((s.to_string(), f.to_string()));
+        for frame in [Some("f1"), Some("inner"), None] {
+            assert_eq!(tab("s1", frame), is("s1", "f1"), "{frame:?}");
+        }
+        assert_eq!(tab("theirs", Some("f2")), is("s2", "f2"));
+        assert_eq!((tab("theirs", Some("inner")), tab("theirs", None)), (None, None));
+    }
+
+    /// A tab met on its page knows which document that is; what an event
+    /// said before counts.
+    #[test]
+    fn a_tab_is_met_with_its_document() {
+        let shared = Shared::default();
+        shared.seed_nav("s", "complete", false, Some("A"));
+        assert_eq!(shared.nav_state("s").document, document_id("A"));
+        shared.nav.lock().unwrap().insert("t".into(), NavState { document: document_id("B"), ..NavState::default() });
+        shared.seed_nav("t", "complete", false, Some("A"));
+        assert_eq!(shared.nav_state("t").document, document_id("B"));
+    }
+
+    /// A read of a page that has just come waits for what that page fetches,
+    /// not for the quiet after the one before it.
+    #[test]
+    fn a_new_documents_quiet_starts_with_it() {
+        let shared = Shared::default();
+        let sent = |id: &str| {
+            let request = json!({ "url": format!("http://x.test/{id}"), "method": "GET" });
+            let sent = json!({ "requestId": id, "type": "Fetch", "request": request });
+            note_network(&shared, "Network.requestWillBeSent", &sent, "s");
+            note_network(&shared, "Network.loadingFinished", &json!({ "requestId": id }), "s");
+        };
+        sent("saves");
+        shared.quiet_from_commit("s");
+        assert!(shared.net_state("s").1.is_some(), "no page has come");
+        let committed = Some(std::time::Instant::now());
+        shared.nav.lock().unwrap().insert("s".into(), NavState { committed_at: committed, ..NavState::default() });
+        shared.quiet_from_commit("s");
+        assert!(shared.net_state("s").1.is_none(), "the one before it is over");
+        sent("loads");
+        shared.quiet_from_commit("s");
+        assert!(shared.net_state("s").1.is_some(), "its own counts");
     }
 
     #[test]
@@ -2327,10 +2673,10 @@ mod tests {
             state.pending.insert("b".into(), aged(Duration::from_millis(3200), true));
             state.pending.insert("c".into(), aged(Duration::from_millis(1200), true));
         }
-        let open = shared.given_up("s", false);
+        let open = shared.given_up("s", false, true);
         assert_eq!(open.len(), 2, "{open:?}");
         assert!(open[0].1 > open[1].1);
-        assert!(shared.given_up("s", false).is_empty());
+        assert!(shared.given_up("s", false, true).is_empty());
         // The page asks there again (a refresh on a timer): said already. In
         // a new document it is said anew, and an action's own always is.
         let again = |by_action| {
@@ -2340,12 +2686,12 @@ mod tests {
             state.pending.insert("d".into(), aged(Duration::from_millis(3200), by_action));
         };
         again(false);
-        assert!(shared.given_up("s", false).is_empty());
+        assert!(shared.given_up("s", false, true).is_empty());
         again(true);
-        assert_eq!(shared.given_up("s", false).len(), 1);
+        assert_eq!(shared.given_up("s", false, true).len(), 1);
         shared.net.lock().unwrap().get_mut("s").unwrap().new_document();
         again(false);
-        assert_eq!(shared.given_up("s", false).len(), 1);
+        assert_eq!(shared.given_up("s", false, true).len(), 1);
     }
 
     #[test]
@@ -2450,6 +2796,72 @@ mod tests {
             "",
             "Script"
         )));
+    }
+
+    /// Stored localStorage is put back once for each site, and again only
+    /// in a new browser or when it is loaded again. `reset` drops it.
+    #[test]
+    fn stored_items_are_put_back_once_for_each_site() {
+        let shared = Shared::default();
+        let state = |site: &str| json!({ "origin": site, "localStorage": [{ "name": "token", "value": "t" }] });
+        let script = |tab: &str, id: &str| (tab.to_string(), id.to_string());
+        let sites = |shared: &Shared, scope: &str| -> Vec<(String, bool)> {
+            let stored = shared.stored.lock().unwrap();
+            stored.get(scope).into_iter().flatten().map(|s| (s.origin.clone(), s.back)).collect()
+        };
+        let (a, b) = ("http://a.test".to_string(), "http://b.test".to_string());
+        shared.store("ctx", &[state(&a), state(&b)]);
+        shared.stored.lock().unwrap().get_mut("ctx").unwrap()[0].scripts = vec![script("1", "7"), script("2", "3")];
+        assert!(shared.stored_is_back("other", &a).is_empty(), "another session's page of that site");
+        assert_eq!(shared.stored_is_back("ctx", &a), [script("1", "7"), script("2", "3")], "in every tab");
+        assert!(shared.stored_is_back("ctx", &a).is_empty());
+        assert_eq!(sites(&shared, "ctx"), [(a.clone(), true), (b.clone(), false)]);
+
+        // What a tab was read to hold replaces what was loaded, once the
+        // site has had it; nothing, and nothing is put back.
+        let holds = |shared: &Shared, scope: &str| -> Vec<String> {
+            let stored = shared.stored.lock().unwrap();
+            stored.get(scope).into_iter().flatten().map(|s| s.items[0]["value"].as_str().unwrap().to_string()).collect()
+        };
+        let newer = |site: &str| json!({ "origin": site, "localStorage": [{ "name": "token", "value": "newer" }] });
+        shared.stored_holds("ctx", &[a.clone(), b.clone()], &[newer(&a), newer(&b)]);
+        assert_eq!(holds(&shared, "ctx"), ["newer", "t"], "b had no page yet");
+        shared.stored_holds("ctx", &["http://else.test".to_string()], &[]);
+        assert_eq!(holds(&shared, "ctx"), ["newer", "t"], "a tab somewhere else says nothing of them");
+        let signed_out = Shared::default();
+        signed_out.take_settings(&shared, "ctx", "");
+        signed_out.stored_is_back("", &a);
+        signed_out.stored_holds("", std::slice::from_ref(&a), &[]);
+        assert_eq!(sites(&signed_out, ""), [(b.clone(), false)]);
+
+        let new_browser = Shared::default();
+        new_browser.take_settings(&shared, "ctx", "");
+        assert_eq!(sites(&new_browser, ""), [(a.clone(), false), (b.clone(), false)]);
+
+        shared.stored.lock().unwrap().get_mut("ctx").unwrap()[1].scripts = vec![script("1", "8")];
+        assert_eq!(shared.store("ctx", &[state(&a), state(&b)]), [script("1", "8")], "replaced: its scripts go");
+        assert_eq!(sites(&shared, "ctx"), [(a, false), (b, false)]);
+        shared.move_scope("ctx", "next", true);
+        assert_eq!((sites(&shared, "ctx"), sites(&shared, "next")), (vec![], vec![]));
+    }
+
+    /// A WebSocket to a host that is not on the list counts as refused where
+    /// the context is closed to the list, and only there: elsewhere it got
+    /// through, and saying otherwise would hide that.
+    #[test]
+    fn a_websocket_the_closed_context_fails_is_named() {
+        let shared = Shared::default();
+        shared.register("s", "t", "ctx");
+        let opened = |url: &str| note_unpaused(&shared, &json!({ "requestId": "1", "url": url }), "s");
+        allowlist(&shared, "ctx", "example.com", false);
+        opened("wss://chat.example.org/live");
+        assert!(shared.denied_summary("ctx").is_empty(), "it was not refused");
+        let mut list = crate::domains::DomainPolicy::parse("example.com", false).unwrap();
+        list.closed = true;
+        shared.set_allow_policy("ctx", Some(list));
+        opened("wss://example.com/live");
+        opened("wss://chat.example.org/live?token=secret");
+        assert_eq!(shared.denied_summary("ctx"), [("chat.example.org".to_string(), 1)]);
     }
 
     #[test]

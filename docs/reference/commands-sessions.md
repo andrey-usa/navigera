@@ -21,7 +21,7 @@ By default the browser has no window and shares one process with your other sess
 | `--own-browser` | Gives the session a browser to itself |
 | `--natural` | Looks like Chrome with a window: [natural mode](../concepts/natural-mode.md) |
 | `--download-dir <dir>` | Where downloads go |
-| `--allow-domains <list>` | The only sites the session may open and load: [limit where a session can go](../guides/allow-domains.md) |
+| `--allow-domains <list>` | The only sites the session's pages may reach: [limit where a session can go](../guides/allow-domains.md) |
 | `--allow-domains-docs-only` | The same, for the pages you open but not for what they load |
 
 To work in a browser of yours, see [hand the agent your browser](../guides/your-browser.md):
@@ -62,11 +62,11 @@ $ navigera -s shop --pretty status
   "executable": "/usr/bin/google-chrome",
 …
   "url": "about:blank",
-  "version": "0.21.0"
+  "version": "0.22.0"
 }
 ```
 
-`browser` is `shared`, `own` or `attached`. In your own browser, `user_tabs` counts your other tabs. With `--allow-domains`, `denied` lists the sites that were refused.
+`browser` is `shared`, `own` or `attached`. In your own browser, `user_tabs` counts your other tabs. With `--allow-domains`, `denied` lists the sites that were refused, and `covers` is there when the list [covers less than everything](../guides/allow-domains.md#where-it-covers-less).
 
 ## sessions
 
@@ -134,7 +134,7 @@ Every line is checked before the first one runs. The batch stops at the first st
 
 ## history
 
-Lists what the session did, oldest first: pages opened, clicks, typing. It keeps the last 1,000 steps, and leaves out reads.
+Lists what the session did, oldest first: pages opened, clicks, typing. It keeps the last 1,000 steps, and leaves out reads. A password or a one-time code you typed shows as `***`.
 
 <!-- run: navigera -s shop reset -->
 <!-- run: navigera -s shop history --clear -->
@@ -167,7 +167,7 @@ Each step on an element also says how to find that element again, so a test can 
 
 ## show and hide
 
-`show` puts the session's browser on your screen, with the same tabs and sign-ins. `hide` takes it away again. Use it for a step only you can do: a sign-in, a code, a CAPTCHA.
+`show` puts the session's browser on your screen, with the same tabs, sign-ins and settings. `hide` takes it away again. Use it for a step only you can do: a sign-in, a code, a CAPTCHA.
 
 ```sh
 navigera -s shop show

@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 
 use crate::browser::BrowserSession;
 use crate::cdp::{AxOptions, Target};
+use crate::signin;
 
 /// Default navigation / command timeout when a command carries none of its own.
 pub const DEFAULT_TIMEOUT_MS: f64 = 35_000.0;
@@ -1200,6 +1201,12 @@ impl SessionConfig {
         }
     }
 
+    /// The list a session is closed to at the network too: a strict one
+    /// (`--allow-domains-docs-only` limits only the pages it opens).
+    pub fn strict_list(&self) -> Result<Option<crate::domains::DomainPolicy>, String> {
+        Ok(self.allow_policy()?.filter(|list| !list.docs_only))
+    }
+
     /// The browser to connect to instead of launching one, if any.
     pub fn attach_target(&self) -> Option<crate::browser::AttachTarget> {
         if let Some(spec) = &self.attach {
@@ -1311,7 +1318,10 @@ pub enum Local {
         env: String,
     },
     /// The shared browser's host (spawned by sessions; see `crate::shared`).
-    BrowserHost,
+    BrowserHost {
+        /// For sessions with a list (`--allow-domains`).
+        listed: bool,
+    },
     /// List the named sessions (and shared browsers), or quit the idle
     /// ones (`--clean`) or all of them (`--clean --all`).
     Sessions {
@@ -1345,7 +1355,7 @@ pub struct ParsedArgs {
 
 /// One op's CLI documentation: (name, synopsis, what it does).
 const OPS: &[(&str, &str, &str)] = &[
-    ("start", "[--attach [<where>] [--tab current] | --auto-connect | --profile <name> [--from <browser> [--from-profile <p>]] [--headless] | --electron <app> [--electron-arg <arg>]...] [--natural] [--download-dir <dir>] [--own-browser] [--idle <s>] [--parent <pid>] [--allow-domains <list>] [--allow-domains-docs-only]", "spawn a detached session server (needs --session); sessions share one headless browser, each in a context of its own (cookies, storage, tabs apart; --own-browser: a browser of its own); --attach/--profile use a browser that stays open (--auto-connect, a bare --attach: your running browser, whichever serves remote debugging; $NAVIGERA_AUTO_CONNECT=1 for every start; --attach wss://… a browser in the cloud, $NAVIGERA_ATTACH to keep its key off the command line; --tab current: in the tab you are on, not a window of its own); --from seeds the profile with a copy of your browser's sign-ins; --electron launches an Electron app and drives its windows as tabs; --allow-domains <list> (comma-separated hostnames, `*.example.com` globs; also $NAVIGERA_ALLOW_DOMAINS, and `mcp --allow-domains`) refuses navigation and requests to other hosts at the Fetch request stage, before any route rule, naming the denied host; --allow-domains-docs-only checks top-level navigation only, a navigation restriction, not exfiltration protection"),
+    ("start", "[--attach [<where>] [--tab current] | --auto-connect | --profile <name> [--from <browser> [--from-profile <p>]] [--headless] | --electron <app> [--electron-arg <arg>]...] [--natural] [--download-dir <dir>] [--own-browser] [--idle <s>] [--parent <pid>] [--allow-domains <list>] [--allow-domains-docs-only]", "spawn a detached session server (needs --session); sessions share one headless browser, each in a context of its own (cookies, storage, tabs apart; --own-browser: a browser of its own); --attach/--profile use a browser that stays open (--auto-connect, a bare --attach: your running browser, whichever serves remote debugging; $NAVIGERA_AUTO_CONNECT=1 for every start; --attach wss://… a browser in the cloud, $NAVIGERA_ATTACH to keep its key off the command line; --tab current: in the tab you are on, not a window of its own); --from seeds the profile with a copy of your browser's sign-ins; --electron launches an Electron app and drives its windows as tabs; --allow-domains <list> (comma-separated hostnames, `*.example.com` globs; also $NAVIGERA_ALLOW_DOMAINS, and `mcp --allow-domains`) keeps the session to these hosts: requests to others are refused, before any route rule, and `denied` names them; in a Chrome that navigera starts, WebSockets, WebRTC and pages loaded ahead stay in too (where they don't, `start` says so); --allow-domains-docs-only checks top-level navigation only, a navigation restriction, not exfiltration protection"),
     ("goto", "<url> [--wait load|domcontentloaded|commit]", "navigate the active tab (default: wait for load)"),
     ("ax", "[<ref> | --selector <css> | --text <text> | <locator>] [--limit <lines>] [--max-depth <n>] [--all] [--refs all] [--format json] [--no-wait] | [--selector <css>] --grep <words> [--limit <lines>]", "accessibility snapshot, taken once fetches/XHRs the page started have gone quiet (up to 3 s; steady polls ignored; --no-wait skips that): indented tree, [ref=N] on actionable nodes (element commands take N, @N, eN or ref=N); a target scopes it to that element (any locator: --role/--name, --label, --testid, …). --grep: only the lines that mention the words (letter case aside; `a|b` for either), under the containers they sit in, a short table row or list item whole, with their refs, in the target's part when one is given; the first 30"),
     ("click", "<ref> | --selector <css> | --text <visible text> [--frame <css>] [--button left|right|middle] [--force] [--until-gone [--max <n>]]", "a real mouse click once the element stops moving; refuses an element covered by another (--force clicks it anyway, without the mouse); waits for any navigation it starts. --until-gone: clicks again (a \"Load more\" button) while the element is there and enabled and each click changes the page, letting what each click loads land, at most 50 clicks (--max); says how many and why it stopped"),
@@ -1376,7 +1386,7 @@ const OPS: &[(&str, &str, &str)] = &[
     ("pdf", "[--path <f.pdf>] [--landscape] [--background]", "the page as a PDF file"),
     ("storage", "[local|session] [get [<key>] | set <key> <value> | remove <key> | clear]", "the current page's localStorage (or sessionStorage)"),
     ("state", "save|load <file.json>", "every cookie and the open tabs' localStorage to a file, or back (`{cookies, origins}`, the common storage-state format): sign in once, reuse it in later sessions"),
-    ("set", "viewport <w> <h> [--scale <dpr>] [--mobile] | device <name> | media dark|light|print|reduced-motion | geo <lat> <lon> | offline on|off | network slow-3g|fast-3g|4g|<latency ms> <down kbit/s> [<up>] | cpu <slowdown>|mid-tier|low-end | headers <Name: value>… | ua <string> | locale <tag> | timezone <zone> | credentials <user> <password> | permissions grant|deny|reset <name>…  (`off` resets)", "emulate a device or network condition in every tab (and in tabs opened later)"),
+    ("set", "viewport <w> <h> [--scale <dpr>] [--mobile] | device <name> | media dark|light|print|reduced-motion | geo <lat> <lon> | offline on|off | network slow-3g|fast-3g|4g|<latency ms> <down kbit/s> [<up>] | cpu <slowdown>|mid-tier|low-end | headers <Name: value>… | ua <string> | locale <tag> | timezone <zone> | credentials <user> <password> [<site>] | permissions grant|deny|reset <name>…  (`off` resets)", "emulate a device or network condition in every tab (and in tabs opened later)"),
     ("route", "[<url glob> [--abort | --status <n> [--body <text> | --body-file <f>] [--content-type <t>] [--header 'Name: value'] | --modify [--set-header 'Name: value'] [--replace <from> <to>]]] [--har <f> [--not-found abort|continue]]", "fail, answer, or change the responses of requests whose URL matches (* and ? globs); --har answers from a recorded HAR; no flags = fail; no pattern = list the rules"),
     ("unroute", "[<url glob>]", "remove one route rule, or all"),
     ("clock", "[install [--time <t>] [--paused] | set <t> | run-for <length> | fast-forward <length> | pause-at <t> | resume | uninstall]", "the page's time under your control in every tab: Date, performance.now and timers start at --time (a date, or epoch ms), flow or pause, jump (set), or run forward firing the timers due (run-for 30m; fast-forward fires each once); no action shows it"),
@@ -1399,7 +1409,7 @@ const OPS: &[(&str, &str, &str)] = &[
     ("cdp", "<Domain.method> ['{json}'] [--browser] [--listen <Domain.event,...> [--for <ms>]] | --list [<Domain>[.<name>]]", "send a raw Chrome DevTools Protocol command and print Chrome's answer, for what no command here covers (a trace, coverage, an animation paused); on the active tab, or the browser's own connection with --browser; --listen collects the events so named (Domain.* for a whole domain) for --for ms (default 1000, at most 60000, 1000 events); --list reads the running browser's own protocol: its domains, a domain's commands, events and types, or one of them with its parameters; refused for the few that would cut navigera off from its tabs (Page.disable, Target.detachFromTarget, Browser.close), in a session with --allow-domains, and over MCP unless NAVIGERA_MCP_ALLOW_CDP=1"),
     ("status", "", "the session as JSON: version, engine, executable (the browser binary), endpoint (\"pipe\": a private pipe; else the DevTools address), attached (true: a browser that stays open when the session quits, from --attach or --profile), tab (the active one), tabs, url, title"),
     ("locate", "<target>", "the locators that find an element again, most stable first, each checked on the page (to turn refs into tests)"),
-    ("history", "[--clear]", "the actions this session ran, a ref's with the locators of its element (bitti, the test runner built on navigera, turns it into a test with `from-session`)"),
+    ("history", "[--clear]", "the actions this session ran, a ref's with the locators of its element, a typed password as *** (bitti, the test runner built on navigera, turns it into a test with `from-session`)"),
     ("back", "", "history back"),
     ("forward", "", "history forward"),
     ("reload", "", "reload the page"),
@@ -2405,7 +2415,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
         }
         "skill" => return parsed(config, None, false, Some(Local::Skill)),
         // Not in the help: sessions start it.
-        "browser-host" => return parsed(config, None, false, Some(Local::BrowserHost)),
+        "browser-host" => {
+            let listed = extract_present(&mut args, "--listed");
+            return parsed(config, None, false, Some(Local::BrowserHost { listed }));
+        }
         "sessions" => {
             let clean = extract_present(&mut args, "--clean");
             let all = extract_present(&mut args, "--all");
@@ -2431,10 +2444,8 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
                      otpauth:// URI), as in `navigera totp SHOP_TOTP`",
                 );
             };
-            if let Some(extra) = args.front() {
-                return invalid(format!(
-                    "unexpected argument {extra:?} after totp: it takes the variable's name only, never the secret itself"
-                ));
+            if args.front().is_some() {
+                return invalid("totp takes the variable's name only, never the secret itself");
             }
             return parsed(config, None, false, Some(Local::Totp { env }));
         }
@@ -3240,6 +3251,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
     if let Some(extra) = args.front() {
         let hint = if extra.starts_with("--") {
             format!("\n{}", op_usage(&program, &op).unwrap_or_default())
+        } else if command.typed().is_some() {
+            // A word of a password with spaces, perhaps: not printed.
+            return invalid(format!("`{op}` takes one value: quote it when it has spaces"));
         } else {
             " (quote arguments that contain spaces)".to_string()
         };
@@ -3386,6 +3400,110 @@ struct PostedState {
     current: bool,
 }
 
+/// Which document a read was of ([`BrowserSession::page_identity`]).
+type PageId = (String, u64);
+
+/// A ref no element has, in any engine's numbers.
+const NO_ELEMENT: u64 = i32::MAX as u64;
+
+/// A page that loads again at its own address, which the address and the
+/// title in an answer don't show.
+#[derive(Default)]
+struct Again {
+    /// The running op's state read saw it: another document than the last
+    /// answer's, at the same address.
+    seen: std::cell::Cell<bool>,
+    /// The running op's change report compared the page with itself loaded
+    /// again: whether the two differ in what the tree shows, and whether
+    /// text typed into the first is gone from the second.
+    compared: Option<(bool, bool)>,
+    /// The page state the last answer gave, before the running op's.
+    before: Option<Value>,
+    /// The document the last tree or picture was read from.
+    read_of: Option<PageId>,
+    refs: Option<OldRefs>,
+    printed: PrintedRefs,
+}
+
+/// The refs an agent knows a page by, after the page loaded again and a
+/// report said what changed: the lines that didn't are not printed again, so
+/// neither are their new refs.
+struct OldRefs {
+    /// The document the page is now.
+    page: PageId,
+    /// By old ref: the element's ref now, `None` when that is not certain.
+    now: std::collections::HashMap<u64, Option<u64>>,
+}
+
+impl OldRefs {
+    /// How many old refs are kept: each reload adds those of a tree.
+    const MAX: usize = 50_000;
+
+    /// The page's tree said `before`; as the document `page` it has the
+    /// elements in both at `same`. `earlier` holds the refs of the documents
+    /// before that.
+    fn of(page: PageId, before: &str, same: &std::collections::HashMap<u64, u64>, earlier: Option<OldRefs>) -> OldRefs {
+        let now_at = |old: u64| same.get(&old).copied();
+        let mut now: std::collections::HashMap<_, _> = refs_in(before).map(|old| (old, now_at(old))).collect();
+        if let Some(earlier) = earlier.filter(|e| e.now.len() + now.len() <= Self::MAX) {
+            now.extend(earlier.now.into_iter().map(|(old, then)| (old, then.and_then(now_at))));
+        }
+        OldRefs { page, now }
+    }
+}
+
+/// The refs the session's answers printed, each for the document it was read
+/// from. A number printed for another document alone names nothing on this
+/// one, also where an element here has it: Obscura numbers each document's
+/// from the start, Chrome each process's (another site is another process).
+#[derive(Default)]
+struct PrintedRefs(std::collections::VecDeque<(PageId, std::collections::HashSet<u64>)>);
+
+impl PrintedRefs {
+    /// How many are kept, those of the documents last printed.
+    const MAX: usize = 50_000;
+
+    fn add(&mut self, page: PageId, refs: impl IntoIterator<Item = u64>) {
+        let known = self.0.iter().position(|(p, _)| *p == page).and_then(|at| self.0.remove(at));
+        let (page, mut all) = known.unwrap_or_else(|| (page, Default::default()));
+        all.extend(refs);
+        self.0.push_back((page, all));
+        while self.0.len() > 1 && self.0.iter().map(|(_, refs)| refs.len()).sum::<usize>() > Self::MAX {
+            self.0.pop_front();
+        }
+    }
+
+    /// Whether `r` was printed for the document `page`; `None` when it was
+    /// for none that is known.
+    fn is_of(&self, page: &PageId, r: u64) -> Option<bool> {
+        self.0.iter().filter(|(_, refs)| refs.contains(&r)).map(|(p, _)| p == page).reduce(|a, b| a || b)
+    }
+}
+
+/// The refs in an answer, wherever they stand: a table row is one line of a
+/// report, with its elements' refs in it.
+fn refs_printed(answer: &Value, refs: &mut Vec<u64>) {
+    match answer {
+        Value::String(text) => refs.extend(crate::annotate::ref_tags(text)),
+        Value::Array(items) => items.iter().for_each(|v| refs_printed(v, refs)),
+        Value::Object(map) => map.iter().for_each(|(k, v)| match v.as_u64().filter(|_| k == "ref") {
+            Some(r) => refs.push(r),
+            None => refs_printed(v, refs),
+        }),
+        _ => {}
+    }
+}
+
+/// The refs a text tree has, one on a line.
+fn refs_in(tree: &str) -> impl Iterator<Item = u64> + '_ {
+    tree.lines().filter_map(|line| ref_number(node_ref(line)?))
+}
+
+/// The number in `ref=N`.
+fn ref_number(tag: &str) -> Option<u64> {
+    tag.strip_prefix("ref=")?.parse().ok()
+}
+
 /// A live browser plus the policy defaults the model gets for free.
 ///
 /// Construct once per session; every [`Command`] runs against the same warm
@@ -3427,6 +3545,9 @@ pub struct Driver {
     /// a recorded command's state, for its history entry: `None` inside
     /// while the command recorded asks for it and no state was read yet.
     said: std::cell::RefCell<Option<Option<Value>>>,
+    /// The command running typed a secret (a password, a one-time code):
+    /// `history` says so and leaves the value out.
+    typed_secret: std::cell::Cell<bool>,
     /// The command running is an action whose change report will wait one
     /// turn of the page's event loop (see `page_change`): its state read
     /// asks for the turn first, so the two share a round trip.
@@ -3438,6 +3559,7 @@ pub struct Driver {
     /// What to add for such a document (its fields and the note), until
     /// the op's outcome takes it.
     doc_said: std::cell::RefCell<Option<(Value, String)>>,
+    again: Again,
     /// The last report was compact: an agent reads what actions change.
     compact: bool,
     /// Reads are an agent's that reads again (the MCP server's), whatever
@@ -3667,7 +3789,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn owed_report(&mut self) -> Option<(Value, Value)> {
+    pub(crate) fn owed_report(&mut self) -> Option<Value> {
         match self {
             Self::Chrome(d) => d.owed_report(),
             Self::WebDriver(_) => None,
@@ -3832,7 +3954,7 @@ fn pre_read_on() -> bool {
 struct Look {
     command: Command,
     tree: String,
-    page: (String, u64),
+    page: PageId,
     /// The change journal armed with the read (see
     /// [`crate::cdp::Page::journal_unchanged`]).
     journal: Option<u64>,
@@ -3842,9 +3964,148 @@ struct Look {
 }
 
 impl Look {
-    fn new(command: Command, tree: String, page: (String, u64), journal: Option<u64>) -> Self {
+    fn new(command: Command, tree: String, page: PageId, journal: Option<u64>) -> Self {
         Look { command, tree, page, journal, typed: Vec::new() }
     }
+
+    /// The tree can be compared with one of the document `page`, which is at
+    /// `address`: the same document, or the same page loaded again.
+    fn is_of(&self, page: &PageId, address: &str) -> bool {
+        self.page.0 == page.0 && (self.page.1 == page.1 || page_head(&self.tree).0.is_some_and(|h| h.1 == address))
+    }
+}
+
+/// The title (as JSON) and the address in a text tree's first line, and the
+/// lines below it.
+fn page_head(tree: &str) -> (Option<(&str, &str)>, &str) {
+    let (first, rest) = tree.split_once('\n').unwrap_or((tree, ""));
+    match first.strip_prefix("page ").and_then(|p| p.rsplit_once(' ')) {
+        Some(head) => (Some(head), rest),
+        None => (None, tree),
+    }
+}
+
+/// Whether the state an answer tells of was read as a new page came, before
+/// its title did: the head of its tree has one.
+fn read_early(state: &Value, head: Option<(&str, &str)>) -> bool {
+    state.get("title").is_some_and(|title| title == "") && head.is_some_and(|(title, _)| title != "\"\"")
+}
+
+/// Where the elements of a page are after it loaded again: the refs in
+/// `before` (its tree then) of lines that are the same element in `after`.
+/// Those are the lines of a block (a line and what is nested in it) that is
+/// like no other in either tree, and what stands between two such blocks, or
+/// before the first and after the last, when both trees have the same there.
+/// The others are not guessed at: of three "Remove" buttons in a list that
+/// changed, each may be another item's now.
+fn same_refs(before: &str, after: &str) -> std::collections::HashMap<u64, u64> {
+    let hasher = std::collections::hash_map::RandomState::new();
+    let (b, a) = (OutlineLine::read(before, &hasher), OutlineLine::read(after, &hasher));
+    // By block: how often each tree has it, and where.
+    let mut blocks: std::collections::HashMap<u64, [(u32, usize); 2]> = Default::default();
+    for (side, lines) in [&b, &a].into_iter().enumerate() {
+        for (at, line) in lines.iter().enumerate() {
+            let seen = &mut blocks.entry(line.block).or_default()[side];
+            *seen = (seen.0 + 1, at);
+        }
+    }
+    // `len` lines from `i` and from `j` are the same, nested the same way.
+    let same = |i: usize, j: usize, len: usize| {
+        (0..len).all(|k| b[i + k].is == a[j + k].is && b[i + k].depth + a[j].depth == a[j + k].depth + b[i].depth)
+    };
+    let mut refs = std::collections::HashMap::new();
+    let mut pair = |i: usize, j: usize, len: usize| {
+        refs.extend((0..len).filter_map(|k| Some((b[i + k].node_ref?, a[j + k].node_ref?))));
+    };
+    // The run between the last block known and the next, on both sides.
+    let (mut i, mut from_b, mut from_a) = (0, 0, 0);
+    loop {
+        let known = b.get(i).map(|line| blocks[&line.block]);
+        let (j, len) = match known {
+            None => (a.len(), 0),
+            Some([(1, _), (1, j)]) if same(i, j, b[i].len) => (j, b[i].len),
+            Some(_) => {
+                i += 1;
+                continue;
+            }
+        };
+        if j >= from_a && j - from_a == i - from_b && same(from_b, from_a, i - from_b) {
+            pair(from_b, from_a, i - from_b);
+        }
+        if known.is_none() {
+            return refs;
+        }
+        pair(i, j, len);
+        i += len;
+        (from_b, from_a) = (i, j + len);
+    }
+}
+
+/// A line of a tree as [`same_refs`] reads it.
+struct OutlineLine<'a> {
+    /// What it is: an element's role and name, not the state and the value it
+    /// has now; a link's address with them; any other line whole.
+    is: (&'a str, &'a str),
+    node_ref: Option<u64>,
+    depth: usize,
+    /// How many lines its block has: itself and those nested in it.
+    len: usize,
+    /// What the block is.
+    block: u64,
+}
+
+impl<'a> OutlineLine<'a> {
+    fn read(tree: &'a str, hasher: &std::collections::hash_map::RandomState) -> Vec<Self> {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let line = |raw: &'a str| {
+            let text = raw.trim_start();
+            let tag = ref_tags(text);
+            let is = tag.as_ref().map_or((text, ""), |(open, close, _)| {
+                (text[..*open].trim_end(), text[close + 1..].strip_prefix(" url=").unwrap_or(""))
+            });
+            let node_ref = tag.and_then(|(_, _, r)| ref_number(&text[r]));
+            OutlineLine { is, node_ref, depth: raw.len() - text.len(), len: 1, block: 0 }
+        };
+        let mut lines: Vec<Self> = lines_of(tree).into_iter().map(line).collect();
+        // From the last line up: the blocks below a line that are deeper are
+        // nested in it.
+        let mut below: Vec<usize> = Vec::new();
+        for i in (0..lines.len()).rev() {
+            let mut block = hasher.build_hasher();
+            lines[i].is.hash(&mut block);
+            while let Some(&child) = below.last().filter(|&&c| lines[c].depth > lines[i].depth) {
+                block.write_u64(lines[child].block);
+                lines[i].len += lines[child].len;
+                below.pop();
+            }
+            lines[i].block = block.finish();
+            below.push(i);
+        }
+        lines
+    }
+}
+
+/// What changed on a page that loaded again ([`tree_change`]), and where the
+/// elements are that it had before ([`same_refs`]). Each of those is one
+/// element in the report, as if the page had stayed.
+fn change_across(before: &str, after: &str, typed: &[&str]) -> (Option<String>, std::collections::HashMap<u64, u64>) {
+    let same = same_refs(before, after);
+    let there: std::collections::HashSet<u64> = refs_in(after).collect();
+    let mut now = String::with_capacity(before.len() + 16);
+    for line in lines_of(before) {
+        let node_ref = ref_tags(line).and_then(|(_, _, r)| Some((ref_number(&line[r.clone()])?, r)));
+        match node_ref.map(|(old, r)| (same.get(&old), there.contains(&old), r)) {
+            Some((Some(new), _, r)) => now.extend([&line[..r.start], &format!("ref={new}"), &line[r.end..]]),
+            // Another element has the number now.
+            Some((None, true, _)) => {
+                let bare = TreeLine::of(line, &std::collections::hash_map::RandomState::new()).key;
+                now.extend([&line[..line.len() - line.trim_start().len()], bare.0, bare.1]);
+            }
+            _ => now.push_str(line),
+        }
+        now.push('\n');
+    }
+    (tree_change(&now, after, typed), same)
 }
 
 /// Whether a read arms the change journal that lets a text entry's report
@@ -3908,6 +4169,14 @@ const ACTION_TRAFFIC_GRACE: Duration = Duration::from_millis(50);
 /// How long a change report that shows the page between states (see
 /// [`shows_transition`]) waits for the page to get past it.
 const TRANSITION_WAIT: Duration = Duration::from_millis(1500);
+
+/// How long a page that loaded again may take for its `load` event before it
+/// is read (see [`crate::cdp::Page::first_drawn`]).
+const FIRST_DRAWN: Duration = Duration::from_millis(1500);
+
+/// How often a read starts over because the page left while it waited or
+/// read: one that keeps leaving is read as it is.
+const READS_OVER: usize = 3;
 
 /// A line the action added or changed shows the page between states: a
 /// placeholder's words ("Loading…", "Saving") or a progress bar.
@@ -4300,9 +4569,10 @@ impl Aside {
 const THREW: &str = "the page threw ";
 
 impl Driver {
-    /// Install the session's domain allowlist, if one is configured. A
-    /// browser that cannot enforce it fails the launch rather than
-    /// running unenforced.
+    /// Install the check of the session's requests against its domain
+    /// allowlist, if one is configured (the launch closed the network to
+    /// it already, where it could). A browser that cannot enforce it fails
+    /// the launch rather than running unenforced.
     fn apply_allow_policy(session: &mut BrowserSession, config: &SessionConfig) -> anyhow::Result<()> {
         if let Some(policy) = config.allow_policy().map_err(|e| anyhow::anyhow!(e))? {
             session.set_allow_domains(policy).map_err(|e| e.context("could not install --allow-domains"))?;
@@ -4336,9 +4606,11 @@ impl Driver {
                 aside: Aside::default(),
                 inner_read: false,
                 said: Default::default(),
+                typed_secret: Default::default(),
                 turn_wanted: Default::default(),
                 doc_seen: Default::default(),
                 doc_said: Default::default(),
+                again: Again::default(),
                 compact: false,
                 agent_reads: false,
                 read_answer: None,
@@ -4366,9 +4638,11 @@ impl Driver {
                 aside: Aside::default(),
                 inner_read: false,
                 said: Default::default(),
+                typed_secret: Default::default(),
                 turn_wanted: Default::default(),
                 doc_seen: Default::default(),
                 doc_said: Default::default(),
+                again: Again::default(),
                 compact: false,
                 agent_reads: false,
                 read_answer: None,
@@ -4385,6 +4659,7 @@ impl Driver {
             config.chromium.as_deref(),
             config.timeout_ms,
             config.transport.as_deref(),
+            config.strict_list().map_err(|e| anyhow::anyhow!(e))?.as_ref(),
         )
         .map_err(|e| {
             e.context(format!("browser launch failed (engine={}, headed={})", config.engine, config.headed))
@@ -4403,9 +4678,11 @@ impl Driver {
             aside: Aside::default(),
             inner_read: false,
             said: Default::default(),
+            typed_secret: Default::default(),
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
             doc_said: Default::default(),
+            again: Again::default(),
             compact: false,
             agent_reads: false,
             read_answer: None,
@@ -4425,8 +4702,10 @@ impl Driver {
             return Self::launch(config);
         }
         Self::apply_settings(config);
-        let mut session = BrowserSession::launch_shared(!config.headed, config.chromium.as_deref(), config.timeout_ms)
-            .map_err(|e| e.context(format!("browser launch failed (shared browser, headed={})", config.headed)))?;
+        let only = config.strict_list().map_err(|e| anyhow::anyhow!(e))?;
+        let mut session =
+            BrowserSession::launch_shared(!config.headed, config.chromium.as_deref(), config.timeout_ms, only.as_ref())
+                .map_err(|e| e.context(format!("browser launch failed (shared browser, headed={})", config.headed)))?;
         Self::apply_allow_policy(&mut session, config)?;
         let crash = Crash { headless: !config.headed, ..Crash::default() };
         Ok(Self {
@@ -4442,9 +4721,11 @@ impl Driver {
             aside: Aside::default(),
             inner_read: false,
             said: Default::default(),
+            typed_secret: Default::default(),
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
             doc_said: Default::default(),
+            again: Again::default(),
             compact: false,
             agent_reads: false,
             read_answer: None,
@@ -4496,9 +4777,11 @@ impl Driver {
             aside: Aside::default(),
             inner_read: false,
             said: Default::default(),
+            typed_secret: Default::default(),
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
             doc_said: Default::default(),
+            again: Again::default(),
             compact: false,
             agent_reads: false,
             read_answer: None,
@@ -4579,8 +4862,12 @@ impl Driver {
         // A document not seen before that is not the page asked for (an
         // error status, a bot challenge): the op's outcome says so.
         if let Some(doc) = doc {
-            if self.doc_seen.replace(Some(doc.origin)) != Some(doc.origin) {
+            let seen = self.doc_seen.replace(Some(doc.origin));
+            if seen != Some(doc.origin) {
                 *self.doc_said.borrow_mut() = self.session.doc_report(&doc, &url);
+                if seen.is_some() && last.is_some_and(|l| l["url"] == json!(url)) {
+                    self.again.seen.set(true);
+                }
             }
         }
         let mut state = json!({
@@ -4712,7 +4999,9 @@ impl Driver {
     /// A `--profile` browser restarts on its own profile, which keeps
     /// everything; a browser navigera launched is replaced by one carrying its
     /// cookies and the open tabs' storage (`state save` / `load`). Either way
-    /// the tabs reopen at their pages and the active one stays active.
+    /// the tabs reopen at their pages, the active one stays active, and what
+    /// the session had set (its list, its routes, `set …`) holds in the new
+    /// browser before anything is opened there.
     fn relaunch(&mut self, visible: bool) -> anyhow::Result<Value> {
         let what = if visible { "show" } else { "hide" };
         if self.session.is_lightpanda() {
@@ -4737,6 +5026,16 @@ impl Driver {
         let active = self.session.active_page();
         let exe = self.session.profile_executable().unwrap_or(self.session.executable()).to_string();
         let timeout_ms = self.session.timeout_ms();
+        let list = self.session.allow_policy();
+        let only = list.as_ref().filter(|l| !l.docs_only);
+        let state = match self.session.profile_dir() {
+            Some(_) => None,
+            None => {
+                let read = self.session.storage_read_within(self.session.nav_timeout())?;
+                self.session.stored_holds(&read);
+                Some(read.state)
+            }
+        };
         let new = match self.session.profile_dir() {
             Some(dir) => {
                 if !self.session.close_browser()? {
@@ -4755,29 +5054,21 @@ impl Driver {
                 };
                 BrowserSession::attach(&target, timeout_ms)
             }
-            None if self.session.is_shared() => {
-                let state = self.session.storage_state()?;
-                let mut new = BrowserSession::launch_shared(!visible, Some(&exe), timeout_ms);
-                if let Ok(new) = &mut new {
-                    new.load_storage_state(&state)?;
-                }
-                new
-            }
-            None => {
-                let state = self.session.storage_state()?;
-                let mut new = BrowserSession::launch_with("chrome", !visible, Some(&exe), timeout_ms, None);
-                if let Ok(new) = &mut new {
-                    new.load_storage_state(&state)?;
-                }
-                new
-            }
-        }
-        .map_err(|e| {
+            None if self.session.is_shared() => BrowserSession::launch_shared(!visible, Some(&exe), timeout_ms, only),
+            None => BrowserSession::launch_with("chrome", !visible, Some(&exe), timeout_ms, None, only),
+        };
+        let mut new = new.and_then(|new| new.with_allow_domains(list.as_ref())).map_err(|e| {
             anyhow::anyhow!(
                 "{what}: could not start the browser {}: {e:#}",
                 if visible { "on screen (is there a display?)" } else { "headless" }
             )
         })?;
+        new.inherit_settings(&self.session);
+        // The page's own size, before a `set viewport`, was the old window's.
+        self.viewport_own = None;
+        if let Some(state) = &state {
+            new.load_storage_state(state)?;
+        }
         let old = std::mem::replace(&mut self.session, new);
         if !old.is_attached() {
             old.close();
@@ -4875,6 +5166,16 @@ impl Driver {
     pub(crate) fn report_state(&mut self, command: &Command, result: &mut Option<Value>, compact: bool) {
         self.compact = compact;
         self.report_state_inner(command, result, compact);
+        let mut refs = Vec::new();
+        result.iter().for_each(|answer| refs_printed(answer, &mut refs));
+        if !refs.is_empty() {
+            // A tree's are of the document it was read from: the page may
+            // have gone on since.
+            let of_look = matches!(command, Command::Ax { .. }) || reports_page_change(command);
+            let look = self.look.as_ref().filter(|_| of_look).map(|look| look.page.clone());
+            let page = self.again.read_of.take().or(look).unwrap_or_else(|| self.session.page_identity());
+            self.again.printed.add(page, refs);
+        }
         self.defer = None;
         // State reads earlier steps posted: in by now, behind this op's own
         // commands. This op's wait for the next.
@@ -4919,23 +5220,26 @@ impl Driver {
     }
 
     /// The report a batch step left to a later one that never made it (it
-    /// failed, or the batch stopped before it): the step's id and what it
-    /// says now, the change since the last look included. None when no
-    /// report is owed or nothing the look showed changed.
-    pub(crate) fn owed_report(&mut self) -> Option<(Value, Value)> {
+    /// failed, or the batch stopped before it), for [`put_owed_report`]: the
+    /// `step`'s id, the `result` it says now, the change since the last look
+    /// included, and its `notes`. None when no report is owed or there is
+    /// nothing to add.
+    pub(crate) fn owed_report(&mut self) -> Option<Value> {
         self.defer = None;
         self.take_posted(true);
         let (id, command, short) = self.owed.clone()?;
         self.session.turn_drop();
         let report = self.page_change(&command, &short);
         self.owed = None;
-        Some((id, report?))
+        self.say_again(&command);
+        let notes = std::mem::take(&mut self.aside.notes);
+        (report.is_some() || !notes.is_empty()).then(|| json!({ "step": id, "result": report, "notes": notes }))
     }
 
     fn report_state_inner(&mut self, command: &Command, result: &mut Option<Value>, compact: bool) {
         if let (Command::Ax { .. }, Some(Value::String(tree))) = (command, result.as_ref()) {
-            self.look =
-                Some(Look::new(command.clone(), tree.clone(), self.session.page_identity(), self.session.journal_id()));
+            let page = self.again.read_of.take().unwrap_or_else(|| self.session.page_identity());
+            self.look = Some(Look::new(command.clone(), tree.clone(), page, self.session.journal_id()));
             // The look shows what the steps before it changed.
             self.owed = None;
         }
@@ -4947,9 +5251,9 @@ impl Driver {
         let Some(value) = result.as_ref() else { return };
         let (own, state) = split_state(value);
         let Some(state) = state else { return };
-        let before = self.reported.replace(state.clone());
+        self.again.before = self.reported.replace(state.clone());
         // `url` asks where the page is: that is its answer, moved or not.
-        let before = before.filter(|_| !matches!(command, Command::Url {}));
+        let before = self.again.before.clone().filter(|_| !matches!(command, Command::Url {}));
         if compact {
             // `check` and `uncheck` echo the state they were asked for, and a
             // box that flipped is what was asked: `ok`, as a click says. One
@@ -4969,6 +5273,7 @@ impl Driver {
             // says it did; an address that is another one says where it is.
             if let (Command::Goto { url, .. }, Value::Object(map)) = (command, &mut short) {
                 let asked = normalize_url(url);
+                let asked = signin::bare(&asked);
                 let there = state.get("url").and_then(Value::as_str);
                 let bare = |u: &'_ str| u.strip_suffix('/').unwrap_or(u).len();
                 let same = |there: &str| there[..bare(there)] == asked[..bare(&asked)];
@@ -4979,27 +5284,54 @@ impl Driver {
             *result = Some(self.page_change(command, &short).unwrap_or(short));
             self.session.turn_drop();
         }
+        self.say_again(command);
     }
 
-    /// An action is next and the last look was cut to fewer lines than an
-    /// `ax` shows by default: read it again at the default (same scope) first, so what the action changes
-    /// further down is seen too, not reported as `ok`.
+    /// The page loaded again at its own address since the agent last saw it:
+    /// say so, as nothing else in an action's answer does.
+    fn say_again(&mut self, command: &Command) {
+        let (seen, compared) = (self.again.seen.take(), self.again.compared.take());
+        // A read of its own showed the agent this document already.
+        let known = || self.look.as_ref().is_some_and(|look| look.page == self.session.page_identity());
+        if !reports_page_change(command) || (compared.is_none() && (!seen || known())) {
+            return;
+        }
+        let shows = match compared {
+            Some((true, _)) => "",
+            Some((false, _)) => " and shows the same",
+            None => " (`ax` reads the page)",
+        };
+        let typed = if compared.is_some_and(|(_, gone)| gone) { ", without the text typed before" } else { "" };
+        self.aside.notes.push(format!("the page loaded again{shows}{typed}"));
+    }
+
+    /// An action is next, and the last look is not the page as the agent
+    /// knows it: cut to fewer lines than an `ax` shows by default, or from
+    /// before an address the last answer named (a script's, for another view
+    /// of the same page). Read it again at the default (same scope) first,
+    /// so that what the action changes is seen, wherever it is, and only
+    /// that is said to be its doing.
     fn whole_look_before(&mut self, command: &Command) {
         if !self.compact || !reports_page_change(command) {
             return;
         }
         let Some(look) = self.look.as_ref() else { return };
         let cut = matches!(look.command, Command::Ax { limit: Some(n), .. } if n > 0 && n < DEFAULT_AX_LIMIT);
-        if !cut || look.page != self.session.page_identity() {
+        let there = self.reported.as_ref().and_then(|r| r["url"].as_str());
+        let moved = there.is_some() && page_head(&look.tree).0.map(|(_, address)| address) != there;
+        if !(cut || moved) || look.page != self.session.page_identity() {
             return;
         }
+        let page = look.page.clone();
         let mut whole = look.command.clone();
         if let Command::Ax { limit, .. } = &mut whole {
             *limit = None;
         }
-        self.look = self
-            .read_for(&whole)
-            .map(|tree| Look::new(whole, tree, self.session.page_identity(), self.session.journal_id()));
+        // A page that loaded again just now: its new tree is not what the
+        // agent saw, which is what the action's report compares with.
+        if let Some(tree) = self.read_for(&whole).filter(|_| self.again.read_of.as_ref() == Some(&page)) {
+            self.look = Some(Look::new(whole, tree, page, self.session.journal_id()));
+        }
     }
 
     /// The tree an `ax` of navigera's own reads for the command that runs.
@@ -5055,27 +5387,25 @@ impl Driver {
     /// again the way that `ax` read it (so it waits, as `ax` does, for data
     /// the action is fetching). An agent sees the outcome of its action
     /// without spending a turn on a look; `ok` is left only when nothing it
-    /// could see changed. None when the action navigated or changed tabs
-    /// (the state says so), or there is no earlier look at this document.
+    /// could see changed. A page that loaded again at its own address (a form
+    /// that comes back, a list that reloads after a save) is the same page:
+    /// its new document is compared with the old one. None when the action
+    /// went to another address or tab (the state says so), or there is no
+    /// earlier look at this page.
     fn page_change(&mut self, command: &Command, short: &Value) -> Option<Value> {
-        let typed = match command {
-            Command::Fill { value, .. } | Command::Type { value, .. } | Command::InsertText { value, .. } => {
-                Some(value.as_str())
-            }
-            _ => None,
-        };
-        if !reports_page_change(command)
-            || short.get("url").is_some()
-            || short.get("title").is_some()
-            || short.get("tab").is_some()
-        {
+        let typed = command.typed();
+        if !reports_page_change(command) || short.get("url").is_some() || short.get("tab").is_some() {
             return None;
         }
         let mut look = self.look.take()?;
-        if look.page != self.session.page_identity() {
+        let shown = self.session.page_identity();
+        let address = self.reported.as_ref().and_then(|r| r["url"].as_str()).unwrap_or_default();
+        if !look.is_of(&shown, address) {
             self.owed = None;
             return None;
         }
+        // The document the look showed is still the page.
+        let stays = look.page == shown && !self.session.left(&shown);
         // A step of a batch with another action right behind it, which
         // started no request the watcher has seen: the page is not read
         // for it — and the turn that would let a request it just started
@@ -5083,9 +5413,11 @@ impl Driver {
         // settles once and reads what they all changed (a read per step
         // cost a large page 15-20 ms each, and a change one step made and
         // the next undid cost the agent two lines for nothing). A request
-        // already showing still reads now, as before.
+        // already showing still reads now, as before; so does a page that
+        // loaded again, for the next step may name an element by the ref it
+        // had ([`OldRefs`]).
         if let Some(id) = self.defer.take() {
-            if !self.session.action_traffic_seen() {
+            if stays && !self.session.action_traffic_seen() {
                 look.typed.extend(typed.filter(|v| !v.is_empty()).map(str::to_string));
                 self.look = Some(look);
                 self.owed = Some((id, command.clone(), short.clone()));
@@ -5101,14 +5433,18 @@ impl Driver {
         // as the journal armed with the last read can prove: the report is
         // what a read would say (nothing beyond the entry), without reading
         // a large page again. The entry waits in `typed` for the next read.
-        if let (Some(id), false) = (self.defer.take(), traffic) {
+        let stays = stays && !self.session.left(&shown);
+        if let (Some(id), false, true) = (self.defer.take(), traffic, stays) {
             look.typed.extend(typed.filter(|v| !v.is_empty()).map(str::to_string));
             self.look = Some(look);
             self.owed = Some((id, command.clone(), short.clone()));
             return None;
         }
         let owed = self.owed.take().is_some();
-        if let (Some(v), Some(id), false, false) = (typed.filter(|v| !v.is_empty()), look.journal, traffic, owed) {
+        // The journal speaks for the document it was armed on.
+        if let (Some(v), Some(id), false, false, true) =
+            (typed.filter(|v| !v.is_empty()), look.journal, traffic, owed, stays)
+        {
             if self.session.journal_unchanged(id, v) {
                 look.typed.push(v.to_string());
                 self.look = Some(look);
@@ -5119,8 +5455,8 @@ impl Driver {
         entered.extend(typed);
         // A check or a choice that changed nothing else the tree shows: its
         // controls' own lines, rewritten, are what a read would say.
-        if let (true, Some(id), false, false) =
-            (matches!(command, Command::Select { .. } | Command::SetChecked { .. }), look.journal, traffic, owed)
+        if let (true, Some(id), false, false, true) =
+            (matches!(command, Command::Select { .. } | Command::SetChecked { .. }), look.journal, traffic, owed, stays)
         {
             if let Some(tree) = self.session.journal_restate(id).and_then(|moved| restate(&look.tree, &moved)) {
                 let change = tree_change(&look.tree, &tree, &entered);
@@ -5128,8 +5464,23 @@ impl Driver {
                 return Some(Value::String(with_change(command, short, change?)));
             }
         }
-        let mut tree = self.read_for(&look.command)?;
-        let mut change = tree_change(&look.tree, &tree, &entered);
+        if look.page != shown {
+            self.session.first_drawn(FIRST_DRAWN);
+        }
+        // The first line, with the title and the address, is the state's to say.
+        let read = |s: &mut Self| -> Option<(String, PageId, Option<String>, Option<_>)> {
+            let tree = s.read_for(&look.command)?;
+            let page = s.again.read_of.take().unwrap_or_else(|| s.session.page_identity());
+            let (before, after) = (page_head(&look.tree).1, page_head(&tree).1);
+            let (change, same) = if page == look.page {
+                (tree_change(before, after, &entered), None)
+            } else {
+                let (change, same) = change_across(before, after, &entered);
+                (change, Some(same))
+            };
+            Some((tree, page, change, same))
+        };
+        let (mut tree, mut page, mut change, mut same) = read(self)?;
         // The page is between states: the action put up a placeholder
         // ("Loading…", a progress bar) for work it starts a moment later (a
         // timer, a frame, an effect after paint). Reporting it would cost the
@@ -5142,13 +5493,16 @@ impl Driver {
                 loop {
                     // Read once more after counting starts: a change that came
                     // just before it would otherwise go unseen until the deadline.
-                    tree = self.read_for(&look.command)?;
-                    change = tree_change(&look.tree, &tree, &entered);
+                    (tree, page, change, same) = read(self)?;
                     let left = deadline.saturating_duration_since(std::time::Instant::now());
                     if !change.as_deref().is_some_and(shows_transition) || left.is_zero() {
                         break;
                     }
                     if !self.session.next_change(seen, left) {
+                        // The page behind the placeholder came as a new one.
+                        if self.session.left(&page) {
+                            (tree, page, change, same) = read(self)?;
+                        }
                         break;
                     }
                     seen = self.session.count_changes().unwrap_or(seen);
@@ -5157,11 +5511,65 @@ impl Driver {
                 self.session.stop_counting_changes();
             }
         }
+        // A reload, a redirect or a new title that came after the state was
+        // read, with what the action asked for: read it again.
+        let head = page_head(&tree).0;
+        let moved_on = page != shown
+            || head != page_head(&look.tree).0
+            || read_early(short, head)
+            || short.get("loading").is_some();
+        let short = &if moved_on { self.state_again(command, short) } else { short.clone() };
+        let address = self.reported.as_ref().and_then(|r| r["url"].as_str()).unwrap_or_default();
+        if !look.is_of(&page, address) || short.get("loading").is_some() || short.get("tab").is_some() {
+            return Some(short.clone());
+        }
+        if let Some(same) = same {
+            let earlier = self.again.refs.take().filter(|old| old.page == look.page);
+            self.again.refs = Some(OldRefs::of(page.clone(), &look.tree, &same, earlier));
+            let mut typed = entered.iter().filter(|v| !v.is_empty()).peekable();
+            let gone = typed.peek().is_some() && !typed.any(|v| tree.contains(v));
+            self.again.compared = Some((change.is_some(), gone));
+        }
         let journal = self.session.journal_id();
-        self.look = Some(Look { tree, journal, typed: Vec::new(), ..look });
+        self.look = Some(Look { tree, page, journal, typed: Vec::new(), ..look });
         let placeholder = change.as_deref().is_some_and(shows_transition);
         self.aside.notes.extend(self.still_open(placeholder));
-        Some(Value::String(with_change(command, short, change?)))
+        match change {
+            Some(change) => Some(Value::String(with_change(command, short, change))),
+            None => moved_on.then(|| short.clone()),
+        }
+    }
+
+    /// What the running op's answer says of the page (`short`), with the
+    /// state read again: its history entry gets the new one too.
+    fn state_again(&mut self, command: &Command, short: &Value) -> Value {
+        let recorded = command.recorded();
+        *self.said.borrow_mut() = recorded.then_some(None);
+        let mut now = self.state_json();
+        let said = self.said.borrow_mut().take().flatten();
+        if let Some(entry) = self.history.last_mut().filter(|_| recorded) {
+            entry["url"] = now["url"].clone();
+            if let Some(page) = said {
+                entry["page"] = page;
+            }
+        }
+        if let Some((fields, note)) = self.doc_said.take() {
+            if let Some((now, add)) = now.as_object_mut().zip(fields.as_object()) {
+                now.extend(add.clone());
+            }
+            self.aside.notes.push(note);
+        }
+        let (more, state) = split_state(&now);
+        let mut own = match short {
+            Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        own.retain(|k, _| !STATE_KEYS.contains(&k.as_str()));
+        own.extend(more.as_ref().and_then(Value::as_object).cloned().unwrap_or_default());
+        let state = state.unwrap_or_default();
+        let short = compact_result((!own.is_empty()).then_some(Value::Object(own)), &state, self.again.before.as_ref());
+        self.reported = Some(state);
+        short
     }
 
     /// Run one op, after relaunching the shared browser if it died since the
@@ -5367,6 +5775,7 @@ impl Driver {
         // storage and left for another site (a log-out) stays cleared.
         match self.session.storage_read_within(STORAGE_EVAL) {
             Ok(read) => {
+                self.session.stored_holds(&read);
                 let mut state = read.state;
                 if !read.unread.is_empty() {
                     if let Some(old) = &self.crash.storage {
@@ -5417,13 +5826,19 @@ impl Driver {
         // moment (joining it gets never-reached refusals), and a fresh
         // browser takes its time on a loaded box: try for ~3 s before
         // giving up.
-        let mut launched = BrowserSession::launch_shared(self.crash.headless, Some(&exe), self.session.timeout_ms());
+        let list = self.session.allow_policy();
+        let launch = || {
+            let only = list.as_ref().filter(|l| !l.docs_only);
+            BrowserSession::launch_shared(self.crash.headless, Some(&exe), self.session.timeout_ms(), only)
+                .and_then(|new| new.with_allow_domains(list.as_ref()))
+        };
+        let mut launched = launch();
         for _ in 0..9 {
             if launched.is_ok() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(300));
-            launched = BrowserSession::launch_shared(self.crash.headless, Some(&exe), self.session.timeout_ms());
+            launched = launch();
         }
         let mut new = match launched {
             Ok(new) => new,
@@ -5491,11 +5906,16 @@ impl Driver {
             "storage_age_ms": stale_ms,
             "lost": lost,
         });
+        let restored = match stale_ms {
+            Some(ms) => format!(
+                "{cookies} cookie(s) and the localStorage of {origins} origin(s) restored from a snapshot {ms} ms old"
+            ),
+            None => "no cookies or localStorage restored, as no snapshot had been taken yet".to_string(),
+        };
         let mut note = format!(
-            "the shared browser crashed or was killed and was relaunched ({} ms): {reopened} of {} tab(s) reopened at their last URLs, {cookies} cookie(s) and the localStorage of {origins} origin(s) restored from a snapshot {} ms old; lost: {}",
+            "the shared browser crashed or was killed and was relaunched ({} ms): {reopened} of {} tab(s) reopened at their last URLs, {restored}; lost: {}",
             started.elapsed().as_millis(),
             tabs.len(),
-            stale_ms.map_or("none was taken".to_string(), |m| m.to_string()),
             lost.join(", ")
         );
         if !as_get.is_empty() {
@@ -5516,7 +5936,109 @@ impl Driver {
     }
 
     /// Run one op, reporting dialogs answered and tabs opened along the way.
+    /// [`Self::dispatch`], with a browser that went away said in the error.
+    fn dispatch_said(&mut self, command: &Command) -> anyhow::Result<Value> {
+        self.dispatch(command).map_err(|e| {
+            let msg = format!("{e:#}");
+            // Never reached: on the shared browser the op is run again on a
+            // relaunched one (the typed cause must stay); a browser of the
+            // session's own is just gone.
+            let never = e.chain().any(|c| c.downcast_ref::<crate::cdp::NeverReached>().is_some());
+            if msg.contains(crate::cdp::CONNECTION_CLOSED) && self.session.is_shared() {
+                anyhow::anyhow!(
+                    "{msg} — the shared browser is gone (it crashed or was killed); this command did not complete and was not retried; the next command relaunches the browser and reopens this session's tabs"
+                )
+            } else if msg.contains(crate::cdp::CONNECTION_CLOSED) || (never && !self.session.is_shared()) {
+                let how = self.session.browser_exit().unwrap_or_else(|| "connection lost".into());
+                anyhow::anyhow!("{msg} — the browser is gone ({how}); run `quit`, then `start` again")
+            } else {
+                e
+            }
+        })
+    }
+
+    /// Before a read of the page's document `document`: data it is still
+    /// fetching (an SPA's "Loading…" list) gets a moment to land, so the
+    /// agent doesn't spend a turn on a placeholder. How long that took (ms),
+    /// and the note on what is still open. Not for a read right after a
+    /// `wait` that synced with the page, no request since: the agent already
+    /// waited for what it needed, and re-waiting costs the whole quiet
+    /// window again.
+    fn quiet_before_read(&self, budget: Duration, document: u64) -> (u64, Option<String>) {
+        // After an action whose requests have started (a click's
+        // fetch), those requests and a short settle are the wait;
+        // the whole window is for traffic not started yet (a page's
+        // data after it loads). A window the session chose holds.
+        let mut window = self.session.network_quiet_window();
+        let budget = budget.min(NETWORK_QUIET_MAX);
+        let after_action = !self.session.network_quiet_chosen() && self.session.action_traffic_seen();
+        if after_action {
+            window = window.min(AFTER_ACTION_QUIET);
+        }
+        // After an action's own requests, end the wait on proof of
+        // a settled render rather than waiting out the window.
+        let (_, waited) = if after_action {
+            self.session.action_settle_wait(window, budget, document)
+        } else {
+            self.session.quiet_or_left(window, budget, document)
+        };
+        // Slow data the wait gave up on, on a page that says it is
+        // loading: its answer, and what it starts, are waited for too.
+        let (placeholder, more) = self.session.placeholder_wait(budget.saturating_sub(waited));
+        let mut waited = waited + more;
+        if !more.is_zero() && !placeholder {
+            self.session.wait_answered();
+            let window = window.min(AFTER_ACTION_QUIET);
+            waited += self.session.quiet_or_left(window, budget.saturating_sub(waited), document).1;
+        }
+        let still_open = if self.inner_read { None } else { self.still_open(placeholder) };
+        (waited.as_millis() as u64, still_open)
+    }
+
+    /// `command` with the refs its page has now, and the note that says so,
+    /// when it names elements by those they had before the page loaded again
+    /// ([`OldRefs`]). A ref whose element is not certain to be there still is
+    /// refused, and so is another page's ([`PrintedRefs`]).
+    fn on_this_document(&mut self, command: &Command) -> anyhow::Result<Option<(Command, String)>> {
+        let mut moved = command.clone();
+        let mut changed = false;
+        let mut notes = Vec::new();
+        for target in moved.targets_mut() {
+            let Some(was) = target.node_ref else { continue };
+            let page = self.session.page_identity();
+            let printed = self.again.printed.is_of(&page, was);
+            if printed == Some(true) {
+                continue;
+            }
+            let old = self.again.refs.as_ref().filter(|old| old.page == page);
+            let now = match old.and_then(|old| old.now.get(&was)) {
+                Some(now) => *now,
+                // An element of another page is not on this one: `is` has an
+                // answer to that.
+                None if printed == Some(false) => matches!(command, Command::Is { .. }).then_some(NO_ELEMENT),
+                None => continue,
+            };
+            let Some(now) = now else {
+                anyhow::bail!("{} ref {was}: {}", op_name(command), crate::cdp::page::NO_SUCH_REF)
+            };
+            if now == was {
+                continue;
+            }
+            target.node_ref = Some(now);
+            changed = true;
+            if now != NO_ELEMENT {
+                notes.push(format!("ref {was} is now ref {now}"));
+                self.again.printed.add(page, [now]);
+            }
+        }
+        Ok(changed.then(|| (moved, notes.join(", "))))
+    }
+
     fn run_op_inner(&mut self, command: &Command) -> anyhow::Result<Outcome> {
+        if !self.inner_read {
+            self.again.seen.set(false);
+            self.again.compared = None;
+        }
         let mut new_tabs = self.session.sync_tabs();
         // The tab this op acts on, and the presses before it: an op that
         // pressed and then lost this tab closed it (a Close button).
@@ -5593,66 +6115,45 @@ impl Driver {
                     ..
                 }
         );
+        let budget = op_timeout_ms(command)
+            .map(|ms| std::time::Duration::from_secs_f64(ms / 1000.0))
+            .unwrap_or_else(|| self.session.nav_timeout());
+        let until = std::time::Instant::now() + budget;
+        // Snapshots read what the page shows. What takes the whole page in
+        // waits as they do: an audit or a PDF of the placeholder would say
+        // as little as a picture of it.
+        let snapshot = matches!(
+            command,
+            Command::Ax { .. }
+                | Command::Screenshot { .. }
+                | Command::Grep { .. }
+                | Command::A11y { .. }
+                | Command::Pdf { .. }
+        );
         if reads_page {
-            let budget = op_timeout_ms(command)
-                .map(|ms| std::time::Duration::from_secs_f64(ms / 1000.0))
-                .unwrap_or_else(|| self.session.nav_timeout());
             self.session.settle_within(budget);
-            // Snapshots read what the page shows: give data it is still
-            // fetching (an SPA's "Loading…" list) a moment to land, so the
-            // agent doesn't spend a turn on a placeholder. Skipped when a
-            // `wait` just synced with the page and no request has happened
-            // since: the agent already waited for what it needed, and
-            // re-waiting costs the whole quiet window again.
-            // What takes the whole page in waits: an audit or a PDF of the
-            // placeholder would say as little as a picture of it.
-            if matches!(
-                command,
-                Command::Ax { .. }
-                    | Command::Screenshot { .. }
-                    | Command::Grep { .. }
-                    | Command::A11y { .. }
-                    | Command::Pdf { .. }
-            ) && !command.no_wait()
-                && !self.session.quiet_synced()
-            {
-                // After an action whose requests have started (a click's
-                // fetch), those requests and a short settle are the wait;
-                // the whole window is for traffic not started yet (a page's
-                // data after it loads). A window the session chose holds.
-                let mut window = self.session.network_quiet_window();
-                let after_action = !self.session.network_quiet_chosen() && self.session.action_traffic_seen();
-                if after_action {
-                    window = window.min(AFTER_ACTION_QUIET);
-                }
-                // After an action's own requests, end the wait on proof of
-                // a settled render rather than waiting out the window.
-                let (_, waited) = if after_action {
-                    self.session.action_settle_wait(window, budget.min(NETWORK_QUIET_MAX))
-                } else {
-                    self.session.network_quiet_waited(window, budget.min(NETWORK_QUIET_MAX))
-                };
-                // Slow data the wait gave up on, on a page that says it is
-                // loading: its answer, and what it starts, are waited for too.
-                let budget = budget.min(NETWORK_QUIET_MAX);
-                let (placeholder, more) = self.session.placeholder_wait(budget.saturating_sub(waited));
-                let mut waited = waited + more;
-                if !more.is_zero() && !placeholder {
-                    let window = window.min(AFTER_ACTION_QUIET);
-                    waited += self.session.network_quiet_waited(window, budget.saturating_sub(waited)).1;
-                }
-                quiet_waited_ms = waited.as_millis() as u64;
-                if !self.inner_read {
-                    still_open = self.still_open(placeholder);
-                }
-            }
         }
+        let mut read_of = self.session.page_identity();
+        if snapshot && !command.no_wait() && !self.session.quiet_synced() {
+            (quiet_waited_ms, still_open) = self.quiet_before_read(budget, read_of.1);
+        }
+        let refs_moved;
+        let mut refound = None;
+        let command = match self.on_this_document(command)? {
+            Some((moved, note)) => {
+                refs_moved = moved;
+                refound = Some(note).filter(|note| !note.is_empty());
+                &refs_moved
+            }
+            None => command,
+        };
         // An action goes in `history`; one on a ref with the locators of its
         // element, read now (the action may take the element away).
         let at =
             || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         let mut entry = command.recorded().then(|| json!({ "command": command, "at": at() }));
         *self.said.borrow_mut() = entry.is_some().then_some(None);
+        self.typed_secret.set(false);
         self.session.turn_drop();
         self.turn_wanted.set(
             self.compact
@@ -5662,9 +6163,6 @@ impl Driver {
         );
         if let (Some(e), Some(r)) = (entry.as_mut(), command.clone().target_mut().and_then(|t| t.node_ref)) {
             let found = self.session.locate(&Target::Ref(r), Some(2000.0)).ok();
-            if found.as_ref().is_some_and(|v| v["secret"] == true) {
-                e["secret"] = json!(true);
-            }
             e["locators"] = found.and_then(|v| v.get("locators").cloned()).unwrap_or_else(|| json!([]));
         }
         // An `eval` is tried as a read first: when V8 shows it changes
@@ -5739,30 +6237,30 @@ impl Driver {
                 self.session.journal_prime(id, entry);
             }
         }
-        let result = self.dispatch(command).map_err(|e| {
-            let msg = format!("{e:#}");
-            // Never reached: on the shared browser the op is run again on a
-            // relaunched one (the typed cause must stay); a browser of the
-            // session's own is just gone.
-            let never = e.chain().any(|c| c.downcast_ref::<crate::cdp::NeverReached>().is_some());
-            if msg.contains(crate::cdp::CONNECTION_CLOSED) && self.session.is_shared() {
-                anyhow::anyhow!(
-                    "{msg} — the shared browser is gone (it crashed or was killed); this command did not complete and was not retried; the next command relaunches the browser and reopens this session's tabs"
-                )
-            } else if msg.contains(crate::cdp::CONNECTION_CLOSED) || (never && !self.session.is_shared()) {
-                let how = self.session.browser_exit().unwrap_or_else(|| "connection lost".into());
-                anyhow::anyhow!("{msg} — the browser is gone ({how}); run `quit`, then `start` again")
-            } else {
-                e
+        let mut result = self.dispatch_said(command);
+        // What the read waited for made the page leave (a reload once the
+        // data is saved, a redirect): it was read as it went, or half of the
+        // next one was. Read that, once it is there.
+        if snapshot && !command.no_wait() {
+            for _ in 0..READS_OVER {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() || !self.session.left(&read_of) || !self.session.settle_within(left) {
+                    break;
+                }
+                self.session.first_drawn(FIRST_DRAWN);
+                read_of = self.session.page_identity();
+                let (ms, open) = self.quiet_before_read(left, read_of.1);
+                (quiet_waited_ms, still_open) = (quiet_waited_ms + ms, open);
+                result = self.dispatch_said(command);
             }
-        });
+        }
+        self.again.read_of = snapshot.then_some(read_of);
         // A recording goes on in the tab this command left the session on.
         self.session.screencast_follow();
         // A ref the page re-rendered (a list redrawn, a button replaced
         // after a state change): the same element is acted on, found again
         // by the role, name and place the snapshot showed, when that is
         // certain; the note says so.
-        let mut refound = None;
         let result = match result {
             Err(e) if stale_ref(&e) => {
                 let mut again = command.clone();
@@ -5773,6 +6271,7 @@ impl Driver {
                 {
                     Some((old, new, what)) => {
                         refound = Some(format!("ref {old} was re-rendered: this acted on {what}, now ref {new}"));
+                        self.again.printed.add(self.session.page_identity(), [new]);
                         self.dispatch(&command.with_ref(new))
                     }
                     None => Err(e),
@@ -5782,7 +6281,7 @@ impl Driver {
         };
         // The tab closed while the op ran, or before its event was read.
         let mut result = match result {
-            Err(e) if format!("{e:#}").contains("Session with given id not found") => {
+            Err(e) if crate::cdp::session_gone(&e) => {
                 let before = self.session.page_targets().get(self.session.active_page()).cloned();
                 self.session.tab_gone();
                 let now = self.session.page_targets().get(self.session.active_page()).cloned();
@@ -5809,6 +6308,14 @@ impl Driver {
             // same click again, once the page is ready for it).
             if r.get("no_effect").is_some() {
                 e["no_effect"] = json!(true);
+            }
+            if self.typed_secret.take() {
+                e["secret"] = json!(true);
+                hide_typed(&mut e["command"]);
+            }
+            if let Some((url, shown)) = command.address().and_then(|_| command.hidden()) {
+                e["secret"] = json!(true);
+                hide_word(&mut e["command"], url, &shown);
             }
             // What the page says after it: its heading, and messages it
             // announces (what a test would check next). A state read posted
@@ -5878,6 +6385,25 @@ impl Driver {
             (Ok(r), false) if r.get("tab").is_some() => Ok(self.state_json()),
             (r, _) => r,
         }?;
+        let mut there = self.still_there(&new_tabs);
+        // On Moli a tab without an address, such as one whose page its opener
+        // writes, is about to close.
+        let closed_by = Instant::now() + Duration::from_secs(2);
+        while !there.is_empty()
+            && result["url"] == ""
+            && self.session.engine_name() == "moli"
+            && Instant::now() < closed_by
+        {
+            std::thread::sleep(Duration::from_millis(10));
+            there = self.still_there(&new_tabs);
+        }
+        if there != new_tabs {
+            new_tabs = there;
+            // It told of a tab that is gone: say where the session is.
+            if result.get("tab").is_some() {
+                result = self.state_json();
+            }
+        }
         // The document the answer shows is an error page or a bot
         // challenge: its status and what to do, after the state.
         if let Some((fields, note)) = self.doc_said.take() {
@@ -5909,6 +6435,21 @@ impl Driver {
         Ok(Outcome { result, dialogs, new_tabs, notes, recovered: None })
     }
 
+    /// Those of `new_tabs` that are still open: a page may close a tab right
+    /// after it opened it (a file that is saved, a window its opener takes
+    /// back), and the session goes on where it was.
+    fn still_there(&mut self, new_tabs: &[usize]) -> Vec<usize> {
+        if new_tabs.is_empty() {
+            return Vec::new();
+        }
+        let targets = self.session.page_targets();
+        let mut opened: Vec<_> = new_tabs.iter().filter_map(|tab| targets.get(*tab).cloned()).collect();
+        let more = self.session.sync_tabs();
+        let targets = self.session.page_targets();
+        opened.extend(more.iter().filter_map(|tab| targets.get(*tab).cloned()));
+        opened.iter().filter_map(|tab| targets.iter().position(|t| t == tab)).collect()
+    }
+
     /// The page as `ax --grep` sees it: the whole text tree.
     fn page_tree(&self, timeout_ms: Option<f64>, scope: Option<Target>) -> anyhow::Result<String> {
         let opts = AxOptions { limit: 20_000, scope, full_text: true, ..AxOptions::default() };
@@ -5933,7 +6474,7 @@ impl Driver {
         &self,
         t: &Target,
         mut node: Option<u64>,
-        page: &(String, u64),
+        page: &PageId,
         opts: &crate::cdp::ClickOptions,
         timeout_ms: Option<f64>,
         max: u32,
@@ -5948,10 +6489,19 @@ impl Driver {
         // compared once what the click fetched has landed.
         let unwatched = s.is_lightpanda();
         let mut before: Option<String> = None;
+        // A click that loads a page ends the clicks, also one whose page is
+        // still on its way or comes only after what the click fetched.
+        let loaded = || {
+            if s.left(page) {
+                s.settle();
+            }
+            let same = || self.reported.as_ref().is_some_and(|r| r["url"] == json!(s.url()));
+            (s.page_identity() != *page).then(|| if same() { "loaded the page again" } else { "opened another page" })
+        };
         loop {
             if let Some(before) = before.take() {
                 let window = s.network_quiet_window().min(AFTER_ACTION_QUIET);
-                s.action_settle_wait(window, NETWORK_QUIET_MAX);
+                s.action_settle_wait(window, NETWORK_QUIET_MAX, page.1);
                 if s.evaluate_with_timeout::<String>(PAGE_SIGNATURE, timeout_ms).ok().as_ref() == Some(&before) {
                     return (clicks, format!("click {clicks} changed nothing on the page"));
                 }
@@ -5966,17 +6516,23 @@ impl Driver {
                 }
                 return (clicks, format!("click {clicks} changed nothing on the page"));
             }
-            if point.get("tab_gone").is_some() || s.page_identity() != *page {
+            if point.get("tab_gone").is_some() {
                 return (clicks, format!("click {clicks} opened another page"));
+            }
+            if let Some(did) = loaded() {
+                return (clicks, format!("click {clicks} {did}"));
             }
             if clicks >= max {
                 return (clicks, format!("{max} clicks, the limit (--max)"));
             }
             // What the click fetched lands and renders before the look.
             let window = s.network_quiet_window().min(AFTER_ACTION_QUIET);
-            s.action_settle_wait(window, NETWORK_QUIET_MAX);
+            s.action_settle_wait(window, NETWORK_QUIET_MAX, page.1);
             let start = Instant::now();
             let next = loop {
+                if let Some(did) = loaded() {
+                    return (clicks, format!("click {clicks} {did}"));
+                }
                 let here = node.map(Target::Ref).unwrap_or_else(|| t.clone());
                 let enabled = s.is_state(&here, "enabled", Some(0.0)).unwrap_or(false);
                 let disabled = !enabled && s.is_state(&here, "disabled", Some(0.0)).unwrap_or(false);
@@ -6216,11 +6772,12 @@ impl Driver {
             }
             Command::Fill { target, value, timeout_ms, keys, force } => {
                 let t = target.target("fill")?;
-                if *keys {
-                    s.fill_keys(&t, value, *force, *timeout_ms).map_err(|e| on_target("fill", &t, e))?;
+                let secret = if *keys {
+                    s.fill_keys(&t, value, *force, *timeout_ms)
                 } else {
-                    s.fill_target(&t, value, *force, *timeout_ms).map_err(|e| on_target("fill", &t, e))?;
-                }
+                    s.fill_target(&t, value, *force, *timeout_ms)
+                };
+                self.typed_secret.set(secret.map_err(|e| on_target("fill", &t, e))?);
                 Ok(self.state_json())
             }
             Command::Select { target, value, timeout_ms, add } => {
@@ -6232,16 +6789,17 @@ impl Driver {
             }
             Command::Press { key, target, timeout_ms } => {
                 let t = target.optional("press")?;
-                let invalid = s.press(t.as_ref(), key, *timeout_ms).map_err(|e| e.context(format!("press {key}")))?;
+                let pressed = s.press(t.as_ref(), key, *timeout_ms).map_err(|e| e.context(format!("press {key}")))?;
+                self.typed_secret.set(pressed.secret);
                 let mut state = self.state_json();
-                if let Some(bad) = invalid {
+                if let Some(bad) = pressed.invalid {
                     state["not_submitted"] = json!(not_submitted(&bad));
                 }
                 Ok(state)
             }
             Command::Type { value, target, timeout_ms } => {
                 let t = target.optional("type")?;
-                s.type_text(t.as_ref(), value, *timeout_ms).map_err(|e| e.context("type"))?;
+                self.typed_secret.set(s.type_text(t.as_ref(), value, *timeout_ms).map_err(|e| e.context("type"))?);
                 Ok(self.state_json())
             }
             Command::Scroll { target, by, to, timeout_ms } => {
@@ -6722,14 +7280,27 @@ impl Driver {
                 Ok(json!({ "removed": removed }))
             }
             Command::Set { what, values, .. } if what == "credentials" || what == "auth" => {
-                let creds = match values.as_slice() {
-                    [off] if matches!(off.as_str(), "off" | "reset" | "none" | "clear") => None,
-                    [user, pass] => Some((user.clone(), pass.clone())),
-                    _ => anyhow::bail!("set credentials <user> <password> (or `off`)"),
-                };
-                let on = creds.is_some();
-                self.session.set_credentials(creds).map_err(|e| e.context("set credentials"))?;
-                Ok(json!({ "credentials": if on { "set" } else { "off" } }))
+                let failed = |e: anyhow::Error| e.context("set credentials");
+                match values.as_slice() {
+                    [off] if matches!(off.as_str(), "off" | "reset" | "none" | "clear") => {
+                        let mut r = json!({ "credentials": "off" });
+                        if self.session.set_credentials(None).map_err(failed)? {
+                            r["note"] = json!("the browser stays signed in where it is, until `reset`");
+                        }
+                        Ok(r)
+                    }
+                    [user, password] => {
+                        self.session.set_credentials(Some((user.clone(), password.clone()))).map_err(failed)?;
+                        Ok(json!({ "credentials": "set" }))
+                    }
+                    [user, password, site] => {
+                        let site = signin::named(site).map_err(failed)?;
+                        let login = signin::Login { user: user.clone(), password: password.clone() };
+                        self.session.sign_in(&site, login).map_err(failed)?;
+                        Ok(json!({ "credentials": "set", "site": site }))
+                    }
+                    _ => anyhow::bail!("set credentials <user> <password> [<site>] (or `off`)"),
+                }
             }
             Command::Set { what, values, .. } if what == "permissions" || what == "permission" => {
                 let usage =
@@ -6866,16 +7437,17 @@ impl Driver {
                 Ok(state)
             }
             Command::KeyDown { key } => {
-                s.key_event(key, true).map_err(|e| e.context("keydown"))?;
+                self.typed_secret.set(s.key_event(key, true).map_err(|e| e.context("keydown"))?);
                 Ok(json!({ "down": key }))
             }
             Command::KeyUp { key } => {
-                s.key_event(key, false).map_err(|e| e.context("keyup"))?;
+                self.typed_secret.set(s.key_event(key, false).map_err(|e| e.context("keyup"))?);
                 Ok(json!({ "up": key }))
             }
             Command::InsertText { value, target, timeout_ms } => {
                 let t = target.optional("insert-text")?;
-                s.insert_text(t.as_ref(), value, *timeout_ms).map_err(|e| e.context("insert-text"))?;
+                let secret = s.insert_text(t.as_ref(), value, *timeout_ms).map_err(|e| e.context("insert-text"))?;
+                self.typed_secret.set(secret);
                 Ok(self.state_json())
             }
             Command::Url {} => Ok(self.state_json()),
@@ -6976,6 +7548,9 @@ impl Driver {
                     None => "own".to_string(),
                 });
                 state["version"] = json!(env!("CARGO_PKG_VERSION"));
+                if let Some(why) = self.session.list_covers_requests_only() {
+                    state["allow_domains"]["covers"] = json!(format!("page requests only: {why}"));
+                }
                 // What a crash of the shared browser would restore from.
                 if let Some(at) = self.crash.storage_at.filter(|_| self.crash.storage.is_some()) {
                     state["storage_snapshot_ms"] = json!(at.elapsed().as_millis() as u64);
@@ -7075,10 +7650,10 @@ impl Driver {
                         s.screenshot_element(t, *quality, *timeout_ms).map_err(|e| on_target("screenshot", t, e))?
                     }
                     None if *annotate => {
-                        let (bytes, n) = s
+                        let (bytes, refs) = s
                             .screenshot_annotated(full_page.unwrap_or(false), *quality, *timeout_ms)
                             .map_err(|e| e.context("screenshot --annotate"))?;
-                        labelled = Some(n);
+                        labelled = Some(refs);
                         bytes
                     }
                     None => s
@@ -7091,8 +7666,10 @@ impl Driver {
                 // to this process, which may not be the caller's directory).
                 let path = std::path::absolute(&path).map(|p| p.display().to_string()).unwrap_or(path);
                 let mut out = json!({ "path": path, "bytes": bytes.len() });
-                if let Some(n) = labelled {
-                    out["refs"] = json!(n);
+                if let Some(refs) = labelled {
+                    out["refs"] = json!(refs.len());
+                    // Printed in the picture.
+                    self.again.printed.add(self.session.page_identity(), refs);
                 }
                 Ok(out)
             }
@@ -7142,8 +7719,11 @@ impl Driver {
 
     /// Navigate the active page, applying the engine-aware policy.
     /// The file's name when the URL turned out to be a download.
-    fn goto(&self, url: &str, wait: Option<&str>, timeout_ms: Option<f64>) -> anyhow::Result<Option<String>> {
-        let url = normalize_url(url);
+    fn goto(&mut self, url: &str, wait: Option<&str>, timeout_ms: Option<f64>) -> anyhow::Result<Option<String>> {
+        let (url, login) = signin::from_address(&normalize_url(url)).map_err(|e| e.context("goto"))?;
+        if let Some(login) = login {
+            self.session.sign_in(&signin::site(&url), login).map_err(|e| e.context(format!("goto {url}")))?;
+        }
         let before = self.session.downloads(false).iter().map(|d| d.n).max().unwrap_or(0);
         let download = self
             .session
@@ -7159,6 +7739,14 @@ impl Driver {
 /// Anything with a scheme (http:, file:, data:, about:) is left alone.
 /// The op's own `timeout_ms`, if it carries one.
 impl Command {
+    /// Every element it names.
+    fn targets_mut(&mut self) -> Vec<&mut TargetArgs> {
+        match self {
+            Command::Drag { from, to, .. } => vec![from, to],
+            _ => self.target_mut().into_iter().collect(),
+        }
+    }
+
     fn target_mut(&mut self) -> Option<&mut TargetArgs> {
         match self {
             Command::Click { target, .. }
@@ -7179,6 +7767,42 @@ impl Command {
             | Command::Screenshot { target, .. } => Some(target),
             Command::Ax { scope, .. } => Some(scope),
             _ => None,
+        }
+    }
+
+    /// The text this command types. It may be a password, so no message
+    /// quotes it.
+    fn typed(&self) -> Option<&str> {
+        match self {
+            Command::Fill { value, .. } | Command::Type { value, .. } | Command::InsertText { value, .. } => {
+                Some(value)
+            }
+            _ => None,
+        }
+    }
+
+    /// The address this command opens, or sends a request to.
+    fn address(&self) -> Option<&str> {
+        match self {
+            Command::Goto { url, .. } | Command::Http { url, .. } => Some(url),
+            Command::Open { url } | Command::TabNew { url } => url.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The word of this command that no message quotes, and what stands for
+    /// it: text it types, a password, an address with one in it.
+    fn hidden(&self) -> Option<(&str, String)> {
+        let address = || {
+            let url = normalize_url(self.address()?);
+            let shown = signin::shown(&url);
+            (shown != url).then(|| Some((self.address()?, shown.into_owned())))?
+        };
+        match self {
+            Command::Set { what, values, .. } if what == "credentials" || what == "auth" => {
+                values.get(1).map(|password| (password.as_str(), "***".into()))
+            }
+            _ => self.typed().map(|text| (text, "***".into())).or_else(address),
         }
     }
 
@@ -7331,6 +7955,14 @@ fn tab_closed_message(target: &str) -> String {
     )
 }
 
+/// The op's name, as a command line has it.
+fn op_name(command: &Command) -> String {
+    match command {
+        Command::SetChecked { checked, .. } => if *checked { "check" } else { "uncheck" }.to_string(),
+        _ => serde_json::to_value(command).unwrap_or_default()["op"].as_str().unwrap_or_default().to_string(),
+    }
+}
+
 fn op_timeout_ms(command: &Command) -> Option<f64> {
     let v = serde_json::to_value(command).ok()?;
     v.get("timeout_ms").and_then(Value::as_f64)
@@ -7338,15 +7970,21 @@ fn op_timeout_ms(command: &Command) -> Option<f64> {
 
 pub fn normalize_url(url: &str) -> String {
     let u = url.trim();
+    // Schemes whose addresses may have an `@` right after the colon. In any
+    // other, `ada:pw@staging.test` starts with a name.
+    const OPAQUE: [&str; 6] = ["about", "blob", "data", "javascript", "mailto", "view-source"];
     let has_scheme = u.split_once(':').is_some_and(|(scheme, rest)| {
         !scheme.is_empty()
             && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
             && !rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && (!rest.contains('@') || rest.starts_with('/') || OPAQUE.iter().any(|s| scheme.eq_ignore_ascii_case(s)))
     });
     if has_scheme {
         return u.to_string();
     }
-    let local = ["localhost", "127.", "0.0.0.0", "[::1]"].iter().any(|p| u.starts_with(p));
+    let host = u.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let local = ["localhost", "127.", "0.0.0.0", "[::1]"].iter().any(|p| host.starts_with(p));
     format!("{}://{u}", if local { "http" } else { "https" })
 }
 
@@ -7402,8 +8040,7 @@ fn handle_value(driver: &mut Engine, value: Value) -> (Response, bool) {
             // A batch asks for the report a step left to a later one.
             if map.remove("owed_report").is_some() {
                 let started = Instant::now();
-                let owed = driver.owed_report().map(|(step, result)| json!({ "step": step, "result": result }));
-                return (ok_response(id, owed.unwrap_or(Value::Null), started), false);
+                return (ok_response(id, driver.owed_report().unwrap_or(Value::Null), started), false);
             }
             if map.remove("defer").and_then(|d| d.as_bool()) == Some(true) && compact {
                 driver.defer_report(id.clone());
@@ -7544,15 +8181,17 @@ fn http_op(
         // would let an allowed host redirect the request anywhere.)
         let how = http::How { follow: false, insecure };
         let now = http::unix_now();
-        let (mut at, mut sent_cookies, mut stored, mut ms) = (url.to_string(), 0, Vec::new(), 0.0);
-        let mut refused: Vec<String> = Vec::new();
+        let url = &normalize_url(url);
+        signin::from_address(url).map_err(|e| e.context("http"))?;
+        let (mut at, mut sent_cookies, mut stored, mut ms) = (url.clone(), 0, Vec::new(), 0.0);
+        let (mut refused, mut sent_login): (Vec<String>, _) = (Vec::new(), false);
         let origin = |url: &str| http::Url::parse(url).map(|u| (u.scheme, u.host, u.port));
         let first = origin(url);
         let mut hops = 0;
         let r = loop {
             let lower = at.to_ascii_lowercase();
             if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-                anyhow::bail!("http: {at:?} is not an http:// or https:// URL");
+                anyhow::bail!("http: {:?} is not an http:// or https:// URL", signin::shown(&at));
             }
             if !s.allows_request(&at) {
                 anyhow::bail!("http: {} is outside this session's --allow-domains", crate::domains::refusal_host(&at));
@@ -7580,6 +8219,12 @@ fn http_op(
                 if !pairs.is_empty() {
                     hop.push(format!("Cookie: {}", pairs.join("; ")));
                 }
+            }
+            // And its login for this site, unless the caller brings one.
+            let own_login = http::has_header(&hop, "authorization") || signin::bare(&at) != at;
+            if let Some(login) = s.login_header(&at).filter(|_| !own_login) {
+                hop.push(format!("Authorization: {login}"));
+                sent_login = true;
             }
             let r = http::request(&method, &at, &hop, payload.as_ref(), s.op_timeout(), how)
                 .map_err(|e| anyhow::anyhow!("http: {e}"))?;
@@ -7627,10 +8272,11 @@ fn http_op(
             return Ok(json!({
                 "status": r.status,
                 "ms": (ms * 10.0).round() / 10.0,
-                "url": at,
+                "url": signin::bare(&at),
                 "content_type": content_type,
                 "body": &r.body[..cut],
                 "more_bytes": rest,
+                "login_sent": sent_login,
                 "cookies_sent": sent_cookies,
                 "cookies_stored": stored,
                 "cookies_refused": refused,
@@ -7638,10 +8284,13 @@ fn http_op(
         }
         let mut text = format!("HTTP {} · {:.0} ms", r.status, ms);
         if hops > 0 {
-            text.push_str(&format!(" · {at} after {hops} redirect(s)"));
+            text.push_str(&format!(" · {} after {hops} redirect(s)", signin::bare(&at)));
         }
         if let Some(t) = &content_type {
             text.push_str(&format!(" · {t}"));
+        }
+        if sent_login {
+            text.push_str(" · sent the session's name and password for this site");
         }
         if sent_cookies > 0 {
             text.push_str(&format!(" · sent the browser's {sent_cookies} cookie(s) for this URL"));
@@ -8028,12 +8677,32 @@ fn webmcp_tool_json(t: &Value) -> Value {
     out
 }
 
-/// One step of a `batch`: where it was written and the command.
+/// One step of a `batch`: where it was written, the command, and the line
+/// as a message quotes it, `***` for what it types.
 #[derive(Debug, Clone)]
 pub struct BatchStep {
     pub line: usize,
     pub text: String,
     pub command: Command,
+}
+
+/// `shown` for `word` wherever it stands in a command (as JSON).
+fn hide_word(command: &mut Value, word: &str, shown: &str) {
+    match command {
+        Value::String(s) if s == word => *s = shown.to_string(),
+        Value::Array(all) => all.iter_mut().for_each(|v| hide_word(v, word, shown)),
+        Value::Object(all) => all.values_mut().for_each(|v| hide_word(v, word, shown)),
+        _ => {}
+    }
+}
+
+/// Leave out what a command (as JSON) types: `***` in its place.
+fn hide_typed(command: &mut Value) {
+    for typed in ["value", "key"] {
+        if let Some(v) = command.get_mut(typed) {
+            *v = json!("***");
+        }
+    }
 }
 
 /// Split a command line the way a POSIX shell would for plain words:
@@ -8112,27 +8781,43 @@ pub fn batch_steps(text: &str) -> Result<Vec<BatchStep>, String> {
                 Value::Array(items) => items,
                 one => vec![one],
             };
-            for op in ops {
-                let text = op.to_string();
+            for mut op in ops {
                 let command: Command =
-                    serde_json::from_value(op).map_err(|e| format!("line {line}: not a command: {e}"))?;
-                steps.push(BatchStep { line, text, command });
+                    serde_json::from_value(op.clone()).map_err(|e| format!("line {line}: not a command: {e}"))?;
+                if let Some((word, shown)) = command.hidden() {
+                    hide_word(&mut op, word, &shown);
+                }
+                steps.push(BatchStep { line, text: op.to_string(), command });
             }
             continue;
         }
         let words = split_words(t).map_err(|e| format!("line {line}: {e}"))?;
-        let argv = std::iter::once("navigera".to_string()).chain(words);
+        let argv = std::iter::once("navigera".to_string()).chain(words.iter().cloned());
         let parsed = match parse_args(argv) {
             Ok(parsed) => parsed,
             Err(ArgsError::Help(_)) => return Err(format!("line {line}: help is not a step: {t}")),
             Err(ArgsError::Invalid(e)) => return Err(format!("line {line}: {e}")),
+        };
+        let t = match parsed.command.as_ref().and_then(Command::hidden) {
+            None => t.to_string(),
+            Some((word, shown)) => {
+                let quoted = |w: &String| {
+                    let flag = ["--value=", "--url="].into_iter().find(|f| w.starts_with(f)).unwrap_or("");
+                    match &w[flag.len()..] {
+                        v if v == word => format!("{flag}{shown}"),
+                        _ if w.contains(char::is_whitespace) => format!("{w:?}"),
+                        _ => w.clone(),
+                    }
+                };
+                words.iter().map(quoted).collect::<Vec<_>>().join(" ")
+            }
         };
         if parsed.config.session.is_some() {
             return Err(format!("line {line}: a step can't name a session (the batch runs on one): {t}"));
         }
         match parsed.command {
             Some(command) if parsed.local.is_none() && !parsed.start && !parsed.mcp => {
-                steps.push(BatchStep { line, text: t.to_string(), command })
+                steps.push(BatchStep { line, text: t, command })
             }
             _ => {
                 return Err(format!(
@@ -8273,9 +8958,14 @@ pub fn batch_defers(steps: &[BatchStep]) -> Vec<bool> {
 /// Put the report a batch step left to a later one (see
 /// [`Driver::owed_report`]) into that step's response.
 pub fn put_owed_report(responses: &mut [Value], owed: &Value) {
-    let (Some(step), Some(result)) = (owed.get("step"), owed.get("result")) else { return };
-    if let Some(r) = responses.iter_mut().find(|r| r.get("id") == Some(step) && r["ok"] == true) {
+    let Some(step) = owed.get("step") else { return };
+    let Some(r) = responses.iter_mut().find(|r| r.get("id") == Some(step) && r["ok"] == true) else { return };
+    if let Some(result) = owed.get("result").filter(|result| !result.is_null()) {
         r["result"] = result.clone();
+    }
+    if let Some(notes) = owed.get("notes").and_then(Value::as_array).filter(|notes| !notes.is_empty()) {
+        let had = r["notes"].as_array().cloned().unwrap_or_default();
+        r["notes"] = json!([had, notes.clone()].concat());
     }
 }
 
@@ -8298,7 +8988,8 @@ pub(crate) fn reports_page_change(command: &Command) -> bool {
 
 /// `ref=N` as the tree prints it, in the element's own bracket tag
 /// (`[ref=3]`, `[checked, ref=3]`): not inside a quoted name and not in
-/// the text after `: `, where a page may write anything. Returns the byte
+/// the text after `: `, where a page may write anything, unless that is
+/// the one control in the element ([`only_child_tags`]). Returns the byte
 /// offsets of that tag's `[` and `]` and the ref's range in the line.
 pub(crate) fn ref_tags(line: &str) -> Option<(usize, usize, std::ops::Range<usize>)> {
     let b = line.as_bytes();
@@ -8307,17 +8998,11 @@ pub(crate) fn ref_tags(line: &str) -> Option<(usize, usize, std::ops::Range<usiz
         match b[i] {
             b'\\' if quoted => i += 1,
             b'"' => quoted = !quoted,
-            b':' if !quoted && b.get(i + 1) == Some(&b' ') => return None,
+            b':' if !quoted && b.get(i + 1) == Some(&b' ') => return only_child_tags(line, i + 2),
             b'[' if !quoted => {
                 let end = i + line[i..].find(']')?;
-                let mut at = i + 1;
-                for item in line[i + 1..end].split(", ") {
-                    let digits =
-                        item.strip_prefix("ref=").map_or(0, |d| d.bytes().take_while(u8::is_ascii_digit).count());
-                    if digits > 0 && digits + 4 == item.len() {
-                        return Some((i, end, at..at + item.len()));
-                    }
-                    at += item.len() + 2;
+                if let Some(r) = ref_item(line, i, end) {
+                    return Some((i, end, r));
                 }
                 i = end;
             }
@@ -8326,6 +9011,37 @@ pub(crate) fn ref_tags(line: &str) -> Option<(usize, usize, std::ops::Range<usiz
         i += 1;
     }
     None
+}
+
+/// The `ref=N` in the tag between `line`'s bytes `open` and `close`.
+fn ref_item(line: &str, open: usize, close: usize) -> Option<std::ops::Range<usize>> {
+    let mut at = open + 1;
+    for item in line[at..close].split(", ") {
+        let digits = item.strip_prefix("ref=").map_or(0, |d| d.bytes().take_while(u8::is_ascii_digit).count());
+        if digits > 0 && digits + 4 == item.len() {
+            return Some(at..at + item.len());
+        }
+        at += item.len() + 2;
+    }
+    None
+}
+
+/// [`ref_tags`] of the control an element holds alone, which the tree puts
+/// on that element's line from the byte `at` on: `- listitem: link "Go"
+/// [ref=3] url=/go`, `- cell "Go": button [ref=3]`.
+fn only_child_tags(line: &str, at: usize) -> Option<(usize, usize, std::ops::Range<usize>)> {
+    let role = line[at..].split(' ').next()?;
+    if !crate::cdp::ax::INTERACTIVE.contains(&role) {
+        return None;
+    }
+    let mut open = at + role.len() + 1;
+    if let Some((_, name)) = quoted_at(line.get(open..)?) {
+        open += name + 1;
+    }
+    let close = open + line.get(open..)?.strip_prefix('[')?.find(']')? + 1;
+    let after = &line[close + 1..];
+    let r = ref_item(line, open, close).filter(|_| after.is_empty() || after.starts_with(" url="))?;
+    Some((open, close, r))
 }
 
 fn node_ref(line: &str) -> Option<&str> {
@@ -9135,8 +9851,8 @@ fn run_batch(source: Option<&str>, keep_going: bool, config: &SessionConfig, out
         responses.push(response);
         // The step that was to report for the ones before it failed.
         if failed {
-            if let Some((step, result)) = driver.owed_report() {
-                put_owed_report(&mut responses, &json!({ "step": step, "result": result }));
+            if let Some(owed) = driver.owed_report() {
+                put_owed_report(&mut responses, &owed);
             }
         }
         if (failed && !keep_going) || matches!(step.command, Command::Quit { .. }) {
@@ -9167,7 +9883,7 @@ pub fn run_local(local: &Local, config: &SessionConfig, output: &mut dyn Write) 
             let _ = write!(output, "{SKILL_MD}");
             ExitCode::SUCCESS
         }
-        Local::BrowserHost => crate::shared::serve_host(config),
+        Local::BrowserHost { listed } => crate::shared::serve_host(config, *listed),
         Local::Sessions { clean, all, idle_s } => crate::session::sessions(config, *clean, *all, *idle_s, output),
         Local::Batch { source, keep_going } => run_batch(source.as_deref(), *keep_going, config, output),
         Local::Totp { env } => {
@@ -9935,6 +10651,200 @@ mod tests {
         }
     }
 
+    /// The refs [`super::same_refs`] pairs, sorted.
+    fn paired(before: &str, after: &str) -> Vec<(u64, u64)> {
+        let mut refs: Vec<_> = super::same_refs(before, after).into_iter().collect();
+        refs.sort();
+        refs
+    }
+
+    /// A page that loaded again has every element anew. Which one is the old
+    /// one is certain for what is like no other on the page, for all of a row
+    /// or an item that is, and for what stands between two such when nothing
+    /// came or went there.
+    #[test]
+    fn a_page_that_loaded_again_has_its_elements_at_new_refs() {
+        let form = |r: [u64; 4], flash: &str, email: &str| {
+            format!(
+                "- heading \"Sign in\" [level=1]{flash}\n- form:\n  - textbox \"Email\" [ref={}]{email}\n  - textbox \"Password\" [ref={}]\n  - button \"Sign in\" [ref={}]\n- link \"Forgot?\" [ref={}] url=/forgot",
+                r[0], r[1], r[2], r[3]
+            )
+        };
+        let was = form([3, 4, 5, 6], "", "");
+        // A line more, a value in a field: each control is the one it was.
+        let now = form([13, 14, 15, 16], "\n- alert: Wrong password", " value=\"ann@shop.test\"");
+        assert_eq!(paired(&was, &now), [(3, 13), (4, 14), (5, 15), (6, 16)]);
+        // A link that goes elsewhere now is another link.
+        assert_eq!(paired(&was, &now.replace("url=/forgot", "url=/reset")), [(3, 13), (4, 14), (5, 15)]);
+
+        // A row by what is in it; its button alone reads like the others.
+        let table = |rows: &[(&str, u64)]| {
+            let row = |(name, r): &(&str, u64)| {
+                format!("\n    - row:\n      - cell \"{name}\"\n      - cell: button \"Delete\" [ref={r}]")
+            };
+            format!("- table:\n  - rowgroup:{}", rows.iter().map(row).collect::<String>())
+        };
+        let was = table(&[("Ann", 1), ("Bob", 2), ("Cid", 3)]);
+        assert_eq!(paired(&was, &table(&[("Ann", 11), ("Cid", 13)])), [(1, 11), (3, 13)]);
+        assert_eq!(paired(&was, &table(&[("Cid", 11), ("Ann", 12), ("Bob", 13)])), [(1, 12), (2, 13), (3, 11)]);
+        // A list that is refilled as one goes: as many buttons as before, but
+        // the second is not the one that was second.
+        assert_eq!(paired(&was, &table(&[("Ann", 11), ("Cid", 12), ("Dan", 13)])), [(1, 11), (3, 12)]);
+
+        // Three that nothing tells apart: all there, or none is sure.
+        let bare = |refs: &[u64]| {
+            let button = |r: &u64| format!("\n- button \"Remove\" [ref={r}]");
+            format!("- heading \"Cart\"{}\n- paragraph: Free shipping", refs.iter().map(button).collect::<String>())
+        };
+        assert_eq!(paired(&bare(&[1, 2, 3]), &bare(&[11, 12, 13])), [(1, 11), (2, 12), (3, 13)]);
+        assert_eq!(paired(&bare(&[1, 2, 3]), &bare(&[11, 12])), []);
+        assert_eq!(paired(&bare(&[1, 2, 3]), ""), []);
+        // The same words nested another way are not the same block.
+        let nested = "- list:\n  - listitem:\n    - button \"Go\" [ref=1]\n    - button \"Go\" [ref=2]";
+        let flat = "- list:\n  - listitem:\n    - button \"Go\" [ref=11]\n  - button \"Go\" [ref=12]";
+        assert_eq!(paired(nested, flat), []);
+    }
+
+    /// A tree's first line is the page's title and address; that of a part
+    /// of the page has none.
+    #[test]
+    fn a_trees_first_line_names_its_page() {
+        let tree = "page \"Sign in to \\\"A\\\"\" http://x.test/a?b=1#c\n- heading \"page a b\"\n";
+        assert_eq!(
+            page_head(tree),
+            (Some(("\"Sign in to \\\"A\\\"\"", "http://x.test/a?b=1#c")), "- heading \"page a b\"\n")
+        );
+        for part in ["- heading \"page a b\"\n- link \"x\"", "", "page"] {
+            assert_eq!(page_head(part), (None, part));
+        }
+    }
+
+    /// What a batch step turned out to have done goes into its own answer:
+    /// the change if there is one, and what else there is to say.
+    #[test]
+    fn an_owed_report_goes_to_its_step_with_its_notes() {
+        let answers = [json!({ "id": 1, "ok": true, "result": "ok", "notes": ["a"] }), json!({ "id": 2, "ok": false })];
+        let put = |owed: Value| {
+            let mut answers = answers.clone();
+            put_owed_report(&mut answers, &owed);
+            answers
+        };
+        let says = |result: &str, notes: Value| json!({ "id": 1, "ok": true, "result": result, "notes": notes });
+        let owed = json!({ "step": 1, "result": null, "notes": ["the page loaded again"] });
+        assert_eq!(put(owed)[0], says("ok", json!(["a", "the page loaded again"])));
+        assert_eq!(put(json!({ "step": 1, "result": "+ x", "notes": [] }))[0], says("+ x", json!(["a"])));
+        for nobody in
+            [json!({ "step": 2, "result": "+ x", "notes": ["b"] }), json!({ "step": 3, "result": "+ x" }), json!(null)]
+        {
+            assert_eq!(put(nobody), answers);
+        }
+    }
+
+    /// The report on a page that loaded again names what differs, not every
+    /// element for its new ref, and what is gone by the ref it had.
+    #[test]
+    fn a_page_that_loaded_again_is_compared_with_itself() {
+        let shop = |rows: &[(&str, u64)], flash: &str| {
+            let row = |(name, r): &(&str, u64)| {
+                format!("\n  - listitem:\n    - text: {name}\n    - button \"Remove\" [ref={r}]")
+            };
+            format!(
+                "- link \"Home\" [ref={}] url=/{flash}\n- list:{}",
+                rows[0].1 + 100,
+                rows.iter().map(row).collect::<String>()
+            )
+        };
+        let was = shop(&[("Pen", 1), ("Ink", 2), ("Cap", 3)], "");
+        let now = shop(&[("Pen", 11), ("Cap", 13)], "\n- status: Ink removed");
+        let (change, same) = super::change_across(&was, &now, &[]);
+        assert_eq!(change.as_deref(), Some("+ status: Ink removed\n- text: Ink\n- button \"Remove\" [ref=2]"));
+        assert_eq!((same[&1], same.get(&2), same[&3], same[&101]), (11, None, 13, 111));
+        assert_eq!(super::change_across(&was, &shop(&[("Pen", 11), ("Ink", 12), ("Cap", 13)], ""), &[]).0, None);
+        // Lists of links, an item on one line each.
+        let links = |from: u64, n: u64| -> String {
+            (1..=n).map(|i| format!("- listitem: link \"Item {i}\" [ref={}] url=/i/{i}\n", from + i)).collect()
+        };
+        assert_eq!(super::change_across(&links(0, 50), &links(100, 50), &[]).0, None);
+        assert_eq!(
+            super::change_across(&links(0, 3), &links(100, 2), &[]).0.as_deref(),
+            Some("- listitem: link \"Item 3\" [ref=3]")
+        );
+        // A field that kept what was typed says nothing; one that lost it does.
+        let field =
+            |r: u64, value: &str| format!("- textbox \"Email\" [ref={r}]{value}\n- button \"Go\" [ref={}]", r + 1);
+        let typed = " value=\"ann@shop.test\"";
+        assert_eq!(super::change_across(&field(1, ""), &field(11, typed), &["ann@shop.test"]).0, None);
+        assert_eq!(
+            super::change_across(&field(1, typed), &field(11, ""), &[]).0.as_deref(),
+            Some("~ textbox \"Email\" [ref=11]")
+        );
+        // An engine that numbers each document from the start: another
+        // element has the number of one that is gone.
+        let now = shop(&[("Pen", 1), ("Cap", 2)], "\n- status: Ink removed");
+        let (change, same) = super::change_across(&was, &now, &[]);
+        assert_eq!(change.as_deref(), Some("+ status: Ink removed\n- text: Ink\n- button \"Remove\""));
+        assert_eq!((same[&1], same.get(&2), same[&3]), (1, None, 2));
+    }
+
+    /// The refs an agent has from a page's first tree lead through every
+    /// reload; one whose element is not certain leads nowhere.
+    #[test]
+    fn old_refs_lead_through_each_reload() {
+        use super::OldRefs;
+        let page = |n: u64| ("tab".to_string(), n);
+        let tree = |refs: &[(&str, u64)]| -> String {
+            refs.iter().map(|(name, r)| format!("- button \"{name}\" [ref={r}]\n")).collect()
+        };
+        let step = |n, before: &str, after: &str, earlier| {
+            OldRefs::of(page(n), before, &super::same_refs(before, after), earlier)
+        };
+        let (first, second) = (tree(&[("a", 1), ("b", 2), ("c", 3)]), tree(&[("a", 11), ("c", 13), ("d", 14)]));
+        let old = step(2, &first, &second, None);
+        assert_eq!((old.now[&1], old.now[&2], old.now[&3], old.now.get(&14)), (Some(11), None, Some(13), None));
+        let third = tree(&[("c", 23), ("d", 24)]);
+        let old = step(3, &second, &third, Some(old));
+        assert_eq!((old.now[&1], old.now[&2], old.now[&3]), (None, None, Some(23)));
+        assert_eq!((old.now[&11], old.now[&13], old.now[&14]), (None, Some(23), Some(24)));
+
+        // Numbers from the start in each document: 2 was b, and is c now.
+        let old = step(2, &first, &tree(&[("a", 1), ("c", 2), ("d", 3)]), None);
+        assert_eq!((old.now[&1], old.now[&2], old.now[&3]), (Some(1), None, Some(2)));
+    }
+
+    /// A number is the document's it was printed for, whatever else has it.
+    #[test]
+    fn a_printed_ref_is_its_own_documents() {
+        use super::{refs_printed, PrintedRefs};
+        let page = |tab: &str, n: u64| (tab.to_string(), n);
+        let refs = |answer: serde_json::Value| {
+            let mut refs = Vec::new();
+            refs_printed(&answer, &mut refs);
+            refs
+        };
+        // On a row's line, in a tree, in JSON; an address's `ref=` is none.
+        let row = "+ row: \"d\" | button \"e\" [ref=3] | checkbox [checked, ref=5]";
+        assert_eq!(refs(serde_json::json!({"notes": ["x"], "changed": row})), [3, 5]);
+        assert_eq!(refs("- link \"Go\" [ref=7] url=/go?a=1&ref=8\n- link \"é\" [ref=9] url=/ref=10".into()), [7, 9]);
+        assert_eq!(
+            refs(serde_json::json!([{"role": "button", "ref": 2}, {"nodes": [{"ref": 4}], "href": "ref=6"}])),
+            [2, 4]
+        );
+
+        let mut printed = PrintedRefs::default();
+        printed.add(page("a", 1), [1, 2]);
+        printed.add(page("a", 2), [2, 3]);
+        let (first, second) = (page("a", 1), page("a", 2));
+        assert_eq!([1, 2, 3, 4].map(|r| printed.is_of(&second, r)), [Some(false), Some(true), Some(true), None]);
+        assert_eq!([1, 2, 3, 4].map(|r| printed.is_of(&first, r)), [Some(true), Some(true), Some(false), None]);
+        assert_eq!(printed.is_of(&page("b", 2), 3), Some(false), "another tab");
+        // The documents printed last are the ones kept.
+        printed.add(page("a", 1), [5]);
+        printed.add(page("a", 3), 10..10 + PrintedRefs::MAX as u64 - 3);
+        assert_eq!([1, 5, 3].map(|r| printed.is_of(&first, r)), [Some(true), Some(true), None]);
+        printed.add(page("a", 4), [6]);
+        assert_eq!([1, 10, 6].map(|r| printed.is_of(&page("a", 4), r)), [None, Some(false), Some(true)]);
+    }
+
     #[test]
     fn a_line_is_keyed_by_its_own_ref_tag_not_by_text_that_reads_like_one() {
         // The same element re-rendered with a ref of another length still
@@ -9951,6 +10861,21 @@ mod tests {
         // An element that lost its ref (no longer actionable) reads as it did.
         assert_eq!(super::tree_change("- button \"Go\" [ref=7]", "- button \"Go\"", &[]), None);
         assert_ne!(key("- button \"Go\" [ref=7]"), key("- button \"Go!\" [ref=7]"));
+        // The one control an item or a cell holds is on its line.
+        for (line, bare) in [
+            ("- listitem: link \"Go\" [ref=7] url=/go", "- listitem: link \"Go\" url=/go"),
+            ("- cell \"Go\": button [ref=7]", "- cell \"Go\": button"),
+            ("- cell: checkbox \"a: b\" [checked, ref=7]", "- cell: checkbox \"a: b\" [checked]"),
+        ] {
+            assert_eq!(super::node_ref(line), Some("ref=7"), "{line}");
+            assert_eq!(key(line).1, bare);
+        }
+        // Text that only looks like one, or says more, is the page's.
+        for text in
+            ["- text: see [ref=5]", "- paragraph: button \"Go\" [ref=5] now", "- cell: Go [ref=5]", "- cell: button"]
+        {
+            assert_eq!(super::node_ref(text), None, "{text}");
+        }
         assert!(super::same_text(("ab", "c"), ("a", "bc")));
         assert!(!super::same_text(("ab", "c"), ("a", "bd")));
         // A name that holds its own ref's text: only the tag's item comes
@@ -10138,6 +11063,67 @@ mod tests {
         );
         let click = Command::KeyDown { key: "a".into() };
         assert_eq!(with_change(&click, &json!("ok"), "+ text: x".into()), "+ text: x");
+    }
+
+    /// The text may be a password: no message about a step quotes it.
+    #[test]
+    fn a_message_never_quotes_what_a_step_types() {
+        let steps = batch_steps(
+            "fill --label Password 'my hunter2'\n\
+             type --value=hunter2\n\
+             fill --label 'New password' hunter2 --keys\n\
+             {\"op\":\"insert-text\",\"value\":\"hunter2\"}\n\
+             {\"op\":\"press\",\"key\":\"Enter\"}\n\
+             click --text 'Sign in'\n\
+             goto http://ada:hunter2@staging.test/\n\
+             tab-new --url=http://ada:hunter2@staging.test/\n\
+             {\"op\":\"goto\",\"url\":\"ada:hunter2/@staging.test\"}\n\
+             goto http://staging.test/@ada\n\
+             set credentials ada hunter2 staging.test\n\
+             {\"op\":\"set\",\"what\":\"credentials\",\"values\":[\"ada\",\"hunter2\"]}\n\
+             http POST http://ada:hunter2@staging.test/api\n\
+             set timezone Asia/Tokyo",
+        )
+        .unwrap();
+        let shown: Vec<&str> = steps.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            shown,
+            [
+                "fill --label Password ***",
+                "type --value=***",
+                "fill --label \"New password\" *** --keys",
+                r#"{"op":"insert-text","value":"***"}"#,
+                r#"{"key":"Enter","op":"press"}"#,
+                "click --text 'Sign in'",
+                "goto http://***@staging.test/",
+                "tab-new --url=http://***@staging.test/",
+                r#"{"op":"goto","url":"https://***@staging.test"}"#,
+                "goto http://staging.test/@ada",
+                "set credentials ada *** staging.test",
+                r#"{"op":"set","values":["ada","***"],"what":"credentials"}"#,
+                "http POST http://***@staging.test/api",
+                "set timezone Asia/Tokyo",
+            ]
+        );
+        // The command itself still has it.
+        assert_eq!(steps[0].command.typed(), Some("my hunter2"));
+        assert_eq!(steps[3].command.typed(), Some("hunter2"));
+        // Nor does one about a line that isn't a step, or a value in two words.
+        for (line, says) in
+            [("-s shop fill --label Password hunter2", "can't name a session"), ("fill 4 my hunter2", "quote it")]
+        {
+            let e = batch_steps(line).unwrap_err();
+            assert!(e.contains(says) && !e.contains("hunter2"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_title_read_before_the_page_had_it_is_read_again() {
+        let head = |tree| page_head(tree).0;
+        assert!(read_early(&json!({ "title": "" }), head("page \"Cart\" http://h/a\n- heading \"Cart\"")));
+        assert!(!read_early(&json!({ "title": "" }), head("page \"\" http://h/a\n- heading \"Cart\"")));
+        assert!(!read_early(&json!({ "title": "Basket" }), head("page \"Cart\" http://h/a")));
+        assert!(!read_early(&json!({}), head("page \"Cart\" http://h/a")));
     }
 
     #[test]
@@ -10437,6 +11423,14 @@ mod tests {
         assert_eq!(normalize_url("data:text/html,hi"), "data:text/html,hi");
         assert_eq!(normalize_url("file:///tmp/a.html"), "file:///tmp/a.html");
         assert_eq!(normalize_url("about:blank"), "about:blank");
+        // A name and a password are no scheme.
+        assert_eq!(normalize_url("ada:pw@staging.test/x"), "https://ada:pw@staging.test/x");
+        assert_eq!(normalize_url("ada:1pw@localhost:3000"), "http://ada:1pw@localhost:3000");
+        assert_eq!(normalize_url("ada@127.0.0.1/@x"), "http://ada@127.0.0.1/@x");
+        assert_eq!(normalize_url("ada:p/w@staging.test"), "https://ada:p/w@staging.test");
+        assert_eq!(normalize_url("data:text/html,a@b"), "data:text/html,a@b");
+        assert_eq!(normalize_url("mailto:ada@site.test"), "mailto:ada@site.test");
+        assert_eq!(normalize_url("app://open/@x"), "app://open/@x");
     }
 
     #[test]

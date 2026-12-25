@@ -16,6 +16,8 @@ The first session starts a small host process, `navigera … browser-host`, whic
 
 Each session has a DevTools session of its own. The host passes commands and answers along, and a session can address only what it opened. When a session's connection closes, for any reason, its pages close with it.
 
+Once you set something, such as a header or a mock, the browser holds each tab that a page opens until it has your settings. The host lets every other session's tabs go at once. If a session hangs, only its own tabs wait.
+
 Sessions share a browser when these are the same:
 
 - navigera's version and the browser's file;
@@ -67,7 +69,7 @@ $ grep navigate trace.jsonl
 |---|---|
 | `NAVIGERA_VERBOSE=1` | Logs how the browser was launched |
 | `NAVIGERA_CHROME_LOG=<file>` | Keeps the browser's own error output |
-| `NAVIGERA_CDP_TRACE=<file>` | Records every DevTools command navigera sends |
+| `NAVIGERA_CDP_TRACE=<file>` | Records every DevTools command navigera sends, but not what you type or your passwords |
 | `NAVIGERA_TIMINGS=1` | Prints how long each part of the launch took |
 | `NAVIGERA_RSS_REPORT=1` | Prints navigera's peak memory when `serve` ends |
 | `NAVIGERA_AX_SOURCE=both` | Prints the outline from both sources, to compare them |

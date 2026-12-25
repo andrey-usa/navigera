@@ -34,12 +34,12 @@ $ navigera -s shop set device off
 | `set permissions grant camera` | A permission, with no question asked: `grant`, `deny` or `reset`. For geolocation, notifications, camera, microphone, clipboard and a few more |
 | `set headers 'Name: value'` | An extra header on every request |
 | `set ua <text>` | Another user agent |
-| `set credentials <user> <password>` | The name and password for the browser's own sign-in box (basic auth) |
+| `set credentials <user> <password> <site>` | The login for [a site behind basic auth](../guides/sign-in.md#open-a-site-behind-basic-auth). Without a site, every site that asks gets it |
 | `set network-quiet <ms>` | How long the network has to be quiet before `ax` reads the page (500) |
 
 `set <name> off` turns one off.
 
-When a link opens a new tab, that tab's first page can load before the settings reach it. `reload` shows the page with them.
+A tab that a link or a script opens has them from its first request. In [your own browser](../guides/your-browser.md), a profile and [an Electron app](../concepts/electron.md) they can come after its first page. `reload` shows that page with them.
 
 ## clock
 

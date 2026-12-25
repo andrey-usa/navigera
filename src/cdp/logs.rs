@@ -54,6 +54,9 @@ pub struct Request {
     pub url: String,
     /// CDP resource type: Document, XHR, Fetch, Script, Image, …
     pub kind: String,
+    /// The site of the page that made it; empty when the browser doesn't
+    /// say (Obscura).
+    pub by: String,
     pub status: Option<u64>,
     pub mime: String,
     pub request_headers: Value,
@@ -123,9 +126,9 @@ fn cut(text: &str, max: usize) -> String {
     out
 }
 
-/// A request's URL as the log keeps it ([`URL_KEPT`]).
+/// A request's URL as the log keeps it ([`URL_KEPT`], no login in it).
 pub fn kept_url(url: &str) -> String {
-    cut(url, URL_KEPT)
+    cut(&crate::signin::bare(url), URL_KEPT)
 }
 
 /// A request's body as the log keeps it ([`MAX_POST_DATA`]), also one the
@@ -482,6 +485,7 @@ impl Logs {
                     method: req.get("method").and_then(Value::as_str).unwrap_or("GET").to_string(),
                     url: kept_url(req.get("url").and_then(Value::as_str).unwrap_or("")),
                     kind: params.get("type").and_then(Value::as_str).unwrap_or("Other").to_string(),
+                    by: crate::signin::site(params.get("documentURL").and_then(Value::as_str).unwrap_or("")),
                     request_headers: kept_headers(req.get("headers")),
                     post_data: req.get("postData").and_then(Value::as_str).map(kept_post_data),
                     has_post_data: req.get("hasPostData").and_then(Value::as_bool) == Some(true),
@@ -539,6 +543,24 @@ impl Logs {
             }
             _ => {}
         }
+    }
+
+    /// A request the session's list refused (`Network.loadingFailed`, seen
+    /// by [`Logs::on_event`] first) says so, not that a `route` rule did.
+    pub fn refused_by(&mut self, list: &crate::domains::DomainPolicy, params: &Value, session: &str) {
+        let Some(id) = params.get("requestId").and_then(Value::as_str) else { return };
+        if let Some(r) = self.find_open(session, id) {
+            let checked = !list.docs_only || r.kind == "Document";
+            if checked && r.failed.as_deref() == Some("route") && !list.allows_url(&r.url) {
+                r.failed = Some("not on --allow-domains".into());
+            }
+        }
+    }
+
+    /// Whether a page of the same site made this request.
+    pub fn is_by_its_site(&self, session: &str, id: &str, url: &str) -> bool {
+        let made = self.tabs.get(session).and_then(|t| t.requests.iter().rev().find(|r| r.id == id));
+        made.is_some_and(|r| r.by == crate::signin::site(url))
     }
 
     fn find_open(&mut self, session: &str, id: &str) -> Option<&mut Request> {
@@ -828,6 +850,26 @@ mod tests {
         assert!(text.contains("[exception] TypeError: cart is undefined"), "{text}");
         assert_eq!(logs.take_exceptions("s1"), vec!["TypeError: cart is undefined".to_string()]);
         assert!(logs.take_exceptions("s1").is_empty());
+    }
+
+    /// A refusal by the session's list and a `route` rule's abort reach the
+    /// log alike; the log tells them apart.
+    #[test]
+    fn a_request_the_list_refused_says_so() {
+        let mut logs = Logs::default();
+        let list = crate::domains::DomainPolicy::parse("h", false).unwrap();
+        for (id, url) in [("1", "http://h/aborted"), ("2", "http://other/x")] {
+            logs.on_event(
+                "Network.requestWillBeSent",
+                &json!({"requestId": id, "type": "Fetch", "timestamp": 1.0, "request": {"url": url, "method": "GET"}}),
+                "s",
+            );
+            let failed = json!({"requestId": id, "timestamp": 1.1, "blockedReason": "inspector"});
+            logs.on_event("Network.loadingFailed", &failed, "s");
+            logs.refused_by(&list, &failed, "s");
+        }
+        let why: Vec<_> = logs.tabs["s"].requests.iter().map(|r| r.failed.clone().unwrap()).collect();
+        assert_eq!(why, ["route", "not on --allow-domains"]);
     }
 
     #[test]

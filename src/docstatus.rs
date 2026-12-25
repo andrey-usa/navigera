@@ -68,6 +68,30 @@ pub fn challenge_from_headers(status: u64, headers: &Value) -> Option<&'static s
     }
 }
 
+/// Whether the site asks for the name and password a browser asks its user
+/// for, in a box of its own (HTTP authentication). A 401 without this
+/// header is the site's own affair: a page with its own sign-in form, an
+/// expired token.
+pub fn asks_for_login(status: u64, headers: &Value) -> bool {
+    status == 401
+        && headers.as_object().is_some_and(|all| all.keys().any(|name| name.eq_ignore_ascii_case("www-authenticate")))
+}
+
+/// What to do about a site that asks for a name and password.
+pub fn login_hint(site: &str) -> String {
+    format!("`set credentials <user> <password> {site}`, then `goto` the page again")
+}
+
+/// [`report`] for a page that [`asks_for_login`].
+pub fn login_report(site: &str, refused: bool) -> (Value, String) {
+    let what = if refused {
+        "it refused the name and password given".to_string()
+    } else {
+        format!("the site asks for a name and password: {}", login_hint(site))
+    };
+    (json!({ "status": 401 }), format!("the server answered 401 Unauthorized; {what}"))
+}
+
 /// The name a status is known by, for the common ones.
 fn reason(status: u16) -> &'static str {
     match status {

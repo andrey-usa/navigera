@@ -13,7 +13,7 @@ $ navigera -s shop goto localhost:3000/shop
 {"title":"Shop — Acme Supply"}
 ```
 
-You can leave out the beginning: `example.com` opens over `https://`, and `localhost:3000` over `http://`. An address that turns out to be a download leaves you on the page you were on, and prints where the file is.
+You can leave out the beginning: `example.com` opens over `https://`, and `localhost:3000` over `http://`. An address that turns out to be a download leaves you on the page you were on, and prints where the file is. If a site asks for a name and password first, [give it a login](../guides/sign-in.md#open-a-site-behind-basic-auth).
 
 | Option | What it does |
 |---|---|

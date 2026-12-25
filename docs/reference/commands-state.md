@@ -25,6 +25,8 @@ $ navigera -s other goto localhost:3000/account
 
 The file holds every cookie, the open tabs' localStorage and any [passkeys](#passkey). It is the same storage-state format Playwright uses, so each tool can read the other's.
 
+Loading adds to what the session has. A cookie or a stored value with the same name is replaced, and the rest stays.
+
 > [!WARNING]
 > Whoever has this file is signed in as you. Don't commit it, and delete it when you are done.
 
@@ -110,7 +112,7 @@ From then on, a page that creates a passkey gets one, and a page that asks for i
 
 ## http
 
-Sends one request with the browser's cookies, outside the page. It reaches an API that the page's own code can't call, as the user who is signed in.
+Sends one request with the browser's cookies, and your `set credentials` login for that site, outside the page. It reaches an API that the page's own code can't call, as the user who is signed in.
 
 ```console
 $ navigera -s shop http http://localhost:3000/api/products/141

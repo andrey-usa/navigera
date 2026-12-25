@@ -22,6 +22,10 @@
 //!   id; a client can only address the sessions it opened, and cannot close
 //!   the browser. No DevTools port is opened: on Linux/macOS only this
 //!   user's processes can reach the browser, as with a browser of one's own.
+//! - A client with settings asks the host to hold the tabs that its pages
+//!   open until they have them ([`crate::cdp::newtab`]). The browser holds
+//!   every new tab then: the host lets the others' go at once and hands a
+//!   client only its own.
 //! - A client's browser contexts are disposed when its connection ends, a
 //!   killed session server's included.
 //! - The host closes the browser and exits once no client has been
@@ -32,7 +36,8 @@
 //! - Which browser: one per launch key (navigera's version, the executable,
 //!   headless or not, natural mode, the launch flags including
 //!   `NAVIGERA_EXTRA_FLAGS`, `NAVIGERA_DROP_FLAGS` and
-//!   `NAVIGERA_NO_SANDBOX`), per OS user (the session directory is the
+//!   `NAVIGERA_NO_SANDBOX`; sessions with a list, `--allow-domains`, share
+//!   one of theirs, without WebRTC's UDP), per OS user (the session directory is the
 //!   user's own). A file lock around find-or-launch makes two sessions
 //!   starting at once share one browser, and keeps the host from closing
 //!   the browser while a session is joining it.
@@ -54,6 +59,7 @@ use serde_json::value::RawValue;
 
 use crate::cdp::cbor;
 use crate::cdp::client::{Codec, Frame, WS_MESSAGE_MAX};
+use crate::cdp::newtab::{GO_ON, HOLD, HOLD_NEW_TABS};
 use crate::cdp::CdpClient;
 use crate::protocol::SessionConfig;
 use crate::session::endpoint::{self, Listener, Stream};
@@ -119,6 +125,8 @@ pub struct Spec {
     pub exe: String,
     pub headless: bool,
     pub natural: bool,
+    /// For sessions with a list ([`crate::domains`]).
+    pub listed: bool,
 }
 
 impl Spec {
@@ -130,7 +138,7 @@ impl Spec {
         if cfg!(unix) && crate::browser::pipe_codec() == Codec::Json {
             text.push_str("json\n");
         }
-        for flag in crate::browser::launch_flags(self.headless) {
+        for flag in crate::browser::launch_flags(self.headless, self.listed) {
             text.push_str(&flag);
             text.push('\n');
         }
@@ -221,7 +229,11 @@ fn spawn_host(spec: &Spec, socket: &Path, log: &Path) -> Result<std::process::Ch
     if spec.natural {
         cmd.arg("--natural");
     }
-    cmd.arg("browser-host").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(log));
+    cmd.arg("browser-host");
+    if spec.listed {
+        cmd.arg("--listed");
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(log));
     crate::proc::spawn_detached(&mut cmd).context("spawn the shared browser's host")
 }
 
@@ -282,6 +294,8 @@ struct Client {
     queued: Vec<String>,
     /// The browser contexts it made, disposed when it goes.
     contexts: HashSet<String>,
+    /// It wants the tabs that its pages open held (see [`HOLD_NEW_TABS`]).
+    holds: bool,
 }
 
 impl Client {
@@ -375,6 +389,28 @@ struct Envelope<'a> {
 struct Fields<'a> {
     #[serde(rename = "sessionId", borrow)]
     session_id: Option<Cow<'a, str>>,
+    #[serde(rename = "browserContextId", borrow)]
+    context: Option<Cow<'a, str>>,
+}
+
+/// `Target.attachedToTarget`, and `Target.detachedFromTarget`, which names
+/// the session only.
+#[derive(Deserialize)]
+struct Attached<'a> {
+    #[serde(rename = "sessionId", borrow)]
+    session_id: Cow<'a, str>,
+    #[serde(rename = "waitingForDebugger", default)]
+    waiting: bool,
+    #[serde(rename = "targetInfo", borrow)]
+    target: Option<Target<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Target<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(rename = "openerId", borrow)]
+    opener_id: Option<Cow<'a, str>>,
     #[serde(rename = "browserContextId", borrow)]
     context: Option<Cow<'a, str>>,
 }
@@ -486,14 +522,16 @@ fn event(method: &str, params: Option<&RawValue>, session: Option<&str>) -> Stri
 
 /// The commands the router reads (answers itself, refuses, or learns a
 /// session or a context from): every other is only passed on.
-const SPECIAL: [&str; 8] = [
+const SPECIAL: [&str; 10] = [
     CLOSE_IF_UNUSED,
+    HOLD_NEW_TABS,
     "Browser.close",
     "Browser.crash",
     "Browser.crashGpuProcess",
     "Target.attachToTarget",
     "Target.attachToBrowserTarget",
     "Target.createBrowserContext",
+    "Target.detachFromTarget",
     "Target.disposeBrowserContext",
 ];
 
@@ -561,6 +599,11 @@ struct Router {
     pending: HashMap<u64, Pending>,
     /// Which client each CDP session belongs to.
     owners: HashMap<String, u64>,
+    /// Those opened on the host's own connection: tabs that the browser held
+    /// as they opened (see [`HOLD_NEW_TABS`]).
+    lent: HashSet<String>,
+    /// Whether the browser was told to hold them.
+    holding: bool,
     /// Since when no client has been connected.
     idle_since: Option<Instant>,
     /// `Navigera.closeIfUnused` came: close as soon as no client is left,
@@ -602,7 +645,8 @@ impl Router {
 
     fn new_client(&mut self, id: u64, out: Out) {
         let codec = self.chrome;
-        self.clients.insert(id, Client { out, codec, root: None, queued: Vec::new(), contexts: HashSet::new() });
+        let contexts = HashSet::new();
+        self.clients.insert(id, Client { out, codec, root: None, queued: Vec::new(), contexts, holds: false });
         self.idle_since = None;
         self.close_now = false;
         self.send_chrome(Pending::Root(id), "Target.attachToBrowserTarget", "{}", None);
@@ -687,6 +731,31 @@ impl Router {
         if matches!(method, "Browser.close" | "Browser.crash" | "Browser.crashGpuProcess") {
             client.send(refusal(id, NOT_CLOSED));
             return;
+        }
+        let plain = Pending::Client { client: cid, id, kind: Kind::Plain };
+        if method == HOLD_NEW_TABS {
+            // Asked for once, on the host's own connection: were it each
+            // client's, a tab would go on only when every one of them had
+            // said so, and one that hangs would hold the others' tabs.
+            //
+            // And never taken back: Chrome lets a held tab go only at
+            // [`GO_ON`], not when the hold ends. One that opens in that
+            // moment would stay held for good, with the page that opened it.
+            client.holds = true;
+            if !std::mem::replace(&mut self.holding, true) {
+                self.send_chrome(plain, "Target.setAutoAttach", HOLD, None);
+            } else if let Some(client) = self.clients.get(&cid) {
+                client.send(answer(id, None, None, None));
+            }
+            return;
+        }
+        if method == "Target.detachFromTarget" {
+            let lent = fields(message.params).and_then(|f| f.session_id).filter(|s| self.lent.contains(s.as_ref()));
+            if let Some(lent) = lent.filter(|s| self.owners.get(s.as_ref()) == Some(&cid)) {
+                let params = format!("{{\"sessionId\":{}}}", quoted(&lent));
+                self.send_chrome(plain, method, &params, None);
+                return;
+            }
         }
         let kind = match method {
             "Target.attachToTarget" | "Target.attachToBrowserTarget" => Kind::Attach,
@@ -883,8 +952,9 @@ impl Router {
             }
             return;
         }
-        // Events on the host's own connection concern no client.
-        let (Some(method), Some(session)) = (message.method.as_deref(), message.session_id.as_deref()) else {
+        let Some(method) = message.method.as_deref() else { return };
+        let Some(session) = message.session_id.as_deref() else {
+            self.on_own_event(method, message.params);
             return;
         };
         let Some(&cid) = self.owners.get(session) else { return };
@@ -907,6 +977,38 @@ impl Router {
         }
     }
 
+    /// An event on the host's own connection. It concerns a client when it is
+    /// about a tab that one of its pages opened and the browser holds.
+    fn on_own_event(&mut self, method: &str, params: Option<&RawValue>) {
+        let Some(about) = params.and_then(|p| serde_json::from_str::<Attached>(p.get()).ok()) else { return };
+        let session = about.session_id;
+        if method == "Target.detachedFromTarget" && self.lent.remove(session.as_ref()) {
+            let owner = self.owners.remove(session.as_ref());
+            if let Some(client) = owner.and_then(|cid| self.clients.get(&cid)) {
+                client.send(event(method, params, None));
+            }
+        }
+        // The host attaches to no page itself: only a client's own session is
+        // opened here, to the browser.
+        let page = about.target.filter(|t| method == "Target.attachedToTarget" && t.kind == "page");
+        let Some(page) = page else { return };
+        let opened = page.opener_id.and(page.context).filter(|_| about.waiting);
+        let whose = opened
+            .and_then(|context| self.clients.iter().find(|(_, c)| c.holds && c.contexts.contains(context.as_ref())));
+        if let Some((&cid, client)) = whose {
+            client.send(event(method, params, None));
+            self.owners.insert(session.to_string(), cid);
+            self.lent.insert(session.into_owned());
+            return;
+        }
+        // Nobody's to dress, or one that was there before the hold.
+        if about.waiting {
+            self.send_chrome(Pending::Host, GO_ON, "{}", Some(&session));
+        }
+        let params = format!("{{\"sessionId\":{}}}", quoted(&session));
+        self.send_chrome(Pending::Host, "Target.detachFromTarget", &params, None);
+    }
+
     fn gone(&mut self, cid: u64) {
         let Some(client) = self.clients.remove(&cid) else { return };
         // Its contexts (and their tabs) first, then its session.
@@ -919,6 +1021,7 @@ impl Router {
             self.send_chrome(Pending::Host, "Target.detachFromTarget", &params, None);
         }
         self.owners.retain(|_, owner| *owner != cid);
+        self.lent.retain(|session| self.owners.contains_key(session));
         if self.clients.is_empty() {
             self.idle_since = Some(Instant::now());
         }
@@ -926,8 +1029,9 @@ impl Router {
 }
 
 /// The host: launch the browser, serve sessions until it has been unused
-/// for the grace period or dies. `config.session` is the socket path.
-pub fn serve_host(config: &SessionConfig) -> ExitCode {
+/// for the grace period or dies. `config.session` is the socket path;
+/// `listed` as in [`Spec`].
+pub fn serve_host(config: &SessionConfig, listed: bool) -> ExitCode {
     let Some(socket) = config.session.as_deref().map(PathBuf::from) else {
         eprintln!("navigera: browser-host needs --session <socket path>");
         return ExitCode::from(2);
@@ -937,7 +1041,7 @@ pub fn serve_host(config: &SessionConfig) -> ExitCode {
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map_or(Duration::from_secs(DEFAULT_GRACE_S), Duration::from_secs);
-    let (runtime, browser) = match crate::browser::launch_host(!config.headed, config.chromium.as_deref()) {
+    let (runtime, browser) = match crate::browser::launch_host(!config.headed, listed, config.chromium.as_deref()) {
         Ok(launched) => launched,
         Err(e) => {
             eprintln!("navigera: browser launch failed: {e:#}");
@@ -1039,6 +1143,8 @@ pub fn serve_host(config: &SessionConfig) -> ExitCode {
         clients: HashMap::new(),
         pending: HashMap::new(),
         owners: HashMap::new(),
+        lent: HashSet::new(),
+        holding: false,
         idle_since: Some(Instant::now()),
         close_now: false,
     }));
@@ -1320,12 +1426,13 @@ mod tests {
 
     #[test]
     fn the_launch_key_follows_what_makes_browsers_differ() {
-        let spec = |exe: &str, headless, natural| Spec { exe: exe.into(), headless, natural };
+        let spec = |exe: &str, headless, natural| Spec { exe: exe.into(), headless, natural, listed: false };
         let a = spec("/usr/bin/chrome", true, false).key();
         assert_eq!(a, spec("/usr/bin/chrome", true, false).key());
         assert_ne!(a, spec("/usr/bin/chrome", false, false).key());
         assert_ne!(a, spec("/usr/bin/chrome", true, true).key());
         assert_ne!(a, spec("/opt/chrome", true, false).key());
+        assert_ne!(a, Spec { listed: true, ..spec("/usr/bin/chrome", true, false) }.key());
         assert_eq!(a.len(), 16);
     }
 
@@ -1390,6 +1497,8 @@ mod tests {
             clients: HashMap::new(),
             pending: HashMap::new(),
             owners: HashMap::new(),
+            lent: HashSet::new(),
+            holding: false,
             idle_since: None,
             close_now: false,
         };
@@ -1457,6 +1566,117 @@ mod tests {
                 json(std::str::from_utf8(&b).unwrap())
             })
             .collect()
+    }
+
+    /// The tabs a client's pages open are held once it asks: the host asks
+    /// the browser one time, on its own connection. Each client is handed its
+    /// own, and only when it asked; any other tab goes on at once.
+    #[test]
+    fn a_held_tab_goes_to_the_client_it_belongs_to() {
+        for chrome in [Codec::Json, Codec::Cbor] {
+            for client in [Codec::Json, Codec::Cbor] {
+                hands_held_tabs_over(Wire { chrome, client });
+            }
+        }
+    }
+
+    fn hands_held_tabs_over(w: Wire) {
+        let (mut r, mut chrome) = router_in(w.chrome);
+        let clients = [1, 2, 3].map(|cid| {
+            let (out, got) = mpsc::channel();
+            r.new_client(cid, Out::Channel(out));
+            r.client_codec(cid, w.client);
+            let root = w.chrome_got(&mut chrome);
+            w.chrome_says(&mut r, &format!(r#"{{"id":{},"result":{{"sessionId":"R{cid}"}}}}"#, root["id"]));
+            r.clients.get_mut(&cid).unwrap().contexts.insert(format!("C{cid}"));
+            got
+        });
+        let attached = |session: &str, about: &str, waits: bool| {
+            format!(
+                r#"{{"method":"Target.attachedToTarget","params":{{"sessionId":"{session}","targetInfo":{{"targetId":"T{session}",{about}}},"waitingForDebugger":{waits}}}}}"#
+            )
+        };
+        let sent = |chrome: &mut _| -> Vec<(String, serde_json::Value, serde_json::Value)> {
+            let mut all = Vec::new();
+            for m in std::iter::from_fn(|| {
+                (!tokio::sync::mpsc::UnboundedReceiver::is_empty(chrome)).then(|| w.chrome_got(chrome))
+            }) {
+                all.push((
+                    m["method"].as_str().unwrap().into(),
+                    m["sessionId"].clone(),
+                    m["params"]["sessionId"].clone(),
+                ));
+            }
+            all
+        };
+        let (none, hold) = (serde_json::Value::Null, r#"{"id":7,"method":"Navigera.holdNewTabs","params":{}}"#);
+        // The first asks the browser, on the host's connection, and hears
+        // when it holds; the second is told at once.
+        w.client_says(&mut r, 1, hold);
+        let asked = w.chrome_got(&mut chrome);
+        assert_eq!((&asked["method"], &asked["sessionId"]), (&"Target.setAutoAttach".into(), &none));
+        assert_eq!(asked["params"], json(HOLD));
+        assert!(w.received(&clients[0]).is_empty());
+        w.chrome_says(&mut r, &format!(r#"{{"id":{},"result":{{}}}}"#, asked["id"]));
+        w.client_says(&mut r, 2, hold);
+        assert!(chrome.is_empty());
+        for got in &clients[..2] {
+            assert_eq!(w.received(got), [json(r#"{"id":7,"result":{}}"#)]);
+        }
+        // Its own tab, which one of its pages opened.
+        let mine = attached("S1", r#""type":"page","browserContextId":"C1","openerId":"O""#, true);
+        w.chrome_says(&mut r, &mine);
+        assert_eq!(w.received(&clients[0]), [json(&mine)]);
+        assert!(chrome.is_empty());
+        // Not one that nobody asked to hold, that no page opened, or that
+        // was there before the hold; nor a session of the browser's.
+        for (session, about, waits) in [
+            ("S3", r#""type":"page","browserContextId":"C3","openerId":"O""#, true),
+            ("S4", r#""type":"page","browserContextId":"C1""#, true),
+            ("S5", r#""type":"page","browserContextId":"C1","openerId":"O""#, false),
+        ] {
+            w.chrome_says(&mut r, &attached(session, about, waits));
+            let mut left = vec![("Target.detachFromTarget".to_string(), none.clone(), session.into())];
+            if waits {
+                left.insert(0, (GO_ON.to_string(), session.into(), none.clone()));
+            }
+            assert_eq!(sent(&mut chrome), left, "{session}");
+        }
+        w.chrome_says(&mut r, &attached("R9", r#""type":"browser""#, false));
+        assert!(chrome.is_empty());
+        assert!(clients.iter().all(|got| w.received(got).is_empty()));
+        // The session is that client's: only it can use it and give it up,
+        // and it hears of its end.
+        let go_on = |sid: &str| format!(r#"{{"id":8,"method":"{GO_ON}","params":{{}},"sessionId":"{sid}"}}"#);
+        w.client_says(&mut r, 2, &go_on("S1"));
+        assert!(chrome.is_empty());
+        w.client_says(&mut r, 1, &go_on("S1"));
+        let leave = r#"{"id":9,"method":"Target.detachFromTarget","params":{"sessionId":"S1"}}"#;
+        w.client_says(&mut r, 2, leave);
+        w.client_says(&mut r, 1, leave);
+        let detach = "Target.detachFromTarget".to_string();
+        assert_eq!(
+            sent(&mut chrome),
+            [
+                (GO_ON.to_string(), "S1".into(), none.clone()),
+                (detach.clone(), "R2".into(), "S1".into()),
+                (detach.clone(), none.clone(), "S1".into()),
+            ]
+        );
+        let gone = r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"S1","targetId":"TS1"}}"#;
+        w.chrome_says(&mut r, gone);
+        assert_eq!(w.received(&clients[0]), [json(gone)]);
+        assert!(r.lent.is_empty() && !r.owners.contains_key("S1"));
+        // The hold outlives those that asked for it, and nobody has to ask
+        // again. A tab that opens as they leave is let go.
+        r.gone(1);
+        r.gone(2);
+        w.chrome_says(&mut r, &attached("S6", r#""type":"page","browserContextId":"C3","openerId":"O""#, true));
+        w.client_says(&mut r, 3, hold);
+        let after = sent(&mut chrome);
+        assert!(!after.iter().any(|m| m.0 == "Target.setAutoAttach"), "{after:?}");
+        assert!(after.contains(&(GO_ON.to_string(), "S6".into(), none.clone())), "{after:?}");
+        assert_eq!(w.received(&clients[2]), [json(r#"{"id":7,"result":{}}"#)]);
     }
 
     /// Two clients: each gets its own root session, sees only its own

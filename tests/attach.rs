@@ -337,6 +337,60 @@ fn an_attached_session_works_in_the_users_tab_and_leaves_it_open() {
     drop(user);
 }
 
+/// A tab met on a page is on that page still when `back` brings it from the
+/// browser's cache: what an action changes there is said, and nothing of a
+/// load.
+#[test]
+fn a_tab_met_on_its_page_knows_it_again() {
+    let Some(exe) = chrome() else { return };
+    let (_user, profile, _, _) = users_browser(&exe);
+    let dir = profile.path().display().to_string();
+    let site = Fixture::start("again_site.py", &["0".into()]);
+    let s = session_name("met");
+    ok(&s, &["start", "--attach", &dir, "--tab", "current"]);
+    ok(&s, &["goto", &format!("http://127.0.0.1:{}/links", site.1)]);
+    ok(&s, &["quit"]);
+    ok(&s, &["start", "--attach", &dir, "--tab", "current"]);
+    let compact = |args: &[&str]| {
+        let mut cmd = Command::new(tool_exe());
+        cmd.env_remove("NAVIGERA_OUTPUT").arg("--session").arg(&s).args(args).stdin(Stdio::null());
+        let out = cmd.output().expect("run navigera");
+        format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout))
+    };
+    assert!(compact(&["ax"]).contains("button \"Mark\""));
+    assert_eq!(compact(&["click", "--text", "Mark"]), "+ paragraph: marks: x\n");
+    compact(&["click", "--text", "Other"]);
+    compact(&["back"]);
+    // Only a browser short of memory loads it anew.
+    if ok(&s, &["get", "text", "--selector", "#o"]) == "x" {
+        assert_eq!(compact(&["click", "--text", "Mark"]), "+ paragraph: marks: x x\n- paragraph: marks: x\n");
+    }
+    ok(&s, &["quit"]);
+}
+
+/// In a browser that navigera didn't start no tab is held: a person's own
+/// would wait for a program that may hang. A tab that a page of the session
+/// opens has the settings once it is there.
+#[test]
+fn no_tab_is_held_in_the_users_browser() {
+    let Some(exe) = chrome() else { return };
+    let (_user, profile, _, _) = users_browser(&exe);
+    let dir = profile.path().display().to_string();
+    let site = Fixture::start("newtab_site.py", &[]);
+    let (s, trace) = (session_name("held"), profile.path().join("sent.jsonl").display().to_string());
+    let (started, r) = run(&s, &["start", "--attach", &dir], &[("NAVIGERA_CDP_TRACE", &trace)]);
+    assert!(started, "{r}");
+    ok(&s, &["set", "headers", "X-Mine: 1"]);
+    ok(&s, &["goto", &format!("http://127.0.0.1:{}/", site.1)]);
+    ok(&s, &["click", "--text", "link"]);
+    ok(&s, &["reload"]);
+    assert_eq!(ok(&s, &["eval", "JSON.parse(first.textContent).header"]), "1");
+    ok(&s, &["quit"]);
+    let sent = std::fs::read_to_string(&trace).unwrap();
+    assert!(sent.contains("Network.setExtraHTTPHeaders"), "nothing was traced");
+    assert!(!sent.contains("AutoAttach") && !sent.contains("holdNewTabs"));
+}
+
 /// `set geo` grants the location permission only in a browser no person
 /// may be using. Chrome's permission is the browser context's: granted in
 /// the user's own browser, every site in their tabs could read where they
@@ -612,12 +666,10 @@ fn test_certs() -> Option<tempfile::TempDir> {
     Some(dir)
 }
 
-/// A fixture server (`tests/fixtures/<script>`) and the port it printed:
-/// the TLS front of a cloud browser, or a proxy.
-#[cfg(target_os = "linux")]
+/// A fixture server (`tests/fixtures/<script>`) and the port it printed: a
+/// site, the TLS front of a cloud browser, or a proxy.
 struct Fixture(Child, u16);
 
-#[cfg(target_os = "linux")]
 impl Fixture {
     fn start(script: &str, args: &[String]) -> Fixture {
         let mut child = Command::new(python())
@@ -630,17 +682,59 @@ impl Fixture {
             .unwrap_or_else(|e| panic!("start {script}: {e}"));
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-        let port = line.trim().parse().unwrap_or_else(|_| panic!("{script} prints its port, got {line:?}"));
+        let port = line.trim().rsplit(':').next().and_then(|port| port.parse().ok());
+        let port = port.unwrap_or_else(|| panic!("{script} prints its port, got {line:?}"));
         Fixture(child, port)
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// Asked for the page's address and title just as the page is replaced,
+/// Chrome refuses. The answer has them all the same, not an empty address.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_replaced_as_it_is_asked_for_its_address_is_asked_again() {
+    let Some(exe) = chrome() else { return };
+    let (_user, profile, port, _) = users_browser(&exe);
+    let relay = Fixture::start("devtools_relay.py", &[port.to_string()]);
+    let site = Fixture::start("again_site.py", &[]);
+    let (_, path) = active_port(profile.path(), Duration::from_secs(5)).unwrap();
+    let s = session_name("refused-read");
+    ok(&s, &["start", "--attach", &format!("ws://127.0.0.1:{}{path}", relay.1)]);
+    let page = format!("http://127.0.0.1:{}/cart?id=refused", site.1);
+    ok(&s, &["goto", &page]);
+    devtools_get(relay.1, "/refuse");
+    let answer = ok(&s, &["url"]);
+    assert_eq!(devtools_get(relay.1, "/refused").as_deref(), Some("1"));
+    assert_eq!(answer["url"], page.as_str(), "{answer}");
+    assert_eq!(answer["title"], "Cart", "{answer}");
+    ok(&s, &["quit"]);
+}
+
+/// A page can show what it was loading before the browser says that the
+/// request was answered. A read that waited for it does not call it open.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_request_whose_answer_the_page_shows_is_not_called_open() {
+    let Some(exe) = chrome() else { return };
+    let (_user, profile, port, _) = users_browser(&exe);
+    let relay = Fixture::start("devtools_relay.py", &[port.to_string()]);
+    let site = Fixture::start("interactions_site.py", &[]);
+    let (_, path) = active_port(profile.path(), Duration::from_secs(5)).unwrap();
+    let s = session_name("late-word");
+    ok(&s, &["start", "--attach", &format!("ws://127.0.0.1:{}{path}", relay.1)]);
+    devtools_get(relay.1, "/lag");
+    ok(&s, &["goto", &format!("http://127.0.0.1:{}/load-slow?ms=1500", site.1)]);
+    let (read, answer) = run(&s, &["ax"], &[]);
+    assert!(read && answer["result"].to_string().contains("Alpha"), "{answer}");
+    assert!(!answer["notes"].to_string().contains("still open"), "{answer}");
+    ok(&s, &["quit"]);
 }
 
 /// The test's Chrome behind a TLS front, as a cloud browser is reached:

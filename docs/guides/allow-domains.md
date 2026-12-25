@@ -1,6 +1,6 @@
 # Limit where a session can go
 
-Give a session a list of sites, and it opens and loads only those. Use it when an agent reads pages you don't control.
+Give a session a list of sites, and its pages reach no others. Use it when an agent reads pages you don't control.
 
 <!-- run -->
 ```console
@@ -12,7 +12,9 @@ $ navigera -s shop goto https://example.com
 error: goto https://example.com: refused by --allow-domains: example.com is not in this session's allowlist, so the navigation was blocked (net::ERR_BLOCKED_BY_CLIENT)
 ```
 
-The list covers the pages a session opens, the pictures and scripts they load, the APIs they call, and every step of a redirect. `status` shows which sites were refused and how often.
+In a Chrome that navigera starts, the list covers every way out of a page: what it opens and loads, the APIs it calls, each step of a redirect, WebSockets, video calls, and pages Chrome loads ahead of time. Other sites aren't even looked up by name. [Elsewhere it covers less](#where-it-covers-less).
+
+`denied` names the sites that were refused, and how often. If a page needs one of them, start the session again with that site on the list.
 
 ## Write the list
 
@@ -24,17 +26,34 @@ To set it for every session, use `NAVIGERA_ALLOW_DOMAINS`. The [MCP server](../a
 
 `reset` keeps the list. `reset --all` drops it.
 
+## What you may notice
+
+- Video and voice calls (WebRTC) seldom connect. Chrome can't hold their usual route to a list, so navigera turns that route off.
+- In the page's console, a refused WebSocket reads `net::ERR_PROXY_CONNECTION_FAILED`.
+- Sessions with a list share a browser of their own, next to the one your other sessions share.
+
+## Where it covers less
+
+| Browser | What the list covers |
+|---|---|
+| A Chrome that navigera starts | Everything a page sends |
+| The same, on a network that needs a proxy | The pages, and what they load |
+| [Your own browser](your-browser.md), a profile, an Electron app | The pages, and what they load |
+| [Lightpanda](../concepts/lightpanda.md#with-an-allowlist), [Moli](../concepts/obscura-moli.md#moli) | The pages, and most of what they load |
+| Firefox, Safari, Obscura | They take no list yet: `start` stops with an error |
+
+Where only pages and what they load are covered, a page can still reach another site by WebSocket, WebRTC or WebTransport, or by having Chrome load a page ahead of time. `start` tells you when that is so, and `status` says why, under `covers`.
+
+If nothing at all may get out there, limit the network as well. Set the list in your proxy, or run the browser in a container that lets only your sites through.
+
 ## What it doesn't stop
 
 > [!IMPORTANT]
-> This limits where the browser goes. It isn't a wall around your data.
+> The list decides which sites get your data. It can't decide what they do with it.
 
-- Chrome doesn't show navigera every connection. A page can still reach another site by WebSocket, WebRTC or WebTransport, or by asking Chrome to load a page ahead of time.
 - It looks at the site's name only. `http` and `https`, and all ports, count as the same.
-- In the shared browser, a site's service workers and shared workers make requests of their own. Add `--own-browser` to check those too.
 - `file:`, `data:` and `blob:` addresses have no site name, so they pass.
-
-When nothing at all may get out, limit the network as well: run the browser in a container, or behind a firewall, that lets only your sites through.
+- Chrome itself still contacts Google now and then, as [every Chrome does](../privacy.md#what-leaves-your-machine-and-to-whom). Your pages have no part in that.
 
 ## Only the pages you open
 

@@ -1140,6 +1140,21 @@ impl Driver {
         Ok(printed)
     }
 
+    /// Open `url` in the tab the session is on. A login in it goes to the
+    /// site first, and the page is then opened without: the browser keeps the
+    /// login, and a page with one in its address can't send requests.
+    fn open_url(&mut self, op: &str, url: &str, wait: Wait, timeout: Duration) -> Result<()> {
+        let url = crate::protocol::normalize_url(url);
+        let mut open = || {
+            let (plain, login) = crate::signin::from_address(&url)?;
+            if login.is_some() {
+                self.wire.navigate(&url, Wait::Interactive, timeout)?;
+            }
+            self.wire.navigate(&plain, wait, timeout)
+        };
+        open().map_err(|e: anyhow::Error| e.context(format!("{op} {}", crate::signin::shown(&url))))
+    }
+
     fn dispatch(&mut self, command: &Command) -> Result<Value> {
         match command {
             Command::Open { url: Some(url) } | Command::Goto { url, .. } if !url.is_empty() => {
@@ -1154,8 +1169,7 @@ impl Driver {
                     Some(other) => bail!("goto --wait: load, domcontentloaded or none, not {other:?}"),
                 };
                 let timeout = timeout_ms.map_or(self.timeout, |ms| Duration::from_millis(ms.max(1.0) as u64));
-                let url = crate::protocol::normalize_url(url);
-                self.wire.navigate(&url, wait, timeout).map_err(|e| e.context(format!("goto {url}")))?;
+                self.open_url("goto", url, wait, timeout)?;
                 self.state()
             }
             Command::Open { .. } => self.state(),
@@ -1499,8 +1513,7 @@ impl Driver {
                 let id = self.wire.tab_new()?;
                 self.wire.tab_select(&id)?;
                 if let Some(url) = url.as_deref().filter(|u| !u.is_empty()) {
-                    let url = crate::protocol::normalize_url(url);
-                    self.wire.navigate(&url, Wait::Complete, self.timeout)?;
+                    self.open_url("tab-new", url, Wait::Complete, self.timeout)?;
                 }
                 self.state()
             }
@@ -2083,7 +2096,7 @@ fn print_snapshot(snap: &crate::cdp::snap::Snap, root: Option<u64>, opts: &AxVie
         (None, None) => return Err(anyhow!("ax: the snapshot has no document")),
     };
     let (origin, page) = crate::cdp::ax::origin_and_page(url);
-    let header = format!("page {} {url}", serde_json::to_string(title).unwrap_or_default());
+    let header = format!("page {} {}", serde_json::to_string(title).unwrap_or_default(), crate::signin::bare(url));
     let render_opts = crate::cdp::ax::Options {
         full_text: opts.full_text,
         all_refs: opts.all_refs,

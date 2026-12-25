@@ -13,6 +13,9 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 
 use serde_json::{json, Value};
 
+mod elsewhere;
+use elsewhere::Elsewhere;
+
 fn tool_exe() -> String {
     env!("CARGO_BIN_EXE_navigera").to_string()
 }
@@ -241,5 +244,113 @@ fn popups_to_other_hosts_are_refused_before_their_first_request() {
         let denied = r["result"]["allow_domains"]["denied"].to_string();
         assert!(denied.contains("localhost"), "status must name the refused host: {r}");
         s.quit();
+    }
+}
+
+/// What Chrome doesn't pause at the Fetch stage stays in too: a WebSocket,
+/// WebRTC, WebTransport, the workers' requests, a page loaded ahead. The
+/// listed site is reached by all of them but WebRTC's UDP. `reset` keeps
+/// that, and `reset --all` ends it.
+#[test]
+fn a_page_reaches_only_the_listed_sites_by_any_way() {
+    if !chrome_available() {
+        return;
+    }
+    let site = site();
+    let home = format!("http://localhost:{}/", site.port);
+    let (away, listed) = (Elsewhere::at("127.0.0.1"), Elsewhere::at("localhost"));
+    let mut id = 0;
+    let mut ask = |s: &mut Serve, op: &str, extra: Value| {
+        id += 1;
+        let r = s.call(id, op, extra);
+        assert!(r["ok"].as_bool().unwrap(), "{op}: {r}");
+        r["result"].clone()
+    };
+    let mut s = Serve::spawn(&["serve", "--allow-domains", "localhost"], None);
+    for reset in [None, Some(false), Some(true)] {
+        if let Some(all) = reset {
+            ask(&mut s, "reset", json!({ "all": all }));
+        }
+        let status = ask(&mut s, "status", json!({}));
+        assert!(status["allow_domains"]["covers"].is_null(), "nothing is left out: {status}");
+        ask(&mut s, "goto", json!({ "url": home }));
+        ask(&mut s, "eval", json!({ "expression": away.script() }));
+        if reset == Some(true) {
+            // The control: without the list, this page and this Chrome do
+            // reach the other site. (Not by WebRTC's UDP, which stays off
+            // in a browser launched for a list.)
+            assert!(status["allow_domains"].is_null(), "{status}");
+            away.arrivals_with(&["websocket", "webrtc turn", "webtransport", "shared worker"]);
+        } else {
+            assert_eq!(away.arrivals(), Vec::<&str>::new(), "after reset: {}", reset.is_some());
+            ask(&mut s, "goto", json!({ "url": home }));
+            ask(&mut s, "eval", json!({ "expression": listed.script() }));
+            let came = listed.arrivals_with(&["websocket", "webrtc turn", "shared worker"]);
+            assert!(!came.contains(&"webrtc stun"), "WebRTC's UDP asks no list: {came:?}");
+        }
+    }
+    s.quit();
+}
+
+/// `denied` names every host a page was kept from, those of a WebSocket and
+/// a WebTransport too, and `network` says who refused a request: the list,
+/// not a `route` rule.
+#[test]
+fn what_the_list_refused_is_named() {
+    if !chrome_available() {
+        return;
+    }
+    let site = site();
+    let mut s = Serve::spawn(&["serve", "--allow-domains", "localhost"], None);
+    s.call(1, "goto", json!({ "url": format!("http://localhost:{}/", site.port) }));
+    let sockets = format!(
+        "new WebSocket('ws://chat.other.test/live'); new WebSocket('ws://localhost:{}/live');
+         new WebTransport('https://calls.other.test/live').ready.catch(() => 0); 1",
+        site.port
+    );
+    let r = s.call(2, "eval", json!({ "expression": sockets }));
+    assert!(r["ok"].as_bool().unwrap(), "{r}");
+    assert_eq!(eval_fetch(&mut s, 2, "http://api.other.test/data"), "failed");
+    let status = s.call(3, "status", json!({}));
+    let denied = status["result"]["allow_domains"]["denied"].as_array().unwrap();
+    let mut hosts: Vec<_> = denied.iter().map(|d| d["host"].as_str().unwrap()).collect();
+    hosts.sort();
+    assert_eq!(hosts, ["api.other.test", "calls.other.test", "chat.other.test"], "{status}");
+    let log = s.call(4, "network", json!({})).to_string();
+    assert!(log.contains("FAILED(not on --allow-domains) Fetch http://api.other.test/data"), "{log}");
+    s.quit();
+}
+
+/// Where the browser goes through a proxy, the list holds for the requests
+/// Chrome shows navigera, and `start` and `status` say so.
+#[test]
+fn a_list_behind_a_proxy_says_what_it_covers() {
+    if !chrome_available() {
+        return;
+    }
+    let flag = ("NAVIGERA_EXTRA_FLAGS", "--proxy-server=127.0.0.1:9", "the browser has --proxy-server");
+    let variable = ("https_proxy", "http://127.0.0.1:9", "$https_proxy names a proxy");
+    for (name, value, why) in [flag, variable] {
+        if name == variable.0 && !cfg!(target_os = "linux") {
+            continue; // Chrome asks the system there
+        }
+        let sock = std::env::temp_dir().join(format!("nv-{}-{}.sock", name.to_lowercase(), std::process::id()));
+        let run = |args: &[&str]| -> Value {
+            let mut cmd = Command::new(tool_exe());
+            cmd.arg("--session").arg(&sock).args(args);
+            for other in ["all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY", "XDG_CURRENT_DESKTOP"] {
+                cmd.env_remove(other);
+            }
+            let out = cmd.env(name, value).output().unwrap();
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{args:?}: {e}: {out:?}"))
+        };
+        let r = run(&["start", "--own-browser", "--allow-domains", "example.com"]);
+        let covers = format!("page requests only: {why}");
+        assert!(r["notes"][0].as_str().unwrap_or_default().contains(&covers), "{r}");
+        let r = run(&["status"]);
+        assert_eq!(r["result"]["allow_domains"]["covers"], covers, "{r}");
+        let r = run(&["goto", "http://localhost/"]);
+        assert!(r["error"].as_str().unwrap_or_default().contains("refused by --allow-domains"), "{r}");
+        run(&["quit"]);
     }
 }

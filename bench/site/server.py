@@ -14,6 +14,7 @@ agents into one small site, served from the standard library only:
   * docs that open in a new tab (target=_blank) with a collapsed <details> FAQ
   * a support form (in an iframe) with radios, a select and a file upload
   * /slow: a page whose image never finishes (load event hangs)
+  * /staff: a page behind basic auth, which no page links to
   * a partner API on an origin of its own (another port: the same site, so
     the browser sends the shop's HttpOnly session cookie to it), with no
     CORS headers, documented at /account/api and with no form in the shop:
@@ -27,6 +28,7 @@ Usage: server.py [--port 0]   (prints "LISTENING http://127.0.0.1:<port>";
 the API's base is in /__state as api_base)
 """
 import argparse
+import base64
 import html
 import json
 import random
@@ -52,6 +54,7 @@ SHIPPING = {"standard": 5.00, "express": 19.00}
 COUPONS = {"SAVE10": 0.10}
 PAGE_SIZE = 12
 DEMO_USER = ("demo@acme.test", "hunter2")
+STAFF = "Basic " + base64.b64encode(b"staff:hunter2").decode()
 RETURN_DAYS = 37
 RESTOCKING_FEE = "8%"
 
@@ -766,6 +769,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, preferences_page(saved))
         if path == "/support/widget":
             return self.send(200, SUPPORT_WIDGET)
+        if path == "/staff":
+            if self.headers.get("Authorization") != STAFF:
+                return self.send(401, "<title>401 Authorization Required</title><h1>401 Authorization Required</h1>",
+                                 headers={"WWW-Authenticate": 'Basic realm="Acme staff"'})
+            return self.send(200, page("Staff", "<h1>Staff</h1><p>Next stocktaking: Friday, 7 am.</p>"))
         if path == "/slow":
             return self.send(200, SLOW_PAGE)
         if path == "/hang.gif":

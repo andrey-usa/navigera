@@ -1,6 +1,5 @@
 //! Browser-level CDP: launch, tab targets, shutdown.
 
-use std::process::Child;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -11,9 +10,13 @@ use std::sync::Arc;
 
 use super::client::CdpClient;
 use super::events::{self, DialogPolicy, Shared};
+use super::newtab::{self, Dressed, NewTab};
 use super::page::Page;
+use super::profile::Profile;
 use super::transport::{self, LaunchedChrome};
 use crate::browser::CdpServer;
+use crate::owned::Owned;
+use crate::signin::bare;
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -101,89 +104,56 @@ impl TabView {
 pub struct Browser {
     handle: tokio::runtime::Handle,
     client: CdpClient,
-    child: Mutex<Option<Child>>,
-    /// The child leads its own process group (every browser we launch on
-    /// Unix): close kills the whole group, not just the browser process.
-    kill_group: bool,
-    /// Kept alive for the session; the temp profile is deleted by `close`
-    /// (or on drop). `None` for engines that need no profile (Lightpanda).
-    profile_dir: Mutex<Option<tempfile::TempDir>>,
+    child: Mutex<Option<Owned>>,
+    /// Kept alive for the session; deleted by `close` (or on drop). `None`
+    /// for an Electron app and for a browser someone else runs.
+    profile_dir: Mutex<Option<Profile>>,
     ws_url: String,
-    /// Chrome's stderr tail (pipe launches), for "why did it die" errors.
+    /// The tail of its stderr (not for Chrome on a WebSocket), for "why did
+    /// it die" errors.
     stderr: Option<transport::StderrTail>,
     /// Dialog log, popups and per-tab navigation state (see `events`).
     shared: Arc<Shared>,
-    /// Windows: kill-on-close job holding the browser tree, so Chrome dies
-    /// with this process even when it is killed (see `procjob`).
-    job: Option<super::procjob::ProcJob>,
     /// An Electron app's main process (Node's inspector), and a client on
     /// it once `eval --main` has connected.
     node_ws: Option<String>,
     node_client: Mutex<Option<CdpClient>>,
+    /// Reached through the host of a shared browser.
+    on_host: bool,
 }
 
-/// The last lines of a server's output file, for "why did it die" errors.
-fn log_tail(path: &std::path::Path) -> String {
-    std::fs::read_to_string(path)
-        .map(|s| {
-            let lines: Vec<&str> = s.lines().collect();
-            let start = lines.len().saturating_sub(30);
-            lines[start..].join("\n")
-        })
-        .unwrap_or_default()
-}
-
-/// Spawn a CDP server engine and wait for its `/json/version` endpoint.
-/// If the server process exits before it listens, fail at once with its
-/// exit status and the last lines of its output — no 60 s wait for a
-/// process that is already dead. That is the whole point: a bad flag (an
-/// old Moli rejecting `--realtime`) or a missing library shows up in under
-/// a second instead of after the full timeout.
+/// Start a CDP server engine and wait for its `/json/version` endpoint.
+/// One that exits before it listens fails at once, with its exit status and
+/// the last lines it printed: a bad flag (an old Moli rejecting
+/// `--realtime`) or a missing library shows up in under a second instead
+/// of after the full timeout. Its temp directory is `temp`.
 fn try_launch_server(
     program: &str,
     args: &[String],
     server: CdpServer,
     port: u16,
-    log_path: &std::path::Path,
-) -> Result<(std::process::Child, String)> {
-    let log_file = crate::session::create_log(log_path).ok();
-    let log_file_err = log_file.as_ref().and_then(|f| f.try_clone().ok());
+    temp: &std::path::Path,
+) -> Result<(Owned, transport::StderrTail, String)> {
+    let line = format!("`{program} {}`", args.join(" "));
     let mut cmd = std::process::Command::new(program);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd
-        .args(args)
+    cmd.args(args)
         .envs(serve_env(server).iter().copied())
-        .stdin(std::process::Stdio::null())
-        .stdout(log_file.map(std::process::Stdio::from).unwrap_or(std::process::Stdio::null()))
-        .stderr(log_file_err.map(std::process::Stdio::from).unwrap_or(std::process::Stdio::null()))
-        .spawn()
-        .with_context(|| format!("spawn `{program} {}`", args.join(" ")))?;
+        .envs(TEMP_VARS.iter().map(|var| (var, temp)))
+        // Its last lines go into error messages.
+        .env("NO_COLOR", "1");
+    let (mut child, output) = transport::spawn_server(cmd).with_context(|| format!("spawn {line}"))?;
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
-        match transport::poll_ws_url_standalone(port, Duration::from_millis(250)) {
-            Ok(url) => return Ok((child, url)),
-            Err(e) => {
-                if let Ok(Some(status)) = child.try_wait() {
-                    let tail = log_tail(log_path);
-                    anyhow::bail!(
-                        "`{program} {}` exited ({status}) before listening on 127.0.0.1:{port}\nlog tail ({log_path:?}):\n{tail}",
-                        args.join(" ")
-                    );
-                }
-                if std::time::Instant::now() >= deadline {
-                    let tail = log_tail(log_path);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    anyhow::bail!(
-                        "`{program} {}` did not come up on 127.0.0.1:{port}: {e:#}\nlog tail ({log_path:?}):\n{tail}",
-                        args.join(" ")
-                    );
-                }
-            }
+        let e = match transport::poll_ws_url_standalone(port, Duration::from_millis(250)) {
+            Ok(url) => return Ok((child, output, url)),
+            Err(e) => e,
+        };
+        if let Some(status) = child.exited() {
+            let said = output.last_words();
+            anyhow::bail!("{line} exited ({status}) before listening on 127.0.0.1:{port}; it said:\n{said}");
+        }
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!("{line} did not come up on 127.0.0.1:{port}: {e:#}; it said:\n{}", output.tail());
         }
     }
 }
@@ -201,20 +171,14 @@ impl Browser {
         let port = free_port().with_context(|| format!("pick a free port for {name} serve"))?;
         let program = bin.to_string();
         let args = serve_args(server, port);
-        // Write child output to a temp file for diagnostics (not piped to avoid
-        // the pipe-buffer deadlock). The file is read only on poll failure.
-        // In this user's own temp directory and never through a link: the
-        // name is guessable, and the shared temp directory is anyone's.
-        let log_path = crate::session::private_temp_dir()
-            .unwrap_or_else(|_| std::env::temp_dir())
-            .join(format!("{name}-serve-{port}.log"));
+        let temp = super::profile::temp_profile()?;
         // Old Moli (before 1.1.28) rejects --realtime at startup: run it
         // once more with --layout only. It still works; the probe falls
         // back to the 1x1 refresh for layout.
-        let (child, ws_url) = match try_launch_server(&program, &args, server, port, &log_path) {
+        let (child, output, ws_url) = match try_launch_server(&program, &args, server, port, temp.path()) {
             Ok(v) => v,
             Err(e) => {
-                if server == CdpServer::Moli && rejects_realtime(&log_tail(&log_path)) {
+                if server == CdpServer::Moli && rejects_realtime(&format!("{e:#}")) {
                     let version = moli_version(&program);
                     let who = if version.is_empty() { "Moli".to_string() } else { format!("Moli {version}") };
                     // Unconditional, not timing::log: this is a one-time
@@ -225,12 +189,13 @@ impl Browser {
                         "[browser] {who} has no --realtime: started with --layout; layouts are refreshed by a 1x1 screenshot; update Moli to 1.1.28+"
                     );
                     let fallback = moli_serve_args_layout_only(port);
-                    try_launch_server(&program, &fallback, server, port, &log_path)?
+                    try_launch_server(&program, &fallback, server, port, temp.path())?
                 } else {
                     return Err(e);
                 }
             }
         };
+        temp.record_browser(child.id());
         crate::timing::log(&format!("[browser] {name} serve on 127.0.0.1:{port} -> {ws_url}"));
         let client = handle.block_on(CdpClient::connect(&ws_url)).with_context(|| format!("connect to {name}"))?;
         if !server.single_target() {
@@ -240,7 +205,8 @@ impl Browser {
             // dialogs are announced, whether its layout follows the page,
             // whether its tree holds shadow roots and whether its press
             // reaches into them is asked with its first tab.
-            let browser = Self::finish(handle, client, Some(child), None, ws_url);
+            let mut browser = Self::finish(handle, client, Some(child), Some(temp), ws_url);
+            browser.stderr = Some(output);
             let _ = browser.shared.engine.set(server_title(server));
             browser.shared.dialogs_mode.store(events::DIALOGS_ASK, std::sync::atomic::Ordering::Relaxed);
             browser.shared.layout_mode.store(events::LAYOUT_ASK, std::sync::atomic::Ordering::Relaxed);
@@ -256,14 +222,13 @@ impl Browser {
             handle: handle.clone(),
             client,
             child: Mutex::new(Some(child)),
-            kill_group: cfg!(unix),
-            profile_dir: Mutex::new(None),
+            profile_dir: Mutex::new(Some(temp)),
             ws_url,
-            stderr: None,
+            stderr: Some(output),
             shared,
-            job: None,
             node_ws: None,
             node_client: Mutex::new(None),
+            on_host: false,
         })
     }
 
@@ -286,15 +251,14 @@ impl Browser {
             let _ = browser.shared.engine.set(chromium_name(&opts.exe));
             return Ok(browser);
         }
-        let LaunchedChrome { child, profile_dir, ws_url, job } =
+        let LaunchedChrome { child, profile_dir, ws_url } =
             transport::launch_chrome(&opts.exe, opts.headless, &opts.chrome_flags, opts.debugging_port)
                 .context("launch chrome")?;
         crate::timing::record("devtools_url", started);
         let connect_started = std::time::Instant::now();
         let client = handle.block_on(CdpClient::connect(&ws_url)).context("connect to the browser")?;
         crate::timing::record("ws_connect", connect_started);
-        let mut browser = Self::finish(handle, client, Some(child), Some(profile_dir), ws_url);
-        browser.job = job;
+        let browser = Self::finish(handle, client, Some(child), Some(profile_dir), ws_url);
         let _ = browser.shared.engine.set(chromium_name(&opts.exe));
         Ok(browser)
     }
@@ -319,10 +283,6 @@ impl Browser {
                 // single-instance app whose other copy is running).
                 let mut child = launched.child;
                 let status = wait_exit(&mut child, Duration::from_secs(1));
-                if status.is_none() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
                 return Err(e.context(format!(
                     "connect to the Electron app at {}{}",
                     launched.ws_url,
@@ -332,7 +292,6 @@ impl Browser {
         };
         let mut browser = Self::finish(handle, client, Some(launched.child), None, launched.ws_url);
         browser.stderr = Some(launched.stderr);
-        browser.job = launched.job;
         browser.node_ws = launched.node_ws;
         browser.shared.adopt_windows.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = browser.shared.engine.set("Electron");
@@ -407,7 +366,9 @@ impl Browser {
     /// A browser a shared-browser host keeps (see `crate::shared`),
     /// reached over `client`: navigera owns no process here either.
     pub fn on_host(handle: &tokio::runtime::Handle, client: CdpClient, label: String) -> Self {
-        Self::finish(handle, client, None, None, label)
+        let mut browser = Self::finish(handle, client, None, None, label);
+        browser.on_host = true;
+        browser
     }
 
     /// A sender of raw messages to the browser (see
@@ -455,8 +416,8 @@ impl Browser {
     fn finish(
         handle: &tokio::runtime::Handle,
         client: CdpClient,
-        child: Option<Child>,
-        profile_dir: Option<tempfile::TempDir>,
+        child: Option<Owned>,
+        profile_dir: Option<Profile>,
         ws_url: String,
     ) -> Self {
         let shared = Arc::new(Shared::default());
@@ -475,17 +436,14 @@ impl Browser {
         Self {
             handle: handle.clone(),
             client,
-            // Launched browsers lead their own process group (see
-            // `transport::own_process_group`); attached ones have no child.
-            kill_group: cfg!(unix) && child.is_some(),
             child: Mutex::new(child),
             profile_dir: Mutex::new(profile_dir),
             ws_url,
             shared,
             stderr: None,
-            job: None,
             node_ws: None,
             node_client: Mutex::new(None),
+            on_host: false,
         }
     }
 
@@ -654,6 +612,12 @@ impl Browser {
         &self.shared
     }
 
+    /// See [`Shared::stored`]: the scripts of a site whose items are back,
+    /// or are replaced.
+    pub fn remove_scripts(&self, scripts: Vec<(String, String)>) {
+        super::events::remove_scripts(&self.client, scripts);
+    }
+
     /// How dialogs in `scope` (a session's browser context, "" for the
     /// default one) are answered from now on.
     pub fn set_dialog_policy(&self, scope: &str, policy: DialogPolicy) {
@@ -672,22 +636,92 @@ impl Browser {
         }
     }
 
+    /// What the tabs that the pages of `scope` open get before their first
+    /// request, from now on (see [`super::newtab`]). The browser holds new
+    /// tabs since the first time there is something to give; not one that
+    /// navigera did not start, and not an app, whose windows are its own.
+    pub fn new_tabs_get(&self, scope: &str, tab: NewTab) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if tab.is_empty() {
+            self.shared.new_tabs.lock().unwrap().remove(scope);
+        } else {
+            self.shared.new_tabs.lock().unwrap().insert(scope.to_string(), Arc::new(tab));
+        }
+        let app = self.shared.adopt_windows.load(Relaxed);
+        let ours = self.on_host || (self.child.lock().unwrap().is_some() && !app && !self.shared.is_single_target());
+        if !ours || !self.shared.gives(scope) || self.shared.holding.swap(true, Relaxed) {
+            return;
+        }
+        let held = self.block_on(async {
+            if self.on_host {
+                return self.client.send(newtab::HOLD_NEW_TABS, json!({}), None, CMD_TIMEOUT).await;
+            }
+            // On a session of the browser of its own: it attaches to the
+            // tabs there are too, and says so as for a tab attached to on
+            // purpose.
+            let own = self.client.send("Target.attachToBrowserTarget", json!({}), None, CMD_TIMEOUT).await?;
+            let own = own["sessionId"].as_str().context("attachToBrowserTarget: no sessionId")?;
+            let own = self.shared.holder.get_or_init(|| own.to_string());
+            let hold = serde_json::from_str(newtab::HOLD)?;
+            self.client.send("Target.setAutoAttach", hold, Some(own), CMD_TIMEOUT).await
+        });
+        if let Err(e) = held {
+            eprintln!("[browser] a tab that a page opens gets the settings after its first page: {e:#}");
+        }
+    }
+
+    /// What the browser said to a command written before.
+    pub fn answer(&self, posted: super::client::Posted, timeout: Duration) -> Result<Value> {
+        self.block_on(posted.answer(timeout))
+    }
+
     /// Attach to a page target the browser opened on its own (a popup) and
     /// enable it like a tab we created. `scope`: the browser context of the
     /// session it belongs to ("" for the default one).
     pub fn attach_page(&self, target_id: &str, scope: &str) -> Result<Page> {
+        self.attach(target_id, scope, None)
+    }
+
+    /// [`Browser::attach_page`] for a tab that a page opened. With what it
+    /// got as it opened; none when that is not what the session has now, or
+    /// it got nothing: the caller gives it the settings then.
+    pub fn attach_opened(&self, target_id: &str, scope: &str) -> Result<(Page, Option<Dressed>)> {
+        let dressed = || self.shared.dressed.lock().unwrap().remove(target_id);
+        let mut tab = dressed();
+        if tab.is_none() && self.shared.holding.load(std::sync::atomic::Ordering::Relaxed) {
+            // That a tab is held comes right behind that it is there: an
+            // answer the browser gives now comes after both.
+            let about = json!({ "targetId": target_id });
+            let _ = self.block_on(self.client.send("Target.getTargetInfo", about, None, CMD_TIMEOUT));
+            self.caught_up();
+            tab = dressed();
+        }
+        let now = self.shared.new_tabs.lock().unwrap().get(scope).cloned();
+        if let Some(old) = tab.take_if(|tab| tab.tab.as_ref().map(Arc::as_ptr) != now.as_ref().map(Arc::as_ptr)) {
+            // Its settings go with its session.
+            self.shared.unregister(&old.session);
+            newtab::drop_session(&self.client, &self.shared, &old.session);
+        }
+        let page = self.attach(target_id, scope, tab.as_ref().map(|tab| tab.session.clone()))?;
+        Ok((page, tab))
+    }
+
+    /// The tab of a target, in the CDP session it has (`held`: enabled as
+    /// the tab opened) or a new one.
+    fn attach(&self, target_id: &str, scope: &str, held: Option<String>) -> Result<Page> {
+        let new = held.is_none();
         self.block_on(async {
-            let session = self
-                .client
-                .send("Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), None, CMD_TIMEOUT)
-                .await
-                .context("Target.attachToTarget")?;
-            let session_id = session
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("attachToTarget: no sessionId"))?
-                .to_string();
-            self.shared.register(&session_id, target_id, scope);
+            let session_id = match held {
+                Some(session) => session,
+                None => {
+                    let params = json!({ "targetId": target_id, "flatten": true });
+                    let session = self.client.send("Target.attachToTarget", params, None, CMD_TIMEOUT).await;
+                    let session = session.context("Target.attachToTarget")?;
+                    let session = session["sessionId"].as_str().context("attachToTarget: no sessionId")?;
+                    self.shared.register(session, target_id, scope);
+                    session.to_string()
+                }
+            };
             let page = Page::new(
                 self.handle.clone(),
                 self.client.clone(),
@@ -695,7 +729,9 @@ impl Browser {
                 target_id.to_string(),
                 Arc::clone(&self.shared),
             );
-            page.enable().await?;
+            if new {
+                page.enable().await?;
+            }
             events::arm_dialog(&self.client, &self.shared, &session_id).await;
             // The popup's navigation started before we attached: read where
             // it stands so the next op waits for it instead of reading the
@@ -707,22 +743,24 @@ impl Browser {
                 .ok()
                 .and_then(|i| i.pointer("/targetInfo/url").and_then(Value::as_str).map(str::to_string))
                 .unwrap_or_default();
-            let doc = self
-                .client
-                .send(
-                    "Runtime.evaluate",
-                    json!({ "expression": "[document.readyState, location.href]", "returnByValue": true }),
-                    Some(&session_id),
-                    CMD_TIMEOUT,
-                )
-                .await
-                .ok()
-                .and_then(|r| r.pointer("/result/value").cloned())
-                .unwrap_or_default();
+            let tree = self.client.send("Page.getFrameTree", json!({}), Some(&session_id), CMD_TIMEOUT);
+            let (tree, doc) = tokio::join!(tree, async {
+                // The events of one that was held say the rest. A script
+                // run in its blank document would be the init scripts'
+                // first, and the page may go on in that same window.
+                if !new {
+                    return Value::Null;
+                }
+                let read = json!({ "expression": "[document.readyState, location.href]", "returnByValue": true });
+                let read = self.client.send("Runtime.evaluate", read, Some(&session_id), CMD_TIMEOUT).await;
+                read.ok().and_then(|r| r.pointer("/result/value").cloned()).unwrap_or_default()
+            });
+            let tree = tree.unwrap_or_default();
+            let frame = |key: &str| tree.pointer("/frameTree/frame").and_then(|f| f[key].as_str());
             let ready = doc.get(0).and_then(Value::as_str).unwrap_or("complete");
-            let href = doc.get(1).and_then(Value::as_str).unwrap_or("");
-            let pending = href == "about:blank" && !target_url.is_empty() && target_url != "about:blank";
-            self.shared.seed_nav(&session_id, ready, pending);
+            let href = if new { doc.get(1).and_then(Value::as_str) } else { frame("url") };
+            let pending = href == Some("about:blank") && !target_url.is_empty() && target_url != "about:blank";
+            self.shared.seed_nav(&session_id, ready, pending, frame("loaderId"));
             Ok(page)
         })
     }
@@ -760,9 +798,11 @@ impl Browser {
     }
 
     /// A new browser context: its own cookies, storage and cache, as a
-    /// fresh incognito profile has.
-    pub fn create_context(&self) -> Result<String> {
-        let r = self.block_on(self.client.send("Target.createBrowserContext", json!({}), None, CMD_TIMEOUT))?;
+    /// fresh incognito profile has. `only`: its network is closed to
+    /// everything but this list ([`crate::domains`]).
+    pub fn create_context(&self, only: Option<&crate::domains::DomainPolicy>) -> Result<String> {
+        let params = only.map_or_else(|| json!({}), |list| list.context_params());
+        let r = self.block_on(self.client.send("Target.createBrowserContext", params, None, CMD_TIMEOUT))?;
         r.get("browserContextId")
             .and_then(Value::as_str)
             .map(str::to_string)
@@ -886,7 +926,7 @@ impl Browser {
                 .into_iter()
                 .flatten()
                 .filter(|t| matches!(t.get("type").and_then(Value::as_str), Some("page" | "webview")))
-                .map(|t| (text(t, "targetId"), (text(t, "url"), text(t, "title"))))
+                .map(|t| (text(t, "targetId"), (bare(&text(t, "url")).into_owned(), text(t, "title"))))
                 .collect())
         })
     }
@@ -903,7 +943,7 @@ impl Browser {
                 .into_iter()
                 .flatten()
                 .filter(|t| t.get("type").and_then(Value::as_str) == Some("page"))
-                .map(|t| (text(t, "targetId"), text(t, "url"), text(t, "title")))
+                .map(|t| (text(t, "targetId"), bare(&text(t, "url")).into_owned(), text(t, "title")))
                 .filter(|(_, url, _)| !url.starts_with("devtools://"))
                 .collect())
         })
@@ -1040,11 +1080,7 @@ impl Browser {
 
     pub fn exit_status(&self) -> Option<String> {
         let mut slot = self.child.lock().ok()?;
-        let child = slot.as_mut()?;
-        match child.try_wait() {
-            Ok(Some(status)) => Some(status.to_string()),
-            _ => None,
-        }
+        slot.as_mut()?.over().map(|status| status.to_string())
     }
 
     /// Shut the browser down: kill it, delete its profile, reap it.
@@ -1077,36 +1113,32 @@ impl Browser {
             crate::timing::record("close", started);
             return;
         };
-        if self.kill_group {
-            // Negative pid = the whole process group (wrapper and all).
-            #[cfg(unix)]
-            {
-                extern "C" {
-                    fn kill(pid: i32, sig: i32) -> i32;
-                }
-                // SAFETY: plain syscall; the group was created at spawn.
-                unsafe {
-                    kill(-(child.id() as i32), 9);
-                }
-            }
-        }
-        if let Some(job) = &self.job {
-            job.terminate();
-        }
-        let _ = child.kill();
-        let deleted = cfg!(unix) && profile.as_ref().is_none_or(|p| std::fs::remove_dir_all(p.path()).is_ok());
+        child.end();
+        let deleted = cfg!(unix) && profile.as_ref().is_none_or(Profile::delete);
         if deleted {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+            std::thread::spawn(move || drop(child));
         } else {
-            let _ = child.wait();
+            drop(child);
         }
         // Deletes the profile if it is still there (a no-op otherwise).
         drop(profile);
         crate::timing::record("close", started);
     }
 }
+
+/// A browser whose start failed never gets to [`Browser::close`]. It is
+/// closed all the same, the connection first: ended before that, it would
+/// be reported as lost.
+impl Drop for Browser {
+    fn drop(&mut self) {
+        if self.child.get_mut().is_ok_and(|child| child.is_some()) {
+            self.close();
+        }
+    }
+}
+
+/// Where a program is told to put its temporary files.
+const TEMP_VARS: &[&str] = if cfg!(windows) { &["TMP", "TEMP"] } else { &["TMPDIR"] };
 
 /// Environment for `lightpanda serve`: no usage telemetry.
 const LIGHTPANDA_ENV: &[(&str, &str)] = &[("LIGHTPANDA_DISABLE_TELEMETRY", "1")];
@@ -1159,8 +1191,8 @@ fn moli_serve_args_layout_only(port: u16) -> Vec<String> {
 
 /// clap's rejection of an unknown `--realtime` flag, as Moli before 1.1.28
 /// prints it: `error: unexpected argument '--realtime' found`.
-fn rejects_realtime(log_tail: &str) -> bool {
-    log_tail.contains("unexpected argument '--realtime'")
+fn rejects_realtime(said: &str) -> bool {
+    said.contains("unexpected argument '--realtime'")
 }
 
 /// Moli's version (`moli 1.1.27` -> `1.1.27`); best effort, empty when the
@@ -1207,10 +1239,10 @@ fn free_port() -> Result<u16> {
 }
 
 /// The child's exit status once it has exited, polling for up to `wait`.
-fn wait_exit(child: &mut std::process::Child, wait: Duration) -> Option<std::process::ExitStatus> {
+fn wait_exit(child: &mut Owned, wait: Duration) -> Option<std::process::ExitStatus> {
     let deadline = std::time::Instant::now() + wait;
     loop {
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Some(status) = child.over() {
             return Some(status);
         }
         if std::time::Instant::now() >= deadline {
@@ -1222,7 +1254,53 @@ fn wait_exit(child: &mut std::process::Child, wait: Duration) -> Option<std::pro
 
 #[cfg(test)]
 mod tests {
-    use super::TabView;
+    use super::*;
+    use crate::cdp::client::Codec;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The browser says that a tab is held right after it says that it is
+    /// there. A session that looks in between waits for that word: with a
+    /// second CDP session the tab would run each init script twice.
+    #[test]
+    fn a_tab_taken_in_early_waits_for_the_word_that_it_is_held() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let heard = Arc::clone(&asked);
+        // A browser that answers everything, and sends its word on the tab
+        // with the answer about it.
+        runtime.spawn(async move {
+            let (mut read, mut write) = tokio::io::split(theirs);
+            let (mut all, mut chunk) = (Vec::new(), [0; 4096]);
+            while let Ok(n @ 1..) = read.read(&mut chunk).await {
+                all.extend_from_slice(&chunk[..n]);
+                while let Some(end) = all.iter().position(|b| *b == 0) {
+                    let command: Value = serde_json::from_slice(&all[..end]).unwrap();
+                    all.drain(..=end);
+                    let method = command["method"].as_str().unwrap().to_string();
+                    let mut says = vec![json!({ "id": command["id"], "result": { "sessionId": "second" } })];
+                    if method == "Target.getTargetInfo" && !heard.lock().unwrap().contains(&method) {
+                        let tab = json!({ "targetId": "new", "type": "page", "openerId": "tab" });
+                        let held = json!({ "sessionId": "first", "targetInfo": tab, "waitingForDebugger": true });
+                        says.insert(0, json!({ "method": "Target.attachedToTarget", "params": held }));
+                    }
+                    heard.lock().unwrap().push(method);
+                    for message in says {
+                        write.write_all(format!("{message}\0").as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+        let (read, write) = tokio::io::split(ours);
+        let client = runtime.block_on(async { CdpClient::connect_framed(read, write, Codec::Json) });
+        let mut browser = Browser::finish(runtime.handle(), client, None, None, String::new());
+        browser.on_host = true;
+        browser.shared.register("opener", "tab", "mine");
+        browser.new_tabs_get("mine", NewTab { init_scripts: vec!["one".into()], ..Default::default() });
+        let (page, got) = browser.attach_opened("new", "mine").unwrap();
+        assert_eq!((page.session_id(), got.is_some()), ("first", true));
+        assert!(!asked.lock().unwrap().iter().any(|method| method == "Target.attachToTarget"));
+    }
 
     #[test]
     fn a_chrome_family_browser_is_named_by_its_executable() {
@@ -1261,8 +1339,6 @@ mod tests {
         let answer = serde_json::json!([true, false, 1.5e12]);
         assert_eq!(TabView::from_answer(&answer), view(true, false, 1.5e12));
     }
-
-    use super::*;
 
     #[test]
     fn lightpanda_serve_loads_iframes_and_stylesheets_without_telemetry() {
@@ -1325,8 +1401,8 @@ mod tests {
     fn a_server_that_exits_before_listening_fails_at_once() {
         let bin = fake_engine(
             "fake-engine-exits",
-            "#!/bin/sh\necho 'fake engine: cannot start (test)' >&2\nexit 2\n",
-            "@echo off\r\necho fake engine: cannot start (test) 1>&2\r\nexit /b 2\r\n",
+            "#!/bin/sh\necho \"fake engine: cannot start in <$TMPDIR>\" >&2\nexit 2\n",
+            "@echo off\r\necho fake engine: cannot start in ^<%TEMP%^> 1>&2\r\nexit /b 2\r\n",
         );
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let started = std::time::Instant::now();
@@ -1338,7 +1414,13 @@ mod tests {
         // for a slow Windows runner (cmd.exe spawn measured 2.02 s).
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
         let msg = format!("{err:#}");
-        assert!(msg.contains("fake engine: cannot start (test)"), "{msg}");
+        let temp = msg.split("fake engine: cannot start in <").nth(1).and_then(|m| m.split('>').next());
+        let temp = std::path::Path::new(temp.unwrap_or_else(|| panic!("{msg}")));
+        assert!(
+            temp.display().to_string().contains(super::super::profile::PREFIX),
+            "a temp directory of its own: {msg}"
+        );
+        assert!(!temp.exists(), "left behind: {}", temp.display());
         // ExitStatus displays as "exit status: 2" on Unix, "exit code: 2"
         // on Windows.
         assert!(msg.contains("exit status: 2") || msg.contains("exit code: 2"), "{msg}");

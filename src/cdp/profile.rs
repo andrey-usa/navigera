@@ -14,14 +14,18 @@
 //! directory as before. `NAVIGERA_PROFILE_DIR=<dir>` picks the parent directory
 //! explicitly (diagnostics and A/B runs).
 //!
-//! A profile in RAM must not outlive its owner: a session server killed with
-//! SIGKILL never runs its cleanup. Each profile records its owner (host, pid
+//! A profile must not outlive its owner, but a session server that is killed
+//! never runs its cleanup. Each profile records its owner (host, pid
 //! namespace, pid of the navigera process) and its browser's process group,
 //! and each launch first removes the profiles in that directory whose owner
 //! is gone and whose browser has fully exited. (A browser that loses its
 //! driver shuts down on its own; its network and storage services can still
 //! be writing to the profile for a moment after the browser process exits,
 //! and would recreate a half-deleted one.)
+//!
+//! Lightpanda, Obscura and Moli have no profile. They get such a folder as
+//! their temp directory: Moli keeps cookies and pages there, and leaves
+//! them behind however it ends.
 
 use std::path::{Path, PathBuf};
 
@@ -36,8 +40,49 @@ const OWNER_FILE: &str = ".navigera-owner";
 #[cfg(target_os = "linux")]
 const SHM_MIN_FREE: u64 = 512 << 20;
 
-/// A fresh, empty profile directory, deleted when dropped.
-pub fn temp_profile() -> Result<tempfile::TempDir> {
+/// The folder a browser works in, deleted when dropped.
+pub struct Profile(tempfile::TempDir);
+
+impl Profile {
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    /// Note the launched browser's process group (its pid: browsers lead
+    /// their own group, see `crate::owned`) in the owner record.
+    pub fn record_browser(&self, browser_pid: u32) {
+        if let Some(owner) = owner_token(std::process::id()) {
+            let _ = std::fs::write(self.path().join(OWNER_FILE), format!("{owner} {browser_pid}"));
+        }
+    }
+
+    /// Delete it now. `false`: something was written to it meanwhile.
+    pub fn delete(&self) -> bool {
+        delete(self.path()).is_ok()
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        let _ = delete(self.path());
+    }
+}
+
+/// Delete a profile, and the folder in the temp directory where Chrome has
+/// the socket of the profile's lock (a socket's path must be short). Chrome
+/// removes that one when it quits by itself; navigera ends it outright.
+fn delete(profile: &Path) -> std::io::Result<()> {
+    if let Ok(socket) = std::fs::read_link(profile.join("SingletonSocket")).map(|s| profile.join(s)) {
+        let _ = std::fs::remove_file(&socket);
+        let _ = std::fs::remove_file(socket.with_file_name("SingletonCookie"));
+        // Goes only if that was all there was in it.
+        let _ = socket.parent().map(std::fs::remove_dir);
+    }
+    std::fs::remove_dir_all(profile)
+}
+
+/// A fresh, empty profile.
+pub fn temp_profile() -> Result<Profile> {
     let dir = match std::env::var_os("NAVIGERA_PROFILE_DIR") {
         Some(base) => {
             let base = PathBuf::from(base);
@@ -56,15 +101,7 @@ pub fn temp_profile() -> Result<tempfile::TempDir> {
     if let Some(owner) = owner_token(std::process::id()) {
         let _ = std::fs::write(dir.path().join(OWNER_FILE), owner);
     }
-    Ok(dir)
-}
-
-/// Note the launched browser's process group (its pid: browsers lead their
-/// own group, see `transport::own_process_group`) in the owner record.
-pub fn record_browser(profile: &tempfile::TempDir, browser_pid: u32) {
-    if let Some(owner) = owner_token(std::process::id()) {
-        let _ = std::fs::write(profile.path().join(OWNER_FILE), format!("{owner} {browser_pid}"));
-    }
+    Ok(Profile(dir))
 }
 
 fn new_dir(base: Option<&Path>) -> std::io::Result<tempfile::TempDir> {
@@ -124,17 +161,31 @@ fn roomy_tmpfs(path: &Path) -> bool {
 /// `<host> <pid namespace> <pid>`: who owns a profile, comparable across
 /// processes that share the directory (containers may share `/dev/shm`).
 fn owner_token(pid: u32) -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        let host = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
-        let ns = std::fs::read_link("/proc/self/ns/pid").ok()?;
-        Some(format!("{} {} {pid}", host.trim(), ns.display()))
+    let namespace = if cfg!(target_os = "linux") {
+        std::fs::read_link("/proc/self/ns/pid").ok()?.display().to_string()
+    } else {
+        "-".into()
+    };
+    Some(format!("{} {namespace} {pid}", host_name()?))
+}
+
+#[cfg(unix)]
+fn host_name() -> Option<String> {
+    extern "C" {
+        fn gethostname(name: *mut std::ffi::c_char, len: usize) -> i32;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        None
+    let mut name = [0u8; 256];
+    // SAFETY: writes at most the length it is given; the last byte stays 0.
+    if unsafe { gethostname(name.as_mut_ptr().cast(), name.len() - 1) } != 0 {
+        return None;
     }
+    let name = std::ffi::CStr::from_bytes_until_nul(&name).ok()?.to_str().ok()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+#[cfg(windows)]
+fn host_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok().filter(|name| !name.is_empty())
 }
 
 /// Remove this directory's navigera profiles that nothing uses any more:
@@ -162,12 +213,13 @@ fn sweep_stale(base: &Path) {
             continue;
         }
         crate::timing::log(&format!("[profile] removing stale {}", dir.display()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = delete(&dir);
     }
 }
 
 /// `/proc/<pid>/stat` fields after the parenthesised command name:
 /// state, ppid, pgrp, ...
+#[cfg(target_os = "linux")]
 fn stat_fields(pid: &str) -> Option<String> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     Some(stat.rsplit_once(") ")?.1.to_string())
@@ -175,16 +227,42 @@ fn stat_fields(pid: &str) -> Option<String> {
 
 /// Running, not a zombie (a killed session server stays one until its
 /// parent, often an init that never reaps, collects it).
+#[cfg(target_os = "linux")]
 fn live_state(fields: &str) -> bool {
     !(fields.starts_with('Z') || fields.starts_with('X'))
 }
 
+#[cfg(target_os = "linux")]
 fn running(pid: u32) -> bool {
     stat_fields(&pid.to_string()).is_some_and(|f| live_state(&f))
 }
 
+#[cfg(not(target_os = "linux"))]
+fn running(pid: u32) -> bool {
+    crate::proc::pid_alive(pid)
+}
+
+/// Any process in process group `pgid`. Windows has no groups: there the
+/// browser is in a job that ended with its owner, with all it started.
+#[cfg(not(target_os = "linux"))]
+fn group_running(pgid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn killpg(pgid: i32, sig: i32) -> i32;
+        }
+        const ESRCH: i32 = 3;
+        let Ok(group) = i32::try_from(pgid) else { return false };
+        // SAFETY: signal 0 only checks that such a process exists.
+        group > 0 && (unsafe { killpg(group, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() != Some(ESRCH))
+    }
+    #[cfg(windows)]
+    running(pgid)
+}
+
 /// Any live process in process group `pgid` (only scanned for profiles
 /// whose owner is gone, which is rare).
+#[cfg(target_os = "linux")]
 fn group_running(pgid: u32) -> bool {
     let Ok(procs) = std::fs::read_dir("/proc") else { return true };
     let pgid = pgid.to_string();
@@ -201,7 +279,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn stale_profiles_are_swept_live_ones_kept() {
         let base = tempfile::tempdir().unwrap();
         let make = |name: &str, owner: Option<String>| {
@@ -213,7 +290,8 @@ mod tests {
             }
             dir
         };
-        // A pid that is certainly gone: past the kernel's pid_max ceiling.
+        // A pid that is certainly gone: past the ceiling of Linux and macOS,
+        // and Windows has none that high in practice.
         let gone = owner_token(4_194_305).unwrap();
         let dead = make(&format!("{PREFIX}dead"), Some(gone.clone()));
         let live = make(&format!("{PREFIX}live"), owner_token(std::process::id()));
@@ -222,7 +300,16 @@ mod tests {
         let not_ours = make("someone-else", Some(gone.clone()));
         // Owner gone, but its browser's group still has a live process
         // (this test's own group stands in for it): still being written.
-        let my_group = stat_fields("self").unwrap().split_whitespace().nth(2).unwrap().to_string();
+        #[cfg(unix)]
+        let my_group = {
+            extern "C" {
+                fn getpgrp() -> i32;
+            }
+            // SAFETY: no preconditions, cannot fail.
+            unsafe { getpgrp() }
+        };
+        #[cfg(windows)]
+        let my_group = std::process::id();
         let shutting_down = make(&format!("{PREFIX}shutting-down"), Some(format!("{gone} {my_group}")));
         let all_gone = make(&format!("{PREFIX}all-gone"), Some(format!("{gone} 4194305")));
         sweep_stale(base.path());
@@ -231,6 +318,40 @@ mod tests {
         for kept in [live, starting, elsewhere, not_ours, shutting_down] {
             assert!(kept.exists(), "{} must be kept", kept.display());
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_lock_chrome_keeps_elsewhere_goes_with_the_profile() {
+        let base = tempfile::tempdir().unwrap();
+        // As Chrome leaves it: a folder in the temp directory, and a link.
+        let lock = |profile: &Path, name: &str| {
+            let dir = base.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            for file in ["SingletonSocket", "SingletonCookie"] {
+                std::fs::write(dir.join(file), "").unwrap();
+            }
+            std::os::unix::fs::symlink(dir.join("SingletonSocket"), profile.join("SingletonSocket")).unwrap();
+            dir
+        };
+        let [dropped, closed, shared] = [(); 3].map(|()| Profile(new_dir(Some(base.path())).unwrap()));
+        let stale = base.path().join(format!("{PREFIX}stale"));
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join(OWNER_FILE), owner_token(4_194_305).unwrap()).unwrap();
+        let locks = [
+            lock(dropped.path(), "dropped"),
+            lock(closed.path(), "closed"),
+            lock(&stale, "stale"),
+            lock(shared.path(), "with something else in it"),
+        ];
+        std::fs::write(locks[3].join("theirs"), "").unwrap();
+
+        drop(dropped);
+        assert!(closed.delete() && !closed.path().exists());
+        sweep_stale(base.path());
+        drop(shared);
+        assert_eq!(locks.each_ref().map(|l| l.exists()), [false, false, false, true]);
+        assert_eq!(std::fs::read_dir(&locks[3]).unwrap().count(), 1, "only the lock's own files go");
     }
 
     #[test]

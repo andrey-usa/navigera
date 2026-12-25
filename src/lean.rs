@@ -321,12 +321,8 @@ pub fn gone(line: &str) -> &str {
         return head;
     }
     match ref_tags(line) {
-        Some((_, close, _)) if role_of(line.strip_prefix("- ").unwrap_or(line)) == "link" => {
-            match line[close + 1..].starts_with(" url=") {
-                true => &line[..=close],
-                false => line,
-            }
-        }
+        // Only a link has an address.
+        Some((_, close, _)) if line[close + 1..].starts_with(" url=") => &line[..=close],
         _ => line,
     }
 }

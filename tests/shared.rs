@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+mod elsewhere;
+use elsewhere::Elsewhere;
+
 fn tool_exe() -> String {
     env!("CARGO_BIN_EXE_navigera").to_string()
 }
@@ -39,9 +42,13 @@ impl Drop for Site {
 }
 
 fn site() -> Option<Site> {
+    site_of("interactions_site.py")
+}
+
+fn site_of(script: &str) -> Option<Site> {
     let python = if cfg!(windows) { "python" } else { "python3" };
     let mut child = Command::new(python)
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/interactions_site.py"))
+        .arg(format!("{}/tests/fixtures/{script}", env!("CARGO_MANIFEST_DIR")))
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -225,6 +232,21 @@ fn snapshot_since(done: Instant, s: &Session) -> Option<Value> {
     (u128::from(age) < since).then_some(status)
 }
 
+/// Wait for a storage snapshot taken after `done` that missed `missed` tabs. On
+/// a loaded machine a tab can be slower than a snapshot waits for it, and after
+/// a few such misses the session tries no more until its next command: give it
+/// one now and then.
+fn snapshot_missing(missed: u64, done: Instant, s: &Session) {
+    let mut asked = Instant::now();
+    eventually(&format!("a storage snapshot that missed {missed} tab(s)"), Duration::from_secs(20), || {
+        if asked.elapsed() > Duration::from_secs(4) {
+            s.ok(&["eval", "1"]);
+            asked = Instant::now();
+        }
+        snapshot_since(done, s).is_some_and(|status| status["storage_snapshot_missed_tabs"] == missed)
+    });
+}
+
 /// Wait until `f` holds, or fail with `what`.
 fn eventually(what: &str, within: Duration, mut f: impl FnMut() -> bool) {
     let deadline = Instant::now() + within;
@@ -370,11 +392,9 @@ fn a_killed_shared_browser_is_relaunched_and_sessions_carry_on() {
     let b_done = Instant::now();
     // The storage snapshot is taken once a session has been idle for 1 s
     // (a slow runner takes longer; `status` does not count as a command):
-    // wait for one newer than each session's last command.
+    // wait for one of every tab, newer than each session's last command.
     for (s, done) in [(&a, a_done), (&b, b_done)] {
-        eventually("a storage snapshot after the last command", Duration::from_secs(20), || {
-            snapshot_since(done, s).is_some()
-        });
+        snapshot_missing(0, done, s);
     }
     let pids = browser.wait_browsers(1, Duration::from_secs(5));
     assert_eq!(pids.len(), 1);
@@ -452,19 +472,14 @@ fn a_tab_the_storage_snapshot_cannot_read_keeps_its_last_localstorage() {
     a.ok(&["goto", &format!("{other}/download")]);
     a.ok(&["eval", "localStorage.setItem('who', 'a'); 1"]);
     a.ok(&["tab-new", &format!("{}/download", site.url)]);
-    let snapshot_after = |done: Instant| {
-        eventually("a storage snapshot after the last command", Duration::from_secs(20), || {
-            snapshot_since(done, &a).is_some()
-        });
-    };
-    snapshot_after(Instant::now());
+    // What is kept later comes from a snapshot that read both tabs.
+    snapshot_missing(0, Instant::now(), &a);
     // Tab 0 runs a script for longer than every try of the next snapshot
     // waits on it, starting once tab 1 is active again.
     a.ok(&["tab-select", "0"]);
     a.ok(&["eval", "setTimeout(() => { const t = Date.now(); while (Date.now() - t < 15000); }, 500); 1"]);
     a.ok(&["tab-select", "1"]);
-    snapshot_after(Instant::now());
-    assert_eq!(a.ok(&["status"])["storage_snapshot_missed_tabs"], 1);
+    snapshot_missing(1, Instant::now(), &a);
     let pids = browser.wait_browsers(1, Duration::from_secs(5));
     kill(pids[0]);
     std::thread::sleep(Duration::from_millis(300));
@@ -488,16 +503,11 @@ fn a_cleared_origin_no_tab_shows_is_not_restored() {
     let other = site.url.replace("127.0.0.1", "localhost");
     a.ok(&["goto", &format!("{}/download", site.url)]);
     a.ok(&["eval", "localStorage.setItem('token', 't'); 1"]);
-    let snapshot_after = |done: Instant| {
-        eventually("a storage snapshot of every tab after that", Duration::from_secs(20), || {
-            snapshot_since(done, &a).is_some_and(|status| status["storage_snapshot_missed_tabs"] == 0)
-        });
-    };
-    snapshot_after(Instant::now());
+    snapshot_missing(0, Instant::now(), &a);
     // Cleared and gone in one go: no snapshot between the two.
     a.ok(&["eval", "localStorage.clear(); 1"]);
     a.ok(&["goto", &format!("{other}/download")]);
-    snapshot_after(Instant::now());
+    snapshot_missing(0, Instant::now(), &a);
     let pids = browser.wait_browsers(1, Duration::from_secs(5));
     kill(pids[0]);
     std::thread::sleep(Duration::from_millis(300));
@@ -521,10 +531,7 @@ fn a_storage_snapshot_that_missed_a_tab_is_tried_again() {
     a.ok(&["eval", "localStorage.setItem('who', 'a'); 1"]);
     a.ok(&["tab-new", &format!("{}/download", site.url)]);
     a.ok(&["eval", "localStorage.setItem('gone', 'yes'); 1"]);
-    let snapshot_after = |done: Instant| {
-        eventually("a storage snapshot after that", Duration::from_secs(20), || snapshot_since(done, &a).is_some());
-    };
-    snapshot_after(Instant::now());
+    snapshot_missing(0, Instant::now(), &a);
     // Tab 1's origin now holds nothing; tab 0 writes a new value and is
     // busy for 1.5 s from 0.5 s on: the first try (1 s after the last
     // command) misses it, a later one reads it.
@@ -538,7 +545,8 @@ fn a_storage_snapshot_that_missed_a_tab_is_tried_again() {
     let done = Instant::now();
     a.ok(&["tab-select", "1"]);
     // A snapshot taken while tab 0 was busy says it missed a tab; wait for
-    // one that read every tab (a try that came after the script ended).
+    // one that read every tab (a try that came after the script ended). With
+    // no command meanwhile, which would start the tries anew.
     eventually("a storage snapshot of every tab after that", Duration::from_secs(20), || {
         snapshot_since(done, &a).is_some_and(|status| status["storage_snapshot_missed_tabs"] == 0)
     });
@@ -755,4 +763,183 @@ fn a_host_nobody_can_reach_closes_and_leaves_the_next_hosts_files() {
     let c = start("c");
     assert_eq!(c.sessions_on_browser(), "shared (2 sessions)");
     assert_eq!(browser.browsers().len(), 1, "one browser for b and c");
+}
+
+/// What a session had set is still set after a crash: its routes, or a test
+/// with a mocked API would go on against the live one, its credentials and
+/// its answer to dialogs. Stored state comes back as the page last had it,
+/// not as `state load` first gave it: newer, or cleared by a sign-out, also
+/// on a site that no tab is on any more. A site not opened yet gets its own.
+#[test]
+fn a_crash_keeps_what_the_session_had_set() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let browser = Browser::new("settings", 5);
+    let s = browser.start("s", &[]);
+    let page = format!("{}/effects", site.url);
+    let second = page.replace("127.0.0.1", "localhost");
+    let signed_out = page.replace("127.0.0.1", "third.localhost");
+    let left = page.replace("127.0.0.1", "fourth.localhost");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("state.json").display().to_string();
+    let origin = |url: &str| url.trim_end_matches("/effects").to_string();
+    let item = |value: &str| serde_json::json!([{ "name": "token", "value": value }]);
+    let state = serde_json::json!({ "cookies": [], "origins": [
+        { "origin": origin(&page), "localStorage": item("first") },
+        { "origin": origin(&second), "localStorage": item("second site") },
+        { "origin": origin(&signed_out), "localStorage": item("signed in") },
+        { "origin": origin(&left), "localStorage": item("signed in there") },
+    ] });
+    std::fs::write(&file, state.to_string()).unwrap();
+    s.ok(&["state", "load", &file]);
+    s.ok(&["route", "**/api/*", "--body", "mocked"]);
+    s.ok(&["dialog", "--accept", "--prompt-text", "Ada"]);
+    s.ok(&["set", "timezone", "Asia/Tokyo"]);
+    s.ok(&["goto", &left]);
+    assert_eq!(s.ok(&["eval", "localStorage.token"]), "signed in there");
+    s.ok(&["eval", "localStorage.clear(); 1"]);
+    snapshot_missing(0, Instant::now(), &s);
+    s.ok(&["goto", &page]);
+    assert_eq!(s.ok(&["init-script"]), "(no init scripts)", "stored state is not the user's script");
+    s.ok(&["eval", "localStorage.token = 'newest'; 1"]);
+    s.ok(&["tab-new", &signed_out]);
+    assert_eq!(s.ok(&["eval", "localStorage.token"]), "signed in");
+    s.ok(&["eval", "localStorage.clear(); 1"]);
+    s.ok(&["tab-select", "0"]);
+    snapshot_missing(0, Instant::now(), &s);
+    kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
+    std::thread::sleep(Duration::from_millis(300));
+    let (success, r) = after_crash(&s, &["eval", "localStorage.token"]);
+    assert!(success && r["recovered"].is_object(), "{r}");
+    assert_eq!(r["result"], "newest", "{r}");
+    let now = "(async () => [await (await fetch('/api/x')).text(), prompt('who?'), \
+               Intl.DateTimeFormat().resolvedOptions().timeZone])()";
+    assert_eq!(s.ok(&["eval", now]), serde_json::json!(["mocked", "Ada", "Asia/Tokyo"]));
+    s.ok(&["tab-select", "1"]);
+    assert_eq!(s.ok(&["eval", "localStorage.token ?? 'none'"]), "none", "the sign-out holds");
+    s.ok(&["tab-close"]);
+    s.ok(&["goto", &second]);
+    assert_eq!(s.ok(&["eval", "localStorage.token"]), "second site");
+    s.ok(&["goto", &left]);
+    assert_eq!(
+        s.ok(&["eval", "localStorage.token ?? 'none'"]),
+        "none",
+        "nor does one on a site left since come undone"
+    );
+    // A clean slate has none of it left, and keeps the settings.
+    s.ok(&["reset"]);
+    s.ok(&["goto", &page]);
+    assert_eq!(s.ok(&["eval", "localStorage.token ?? 'none'"]), "none");
+    assert_eq!(s.ok(&["eval", now]), serde_json::json!(["mocked", "Ada", "Asia/Tokyo"]));
+}
+
+/// Sessions with a list (`--allow-domains`) share a browser of theirs, each
+/// kept to its own list by every way out of a page, and a crash of that
+/// browser changes nothing about it.
+#[test]
+fn sessions_with_lists_keep_to_them_side_by_side_and_after_a_crash() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let browser = Browser::new("lists", 5);
+    let a = browser.start("a", &["--allow-domains", "127.0.0.1"]);
+    let b = browser.start("b", &["--allow-domains", "localhost"]);
+    let plain = browser.start("plain", &[]);
+    let (page, by_name) = (format!("{}/effects", site.url), site.url.replace("127.0.0.1", "localhost") + "/effects");
+    let each_keeps_to_its_list = |when: &str| {
+        for (s, home, theirs, away) in [(&a, &page, "127.0.0.1", "localhost"), (&b, &by_name, "localhost", "127.0.0.1")]
+        {
+            // Listeners of their own for each: what one session may send
+            // comes late too (QUIC repeats itself).
+            let (theirs, away) = (Elsewhere::at(theirs), Elsewhere::at(away));
+            s.ok(&["goto", home]);
+            s.ok(&["eval", away.script()]);
+            s.ok(&["eval", theirs.script()]);
+            theirs.arrivals_with(&["websocket", "webrtc turn", "shared worker"]);
+            assert_eq!(away.arrivals(), Vec::<&str>::new(), "{when}: {home}");
+        }
+        assert!(a.fails(&["goto", &by_name]).contains("refused by --allow-domains"), "{when}");
+    };
+    each_keeps_to_its_list("side by side");
+    // The control: a session without a list does reach another site.
+    let anywhere = Elsewhere::at("127.0.0.1");
+    plain.ok(&["goto", &by_name]);
+    plain.ok(&["eval", anywhere.script()]);
+    anywhere.arrivals_with(&["websocket", "webrtc stun", "webrtc turn", "webtransport", "shared worker"]);
+
+    assert_eq!(browser.wait_browsers(2, Duration::from_secs(5)).len(), 2, "one for the lists, one for the rest");
+    let listed = processes().into_iter().find(|(_, cmd)| {
+        cmd.contains(&browser.marker) && !cmd.contains("--type=") && cmd.contains("--webrtc-ip-handling-policy=")
+    });
+    kill(listed.expect("the browser of the sessions with lists").0);
+    std::thread::sleep(Duration::from_millis(300));
+    for s in [&a, &b] {
+        let (success, r) = after_crash(s, &["eval", "1"]);
+        assert!(success && r["recovered"].is_object(), "{r}");
+    }
+    each_keeps_to_its_list("after the crash");
+}
+
+/// The page requests that `newtab_site.py` had since the last look, without
+/// the browser's name and the user.
+fn pages_asked_for(site: &Site) -> Vec<String> {
+    let log = ureq::get(format!("{}/log", site.url)).call().unwrap().body_mut().read_to_string().unwrap();
+    let log: Vec<String> = serde_json::from_str(&log).unwrap();
+    log.iter().map(|line| line.split(' ').take(2).collect::<Vec<_>>().join(" ")).collect()
+}
+
+/// The browser holds every new tab while a session wants its own held. Each
+/// is let go by its own session or by the host, never by one that hangs.
+#[cfg(unix)]
+#[test]
+fn a_session_that_hangs_holds_no_tab_of_another() {
+    let (true, Some(site)) = (chrome(), site_of("newtab_site.py")) else { return };
+    let browser = Browser::new("hangs", 5);
+    let [stopped, other, plain] = ["stopped", "other", "plain"].map(|name| browser.start(name, &[]));
+    stopped.ok(&["set", "headers", "X-Mine: stopped"]);
+    other.ok(&["set", "headers", "X-Mine: other"]);
+    for s in [&stopped, &other, &plain] {
+        s.ok(&["goto", &site.url]);
+    }
+    let server = processes().into_iter().find(|(_, cmd)| cmd.contains(&stopped.sock) && cmd.contains(" serve"));
+    let server = server.expect("the session's server").0.to_string();
+    let signal = |name: &str| assert!(Command::new("kill").args([name, &server]).status().unwrap().success());
+    // It hangs before its page opens a tab.
+    stopped.ok(&["click", "--text", "later"]);
+    signal("-STOP");
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut asked = Vec::new();
+    for s in [&other, &plain] {
+        s.ok(&["click", "--text", "link"]);
+        assert_eq!(s.ok(&["title"]), "page");
+        s.ok(&["tab-new", &format!("{}/page?new", site.url)]);
+        assert_eq!(s.ok(&["title"]), "page");
+        asked.append(&mut pages_asked_for(&site));
+    }
+    signal("-CONT");
+    assert_eq!(asked, ["/page?link other", "/page?new other", "/page?link None", "/page?new None"]);
+    // It goes on where it was, and its tab with its settings.
+    eventually("the tab of the session that hung", Duration::from_secs(10), || stopped.ok(&["title"]) == "page");
+    assert_eq!(pages_asked_for(&site), ["/page?later stopped"]);
+}
+
+/// The browser that replaces a crashed one holds new tabs too, and so does a
+/// session's new context.
+#[test]
+fn a_new_tab_has_the_settings_after_a_crash_and_a_reset() {
+    let (true, Some(site)) = (chrome(), site_of("newtab_site.py")) else { return };
+    let browser = Browser::new("tabs", 5);
+    let s = browser.start("s", &[]);
+    s.ok(&["set", "headers", "X-Mine: kept"]);
+    s.ok(&["goto", &site.url]);
+    kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
+    std::thread::sleep(Duration::from_millis(300));
+    let (success, r) = after_crash(&s, &["title"]);
+    assert!(success && r["recovered"].is_object(), "{r}");
+    for (reset, mine) in [(&[][..], "kept"), (&["reset"], "kept"), (&["reset", "--all"], "None")] {
+        if !reset.is_empty() {
+            s.ok(reset);
+            s.ok(&["goto", &site.url]);
+        }
+        s.ok(&["click", "--text", "link"]);
+        assert_eq!(s.ok(&["title"]), "page");
+        assert_eq!(pages_asked_for(&site), [format!("/page?link {mine}")], "{reset:?}");
+    }
 }

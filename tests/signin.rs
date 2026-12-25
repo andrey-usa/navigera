@@ -1,0 +1,473 @@
+//! Sites that ask for a name and a password before they show a page
+//! (`tests/fixtures/signin_site.py`): the login goes to the site it is for,
+//! as the user it names, once if it is wrong, and stands in no answer.
+
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+
+use serde_json::{json, Value};
+
+/// ada's password as the site knows it, as an address has it, and as a
+/// header says it.
+const PASSWORD: [&str; 3] = ["l@ve:1/2", "l%40ve%3A1%2F2", "YWRhOmxAdmU6MS8y"];
+
+fn chrome() -> bool {
+    let found = navigera::browser::resolve_executable_for(None, true).is_some();
+    assert!(
+        found || std::env::var_os("NAVIGERA_REQUIRE_BROWSER").is_none(),
+        "NAVIGERA_REQUIRE_BROWSER is set but no Chrome/Chromium was found"
+    );
+    found
+}
+
+struct Site {
+    child: Child,
+    port: String,
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Site {
+    fn start() -> Option<Site> {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/signin_site.py");
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let mut child = Command::new(python).arg(script).stdout(Stdio::piped()).spawn().ok()?;
+        let mut line = String::new();
+        BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
+        let port = line.trim().rsplit_once(':')?.1.to_string();
+        Some(Site { child, port })
+    }
+
+    /// An address on 127.0.0.1, `login` (`ada:pw@`) in it.
+    fn at(&self, login: &str, path: &str) -> String {
+        format!("http://{login}127.0.0.1:{}{path}", self.port)
+    }
+
+    /// The same server under its other name: another site.
+    fn other(&self, path: &str) -> String {
+        format!("http://localhost:{}{path}", self.port)
+    }
+
+    /// Who came as whom since the last look.
+    fn seen(&self) -> Vec<String> {
+        let body = ureq::get(self.at("", "/log")).call().unwrap().body_mut().read_to_string().unwrap();
+        serde_json::from_str(&body).unwrap()
+    }
+
+    /// The same once `last` came (a page's script may still be asking).
+    fn seen_until(&self, last: &str) -> Vec<String> {
+        let mut seen = self.seen();
+        for _ in 0..100 {
+            if seen.iter().any(|s| s == last) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            seen.extend(self.seen());
+        }
+        seen
+    }
+}
+
+struct Session {
+    dir: tempfile::TempDir,
+    traced: bool,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.output(&["quit"], "json");
+    }
+}
+
+impl Session {
+    fn start(args: &[&str]) -> Session {
+        let s = Session { dir: tempfile::tempdir().unwrap(), traced: false };
+        s.ok(&[&["start"], args].concat());
+        s
+    }
+
+    /// One whose commands to the browser are kept, one per line (CI has
+    /// one file for all the others).
+    fn traced() -> Session {
+        let s = Session { dir: tempfile::tempdir().unwrap(), traced: true };
+        s.ok(&["start"]);
+        s
+    }
+
+    /// What it sent so far.
+    fn sent(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("sent.jsonl")).unwrap()
+    }
+
+    /// Everything a command prints, and whether it went well.
+    fn output(&self, args: &[&str], format: &str) -> (bool, String, String) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_navigera"));
+        command.arg("--session").arg(self.dir.path().join("s.sock")).args(args);
+        command.env("NAVIGERA_OUTPUT", format).stdin(Stdio::null());
+        if self.traced {
+            command.env("NAVIGERA_CDP_TRACE", self.dir.path().join("sent.jsonl"));
+        }
+        let out = command.output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let (out, success) = ((text(&out.stdout), text(&out.stderr)), out.status.success());
+        assert!(!out.1.contains("--output takes"), "{format} is no format: {}", out.1);
+        (success, out.0, out.1)
+    }
+
+    fn run(&self, args: &[&str]) -> (bool, Value) {
+        let (success, out, err) = self.output(args, "json");
+        (success, serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("{args:?}: {out}{err}")))
+    }
+
+    fn ok(&self, args: &[&str]) -> Value {
+        let (success, r) = self.run(args);
+        assert!(success, "{args:?} failed: {r}");
+        r["result"].clone()
+    }
+
+    fn fails(&self, args: &[&str]) -> String {
+        let (success, r) = self.run(args);
+        assert!(!success, "{args:?} should fail: {r}");
+        r["error"].as_str().unwrap().to_string()
+    }
+
+    /// Open a page behind the login: who it greets, and whom its script is.
+    fn open(&self, url: &str) -> String {
+        self.ok(&["goto", url]);
+        self.greeting()
+    }
+
+    fn greeting(&self) -> String {
+        self.ok(&["wait", "--text", "the page is"]);
+        let text = "document.querySelector('h1').innerText + ', ' + document.querySelector('#api').innerText";
+        self.ok(&["eval", text]).as_str().unwrap().to_string()
+    }
+}
+
+const ADA: &str = "Hello ada, the page is ada";
+const BOB: &str = "Hello bob, the page is bob";
+
+/// The page works with a login in its address, its own requests too, and no
+/// answer, log or file has the password.
+#[test]
+fn a_login_in_the_address() {
+    let (Some(site), true) = (Site::start(), chrome()) else { return };
+    let s = Session::traced();
+    let ada = format!("ada:{}@", PASSWORD[1]);
+    assert_eq!(s.open(&site.at(&ada, "/")), ADA);
+    assert_eq!(site.seen_until("127.0.0.1 /api ada"), ["127.0.0.1 / none", "127.0.0.1 / ada", "127.0.0.1 /api ada"]);
+    assert_eq!(s.ok(&["url"])["url"], site.at("", "/"));
+    // An action to run again needs the login: a mark says that it had one.
+    let first = s.ok(&["history"])["history"][0].clone();
+    assert_eq!((&first["secret"], &first["command"]["url"]), (&json!(true), &json!(site.at("***@", "/"))), "{first}");
+    // The browser has it now, for new tabs too.
+    assert_eq!(s.open(&site.at("", "/two")), ADA);
+    s.ok(&["click", "--role", "link"]);
+    assert_eq!(s.greeting(), ADA);
+    assert_eq!(s.ok(&["tab-list"])["tabs"].as_array().unwrap().len(), 2);
+    let api = site.at("", "/api");
+    let r = s.ok(&["http", &api, "--as-json"]);
+    assert_eq!((&r["body"], &r["login_sent"]), (&json!(r#"{"user": "ada"}"#), &json!(true)), "{r}");
+    s.ok(&["tab-new", &site.at(&ada, "/three")]);
+    assert_eq!(s.greeting(), ADA);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (state, har) = (dir.path().join("state.json"), dir.path().join("all.har"));
+    let (state, har) = (state.to_str().unwrap(), har.to_str().unwrap());
+    let here = site.at(&ada, "/");
+    let nobody = format!("{ada}127.0.0.1:1");
+    let there = format!("http://{nobody}/");
+    let steps = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(steps.path(), format!("goto {there}\nset credentials ada {}", PASSWORD[0])).unwrap();
+    let asked = [
+        vec!["goto", &nobody],
+        vec!["goto", &there],
+        vec!["open", &there],
+        vec!["tab-new", &there],
+        vec!["http", &nobody],
+        vec!["http", &there],
+        vec!["batch", steps.path().to_str().unwrap(), "--keep-going"],
+        vec!["set", "credentials", "ada", PASSWORD[0]],
+        vec!["set", "credentials", "ada", PASSWORD[0], "x", "y"],
+        vec!["goto", &here],
+        vec!["ax"],
+        vec!["url"],
+        vec!["tab-list"],
+        vec!["status"],
+        vec!["network"],
+        vec!["network", "1"],
+        vec!["network", "2"],
+        vec!["history"],
+        vec!["console"],
+        vec!["state", "save", state],
+        vec!["network", "--har", har],
+    ];
+    for command in &asked {
+        for format in ["json", "raw", "compact"] {
+            let (_, out, err) = s.output(command, format);
+            for password in PASSWORD {
+                assert!(!out.contains(password) && !err.contains(password), "{command:?} ({format}): {out}{err}");
+            }
+        }
+    }
+    for file in [state, har] {
+        assert!(std::path::Path::new(file).exists(), "{file}");
+    }
+    // A `/` in a password makes the name the host: that is said, not tried.
+    for command in ["goto", "http"] {
+        let error = s.fails(&[command, &site.at("ada:l/ve@", "/")]);
+        assert!(error.contains("%2F") && !error.contains("l/ve"), "{command}: {error}");
+    }
+    let mut files = 0;
+    for file in std::fs::read_dir(s.dir.path()).unwrap().chain(std::fs::read_dir(dir.path()).unwrap()) {
+        let file = file.unwrap().path();
+        let Ok(bytes) = std::fs::read(&file) else { continue };
+        let text = String::from_utf8_lossy(&bytes);
+        let told = text.lines().find(|line| PASSWORD.iter().any(|p| line.contains(p)));
+        assert_eq!(told, None, "{} has the password", file.display());
+        files += 1;
+    }
+    assert!(files >= 4 && s.sent().contains("Fetch.continueWithAuth"), "its log, what it sent and saved: {files}");
+    let (_, requests, _) = s.output(&["network"], "compact");
+    assert!(requests.contains("200 Document / "), "those commands had something to tell: {requests}");
+}
+
+/// A second login is a second user, whatever the first page of it is.
+#[test]
+fn another_login_is_another_user() {
+    let (Some(site), true) = (Site::start(), chrome()) else { return };
+    let s = Session::start(&[]);
+    let (ada, bob) = (format!("ada:{}@", PASSWORD[1]), "bob:pw-of-bob@");
+    assert_eq!(s.open(&site.at(&ada, "/")), ADA);
+    // A page for everyone says nothing about who it was.
+    s.ok(&["goto", &site.at(bob, "/open")]);
+    assert_eq!(s.open(&site.at("", "/two")), BOB);
+    assert_eq!(s.open(&site.at("", "/")), BOB, "where the site asked before");
+    assert_eq!(s.open(&site.at("", "/two")), BOB);
+    s.ok(&["click", "--role", "link"]);
+    assert_eq!(s.greeting(), BOB, "in a new tab");
+    // From now on the browser is bob: no request goes twice.
+    site.seen();
+    assert_eq!(s.open(&site.at("", "/two")), BOB);
+    assert_eq!(site.seen_until("127.0.0.1 /api bob"), ["127.0.0.1 /two bob", "127.0.0.1 /api bob"]);
+    s.ok(&["set", "credentials", "ada", PASSWORD[0]]);
+    assert_eq!(s.open(&site.at("", "/")), ADA);
+    // The other kind of question (Digest).
+    assert_eq!(s.open(&site.at(&ada, "/digest/")), "Hello ada (digest), the page is ada (digest)");
+    assert_eq!(s.open(&site.at(bob, "/digest/")), "Hello bob (digest), the page is bob (digest)");
+}
+
+/// What to do is said when a site asks, and a wrong login goes out once.
+#[test]
+fn a_site_that_asks_and_one_that_refuses() {
+    let (Some(site), true) = (Site::start(), chrome()) else { return };
+    let s = Session::start(&[]);
+    let said = |args: &[&str]| {
+        let (_, r) = s.run(args);
+        r.to_string()
+    };
+    let hint = format!("set credentials <user> <password> {}`", site.at("", ""));
+    for path in ["/", "/empty"] {
+        let r = said(&["goto", &site.at("", path)]);
+        assert!(r.contains("asks for a name and password") && r.contains(&hint), "{r}");
+    }
+    let r = said(&["goto", &site.other(&format!("/open?<a href={}>x</a>", site.at("", "/empty")))]);
+    assert!(!r.contains("name and password"), "{r}");
+    site.seen_until("localhost /open none");
+    let wrong = site.at("ada:nope@", "/");
+    let r = said(&["goto", &wrong]);
+    assert!(r.contains("refused the name and password given") && !r.contains("nope"), "{r}");
+    assert_eq!(site.seen_until("127.0.0.1 / wrong"), ["127.0.0.1 / none", "127.0.0.1 / wrong"]);
+    s.ok(&["set", "credentials", "ada", "nope"]);
+    let r = said(&["goto", &site.at("", "/two")]);
+    assert!(r.contains("refused the name and password given"), "{r}");
+    assert_eq!(site.seen_until("127.0.0.1 /two wrong"), ["127.0.0.1 /two none", "127.0.0.1 /two wrong"]);
+    // The right one still gets in.
+    s.ok(&["set", "credentials", "ada", PASSWORD[0]]);
+    assert_eq!(s.open(&site.at("", "/")), ADA);
+    // And a wrong one after it: said the same way, on any page.
+    for path in ["/", "/two"] {
+        s.ok(&["set", "credentials", "ada", PASSWORD[0]]);
+        assert_eq!(s.open(&site.at("", "/")), ADA);
+        site.seen();
+        let r = said(&["goto", &site.at("ada:nope@", path)]);
+        assert!(r.contains("refused the name and password given") && !r.contains("nope"), "{path}: {r}");
+        let seen = site.seen_until(&format!("127.0.0.1 {path} wrong"));
+        assert_eq!(seen.iter().filter(|s| s.ends_with("wrong")).count(), 1, "{path}: {seen:?}");
+    }
+    // A page of the site that says 401 for reasons of its own.
+    s.ok(&["route", "*/two", "--status", "401", "--body", "<title>Expired</title>"]);
+    let r = said(&["goto", &site.at("", "/two")]);
+    assert!(r.contains("401") && !r.contains("set credentials") && !r.contains("refused"), "{r}");
+}
+
+/// A login is for its own site: not for where that one redirects to, nor
+/// for another site that asks.
+#[test]
+fn a_login_is_for_its_own_site() {
+    let (Some(site), true) = (Site::start(), chrome()) else { return };
+    let s = Session::start(&[]);
+    let (ada, port) = (format!("ada:{}@", PASSWORD[1]), &site.port);
+    assert_eq!(s.open(&site.at(&ada, "/")), ADA);
+    site.seen();
+    s.run(&["goto", &site.at("", &format!("/to?{}", site.other("/")))]);
+    assert_eq!(site.seen_until("localhost / none"), ["127.0.0.1 /to ada", "localhost / none"]);
+    s.run(&["http", &site.at("", &format!("/to?{}", site.other("/api")))]);
+    assert_eq!(site.seen_until("localhost /api none"), ["127.0.0.1 /to ada", "localhost /api none"]);
+    // In a tab of its own: Chrome loads the page of another site that comes
+    // after one that asked a second time.
+    s.ok(&["tab-new"]);
+    // The same name for a frame, a site of its own process; and a script
+    // there that asks the first site without credentials gets nobody's.
+    let r = s.ok(&["set", "credentials", "bob", "pw-of-bob", &format!("localhost:{port}")]);
+    assert_eq!(r, json!({ "credentials": "set", "site": format!("http://localhost:{port}") }));
+    let api = site.at("", "/api");
+    let page = format!("<iframe src={}></iframe><script>fetch('{api}')</script>", site.other("/two"));
+    s.ok(&["goto", &site.at("", &format!("/open?{page}"))]);
+    let mut seen = site.seen_until("localhost /api bob");
+    seen.retain(|s| s.starts_with("localhost"));
+    assert_eq!(seen, ["localhost /two none", "localhost /two bob", "localhost /api bob"]);
+    let page = format!("<img src={}><script>fetch('{api}')</script>", site.at("", "/img"));
+    s.ok(&["goto", &site.other(&format!("/open?{page}"))]);
+    let mut seen = [site.seen_until("127.0.0.1 /img ada"), site.seen_until("127.0.0.1 /api none")].concat();
+    seen.sort();
+    seen.dedup();
+    assert!(!seen.iter().any(|s| s == "127.0.0.1 /api ada" || s == "127.0.0.1 /api bob"), "{seen:?}");
+}
+
+/// What `set credentials` and a clean slate do to a login.
+#[test]
+fn credentials_off_and_reset() {
+    let (Some(site), true) = (Site::start(), chrome()) else { return };
+    let s = Session::traced();
+    s.ok(&["set", "credentials", "ada", PASSWORD[0]]);
+    assert_eq!(s.ok(&["set", "credentials", "off"]), json!({ "credentials": "off" }), "it wasn't used");
+    s.ok(&["set", "credentials", "ada", PASSWORD[0]]);
+    assert_eq!(s.open(&site.at("", "/")), ADA);
+    assert_eq!(s.open(&site.other("/")), ADA, "any site that asks");
+    s.ok(&["reset"]);
+    assert_eq!(s.open(&site.at("", "/")), ADA, "a setting, like the others");
+    let r = s.ok(&["set", "credentials", "off"]);
+    assert!(r["note"].as_str().unwrap().contains("until `reset`"), "{r}");
+    s.ok(&["reset"]);
+    let (_, r) = s.run(&["goto", &site.at("", "/")]);
+    assert!(r.to_string().contains("asks for a name and password"), "{r}");
+    // One for a site stays as well, also one from an address.
+    assert_eq!(s.open(&site.at(&format!("ada:{}@", PASSWORD[1]), "/")), ADA);
+    s.ok(&["reset"]);
+    assert_eq!(s.open(&site.at("", "/")), ADA);
+    s.ok(&["set", "credentials", "off"]);
+    let before = s.sent().len();
+    s.ok(&["reset"]);
+    let (_, r) = s.run(&["goto", &site.at("", "/")]);
+    assert!(r.to_string().contains("asks for a name and password"), "{r}");
+    // And no request waits for it any more.
+    let sent = s.sent().split_off(before);
+    assert!(sent.contains("Page.navigate") && !sent.contains("Fetch.enable"), "{sent}");
+}
+
+/// The browser that `show` and `hide` start is signed in as this one was.
+#[test]
+fn show_and_hide_keep_the_logins() {
+    if cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_none() {
+        return;
+    }
+    let (Some(site), true) = (Site::start(), chrome()) else { return };
+    let s = Session::start(&[]);
+    s.ok(&["set", "credentials", "ada", PASSWORD[0]]);
+    assert_eq!(s.open(&site.at("bob:pw-of-bob@", "/")), BOB);
+    for to in ["show", "hide"] {
+        s.ok(&[to]);
+        assert_eq!(s.greeting(), BOB, "the page {to} opens again");
+        assert_eq!(s.open(&site.other("/")), ADA, "after {to}, any other site");
+        assert_eq!(s.open(&site.at("", "/two")), BOB, "after {to}");
+    }
+}
+
+/// The light browsers: Lightpanda and Moli ask, and remember no login;
+/// Obscura doesn't ask, nor say whose script a request comes from.
+fn signs_in_on(engine: &str) {
+    let binary = std::env::var_os(format!("{}_BIN", engine.to_uppercase())).map(std::path::PathBuf::from);
+    let on_path = || std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(engine)).find(|p| p.is_file());
+    let required = std::env::var_os(format!("NAVIGERA_REQUIRE_{}", engine.to_uppercase())).is_some();
+    if binary.filter(|p| p.is_file()).or_else(on_path).is_none() {
+        assert!(!required, "NAVIGERA_REQUIRE_* is set but no {engine} binary was found");
+        return;
+    }
+    let Some(site) = Site::start() else { return };
+    let s = Session::start(&["--engine", engine]);
+    let scripts_too = engine != "obscura";
+    let greets = |user: &str| {
+        s.ok(&["wait", "--text", &format!("Hello {user}")]);
+        if scripts_too {
+            s.ok(&["wait", "--text", &format!("the page is {user}")]);
+        }
+    };
+    let ada = format!("ada:{}@", PASSWORD[1]);
+    s.ok(&["goto", &site.at(&ada, "/")]);
+    greets("ada");
+    s.ok(&["goto", &site.at("", "/two")]);
+    greets("ada");
+    for command in
+        [&["network"][..], &["network", "1"], &["network", "2"], &["history"], &["tab-list"], &["url"], &["ax"]]
+    {
+        let (_, out, err) = s.output(command, "compact");
+        assert!(!PASSWORD.iter().any(|p| out.contains(p) || err.contains(p)), "[{engine}] {command:?}: {out}{err}");
+    }
+    s.ok(&["goto", &site.at("bob:pw-of-bob@", "/")]);
+    greets("bob");
+    site.seen();
+    // Another site gets nothing, and neither does its script.
+    s.run(&["goto", &site.at("", &format!("/to?{}", site.other("/")))]);
+    assert!(site.seen_until("localhost / none").iter().all(|s| !s.starts_with("localhost") || s == "localhost / none"));
+    s.ok(&["goto", &site.other(&format!("/open?<script>fetch('{}')</script>", site.at("", "/api")))]);
+    assert!(!site.seen_until("127.0.0.1 /api none").iter().any(|s| s == "127.0.0.1 /api bob"), "[{engine}]");
+    // A wrong password goes out once.
+    let (_, r) = s.run(&["goto", &site.at("ada:nope@", "/")]);
+    assert!(r.to_string().contains("refused the name and password given"), "[{engine}] {r}");
+    let seen = site.seen_until("127.0.0.1 / wrong");
+    assert_eq!(seen.iter().filter(|s| s.ends_with("wrong")).count(), 1, "[{engine}] {seen:?}");
+    // A login for any site.
+    if scripts_too {
+        s.ok(&["set", "credentials", "ada", PASSWORD[0]]);
+    } else {
+        let r = s.fails(&["set", "credentials", "ada", PASSWORD[0]]);
+        assert!(r.contains("<site>") && !r.contains(PASSWORD[0]), "{r}");
+        s.ok(&["set", "credentials", "ada", PASSWORD[0], &site.other("")]);
+    }
+    s.ok(&["goto", &site.other("/")]);
+    greets("ada");
+}
+
+#[test]
+fn signs_in_on_lightpanda() {
+    signs_in_on("lightpanda");
+}
+
+#[test]
+fn signs_in_on_moli() {
+    signs_in_on("moli");
+}
+
+#[test]
+fn signs_in_on_obscura() {
+    signs_in_on("obscura");
+}
+
+/// The list of sites comes first, and the refusal names no password.
+#[test]
+fn with_allow_domains() {
+    let (Some(site), true) = (Site::start(), chrome()) else { return };
+    let s = Session::start(&["--allow-domains", "127.0.0.1"]);
+    let ada = format!("ada:{}@", PASSWORD[1]);
+    assert_eq!(s.open(&site.at(&ada, "/")), ADA);
+    let refused = s.fails(&["goto", &site.other("/").replace("localhost", &format!("{ada}localhost"))]);
+    assert!(refused.contains("--allow-domains") && !refused.contains(PASSWORD[1]), "{refused}");
+    assert_eq!(s.open(&site.at("bob:pw-of-bob@", "/")), BOB);
+    assert!(!site.seen_until("127.0.0.1 /api bob").iter().any(|s| s.starts_with("localhost")));
+}

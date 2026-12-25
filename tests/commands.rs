@@ -7,7 +7,7 @@
 //! `NAVIGERA_REQUIRE_BROWSER=1` / `NAVIGERA_REQUIRE_LIGHTPANDA=1` turn a
 //! missing one into a failure.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
@@ -64,7 +64,14 @@ impl Drop for Site {
 }
 
 fn edge_site() -> Option<Site> {
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/edge_site.py");
+    site(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/edge_site.py"))
+}
+
+fn again_site() -> Option<Site> {
+    site(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/again_site.py"))
+}
+
+fn site(script: &str) -> Option<Site> {
     let mut child =
         Command::new(python()).args([script, "0"]).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().ok()?;
     let mut line = String::new();
@@ -150,6 +157,29 @@ impl Agent {
         assert_eq!(r["ok"], false, "[{}] {args:?} should fail: {r}", self.engine);
         r["error"].as_str().unwrap_or_default().to_string()
     }
+
+    /// What an agent reads: the default output, and the notes beside it.
+    fn compact(&self, args: &[&str]) -> (String, Vec<String>) {
+        let out = self.command().env_remove("NAVIGERA_OUTPUT").args(args).stdin(Stdio::null()).output().unwrap();
+        let read = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+        (read(&out.stdout), read(&out.stderr).lines().map(str::to_string).collect())
+    }
+
+    /// The same of `batch`: all it prints, and all it prints beside it.
+    fn batch(&self, steps: &[&str]) -> (String, String) {
+        let mut cmd = self.command();
+        cmd.env_remove("NAVIGERA_OUTPUT").args(["batch", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = cmd.stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all((steps.join("\n") + "\n").as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        (String::from_utf8_lossy(&out.stdout).into(), String::from_utf8_lossy(&out.stderr).into())
+    }
+}
+
+/// The refs on the tree's lines with `what`, from the top.
+fn refs_of(tree: &str, what: &str) -> Vec<String> {
+    let number = |line: &str| line.split("ref=").nth(1)?.split(']').next().map(str::to_string);
+    tree.lines().filter(|line| line.contains(what)).filter_map(number).collect()
 }
 
 impl Drop for Agent {
@@ -257,7 +287,8 @@ fn cookies_storage_pdf_init_scripts_and_routes() {
 
 /// `state save` in one session and `state load` in a fresh one: the cookies
 /// (HttpOnly included) and the page's localStorage come back, in the
-/// `{cookies, origins}` storage-state format.
+/// `{cookies, origins}` storage-state format. They come back once: what the
+/// page removes afterwards, as a sign-out does, stays removed.
 #[test]
 fn state_saved_in_one_session_loads_in_another() {
     let Some(site) = edge_site() else { return };
@@ -285,7 +316,82 @@ fn state_saved_in_one_session_loads_in_another() {
         b.ok(&["goto", &format!("{base}/form")]);
         assert!(b.text(&["cookies", "--values"]).contains("sid=s3cret"), "[{engine}]");
         assert_eq!(b.ok(&["storage", "get", "cart"]), "[1,2]", "[{engine}]");
+        for again in [false, true] {
+            if again {
+                // Into the tab that is on the site: the file's items win.
+                b.ok(&["storage", "set", "cart", "[3]"]);
+                b.ok(&["storage", "set", "theme", "dark"]);
+                b.ok(&["state", "load", file]);
+                assert_eq!(b.ok(&["storage", "get", "cart"]), "[1,2]", "[{engine}]");
+                assert_eq!(b.ok(&["storage", "get", "theme"]), "dark", "[{engine}]");
+            }
+            b.ok(&["eval", "localStorage.clear(); 1"]);
+            b.ok(&["goto", &format!("{base}/form?signed-out")]);
+            assert_eq!(b.ok(&["eval", "localStorage.length"]), 0, "[{engine}] it came back (loaded again: {again})");
+        }
+        if engine == "chrome" {
+            b.ok(&["tab-new", &format!("{base}/form")]);
+            assert_eq!(b.ok(&["eval", "localStorage.length"]), 0, "it came back in a new tab");
+        }
         assert!(b.err(&["state", "load", "/nonexistent/state.json"]).contains("state load"), "[{engine}]");
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// Loaded localStorage waits for the site's first page: one that failed to
+/// open (the server is not up yet) is not it, and one opened with a
+/// password in its address is. A frame that comes before it gets the items
+/// too, and keeps what it changed since.
+#[test]
+fn loaded_storage_waits_for_the_first_page_of_its_site() {
+    for (engine, bin) in engines() {
+        // A port nothing listens on yet.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let home = format!("http://127.0.0.1:{port}");
+        let file = std::env::temp_dir().join(format!("nv-first-{engine}-{}.json", std::process::id()));
+        let file = file.to_str().unwrap();
+        let state =
+            json!({ "origins": [{ "origin": home, "localStorage": [{ "name": "token", "value": "loaded" }] }] });
+        std::fs::write(file, state.to_string()).unwrap();
+        let a = Agent::new("first", engine, bin);
+        a.ok(&["state", "load", file]);
+        a.err(&["goto", &home]);
+
+        let page = "<!doctype html><title>shop</title><script>\
+             if (location.pathname === '/around') {\
+               onmessage = e => { window.token = e.data; };\
+               document.write(`<iframe src=\"http://127.0.0.1:${location.port}/frame\"></iframe>`);\
+             } else if (location.pathname === '/frame') {\
+               parent.postMessage(localStorage.token, '*');\
+               localStorage.token = 'newer';\
+             }</script>";
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    let mut request = BufReader::new(stream.try_clone().unwrap());
+                    while request.read_line(&mut line).is_ok_and(|n| n > 2) {
+                        line.clear();
+                    }
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close";
+                    let _ = write!(stream, "{head}\r\nContent-Length: {}\r\n\r\n{page}", page.len());
+                });
+            }
+        });
+        // Lightpanda has one storage for a site, in a frame or not.
+        if engine == "chrome" {
+            for expected in ["loaded", "newer"] {
+                a.ok(&["goto", &format!("http://localhost:{port}/around?{expected}")]);
+                a.ok(&["wait", "--js", "window.token"]);
+                assert_eq!(a.ok(&["eval", "window.token"]), expected);
+            }
+        }
+        a.ok(&["goto", &home.replace("//", "//ada:pw@")]);
+        assert_eq!(a.ok(&["storage", "get", "token"]), "loaded", "[{engine}]");
+        a.ok(&["eval", "localStorage.clear(); 1"]);
+        a.ok(&["goto", &format!("{home}/signed-out")]);
+        assert_eq!(a.ok(&["eval", "localStorage.length"]), 0, "[{engine}] it came back");
         let _ = std::fs::remove_file(file);
     }
 }
@@ -350,13 +456,13 @@ fn screenshot_of_one_element() {
         assert!(w < 200 && h < 120 && w > 10, "[{engine}] a bare number is a ref: {w}x{h}");
         assert!(a.err(&["screenshot", file, "--full-page", "--selector", "#card"]).contains("not both"));
         // --annotate: each ref outlined and numbered for the capture only.
-        a.ok(&["goto", "data:text/html,<button>One</button> <a href=%23x>Two</a> <input aria-label=Three>"]);
+        a.ok(&["goto", "data:text/html,<button>One</button> <a href=%23x>Two</a> <input aria-label=Three> <input type=checkbox checked aria-label=Four> <button aria-expanded=true>Five</button>"]);
         let before = a.text(&["ax"]);
         a.ok(&["screenshot", file]);
         let plain = std::fs::read(file).unwrap();
         assert!(!blank(&plain), "[{engine}] the page's controls are in the image");
         let r = a.ok(&["screenshot", file, "--annotate"]);
-        assert_eq!(r["refs"], 3, "[{engine}] {r}");
+        assert_eq!(r["refs"], 5, "[{engine}] {r}");
         assert_ne!(std::fs::read(file).unwrap(), plain, "[{engine}] the labels are in the image");
         assert_eq!(a.ok(&["eval", "!!document.getElementById('__nv_marks')"]), false, "[{engine}] and gone after");
         assert_eq!(a.text(&["ax"]), before, "[{engine}] the page reads as before");
@@ -706,7 +812,7 @@ fn http_sends_the_browsers_cookies_and_keeps_what_it_sets() {
         a.ok(&["cookies", "set", "sid", "s3cret-value", "--http-only"]);
         // The browser's cookies for the URL go with the request, HttpOnly
         // too, and no value is printed (the site reports names only).
-        let r = a.text(&["http", &format!("{base}/api/whoami")]);
+        let r = a.text(&["http", &format!("{}/api/whoami", base.trim_start_matches("http://"))]);
         assert!(r.starts_with("HTTP 200 · ") && r.contains("sent the browser's 1 cookie(s)"), "[{engine}] {r}");
         assert!(r.contains(r#""cookies": ["sid"]"#) && r.contains(r#""sid_length": 12"#), "[{engine}] {r}");
         assert!(!r.contains("s3cret"), "[{engine}] {r}");
@@ -794,6 +900,321 @@ fn click_until_gone_loads_a_whole_list() {
         assert_eq!((&r["clicks"], &r["stopped"]), (&json!(1), &json!("the element is gone")), "[{engine}] {r}");
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "[{engine}] {:?}", started.elapsed());
         assert_eq!(a.ok(&["get", "count", "#banner"]), 0, "[{engine}] the session still answers");
+    }
+}
+
+/// A list whose button puts the page's number in the address is the same page
+/// all along. A button that loads the page is pressed once, whether the new
+/// page is still on its way or comes only after a request.
+#[test]
+fn click_until_gone_stops_at_a_new_page_not_at_a_new_address() {
+    let Some(site) = again_site() else { return };
+    for (engine, bin) in engines() {
+        let a = Agent::new("more-again", engine, bin);
+        for (how, clicks, stopped, items) in [
+            ("push", 3, "the element is gone", 12),
+            ("form", 1, "click 1 loaded the page again", 6),
+            ("fetch", 1, "click 1 loaded the page again", 6),
+        ] {
+            a.ok(&["goto", &format!("{}/more?id={engine}-{how}&how={how}", site.base)]);
+            let r = a.ok(&["click", "--text", "Load more", "--until-gone"]);
+            assert_eq!((&r["clicks"], &r["stopped"]), (&json!(clicks), &json!(stopped)), "[{engine}] {how}: {r}");
+            assert_eq!(a.ok(&["get", "count", "li"]), items, "[{engine}] {how}");
+        }
+    }
+}
+
+/// A click that brings the page again at its own address (its form comes
+/// back, or it fetches and reloads, with a confirm() first or not) says so
+/// and what differs. The refs of the one look before all that go on naming
+/// the elements they named; one whose element is gone names nothing.
+#[test]
+fn a_page_that_loads_again_says_what_changed() {
+    let Some(site) = again_site() else { return };
+    for (engine, bin) in engines() {
+        let a = Agent::new("again", engine, bin);
+        let orders = [
+            "how=form",
+            "how=ask-form",
+            "how=fetch",
+            "how=ask-fetch",
+            "how=form&wait=60&split=1",
+            "how=ask-form&wait=60&split=1",
+            "how=fetch&wait=60&split=1",
+            "how=ask-fetch&wait=60&split=1",
+            "how=form&drawn=1",
+        ];
+        for (i, order) in orders.iter().enumerate() {
+            let at = format!("[{engine}] {order}");
+            a.ok(&["goto", &format!("{}/cart?id={engine}{i}&{order}", site.base)]);
+            a.ok(&["wait", "--text", "Alder Clamp"]);
+            // Three buttons that read the same: the row tells them apart.
+            let refs = refs_of(&a.compact(&["ax"]).0, "button \"Remove\"");
+            assert_eq!(refs.len(), 3, "{at}");
+            let removed = |n: usize, name: &str, left: usize, more: &[&str]| {
+                let (out, notes) = a.compact(&["click", &refs[n]]);
+                let mut lines = out.lines();
+                let news = [format!("+ status: {name} removed"), format!("+ paragraph: {left} items")];
+                assert_eq!(lines.by_ref().take(2).collect::<Vec<_>>(), news, "{at}: {out}");
+                assert_eq!(lines.by_ref().take(more.len()).collect::<Vec<_>>(), more, "{at}: {out}");
+                assert_eq!(lines.next(), Some(format!("- paragraph: {} items", left + 1).as_str()), "{at}: {out}");
+                let row = lines.next().unwrap_or_default().to_string();
+                assert!(row.starts_with("- row: ") && row.contains(name), "{at}: {out}");
+                assert_eq!(lines.next(), None, "{at}: {out}");
+                let asked = usize::from(order.contains("ask"));
+                assert_eq!(
+                    notes.iter().filter(|n| n.contains("dialog \"Sure?\" was accepted")).count(),
+                    asked,
+                    "{at}: {notes:?}"
+                );
+                assert_eq!(notes.last().map(String::as_str), Some("note: the page loaded again"), "{at}: {notes:?}");
+                // The ref the element has now is the one its line gives.
+                (refs_of(&row, "Remove").remove(0), notes[asked..notes.len() - 1].to_vec())
+            };
+            assert_eq!(removed(1, "Birch Hook", 2, &[]), (refs[1].clone(), Vec::new()), "{at}");
+            let (now, notes) = removed(0, "Alder Clamp", 1, &["- status: Birch Hook removed"]);
+            assert_eq!(notes, [format!("note: ref {} is now ref {now}", refs[0])], "{at}");
+            let (out, notes) = a.compact(&["click", &refs[1]]);
+            let refusal = format!("error: click ref {}: no element has that ref now", refs[1]);
+            assert!(out.is_empty() && notes.len() == 1 && notes[0].starts_with(&refusal), "{at}: {out} {notes:?}");
+            assert_eq!(a.ok(&["get", "text", "td"]), "Cedar Latch", "{at}");
+        }
+        // The full line for programs says it too, and that nothing compared.
+        a.ok(&["goto", &format!("{}/cart?id={engine}-json", site.base)]);
+        let r = a.response(&["click", "--selector", "tr:nth-child(3) button"]);
+        assert_eq!(r["notes"], json!(["the page loaded again (`ax` reads the page)"]), "[{engine}] {r}");
+        let r = a.response(&["click", "--selector", "[href='/help']"]);
+        assert_eq!((&r["result"]["title"], &r["notes"]), (&json!("/help"), &json!(null)), "[{engine}] {r}");
+        // A batch by the refs of one look: each step says what it did.
+        a.ok(&["goto", &format!("{}/cart?id={engine}-batch", site.base)]);
+        let refs = refs_of(&a.compact(&["ax"]).0, "button \"Remove\"");
+        let (text, notes) = a.batch(&[&format!("click {}", refs[1]), &format!("click {}", refs[0])]);
+        assert!(
+            text.contains("+ status: Birch Hook removed") && text.contains("+ status: Alder Clamp removed"),
+            "[{engine}] {text}"
+        );
+        assert!(
+            notes.contains("step 1: the page loaded again") && notes.contains("step 2: the page loaded again"),
+            "[{engine}] {notes}"
+        );
+    }
+}
+
+/// A ref printed for one page names nothing on another, also where that one
+/// has an element of the same number: Chrome numbers from the start for
+/// another site. What an answer prints for a page is that page's.
+#[test]
+fn a_ref_of_another_page_names_nothing_on_this_one() {
+    let Some(site) = again_site() else { return };
+    let other = site.base.replace("127.0.0.1", "localhost");
+    for (engine, bin) in engines() {
+        let a = Agent::new("other-page", engine, bin);
+        let cart = |base: &str| a.ok(&["goto", &format!("{base}/cart?id={engine}-other")]);
+        // Its second button's ref on one site, and then all three on the other,
+        // each site in a process of its own.
+        let second = |read: &dyn Fn(&str)| {
+            cart(&other);
+            cart(&site.base);
+            let old = refs_of(&a.compact(&["ax"]).0, "button \"Remove\"").remove(1);
+            cart(&other);
+            read(&old);
+            let here = refs_of(&a.compact(&["ax"]).0, "button \"Remove\"");
+            assert_eq!((here.len(), a.ok(&["is", "visible", &here[1]])), (3, json!(true)), "[{engine}] {old}");
+            here.contains(&old)
+        };
+        // Alike in most rounds: until they were.
+        let alike = |read: &dyn Fn(&str)| {
+            assert!((0..10).any(|_| second(read) || engine != "chrome"), "[{engine}] no number both have")
+        };
+        for part in [&["ax", "--limit", "2"][..], &["ax", "--grep", "Help"], &["get", "title"]] {
+            alike(&|old| {
+                a.compact(part);
+                let at = format!("[{engine}] {part:?} {old}");
+                for (state, is) in [("visible", "false"), ("hidden", "true")] {
+                    assert_eq!(a.ok(&["is", state, old]).to_string(), is, "{at}");
+                }
+                let (out, notes) = a.compact(&["click", old]);
+                let refusal = format!("error: click ref {old}: no element has that ref now");
+                assert!(out.is_empty() && notes.len() == 1 && notes[0].starts_with(&refusal), "{at}: {out} {notes:?}");
+            });
+        }
+        // The labels in a picture are printed too.
+        if engine == "chrome" {
+            let picture = std::env::temp_dir().join(format!("navigera-labels-{}.png", std::process::id()));
+            let shown = std::cell::Cell::new(false);
+            alike(&|old| {
+                a.ok(&["screenshot", "--annotate", "--path", picture.to_str().unwrap()]);
+                shown.set(a.ok(&["is", "visible", old]) == true);
+            });
+            let _ = std::fs::remove_file(&picture);
+            assert!(shown.get(), "[{engine}] a label's number is refused");
+
+            // So is the number a note gives an element the page made again.
+            let (others, _) = a.compact(&["ax", "--refs", "all"]);
+            // On the first site, which has a process of its own in every Chrome.
+            a.ok(&["goto", &format!("{}/links", site.base)]);
+            a.ok(&[
+                "eval",
+                "o.innerHTML = '<p id=l></p>'; go = () => { l.innerHTML = '<button onclick=go()>Go</button>' }; go()",
+            ]);
+            let go = refs_of(&a.compact(&["ax"]).0, "\"Go\"").remove(0);
+            a.compact(&["click", &go]);
+            let given = |_| {
+                let (_, notes) = a.compact(&["click", &go]);
+                notes.concat().rsplit(' ').next().map(str::to_string).filter(|r| others.contains(&format!("ref={r}]")))
+            };
+            let now = (0..40).find_map(given).unwrap_or_else(|| panic!("[{engine}] none is in {others}"));
+            let (out, notes) = a.compact(&["click", &now]);
+            assert_eq!(out, "ok", "[{engine}] {go} {now}: {notes:?}");
+        }
+    }
+}
+
+/// A sign-in form that comes back: the error, and the password that is gone;
+/// not the email it kept, nor the form's other lines for their new refs.
+#[test]
+fn a_form_that_comes_back_says_why() {
+    let Some(site) = again_site() else { return };
+    for (engine, bin) in engines() {
+        let a = Agent::new("form-back", engine, bin);
+        for submit in [&["click", "--role", "button", "--name", "Sign in"][..], &["press", "Enter"]] {
+            a.ok(&["goto", &format!("{}/login", site.base)]);
+            a.compact(&["ax"]);
+            a.compact(&["fill", "--label", "Email", "ann@shop.test"]);
+            a.compact(&["fill", "--label", "Password", "wrong"]);
+            let (out, notes) = a.compact(submit);
+            let lines: Vec<&str> = out.lines().map(|line| line.split(" [ref=").next().unwrap()).collect();
+            assert_eq!(lines, ["+ alert: Wrong email or password", "~ textbox \"Password\""], "[{engine}] {submit:?}");
+            assert_eq!(notes, ["note: the page loaded again"], "[{engine}] {submit:?}");
+            assert!(!out.contains("value="), "[{engine}] {submit:?}: {out}");
+        }
+        // An email the form dropped: its line says so. On a long page Chrome
+        // did not read it again for the entry, and the note does.
+        for forgets in [true, false] {
+            let forget = if forgets { "&forget=1" } else { "" };
+            a.compact(&["goto", &format!("{}/login?lines=1500{forget}", site.base)]);
+            a.compact(&["ax"]);
+            assert_eq!(a.compact(&["fill", "--label", "Email", "ann@shop.test"]).0, "ok", "[{engine}]");
+            let (out, notes) = a.compact(&["press", "Enter"]);
+            let (line, note) = match engine {
+                _ if !forgets => ("", ""),
+                "chrome" => ("", ", without the text typed before"),
+                _ => ("\n~ textbox \"Email\"", ""),
+            };
+            let shown = out.rsplit_once(" [ref=").map_or(out.as_str(), |(shown, _)| shown);
+            assert_eq!(shown, format!("+ alert: Wrong email or password{line}"), "[{engine}] {forgets}");
+            assert_eq!(notes, [format!("note: the page loaded again{note}")], "[{engine}] {forgets}");
+        }
+    }
+}
+
+/// A link into the page, a new address without a load, a download and an
+/// answer without content bring no new page: the next action says what it
+/// changed, and not what came with the address.
+#[test]
+fn an_address_that_changes_without_a_load_keeps_the_look() {
+    let Some(site) = again_site() else { return };
+    for (engine, bin) in engines() {
+        let a = Agent::new("no-load", engine, bin);
+        for (link, says) in [
+            ("Top", json!({"url": format!("{}/links#here", site.base)})),
+            ("Push", json!({"url": format!("{}/links/1", site.base)})),
+            ("Later", json!({"title": "Second", "url": format!("{}/links/2", site.base)})),
+            ("View", json!({"url": format!("{}/links/3", site.base)})),
+            ("Nothing", json!("ok")),
+            ("Report", json!("ok")),
+        ] {
+            // Lightpanda opens what no page is as a page.
+            if engine != "chrome" && says == "ok" {
+                continue;
+            }
+            a.ok(&["goto", &format!("{}/links", site.base)]);
+            a.compact(&["ax"]);
+            let (out, notes) = a.compact(&["click", "--text", link]);
+            assert_eq!(serde_json::from_str(&out).unwrap_or(json!(out)), says, "[{engine}] {link}");
+            assert_eq!(notes, [""; 0], "[{engine}] {link}");
+            assert_eq!(
+                a.compact(&["click", "--text", "Mark"]),
+                ("+ paragraph: marks: x".into(), vec![]),
+                "[{engine}] {link}"
+            );
+        }
+    }
+}
+
+/// An action reads the page once, after it. One that follows a new address
+/// or an `ax` cut short reads it before as well, to say what it changed
+/// itself, and wherever that is.
+#[test]
+fn an_action_reads_the_page_once() {
+    let Some(site) = again_site() else { return };
+    let Some((engine, bin)) = engines().into_iter().find(|(engine, _)| *engine == "chrome") else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("sent.jsonl");
+    let a = Agent::with_env("reads", engine, bin, &[("NAVIGERA_CDP_TRACE", trace.to_str().unwrap())]);
+    a.ok(&["goto", &format!("{}/links", site.base)]);
+    let reads = |args: &[&str]| {
+        let count = || std::fs::read_to_string(&trace).unwrap().matches("\"DOMSnapshot.captureSnapshot\"").count();
+        let before = count();
+        let (out, _) = a.compact(args);
+        (count() - before, out)
+    };
+    let marked = |n: usize| format!("+ paragraph: marks:{}\n- paragraph: marks:{}", " x".repeat(n), " x".repeat(n - 1));
+    let mark = ["click", "--text", "Mark"];
+    reads(&["ax"]);
+    reads(&mark);
+    assert_eq!(reads(&mark), (1, marked(2)));
+    assert_eq!(reads(&["click", "--text", "View"]).0, 0, "it says the address");
+    assert_eq!(reads(&mark), (2, marked(3)));
+    assert_eq!(reads(&["ax", "--limit", "1"]).0, 1);
+    assert_eq!(reads(&mark), (2, marked(4)));
+    assert_eq!(reads(&mark), (1, marked(5)));
+}
+
+/// A click that opens another page only once the server has answered says
+/// where it led. In a batch, a page that loads again after the step that
+/// asked for it was answered is said with that step, though the next fails.
+#[test]
+fn a_page_that_comes_late_is_said_with_its_action() {
+    let Some(site) = again_site() else { return };
+    for (engine, bin) in engines() {
+        let a = Agent::new("late-page", engine, bin);
+        let links = format!("{}/links", site.base);
+        a.ok(&["goto", &links]);
+        a.compact(&["ax"]);
+        let (out, notes) = a.compact(&["click", "--text", "Order"]);
+        let thanks = json!({"title": "/thanks", "url": format!("{}/thanks", site.base)});
+        assert_eq!(serde_json::from_str(&out).unwrap_or(json!(out)), thanks, "[{engine}]");
+        assert_eq!(notes, [""; 0], "[{engine}]");
+        a.ok(&["goto", &links]);
+        a.compact(&["ax"]);
+        let (out, notes) = a.batch(&["click --text Again", "click --text Nowhere --timeout-ms 600"]);
+        assert!(notes.contains("step 1: the page loaded again and shows the same\n"), "[{engine}] {out}{notes}");
+        assert!(notes.contains("no element with text \"Nowhere\""), "[{engine}] {out}{notes}");
+        // One the agent has read since is no news.
+        assert_eq!(a.compact(&["click", "--text", "Again"]).0, "ok", "[{engine}]");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        a.compact(&["ax"]);
+        assert_eq!(a.compact(&["click", "--text", "Mark"]), ("+ paragraph: marks: x".into(), vec![]), "[{engine}]");
+    }
+}
+
+/// Back to a page the browser kept as it was: the refs an agent has from
+/// before are that page's still.
+#[test]
+fn a_page_brought_back_as_it_was_keeps_its_refs() {
+    let Some(site) = again_site() else { return };
+    let Some((engine, bin)) = engines().into_iter().find(|(engine, _)| *engine == "chrome") else { return };
+    let a = Agent::new("kept", engine, bin);
+    a.ok(&["goto", &format!("{}/cart?id=kept", site.base)]);
+    let tree = a.text(&["ax"]);
+    a.ok(&["eval", "() => { window.mark = 1 }"]);
+    a.ok(&["click", &refs_of(&tree, "Help")[0]]);
+    a.ok(&["back"]);
+    // Only a browser short of memory loads it anew.
+    if a.ok(&["eval", "window.mark"]) == 1 {
+        let r = a.ok(&["click", &refs_of(&tree, "Terms")[0]]);
+        assert!(r["url"].as_str().is_some_and(|u| u.ends_with("/terms")), "{r}");
     }
 }
 

@@ -17,6 +17,7 @@ pub(crate) fn program() -> &'static str {
 }
 
 pub fn main(args: impl IntoIterator<Item = String>) -> ExitCode {
+    crate::owned::end_on_signals();
     let args: Vec<String> = args.into_iter().collect();
     if let Some(first) = args.first() {
         let name = std::path::Path::new(first).file_name().map_or(first.clone(), |f| f.to_string_lossy().into_owned());

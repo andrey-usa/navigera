@@ -1660,6 +1660,77 @@ fn locate_and_history_turn_refs_into_locators() {
     assert!(h[1].get("locators").is_none() && h[1]["url"].as_str().unwrap().ends_with("/iframe-form"), "{h:?}");
 }
 
+/// A typed password or one-time code stays out of `history`, however the
+/// field was named and whatever typed it; any other text stays in.
+#[test]
+fn a_typed_password_is_not_in_history() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("secrets", &[]);
+    s.ok(&["goto", &format!("{}/secrets", site.url)]);
+    let (name, password) = (ref_of(&s, "textbox \"Name\""), ref_of(&s, "textbox \"Password\""));
+    // The last command's entry, after a click that puts the focus somewhere.
+    let entry = |focus: &str, command: &[&str]| -> Value {
+        if !focus.is_empty() {
+            s.ok(&[&["focus"], focus.split(' ').collect::<Vec<_>>().as_slice()].concat());
+        }
+        s.ok(command);
+        s.ok(&["history", "--clear"])["history"].as_array().unwrap().last().unwrap().clone()
+    };
+    let secret = |focus: &str, command: &[&str]| {
+        let e = entry(focus, command);
+        assert!(e["secret"] == true && !e.to_string().contains("hunter2"), "{focus:?} {command:?}: {e}");
+        let typed = if e["command"]["key"].is_null() { "value" } else { "key" };
+        assert_eq!(e["command"][typed], "***", "{focus:?} {command:?}: {e}");
+    };
+    let plain = |focus: &str, command: &[&str], typed: &str| {
+        let e = entry(focus, command);
+        let c = &e["command"];
+        assert!(e.get("secret").is_none() && (c["value"] == typed || c["key"] == typed), "{focus:?} {command:?}: {e}");
+    };
+    let (pw, other) = ("--selector #pw", "--selector #pw --frame #other");
+    // Every way to name the field, every command that types.
+    secret("", &["fill", "--label", "Password", "hunter2"]);
+    secret("", &["fill", &password, "hunter2"]);
+    secret("", &["fill", "--selector", "#pw", "--force", "hunter2"]);
+    secret("", &["fill", "--selector", "#pw", "--keys", "hunter2"]);
+    secret("", &["fill", "--selector", "#pw", "--frame", "#same", "hunter2"]);
+    secret("", &["fill", "--selector", "#pw", "--frame", "#other", "hunter2"]);
+    secret("", &["type", "hunter2", "--label", "Password"]);
+    secret("", &["insert-text", "hunter2", "--selector", "#pw"]);
+    secret("", &["press", "h", "--selector", "#pw"]);
+    secret("", &["fill", "--label", "Code", "hunter2"]);
+    secret("", &["type", "hunter2", "--selector", "#vault"]);
+    secret("", &["fill", "--selector", "#vault", "hunter2"]);
+    // No name: the field that has the focus, in a frame of either site too
+    // (not the one that had it before, in another frame).
+    s.ok(&["focus", "--selector", "#name", "--frame", "#before"]);
+    for focus in [pw, "--selector #code", "--selector #vault", "--selector #pw --frame #same", other] {
+        secret(focus, &["type", "hunter2"]);
+    }
+    secret(pw, &["insert-text", "hunter2"]);
+    secret(other, &["press", "Shift+h"]);
+    secret(pw, &["keydown", "h"]);
+    secret("", &["keyup", "h"]);
+    // Enter brings the password field: the second line goes there.
+    secret("--selector #name", &["type", "ada\nhunter2"]);
+    // Anything else is kept, for the test written from it.
+    plain("", &["fill", &name, "ada"], "ada");
+    plain("", &["fill", "--label", "Name", "ada"], "ada");
+    plain("", &["type", "ada", "--selector", "#name"], "ada");
+    for focus in ["--selector #name", "--selector #name --frame #same", "--selector #name --frame #other"] {
+        plain(focus, &["type", "ada"], "ada");
+    }
+    plain("--selector #name", &["insert-text", "ada"], "ada");
+    plain("--selector #name", &["press", "a"], "a");
+    // A key that types nothing says nothing, whatever has the focus.
+    plain(pw, &["press", "Tab"], "Tab");
+    plain("", &["press", "Enter", "--selector", "#pw"], "Enter");
+    plain(pw, &["press", "Control+a"], "Control+a");
+    // A document with nothing to type into.
+    s.ok(&["goto", "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>"]);
+    plain("", &["type", "ada"], "ada");
+}
+
 #[test]
 fn an_element_in_a_shadow_root_is_located_through_its_hosts() {
     let (true, Some(site)) = (chrome(), site()) else { return };

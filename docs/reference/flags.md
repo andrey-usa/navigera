@@ -42,7 +42,7 @@ These go with `start`, `serve` and `mcp`.
 | `--idle-timeout-s <s>`, or `start --idle <s>` | Ends the session after this long without a command (600) | |
 | `--parent <pid>` | Ends it with that process | `NAVIGERA_PARENT_PID` |
 | `--download-dir <dir>` | Where downloads go | `NAVIGERA_DOWNLOAD_DIR` |
-| `--allow-domains <list>` | [The only sites it may open and load](../guides/allow-domains.md) | `NAVIGERA_ALLOW_DOMAINS` |
+| `--allow-domains <list>` | [The only sites its pages may reach](../guides/allow-domains.md) | `NAVIGERA_ALLOW_DOMAINS` |
 | `--auto-connect` | [Your running browser](../guides/your-browser.md) | `NAVIGERA_AUTO_CONNECT=1` |
 | `--attach <where>` | One running browser | `NAVIGERA_ATTACH` |
 | `--profile <name>` | A browser of its own that [keeps its sign-ins](../guides/your-browser.md#give-it-a-copy-of-your-sign-ins) | |

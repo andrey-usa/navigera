@@ -74,7 +74,10 @@ fn acme() -> Option<Site> {
 
 /// tests/fixtures/edge_site.py on a free port.
 fn edge_site() -> Option<Site> {
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/edge_site.py");
+    fixture(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/edge_site.py"))
+}
+
+fn fixture(script: &str) -> Option<Site> {
     let mut child =
         Command::new(python()).args([script, "0"]).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().ok()?;
     let mut line = String::new();
@@ -110,17 +113,28 @@ impl Agent {
         agent
     }
 
-    fn run(&self, args: &[&str]) -> Value {
-        let out = Command::new(tool_exe())
+    fn output(&self, args: &[&str], format: &str) -> std::process::Output {
+        Command::new(tool_exe())
             .args(["--session", &self.session, "--engine", self.engine, "--chromium"])
             .arg(&self.bin)
             .args(args)
-            .env("NAVIGERA_OUTPUT", "json")
+            .env("NAVIGERA_OUTPUT", format)
             // `serve` is headless: no X server, no xvfb-run.
             .env_remove("DISPLAY")
             .stdin(Stdio::null())
             .output()
-            .expect("run navigera");
+            .expect("run navigera")
+    }
+
+    /// What an agent reads: the default output, and the notes beside it.
+    fn compact(&self, args: &[&str]) -> (String, String) {
+        let out = self.output(args, "compact");
+        let read = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+        (read(&out.stdout), read(&out.stderr))
+    }
+
+    fn run(&self, args: &[&str]) -> Value {
+        let out = self.output(args, "json");
         let text = String::from_utf8_lossy(&out.stdout);
         serde_json::from_str(text.trim()).unwrap_or_else(|_| {
             panic!(
@@ -410,6 +424,85 @@ fn frames_and_shadow_roots_on_moli() {
     frames_and_shadow_roots("moli");
 }
 
+/// A page that loads again at its own address says so, and what it changed.
+/// The refs of the one look before go on naming the elements they named,
+/// also where each document's elements are numbered from the start
+/// (Obscura): there an old number is another element's now.
+fn loads_again(engine: &'static str) {
+    let Some(bin) = binary(engine) else {
+        eprintln!("skipping: no {engine} binary");
+        return;
+    };
+    let Some(site) = fixture(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/again_site.py")) else {
+        eprintln!("skipping: python3 not available for the fixture site");
+        return;
+    };
+    let agent = Agent::new(engine, bin, "again");
+    for how in ["form", "fetch"] {
+        agent.ok(&["goto", &format!("{}/cart?id={how}&how={how}", site.base)]);
+        let (tree, _) = agent.compact(&["ax"]);
+        let refs: Vec<String> =
+            tree.lines().filter(|line| line.contains("button \"Remove\"")).map(|line| ref_of(line, "Remove")).collect();
+        assert_eq!(refs.len(), 3, "[{engine}] {how}: {tree}");
+        for (n, name) in [(1, "Birch Hook"), (0, "Alder Clamp")] {
+            let (out, notes) = agent.compact(&["click", &refs[n]]);
+            assert!(out.contains(&format!("{name} removed")), "[{engine}] {how} {name}: {out}{notes}");
+            assert!(notes.contains("the page loaded again"), "[{engine}] {how} {name}: {out}{notes}");
+        }
+        let (out, notes) = agent.compact(&["click", &refs[1]]);
+        assert!(out.is_empty() && notes.contains("no element has that ref now"), "[{engine}] {how}: {out}{notes}");
+        let (tree, _) = agent.compact(&["ax"]);
+        let left = tree.matches("button \"Remove\"").count();
+        assert!(left == 1 && tree.contains("Cedar Latch"), "[{engine}] {how}: {tree}");
+
+        // A ref an answer has printed is the new element's, whatever had
+        // that number before.
+        agent.ok(&["goto", &format!("{}/cart?id={how}-undo&how={how}&undo=1", site.base)]);
+        let (tree, _) = agent.compact(&["ax"]);
+        let (out, _) = agent.compact(&["click", &ref_of(&tree, "button \"Remove\"")]);
+        let undo: Vec<String> =
+            out.lines().filter(|line| line.contains("button \"Undo")).map(|line| ref_of(line, "Undo")).collect();
+        let had = undo.iter().find(|r| tree.contains(&format!("ref={r}]")));
+        assert_eq!(had.is_some(), engine == "obscura", "[{engine}] {how}: {tree}{out}");
+        let (out, notes) = agent.compact(&["click", had.unwrap_or(&undo[0])]);
+        assert!(out.contains("3 items") && out.contains("Alder Clamp"), "[{engine}] {how}: {out}{notes}");
+
+        // So is one a note gives.
+        agent.ok(&["goto", &format!("{}/cart?id={how}-quiet&how={how}&quiet=1", site.base)]);
+        let (tree, _) = agent.compact(&["ax"]);
+        let refs: Vec<String> =
+            tree.lines().filter(|line| line.contains("button \"Remove\"")).map(|line| ref_of(line, "Remove")).collect();
+        agent.compact(&["click", &refs[0]]);
+        let (_, notes) = agent.compact(&["hover", &refs[1]]);
+        let now = notes.trim_end().rsplit(' ').next().unwrap_or_default().to_string();
+        assert!(notes.contains(&format!("ref {} is now ref {now}", refs[1])), "[{engine}] {how}: {notes}");
+        assert_eq!(now == refs[0], engine == "obscura", "[{engine}] {how}: {tree}{notes}");
+        let (out, notes) = agent.compact(&["click", &now]);
+        assert!(out.contains("1 items") && out.contains("Birch Hook"), "[{engine}] {how}: {out}{notes}");
+    }
+
+    // One printed for another page names nothing here, whatever has it now.
+    agent.ok(&["goto", &format!("{}/cart?id=first", site.base)]);
+    let old = ref_of(&agent.compact(&["ax"]).0, "button \"Remove\"");
+    agent.ok(&["goto", &format!("{}/cart?id=second", site.base)]);
+    assert_eq!(agent.ok(&["is", "visible", &old]), false, "[{engine}]");
+    let (out, notes) = agent.compact(&["click", &old]);
+    assert!(out.is_empty() && notes.contains("no element has that ref now"), "[{engine}]: {out}{notes}");
+    let (tree, _) = agent.compact(&["ax"]);
+    assert!(tree.contains("3 items"), "[{engine}]: {tree}");
+    assert_eq!(tree.contains(&format!("ref={old}]")), engine == "obscura", "[{engine}] {old}: {tree}");
+}
+
+#[test]
+fn a_page_loads_again_on_obscura() {
+    loads_again("obscura");
+}
+
+#[test]
+fn a_page_loads_again_on_moli() {
+    loads_again("moli");
+}
+
 /// An error page or a bot challenge is said in the answer that first
 /// shows it, on an engine that is its own CDP server too.
 fn error_pages(engine: &'static str) {
@@ -438,6 +531,38 @@ fn error_pages(engine: &'static str) {
     agent.ok(&["quit"]);
 }
 
+/// `route` answers a request, and fails one, before it leaves.
+fn route_rules(engine: &'static str) {
+    let Some(bin) = binary(engine) else {
+        eprintln!("skipping: no {engine} binary");
+        return;
+    };
+    let Some(site) = edge_site() else {
+        eprintln!("skipping: python3 not available for the fixture site");
+        return;
+    };
+    let agent = Agent::new(engine, bin, "route");
+    let page = |query: &str| format!("{}/keys?{query}", site.base);
+    agent.ok(&["route", "*/keys?made", "--status", "200", "--body", "<title>Made up</title>"]);
+    agent.ok(&["route", "*/keys?none", "--abort"]);
+    assert_eq!(agent.ok(&["goto", &page("made")])["title"], "Made up", "{engine}");
+    let r = agent.run(&["goto", &page("none")]);
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("ERR_")), "{engine}: {r}");
+    agent.ok(&["unroute"]);
+    assert_ne!(agent.ok(&["goto", &page("made")])["title"], "Made up", "{engine}");
+    agent.ok(&["quit"]);
+}
+
+#[test]
+fn route_rules_on_obscura() {
+    route_rules("obscura");
+}
+
+#[test]
+fn route_rules_on_moli() {
+    route_rules("moli");
+}
+
 #[test]
 fn error_pages_on_obscura() {
     error_pages("obscura");
@@ -446,4 +571,71 @@ fn error_pages_on_obscura() {
 #[test]
 fn error_pages_on_moli() {
     error_pages("moli");
+}
+
+/// Obscura can't hold a session to a list of sites, so that start is
+/// refused, once Obscura is up. Nothing is left of it, and the error tells
+/// the reason alone, not that a browser went away.
+#[cfg(unix)]
+#[test]
+fn a_refused_start_leaves_no_obscura() {
+    let Some(bin) = binary("obscura") else {
+        eprintln!("skipping: no obscura binary");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // A name of its own, to find it by among the running programs.
+    let own = dir.path().join("obscura");
+    std::os::unix::fs::symlink(bin, &own).unwrap();
+    let out = Command::new(tool_exe())
+        .args(["serve", "--engine", "obscura", "--allow-domains", "localhost", "--chromium"])
+        .arg(&own)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run navigera");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("could not install --allow-domains"), "{said}");
+    assert!(!said.contains("[cdp]"), "{said}");
+    let ps = Command::new("ps").args(["-A", "-ww", "-o", "args="]).output().expect("run ps");
+    let running = String::from_utf8_lossy(&ps.stdout);
+    assert_eq!(running.lines().find(|l| l.contains(own.to_str().unwrap())), None, "still running");
+}
+
+/// What an engine keeps in the temp directory goes with it: Moli has the
+/// cookies and pages of a session there, and leaves them however it ends.
+#[cfg(unix)]
+fn leaves_nothing(engine: &'static str) {
+    let Some(bin) = binary(engine) else {
+        eprintln!("skipping: no {engine} binary");
+        return;
+    };
+    let Some(site) = acme() else {
+        eprintln!("skipping: no python for the fixture site");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let page = Command::new(tool_exe())
+        .args(["--engine", engine, "--chromium"])
+        .arg(bin)
+        .args(["goto", &site.base])
+        .env("TMPDIR", temp.path())
+        .env("NAVIGERA_PROFILE_DIR", temp.path())
+        .output()
+        .expect("run navigera");
+    assert!(page.status.success(), "{page:?}");
+    // `navigera-<uid>` itself is for sessions.
+    let find = Command::new("find").arg(temp.path()).args(["-mindepth", "1", "!", "-name", "navigera-[0-9]*"]).output();
+    assert_eq!(String::from_utf8_lossy(&find.expect("run find").stdout), "", "left behind");
+}
+
+#[cfg(unix)]
+#[test]
+fn obscura_leaves_nothing_in_the_temp_directory() {
+    leaves_nothing("obscura");
+}
+
+#[cfg(unix)]
+#[test]
+fn moli_leaves_nothing_in_the_temp_directory() {
+    leaves_nothing("moli");
 }

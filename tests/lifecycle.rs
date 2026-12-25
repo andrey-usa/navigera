@@ -357,6 +357,30 @@ fn a_long_session_directory_still_starts() {
     assert_eq!(run(&["-s", "s", "quit"])["ok"], true);
 }
 
+/// What a browser keeps in the temp directory goes with it: the profile, the
+/// folder with the socket of the profile's lock, no empty one for downloads.
+#[cfg(unix)]
+#[test]
+fn a_browser_leaves_nothing_in_the_temp_directory() {
+    if !chrome() {
+        return;
+    }
+    let dir = Dir::new();
+    // A short path: Chrome puts a socket in it, and macOS allows 103 bytes.
+    let temp = tempfile::Builder::new().prefix("nv").tempdir_in("/tmp").unwrap();
+    let page = dir
+        .command()
+        .env("TMPDIR", temp.path())
+        .env("NAVIGERA_PROFILE_DIR", temp.path())
+        .args(["goto", "data:text/html,<title>here</title>"])
+        .output()
+        .expect("run navigera");
+    assert!(String::from_utf8_lossy(&page.stdout).contains("here"), "{page:?}");
+    // `navigera-<uid>` itself is for sessions.
+    let find = Command::new("find").arg(temp.path()).args(["-mindepth", "1", "!", "-name", "navigera-[0-9]*"]).output();
+    assert_eq!(String::from_utf8_lossy(&find.expect("run find").stdout), "", "left behind");
+}
+
 /// A browser navigera starts asks nobody for anything the page did not:
 /// the requests Chrome made on its own account at every start and that a
 /// flag turns off stay off. Read from Chrome's own net log, which records

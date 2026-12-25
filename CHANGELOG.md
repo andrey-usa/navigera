@@ -4,7 +4,21 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
-The docs are written anew, and reads wait better for slow pages.
+## [0.22.0] - 2026-12-25
+
+Passwords stay out of what navigera prints, `--allow-domains` covers what a page could still send, and clicks say more of what changed. The docs are written anew.
+
+### Security
+
+- `--allow-domains` now covers every way a page has to reach another site: WebSocket, WebRTC, WebTransport, shared and service workers, and pages that Chrome loads ahead of time. Until now it checked only what a page opened and loaded, and Chrome still looked up the names of refused sites. [Where it covers less](https://navigera.dev/guides/allow-domains.html#where-it-covers-less), `start` and `status` say so.
+- `show`, `hide` and a browser crash dropped the list, so the session could then go anywhere. It keeps the list now.
+- `history` printed the passwords you had typed into a page. It shows `***` for a password or a one-time code, however you named the field. The error of a failed `batch` step no longer quotes the text the step was to type.
+- A password in an address, as in `https://ada:secret@staging.example.com`, was printed by `goto`, `url`, `ax`, `tab-list`, `network`, `history` and errors, and written to HAR files. It no longer is. `NAVIGERA_CDP_TRACE` leaves out passwords and typed text too.
+- A site behind basic auth that refused your password got it some 20 times, enough to lock an account. It gets it once now, and navigera says that it was refused.
+
+### Added
+
+- `set credentials <user> <password> <site>` signs in to one site behind basic auth, and no other site gets the login. Until now every site that asked got it, as it still does when you name none.
 
 ### Changed
 
@@ -18,16 +32,38 @@ The docs are written anew, and reads wait better for slow pages.
 
 ### Fixed
 
+- A click that brings the same page back, as a failed sign-in does or a cart after you remove an item, prints what changed. It printed `ok`. A note says that [the page loaded again](https://navigera.dev/reference/output.html#when-the-page-loads-again), and the refs from the last `ax` go on working.
+- An action whose answer comes before its page does, such as an order that is saved and then confirmed on the next page, prints where it led. It could print every line of the old page as gone.
+- After a link within the page, a download, or a script that changes only the address, the next action printed `ok` whatever it changed.
+- `click --until-gone` goes on when each batch changes the address. It stopped after the second click.
+- A ref names an element only on the page it was printed for. After you went on to another site, an old ref could press whatever had that number there.
+- `screenshot --annotate` draws the ref of each element. It left out those with a state: a ticked box, an open menu, a disabled button.
 - A read after a click waits up to 3 s for what the click asked for. It gave up after 1 s, and could print "Loading...", or `ok` as if nothing had changed ([run 51518579984](https://github.com/andrey-usa/navigera/actions/runs/51518579984)). When the click opens a request that the server holds open, one read takes 3 s, once for each address.
 - A page that says it is loading is waited for, up to 3 s, on every visit.
 - A read that stops waiting says for which request: `still open after 3.0 s: GET /api/orders`.
 - `a11y` and `pdf` wait for the page's data, as `ax` and `screenshot` do. `a11y` could report no problems because it had checked a page that was still loading.
+- A tab that a link or a script opens has your settings from its first request: headers, user agent, device, language, time zone, dark mode, mocks, a login, init scripts, the clock. They came after its first page had loaded. On Moli, `--allow-domains` now covers these tabs too.
+- After a click that opens a tab which closes at once, as one for a file does, the output says where the session is. It could name the tab that was gone.
+- A page that sent hundreds of events at once could leave a request, a dialog or a new tab waiting for navigera for good.
 - `url` and `get url` always print the address. They said `ok` when the page hadn't moved.
+- An answer read just as one page took the place of another could have an empty address and title. It has the new page's now.
 - `wait --gone` that gives up says what is still there.
+- `show` and `hide` keep the session's settings: mocks, device, time zone, dark mode, init scripts, the page's clock, the answer to dialogs, and `set credentials`. A browser crash keeps them all too. It lost the mocks, the answer to dialogs and the credentials.
+- After `state load`, a sign-out didn't hold: the next page had the token in `localStorage` again. Values from the file are put back once now, and win over older ones in the session, as its cookies do. They no longer come back after `reset`, or replace a newer value after a crash.
+- A page opened with a login in its address couldn't load its own data, because Chrome refuses a script's requests there. navigera signs in and then opens the plain address, on Lightpanda, Moli and chromedriver as well. Obscura signs in too, but not for a script's requests.
+- After a second `set credentials` for the same site, the browser stayed signed in as the first user.
+- `http` sends the login you set for a site. It got a 401 from a site the page was signed in to. It also takes an address without the beginning, such as `localhost:3000/api`, as `goto` does.
+- A page behind basic auth says so, and which command signs you in.
+- `route` did nothing on Obscura, though it said that the rule was set.
+- `init-script` listed the `localStorage` values that `state load` had put back, sign-in tokens included.
+- Stopping navigera stops the browser it started. Lightpanda, Moli, Obscura, and Chrome with `--transport ws` kept running after Ctrl-C or when an MCP client killed its server, and so did one whose start was refused. On macOS, `kill -9` still leaves it.
+- A browser leaves nothing in the temp folder. Moli's cookies and saved pages stayed there after every session. So did a lock folder from Chrome, a log from Lightpanda, Moli and Obscura, and an empty folder for downloads. What a killed session left goes at the next start, on macOS and Windows too.
+- The error after a crash of Lightpanda, Moli or Obscura quotes the last lines the browser printed, as it does for Chrome. `NAVIGERA_CHROME_LOG` keeps all of them.
+- `network` says `not on --allow-domains` for a request the list refused. It said `route`.
 - `network` over chromedriver's BiDi with Chrome 159 could leave out a request that had just been answered.
 - On Obscura 0.2.9, `ax` printed a page with a frame inside itself, again and again.
-- The docs were wrong on four points: where navigera looks for a browser, how long a read waited (1 s, not 5), `Runtime.enable`, which navigera does send, to hear a page's console and errors, and [what `--allow-domains` doesn't stop](https://navigera.dev/guides/allow-domains.html#what-it-doesnt-stop).
-- The privacy policy said that navigera never takes a password from the command line, and hides it in what it prints. `navigera history` does list what you typed, until the session ends. The policy says so now.
+- The docs were wrong on four points: where navigera looks for a browser, how long a read waited (1 s, not 5), `Runtime.enable`, which navigera does send, to hear a page's console and errors, and what `--allow-domains` stopped.
+- The privacy policy said that navigera never takes a password from the command line. It does, and the policy now says how to keep it out of your shell's history.
 
 ## [0.21.0] - 2026-12-23
 
@@ -678,6 +714,7 @@ The first public release.
 - `serve` takes commands from a program, and the skill explains navigera to an agent.
 - For Linux, macOS and Windows, from GitHub, npm, PyPI, crates.io, Homebrew and Scoop.
 
+[0.22.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.22.0
 [0.21.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.21.0
 [0.20.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.20.0
 [0.19.1]: https://github.com/andrey-usa/navigera/releases/tag/v0.19.1

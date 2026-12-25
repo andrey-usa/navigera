@@ -416,7 +416,7 @@ pub const EXAMPLES: &[Help] = &[
             ("ua <string>", "the user agent string"),
             ("locale <tag>", "the emulated locale, e.g. en-US"),
             ("timezone <zone>", "the emulated timezone, e.g. Europe/London"),
-            ("credentials <user> <password>", "HTTP basic-auth credentials (`off` resets)"),
+            ("credentials <user> <password> [<site>]", "the name and password a site asks for before it shows a page (basic auth); without a site, any that asks gets them"),
             ("network-quiet <ms>", "this session's snapshot network-quiet window (default 500; 0 skips the window itself, pending requests still wait)"),
         ],
     ),

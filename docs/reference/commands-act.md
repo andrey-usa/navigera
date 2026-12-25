@@ -29,7 +29,7 @@ If something covers the element, or the click changes nothing, the output says s
 |---|---|
 | `--button right` | A right click. `middle` is the third button |
 | `--force` | Sends the click to the element even when something covers it |
-| `--until-gone` | Clicks again until the element is gone. For a "Load more" button |
+| `--until-gone` | Clicks again until the element is gone. For a "Load more" button. Stops at a click that loads a page |
 | `--max <n>` | With `--until-gone`: at most this many clicks (50) |
 | `--frame <css>` | Looks only inside this frame |
 

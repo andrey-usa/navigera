@@ -146,6 +146,8 @@ pub struct Pressed {
     /// Enter in a form whose fields failed their checks: `{ fields, more }`
     /// (see `protocol::not_submitted`).
     pub invalid: Option<Value>,
+    /// The key typed a character of a secret (see [`secret_js`]).
+    pub secret: bool,
 }
 
 /// What an element op acts on.
@@ -383,6 +385,36 @@ macro_rules! invalid_listener_js {
     };
 }
 pub(crate) use invalid_listener_js;
+
+/// `(el) => …`: the field that takes the keys while `el` has the focus, in a
+/// component's shadow root or a frame too; `undefined` when there is none.
+/// `null` when it is in a frame of another site, which the page can't look
+/// into.
+macro_rules! focused_js {
+    () => {
+        r#"((el) => {
+    for (;;) {
+        if (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+        else if (el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME')) {
+            let d = null;
+            try { d = el.contentDocument; } catch (_) {}
+            if (!d) return null;
+            el = d.activeElement;
+        } else return el || undefined;
+    }
+})"#
+    };
+}
+
+/// `(el) => …`: whether what `el` holds is a secret, a password or a code
+/// sent to a phone: `history` leaves it out, and a test writes it as
+/// `${secret:…}`. (A component's own `type` and `autocomplete` count too.)
+macro_rules! secret_js {
+    () => {
+        "((el) => !!el && (el.type === 'password' \
+         || /(current|new)-password|one-time-code/.test(el.getAttribute('autocomplete') || '')))"
+    };
+}
 
 /// `nvRoots(d, whole)`: the open shadow roots in document `d` (nested ones
 /// too, at most 2000), kept per document between calls (`__nvRoots` on its
@@ -2924,7 +2956,9 @@ pub const FIELD_READY: &str = r#"async function (el, settleMs, checkBox) {
 /// A field whose centre is under something else (a sticky bar, an
 /// overlapping panel) is scrolled until it isn't, as a user would before
 /// typing; some pages check.
-const FILL_EL: &str = r#"async function (el, value) {
+/// Answers whether the field holds a secret.
+const FILL_EL: &str = concat!(
+    r#"async function (el, value) {
     const covered = () => {
         const r = el.getBoundingClientRect();
         if (!(r.width > 0 && r.height > 0)) return false;
@@ -2938,10 +2972,16 @@ const FILL_EL: &str = r#"async function (el, value) {
         }
     }
     el.focus();
+    // Asked before the page hears of the value and moves the focus on.
+    const secret = "#,
+    secret_js!(),
+    "(",
+    focused_js!(),
+    r#"(el));
     if (el.isContentEditable) {
         el.textContent = value;
         el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true }));
-        return true;
+        return secret;
     }
     if (el.tagName === 'SELECT') throw new Error('fill: this is a <select>; use `select --value`');
     if (!('value' in el)) throw new Error('fill: element is not an input, textarea or contenteditable (' + el.tagName.toLowerCase() + ')');
@@ -2954,8 +2994,9 @@ const FILL_EL: &str = r#"async function (el, value) {
     if (desc && desc.set) { desc.set.call(el, value); } else { el.value = value; }
     el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
-    return true;
-}"#;
+    return secret;
+}"#
+);
 
 /// What [`FILL_READY_EL`] answers for a field that is not ready yet.
 const NOT_READY: &str = "nv:not-ready";
@@ -3055,13 +3096,26 @@ pub const FOCUS_SELECT_ALL: &str = r#"function (el) {
     return a === el || el.contains(a);
 }"#;
 
-/// Focus an element (for `press`/`type` with a target).
-pub const FOCUS_EL: &str = r#"function (el) {
+/// Focus an element (for `press`/`type` with a target): whether it `took`
+/// the focus, and whether what is typed now is a `secret` (`null` when that
+/// can't be told from here, see [`focused_js`]).
+pub const FOCUS_EL: &str = concat!(
+    r#"function (el) {
     el.scrollIntoView({ block: 'center', behavior: 'instant' });
     el.focus();
     const a = el.getRootNode().activeElement || el.ownerDocument.activeElement;
-    return a === el || el.contains(a);
-}"#;
+    const f = "#,
+    focused_js!(),
+    r#"(el.ownerDocument.activeElement);
+    return { took: a === el || el.contains(a), secret: f === null ? f : "#,
+    secret_js!(),
+    r#"(f) };
+}"#
+);
+
+/// Whether what is typed now is a secret (`null`: see [`FOCUS_EL`]).
+const TYPES_SECRET: &str =
+    concat!("((f) => f === null ? f : ", secret_js!(), "(f))(", focused_js!(), "(document.activeElement))");
 
 /// How long `scroll --to bottom` at the end already waits for more to load.
 const LAZY_GROW: Duration = Duration::from_millis(2000);
@@ -3468,10 +3522,7 @@ const LOCATE_EL: &str = crate::page_js!(
     if (text && text.length <= 60) await add('text', ['--text', text], finds(byText(text, 0, 'locate', deep, 2)));
     const css = cssOf(el);
     await add('css', ['--selector', css], finds(byCss(css, 0, 'locate', () => deep)));
-    // A field whose value is a secret (what a test writes as ${secret:…}).
-    const secret = el.tagName === 'INPUT'
-        && (el.type === 'password' || /(current|new)-password|one-time-code/.test(el.getAttribute('autocomplete') || ''));
-    return { locators: out, ...(up.cut ? { xframe: true } : {}), ...(secret ? { secret: true } : {}) };
+    return { locators: out, ...(up.cut ? { xframe: true } : {}), ...(__SECRET__(el) ? { secret: true } : {}) };
 }"#
 );
 
@@ -3485,6 +3536,7 @@ pub fn locate_fn() -> &'static str {
             .replace("__WAIT_LOCATOR__", WAIT_LOCATOR)
             .replace("__WAIT_TEXT__", WAIT_TEXT)
             .replace("__WAIT_FOR__", WAIT_FOR)
+            .replace("__SECRET__", secret_js!())
     })
 }
 
@@ -3613,6 +3665,11 @@ const WAIT_TEXT: &str = crate::page_js!(
     }
 }"#
 );
+
+/// A key's `text` is a character it types (Enter's is a line's end).
+fn types_a_character(text: &Option<String>) -> bool {
+    text.as_deref().is_some_and(|t| t != "\r")
+}
 
 /// Key name -> (key, code, windowsVirtualKeyCode, text) for `press`.
 fn key_info(name: &str) -> Option<(String, String, u32, Option<String>)> {
@@ -4064,17 +4121,10 @@ const SHADOW_AX: &str = crate::page_js!(
 );
 
 const ENTER_MAY_NAVIGATE: &str = crate::page_js!(concat!(
-    r#"(() => {
-    let e = document.activeElement;
-    for (;;) {
-        if (e && e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; }
-        if (e && (e.tagName === 'IFRAME' || e.tagName === 'FRAME')) {
-            let d = null; try { d = e.contentDocument; } catch (_) {}
-            if (!d) return true;
-            e = d.activeElement; continue;
-        }
-        break;
-    }
+    "(() => {\n    const e = ",
+    focused_js!(),
+    r#"(document.activeElement);
+    if (e === null) return true;
     if (!e || e === document.body) return false;
     const nav = !!(e.form || e.closest('a[href], button, [role=button], [role=link]'));
     // A form that loads its answer in this tab (another tab, or a frame's
@@ -4248,7 +4298,7 @@ fn finder_expr_in(target: &Target, wait_ms: u128, what: &str, mode: TextMode) ->
 /// `e` if the tab's session is gone (the caller says so, in its words),
 /// else the caller's own error for what went wrong.
 fn or_gone(e: anyhow::Error, otherwise: impl FnOnce() -> anyhow::Error) -> anyhow::Error {
-    if format!("{e:#}").contains(super::client::SESSION_GONE) {
+    if super::client::session_gone(&e) {
         e
     } else {
         otherwise()
@@ -4286,6 +4336,7 @@ fn net_error(code: &str, engine: &str) -> String {
             named = format!("{engine} refuses to open that port, one on its list of unsafe ports");
             &named
         }
+        "ERR_INVALID_AUTH_CREDENTIALS" => "the site asks for a name and password",
         "ERR_HTTP_RESPONSE_CODE_FAILURE" => {
             named = format!(
                 "the server answered with an error status and no page; the tab now shows {engine}'s error page"
@@ -4319,13 +4370,35 @@ fn inexact(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains(": inexact match only for ")
 }
 
+/// The first line of a snapshot: the page's title and address (a login in
+/// it, from a link or a person's own tab, is not for an agent to read).
+fn page_line(title: &str, url: &str) -> String {
+    format!("page {} {}", serde_json::to_string(title).unwrap_or_default(), crate::signin::bare(url))
+}
+
+/// The commands that ask a tab for the events navigera reads. The first,
+/// Page, is required; the rest is best effort: Runtime and Log feed
+/// `console` and `errors` (console calls, uncaught exceptions, failed loads,
+/// CSP reports), Network feeds `network` and `network_quiet` (an engine
+/// without it just never waits for data). `NAVIGERA_NO_NETWORK=1`
+/// (diagnostic) leaves Network off.
+pub(super) fn domains() -> impl Iterator<Item = &'static str> {
+    let network = std::env::var_os("NAVIGERA_NO_NETWORK").is_none();
+    ["Page.enable", "Runtime.enable", "Log.enable"].into_iter().chain(network.then_some("Network.enable"))
+}
+
 /// The page an evaluate ran in was replaced by a navigation before it
 /// answered.
 fn navigated_away(e: &anyhow::Error) -> bool {
     let m = format!("{e:#}");
-    ["Inspected target navigated or closed", "Execution context was destroyed", "Cannot find context with specified id"]
-        .iter()
-        .any(|s| m.contains(s))
+    [
+        "Inspected target navigated or closed",
+        "Execution context was destroyed",
+        "Cannot find context with specified id",
+        "Cannot find default execution context",
+    ]
+    .iter()
+    .any(|s| m.contains(s))
 }
 
 /// A script text's key among a document's kept functions.
@@ -4749,8 +4822,13 @@ struct SeenRef {
     of: usize,
     scope: Option<u64>,
     url: String,
-    generation: u64,
+    /// [`Page::document_id`] then.
+    document: u64,
 }
+
+/// What a command on a ref that names no element answers.
+pub(crate) const NO_SUCH_REF: &str =
+    "no element has that ref now (the page changed since `ax`, or the number is wrong); run `ax` for fresh refs";
 
 /// The refs one tab remembers, at most (oldest snapshot's dropped first).
 const SEEN_REFS_MAX: usize = 50_000;
@@ -4835,7 +4913,7 @@ impl Page {
     }
 
     fn remember_refs_inner(&self, refs: &[(u64, String, String)], url: &str, scope: Option<u64>) {
-        let generation = self.nav_generation();
+        let document = self.document_id();
         let mut counts: std::collections::HashMap<(&str, &str), usize> = std::collections::HashMap::new();
         for (_, role, name) in refs {
             *counts.entry((role, name)).or_default() += 1;
@@ -4856,7 +4934,7 @@ impl Page {
                     of: counts[&(role.as_str(), name.as_str())],
                     scope,
                     url: url.to_string(),
-                    generation,
+                    document,
                 },
             );
             *at += 1;
@@ -4870,7 +4948,7 @@ impl Page {
     /// the element reads (`button "Save"`). None when that isn't certain.
     pub fn refind(&self, node: u64, timeout: Duration) -> Option<(u64, String)> {
         let seen = self.seen_refs.lock().unwrap().get(&node).cloned()?;
-        if seen.generation != self.nav_generation() || self.url(timeout).ok()? != seen.url {
+        if seen.document != self.document_id() || self.url(timeout).ok()? != seen.url {
             return None;
         }
         let root = match seen.scope {
@@ -4933,21 +5011,9 @@ impl Page {
     /// calls and uncaught errors, log entries, and requests.
     pub async fn enable(&self) -> Result<()> {
         let session = Some(self.session_id.as_str());
-        let send = |method: &'static str| self.client.send(method, json!({}), session, CMD_TIMEOUT);
-        // One round trip for all of them. Page is required; the rest is best
-        // effort: Runtime and Log feed `console`/`errors` (console calls,
-        // uncaught exceptions, failed loads, CSP reports), Network feeds
-        // `network` and `network_quiet` (an engine without it just never
-        // waits for data). `NAVIGERA_NO_NETWORK=1` (diagnostic) leaves
-        // Network off.
-        let network = async {
-            if std::env::var_os("NAVIGERA_NO_NETWORK").is_none() {
-                let _ = send("Network.enable").await;
-            }
-        };
-        let (page, _, _, _) = tokio::join!(send("Page.enable"), send("Runtime.enable"), send("Log.enable"), network);
-        page?;
-        Ok(())
+        // One round trip for all of them.
+        let sent = domains().map(|enable| self.client.send(enable, json!({}), session, CMD_TIMEOUT));
+        futures_util::future::join_all(sent).await.swap_remove(0).map(drop)
     }
 
     /// Wait (at most `max`) until the page has produced two animation
@@ -5205,9 +5271,18 @@ impl Page {
     /// [`network_quiet`], also reporting how long it waited, so a snapshot
     /// can say so (0 when it returned at once).
     pub fn network_quiet_waited(&self, quiet: Duration, max: Duration) -> (bool, Duration) {
+        self.quiet_or_left(quiet, max, None)
+    }
+
+    /// [`Self::network_quiet_waited`], over at once when the tab leaves
+    /// `document`: what the page fetched was not for this document's read.
+    pub fn quiet_or_left(&self, quiet: Duration, max: Duration, document: Option<u64>) -> (bool, Duration) {
         let started = std::time::Instant::now();
         let deadline = started + max;
         loop {
+            if document.is_some_and(|d| self.left(d)) {
+                return (true, started.elapsed());
+            }
             let (pending, last) = self.shared.net_state(&self.session_id);
             let idle_for = last.map(|t| t.elapsed()).unwrap_or(Duration::MAX);
             if pending == 0 && idle_for >= quiet {
@@ -5273,7 +5348,17 @@ impl Page {
     /// The requests a read has given up on, each said once (see
     /// [`Shared::given_up`]).
     pub fn given_up(&self, placeholder: bool) -> Vec<(String, Duration)> {
-        self.shared.given_up(&self.session_id, placeholder)
+        self.shared.given_up(&self.session_id, placeholder, true)
+    }
+
+    /// For a page that shows now what it was loading: the browser's word that
+    /// the request was answered can be a moment behind. Waits for it, up to
+    /// 100 ms.
+    pub fn wait_answered(&self) {
+        let until = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < until && !self.shared.given_up(&self.session_id, false, false).is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The wait after an action's own requests, ended on proof instead of
@@ -5287,8 +5372,11 @@ impl Page {
     /// and a user's browser (launched without navigera's flags) throttles
     /// its timers, so the proof's own timeout would cost more than the
     /// window. Returns like [`Page::network_quiet_waited`].
-    pub fn action_settle_wait(&self, quiet: Duration, max: Duration) -> (bool, Duration) {
-        let out = self.action_settle_wait_inner(quiet, max);
+    ///
+    /// Over at once when the tab leaves `document`, as
+    /// [`Page::quiet_or_left`] is.
+    pub fn action_settle_wait(&self, quiet: Duration, max: Duration, document: u64) -> (bool, Duration) {
+        let out = self.action_settle_wait_inner(quiet, max, document);
         self.settle_unhook();
         out
     }
@@ -5310,7 +5398,7 @@ impl Page {
         );
     }
 
-    fn action_settle_wait_inner(&self, quiet: Duration, max: Duration) -> (bool, Duration) {
+    fn action_settle_wait_inner(&self, quiet: Duration, max: Duration, document: u64) -> (bool, Duration) {
         let started = std::time::Instant::now();
         let deadline = started + max;
         // A request that starts during the proof (a fetch the page defers
@@ -5319,6 +5407,9 @@ impl Page {
         let mut rounds = 0;
         'retry: loop {
             loop {
+                if self.left(document) {
+                    return (true, started.elapsed());
+                }
                 let (pending, _) = self.shared.net_state(&self.session_id);
                 if pending == 0 {
                     break;
@@ -5376,7 +5467,7 @@ impl Page {
         if left.is_zero() {
             return (false, started.elapsed());
         }
-        let (ok, _) = self.network_quiet_waited(quiet, left);
+        let (ok, _) = self.quiet_or_left(quiet, left, Some(document));
         (ok, started.elapsed())
     }
 
@@ -5688,6 +5779,14 @@ impl Page {
         Ok(RawCdp { result, events, dropped, lagged })
     }
 
+    /// The same command with each of `all`, written together: they wait for
+    /// one round trip, not for one each.
+    pub fn send_all(&self, method: &str, all: impl Iterator<Item = Value>, timeout: Duration) -> Vec<Result<Value>> {
+        let session = Some(self.session_id.as_str());
+        let posted: Vec<_> = all.map(|params| self.client.post_kept(method, params, session)).collect();
+        posted.into_iter().map(|posted| self.block_on(posted.answer(timeout))).collect()
+    }
+
     /// Send one CDP command to this tab's session.
     pub fn send_cdp(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         self.send(method, params, timeout)
@@ -5698,6 +5797,24 @@ impl Page {
     /// evaluate to their value.
     pub fn evaluate(&self, expression: &str, timeout: Duration) -> Result<Value> {
         self.evaluate_raw(&call_if_function(expression), timeout)
+    }
+
+    /// [`Self::evaluate`] for a read of the page as it is. Asked just as the
+    /// page is replaced, the browser refuses: then the page that comes is
+    /// asked, once it is there.
+    pub fn read_page(&self, expression: &str, timeout: Duration) -> Result<Value> {
+        let asked = Instant::now();
+        let e = match self.evaluate(expression, timeout) {
+            Err(e) => e,
+            read => return read,
+        };
+        let refused = self.is_loading() && asked.elapsed() < Duration::from_secs(2);
+        if super::client::session_gone(&e) || !(navigated_away(&e) || refused) {
+            return Err(e);
+        }
+        self.flush_events(Duration::from_millis(100));
+        let _ = self.settle(POST_COMMIT_WAIT);
+        self.evaluate(expression, timeout)
     }
 
     /// Whether this engine refuses, under `throwOnSideEffect`, what would
@@ -6353,6 +6470,40 @@ impl Page {
         }
     }
 
+    /// Which document the tab shows (see
+    /// [`NavState::document`](super::events::NavState::document)).
+    pub fn document_id(&self) -> u64 {
+        self.shared.nav_state(&self.session_id).document
+    }
+
+    /// The tab shows another document than `document`, or is on its way to
+    /// one (see [`NavState::left`](super::events::NavState::left)).
+    pub fn left(&self, document: u64) -> bool {
+        self.shared.nav_state(&self.session_id).left(document)
+    }
+
+    /// Give a document that has just come a moment to draw itself, before a
+    /// read of it: its `load` event, at most `max`, then two frames and the
+    /// task after them. A tab that draws no frames gets 50 ms instead. From
+    /// then on a read waits for what this document fetches, not for what the
+    /// one before it did.
+    pub fn first_drawn(&self, max: Duration) {
+        self.shared.quiet_from_commit(&self.session_id);
+        let end = Instant::now() + max;
+        while self.shared.nav_state(&self.session_id).loading && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let js = "new Promise((r) => { \
+             setTimeout(r, document.visibilityState === 'visible' ? 250 : 50); \
+             requestAnimationFrame(() => requestAnimationFrame(() => { \
+               const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(1); })); })";
+        let _ = self.send(
+            "Runtime.evaluate",
+            json!({ "expression": js, "awaitPromise": true, "returnByValue": true }),
+            Duration::from_secs(1),
+        );
+    }
+
     /// Navigation generation (bumped by every request / load start).
     pub fn nav_generation(&self) -> u64 {
         self.shared.nav_state(&self.session_id).generation
@@ -6471,7 +6622,7 @@ impl Page {
 
     pub fn url(&self, timeout: Duration) -> Result<String> {
         let value = self.evaluate_raw("location.href", timeout)?;
-        Ok(value.as_str().unwrap_or_default().to_string())
+        Ok(crate::signin::bare(value.as_str().unwrap_or_default()).into_owned())
     }
 
     /// Run `function (el, ...args)` on the element `target` names, waiting
@@ -6804,13 +6955,7 @@ impl Page {
                     timeout,
                 )
                 .await
-                .map_err(|e| {
-                    or_gone(e, || {
-                        anyhow::anyhow!(
-                            "no element has that ref now (the page changed since `ax`, or the number is wrong); run `ax` for fresh refs"
-                        )
-                    })
-                })?;
+                .map_err(|e| or_gone(e, || anyhow::anyhow!(NO_SUCH_REF)))?;
             let object_id = resolved
                 .get("object")
                 .and_then(|o| o.get("objectId"))
@@ -7293,7 +7438,7 @@ impl Page {
                     let expr = format!("window.__nvFx ? window.__nvFx.check({last}) : null");
                     let answer =
                         self.send("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true }), timeout);
-                    if answer.as_ref().is_err_and(|e| format!("{e:#}").contains("Session with given id not found")) {
+                    if answer.as_ref().is_err_and(super::client::session_gone) {
                         // The click closed its own tab (a Close button).
                         return Effect::Gone;
                     }
@@ -8114,11 +8259,44 @@ impl Page {
         Ok(json!({ "x": p.x, "y": p.y, "held": buttons }))
     }
 
-    /// Press or release one key (`down`), without the other half.
-    pub fn key_event(&self, name: &str, down: bool, timeout: Duration) -> Result<()> {
+    /// Put the focus on `target` before something is typed, or leave it
+    /// where it is: whether the element took it, and whether what is typed
+    /// now is a secret (see [`secret_js`]).
+    fn focus_to_type(
+        &self,
+        target: Option<&Target>,
+        what: &str,
+        wait: Duration,
+        timeout: Duration,
+    ) -> Result<(bool, bool)> {
+        let (took, secret) = match target {
+            Some(target) => {
+                let v = self.on_element(target, what, FOCUS_EL, &[], wait, timeout)?;
+                (v["took"] == true, v["secret"].as_bool())
+            }
+            None => match self.evaluate_raw(TYPES_SECRET, timeout) {
+                Err(e) if !navigated_away(&e) => return Err(e),
+                v => (true, v.ok().and_then(|v| v.as_bool())),
+            },
+        };
+        // The focus is in a frame of another site: that frame knows. One in
+        // another process (a user's browser) can't be asked: taken for one,
+        // a value left out does less harm than a password shown.
+        let secret = secret.or_else(|| {
+            let ask = format!("document.hasFocus() ? {TYPES_SECRET} : null");
+            let mut frames = self.foreign_frames(timeout).into_iter();
+            frames.find_map(|(_, context)| self.evaluate_in(context, &ask, timeout).ok()?.as_bool())
+        });
+        Ok((took, secret.unwrap_or(true)))
+    }
+
+    /// Press or release one key (`down`), without the other half. Whether
+    /// it is a character of a secret.
+    pub fn key_event(&self, name: &str, down: bool, timeout: Duration) -> Result<bool> {
         let (key, code, vk, text) = key_info(name).ok_or_else(|| {
             anyhow::anyhow!("unknown key {name:?} (use Shift, Control, ArrowDown, a single character, …)")
         })?;
+        let secret = types_a_character(&text) && self.focus_to_type(None, "keydown", timeout, timeout)?.1;
         let mut event = json!({
             "type": if !down { "keyUp" } else if text.is_some() { "keyDown" } else { "rawKeyDown" },
             "key": key, "code": code, "windowsVirtualKeyCode": vk,
@@ -8126,16 +8304,16 @@ impl Page {
         if let (true, Some(t)) = (down, &text) {
             event["text"] = json!(t);
         }
-        self.send("Input.dispatchKeyEvent", event, timeout).map(|_| ())
+        self.send("Input.dispatchKeyEvent", event, timeout)?;
+        Ok(secret)
     }
 
     /// Insert text at the caret in one go (`Input.insertText`): like a paste
-    /// or an IME commit, no per-key events.
-    pub fn insert_text(&self, target: Option<&Target>, text: &str, wait: Duration, timeout: Duration) -> Result<()> {
-        if let Some(target) = target {
-            self.on_element(target, "insert-text", FOCUS_EL, &[], wait, timeout)?;
-        }
-        self.send("Input.insertText", json!({ "text": text }), timeout).map(|_| ())
+    /// or an IME commit, no per-key events. Whether it is a secret.
+    pub fn insert_text(&self, target: Option<&Target>, text: &str, wait: Duration, timeout: Duration) -> Result<bool> {
+        let (_, secret) = self.focus_to_type(target, "insert-text", wait, timeout)?;
+        self.send("Input.insertText", json!({ "text": text }), timeout)?;
+        Ok(secret)
     }
 
     /// Move the mouse over the element (opens hover menus and tooltips).
@@ -8176,17 +8354,17 @@ impl Page {
     /// [`FILL_READY_EL`] checks and fills in the same call. A field that
     /// is not ready yet takes the two-step path, which finds the element
     /// again after the wait (a page can replace a field as it enables it).
-    pub fn fill(&self, target: &Target, value: &str, force: bool, wait: Duration, timeout: Duration) -> Result<()> {
+    /// Whether the value is a secret.
+    pub fn fill(&self, target: &Target, value: &str, force: bool, wait: Duration, timeout: Duration) -> Result<bool> {
         if !force {
             let check_box = json!(!self.shared.is_single_target());
             let done = self.on_element(target, "fill", &FILL_READY_EL, &[json!(value), check_box], wait, timeout)?;
             if done != json!(NOT_READY) {
-                return Ok(());
+                return Ok(done == true);
             }
         }
         self.field_ready(target, force, wait, timeout)?;
-        self.on_element(target, "fill", FILL_EL, &[json!(value)], wait, timeout)?;
-        Ok(())
+        Ok(self.on_element(target, "fill", FILL_EL, &[json!(value)], wait, timeout)? == true)
     }
 
     /// Wait for a field a user could type into (see [`FIELD_READY`]), unless
@@ -8255,9 +8433,6 @@ impl Page {
     /// checks held it back), so the caller knows to wait for one; other
     /// keys cost no navigation grace. And the fields that failed.
     pub fn press(&self, target: Option<&Target>, chord: &str, wait: Duration, timeout: Duration) -> Result<Pressed> {
-        if let Some(target) = target {
-            self.on_element(target, "press", FOCUS_EL, &[], wait, timeout)?;
-        }
         let enter = matches!(chord.to_ascii_lowercase().as_str(), "enter" | "return");
         let parts: Vec<&str> = chord.split('+').filter(|p| !p.is_empty()).collect();
         let parts = if chord.ends_with("++") || chord == "+" {
@@ -8289,6 +8464,9 @@ impl Page {
         };
         // With Control/Alt/Meta held the key produces no text (a shortcut).
         let text = if modifiers & (1 | 2 | 4) != 0 { None } else { text };
+        // Which field gets a character is asked; any other key says nothing.
+        let types = types_a_character(&text);
+        let secret = (types || target.is_some()) && self.focus_to_type(target, "press", wait, timeout)?.1 && types;
         // Enter navigates only from a form control, a link or a button.
         // (Cross-origin frames hide their focus: assume it might.) Asked
         // once the key is known to be sent: a form's watch is read after.
@@ -8328,27 +8506,34 @@ impl Page {
             self.hash_settled(timeout);
         }
         let Some(verdict) = verdict else {
-            return Ok(Pressed { may_navigate, invalid: None });
+            return Ok(Pressed { may_navigate, invalid: None, secret });
         };
         Ok(Pressed {
             may_navigate: verdict.go != Some(false),
             invalid: (!verdict.invalid.is_empty()).then(|| json!({ "fields": verdict.invalid, "more": verdict.more })),
+            secret,
         })
     }
 
     /// Type text key by key into `target` (or the focused element): real
     /// keyDown/keyUp per character, so key listeners and autocomplete fire.
-    pub fn type_text(&self, target: Option<&Target>, text: &str, wait: Duration, timeout: Duration) -> Result<()> {
-        if let Some(target) = target {
-            // Keys go to whatever has focus: typing after a focus that didn't
-            // take would land in another field.
-            if self.on_element(target, "type", FOCUS_EL, &[], wait, timeout)? != Value::Bool(true) {
-                bail!("the element did not take focus (disabled, hidden, or not focusable); nothing was typed");
-            }
+    /// Whether any of it is a secret.
+    pub fn type_text(&self, target: Option<&Target>, text: &str, wait: Duration, timeout: Duration) -> Result<bool> {
+        let (took, mut secret) = self.focus_to_type(target, "type", wait, timeout)?;
+        // Keys go to whatever has focus: typing after a focus that didn't
+        // take would land in another field.
+        if !took {
+            bail!("the element did not take focus (disabled, hidden, or not focusable); nothing was typed");
         }
+        let mut moved = false;
         for c in text.chars() {
+            // Enter may bring the next field (the password after the name).
+            if std::mem::take(&mut moved) && !secret {
+                secret = self.focus_to_type(None, "type", wait, timeout)?.1;
+            }
             if c == '\n' {
                 self.press(None, "Enter", wait, timeout)?;
+                moved = true;
                 continue;
             }
             let s = c.to_string();
@@ -8364,7 +8549,7 @@ impl Page {
                 timeout,
             )?;
         }
-        Ok(())
+        Ok(secret)
     }
 
     /// Set the files of an `<input type=file>`.
@@ -9988,7 +10173,7 @@ impl Page {
         };
         let (origin, page) = ax::origin_and_page(&url);
         let started = std::time::Instant::now();
-        let header = format!("page {} {url}", serde_json::to_string(&title).unwrap_or_default());
+        let header = page_line(&title, &url);
         let mut render_opts = ax::Options {
             full_text: opts.full_text,
             all_refs: opts.all_refs,
@@ -10366,7 +10551,7 @@ impl Page {
         });
         let started = std::time::Instant::now();
         let (rendered, failed) = ax::render_lazy(
-            &format!("page {} {url}", serde_json::to_string(&title).unwrap_or_default()),
+            &page_line(&title, &url),
             &seed,
             &frames,
             &ax::Options {
@@ -10451,7 +10636,7 @@ impl Page {
         };
         let started = std::time::Instant::now();
         let rendered = ax::render(
-            &format!("page {} {url}", serde_json::to_string(&title).unwrap_or_default()),
+            &page_line(&title, &url),
             &nodes,
             &frames,
             &ax::Options {

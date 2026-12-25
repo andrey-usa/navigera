@@ -521,8 +521,8 @@ jobs:
   # The headless engines that are their own CDP server, each on its newest
   # stable release, on every push: Lightpanda through its own tests and its
   # leg of tests/commands.rs, Moli through tests/cdp_servers.rs (navigation,
-  # the tree and its refs, input, tabs, a screenshot, cleanup). Obscura's
-  # leg of tests/cdp_servers.rs runs where $OBSCURA_BIN is set.
+  # the tree and its refs, input, tabs, a screenshot, cleanup), both through
+  # tests/signin.rs. Obscura's legs run where $OBSCURA_BIN is set.
   engines:
     name: engine ${{ matrix.engine }}
     runs-on: ubuntu-24.04
@@ -532,9 +532,9 @@ jobs:
       matrix:
         include:
           - engine: lightpanda
-            tests: --test lightpanda --test commands
+            tests: --test lightpanda --test commands --test signin
           - engine: moli
-            tests: --test cdp_servers
+            tests: --test cdp_servers --test signin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
