@@ -838,6 +838,11 @@ impl Browser {
         self.new_page_opts(url, new_window, false, context)
     }
 
+    /// A tab in the background, in a context or the default one.
+    pub fn new_background_page(&self, context: Option<&str>) -> Result<Page> {
+        self.new_page_opts(None, false, true, context)
+    }
+
     fn new_page_opts(
         &self,
         url: Option<&str>,

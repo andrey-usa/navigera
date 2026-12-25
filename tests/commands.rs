@@ -338,6 +338,70 @@ fn state_saved_in_one_session_loads_in_another() {
     }
 }
 
+/// A state file has the localStorage of every site the session has been on
+/// or was given, not only of the one a tab is on, and no site is asked for
+/// anything. Lightpanda has one tab: it names the sites it left out.
+#[test]
+fn a_state_file_has_the_sites_no_tab_is_on() {
+    use std::io::{BufRead, BufReader, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let pages = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = pages.clone();
+    std::thread::spawn(move || {
+        for mut asks in server.incoming().flatten() {
+            let head: Vec<String> =
+                BufReader::new(&asks).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+            if head.first().is_some_and(|line| line.starts_with("GET / ")) {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let page = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 19\r\nConnection: close\r\n\r\n<title>site</title>";
+            let _ = asks.write_all(page.as_bytes());
+        }
+    });
+    let (one, two) = (format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"));
+    for (engine, bin) in engines() {
+        let file = std::env::temp_dir().join(format!("nv-sites-{engine}-{}.json", std::process::id()));
+        let file = file.to_str().unwrap();
+        // What the file says each site holds.
+        let saved = || -> std::collections::BTreeMap<String, Value> {
+            let state: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+            let sites = state["origins"].as_array().unwrap().iter();
+            sites.map(|o| (o["origin"].as_str().unwrap().to_string(), o["localStorage"].clone())).collect()
+        };
+        let token = |value: &str| json!([{ "name": "token", "value": value }]);
+        let a = Agent::new("sites", engine, bin.clone());
+        for (site, value) in [(&one, "1"), (&two, "2")] {
+            a.ok(&["goto", site]);
+            a.ok(&["storage", "set", "token", value]);
+        }
+        let before = pages.load(std::sync::atomic::Ordering::SeqCst);
+        let r = a.ok(&["state", "save", file]);
+        if engine == "lightpanda" {
+            assert_eq!((&r["left_out"], r["origins"].as_u64()), (&json!([one]), Some(1)), "{r}");
+            assert!(r["note"].as_str().unwrap().contains("localStorage"), "{r}");
+            let _ = std::fs::remove_file(file);
+            continue;
+        }
+        let both = std::collections::BTreeMap::from([(one.clone(), token("1")), (two.clone(), token("2"))]);
+        assert_eq!(saved(), both, "[{engine}] {r}");
+        assert_eq!(pages.load(std::sync::atomic::Ordering::SeqCst), before, "[{engine}] a site was asked for a page");
+        assert_eq!(a.ok(&["tab-list"])["tabs"].as_array().unwrap().len(), 1, "[{engine}]");
+        // Loaded, and saved again from one of the two.
+        let b = Agent::new("sites-again", engine, bin);
+        b.ok(&["state", "load", file]);
+        b.ok(&["goto", &one]);
+        b.ok(&["state", "save", file]);
+        assert_eq!(saved(), both, "[{engine}] loaded and saved again");
+        // A sign-out counts when the tab has left the site, too.
+        b.ok(&["storage", "clear"]);
+        b.ok(&["goto", "about:blank"]);
+        b.ok(&["state", "save", file]);
+        assert_eq!(saved(), std::collections::BTreeMap::from([(two.clone(), token("2"))]), "[{engine}] signed out");
+        let _ = std::fs::remove_file(file);
+    }
+}
+
 /// Loaded localStorage waits for the site's first page: one that failed to
 /// open (the server is not up yet) is not it, and one opened with a
 /// password in its address is. A frame that comes before it gets the items

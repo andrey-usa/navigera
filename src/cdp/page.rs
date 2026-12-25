@@ -5778,7 +5778,7 @@ impl Page {
         self.shared.mark_network_synced(&self.session_id);
     }
 
-    fn send(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+    pub(crate) fn send(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         use std::sync::atomic::Ordering;
         let timeout = if self.stalled.load(Ordering::SeqCst) { timeout.min(STALLED_WAIT) } else { timeout };
         let res = self.send_once(method, params, timeout);

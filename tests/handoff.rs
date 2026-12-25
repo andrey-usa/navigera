@@ -214,6 +214,10 @@ fn show_and_hide_keep_the_tabs_and_the_sign_in() {
     {
         let s = Session { name: session_name(&format!("show-{label}")), close_browser: label == "profile" };
         ok(&s.name, &start);
+        // A site that no tab is on any more, too.
+        let left = format!("{}/login", site.url.replace("127.0.0.1", "localhost"));
+        ok(&s.name, &["goto", &left]);
+        ok(&s.name, &["storage", "set", "token", "t1"]);
         ok(&s.name, &["goto", &format!("{}/login", site.url)]);
         ok(&s.name, &["tab-new", &format!("{}/whoami", site.url)]);
         let shown = ok(&s.name, &["show"]);
@@ -231,6 +235,8 @@ fn show_and_hide_keep_the_tabs_and_the_sign_in() {
         ok(&s.name, &["reload"]);
         let who: Value = serde_json::from_str(ok(&s.name, &["title"]).as_str().unwrap()).unwrap();
         assert!(who["cookie"].as_str().unwrap().contains("seen=1") && who["user"] == "ada", "{label}: {who}");
+        ok(&s.name, &["goto", &left]);
+        assert_eq!(ok(&s.name, &["storage", "get", "token"]), "t1", "{label}: the site that no tab was on");
     }
 }
 

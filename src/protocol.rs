@@ -1385,7 +1385,7 @@ const OPS: &[(&str, &str, &str)] = &[
     ("cookies", "[set <name> <value> [--url <u> | --domain <d>] [--path <p>] [--expires <unix s>] [--http-only] [--secure] [--same-site Lax|Strict|None] | delete <name> [--url <u>] | clear] [--all] [--values] [--json]", "the current page's cookies (--all: every cookie), or set, delete or clear them; an HttpOnly cookie's value (a session's key) is shown only with --values or --json"),
     ("pdf", "[--path <f.pdf>] [--landscape] [--background]", "the page as a PDF file"),
     ("storage", "[local|session] [get [<key>] | set <key> <value> | remove <key> | clear]", "the current page's localStorage (or sessionStorage)"),
-    ("state", "save|load <file.json>", "every cookie and the open tabs' localStorage to a file, or back (`{cookies, origins}`, the common storage-state format): sign in once, reuse it in later sessions"),
+    ("state", "save|load <file.json>", "every cookie and the localStorage of the sites you were on to a file, or back (`{cookies, origins}`, the common storage-state format): sign in once, reuse it in later sessions"),
     ("set", "viewport <w> <h> [--scale <dpr>] [--mobile] | device <name> | media dark|light|print|reduced-motion | geo <lat> <lon> | offline on|off | network slow-3g|fast-3g|4g|<latency ms> <down kbit/s> [<up>] | cpu <slowdown>|mid-tier|low-end | headers <Name: value>… | ua <string> | locale <tag> | timezone <zone> | credentials <user> <password> [<site>] | permissions grant|deny|reset <name>…  (`off` resets)", "emulate a device or network condition in every tab (and in tabs opened later)"),
     ("route", "[<url glob> [--abort | --status <n> [--body <text> | --body-file <f>] [--content-type <t>] [--header 'Name: value'] | --modify [--set-header 'Name: value'] [--replace <from> <to>]]] [--har <f> [--not-found abort|continue]]", "fail, answer, or change the responses of requests whose URL matches (* and ? globs); --har answers from a recorded HAR; no flags = fail; no pattern = list the rules"),
     ("unroute", "[<url glob>]", "remove one route rule, or all"),
@@ -5056,7 +5056,7 @@ impl Driver {
         let state = match self.session.profile_dir() {
             Some(_) => None,
             None => {
-                let read = self.session.storage_read_within(self.session.nav_timeout())?;
+                let (read, _) = self.session.storage_state_whole()?;
                 self.session.stored_holds(&read);
                 Some(read.state)
             }
@@ -7218,7 +7218,8 @@ impl Driver {
                 }
             }
             Command::State { action, path } if action == "save" => {
-                let state = self.session.storage_state()?;
+                let (read, left_out) = self.session.storage_state_whole()?;
+                let state = read.state;
                 let (cookies, origins) =
                     (state["cookies"].as_array().map_or(0, Vec::len), state["origins"].as_array().map_or(0, Vec::len));
                 write_private(path, (serde_json::to_string_pretty(&state)? + "\n").as_bytes())
@@ -7226,6 +7227,11 @@ impl Driver {
                 let mut out = json!({ "saved": path, "cookies": cookies, "origins": origins });
                 if let Some(p) = state["credentials"].as_array() {
                     out["passkeys"] = json!(p.len());
+                }
+                if !left_out.is_empty() {
+                    out["left_out"] = json!(left_out);
+                    out["note"] =
+                        json!("the file lacks the localStorage of the sites in left_out: no tab is on them now");
                 }
                 Ok(out)
             }

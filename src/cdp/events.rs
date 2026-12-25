@@ -493,6 +493,9 @@ const ACTION_REQUEST_WINDOW: Duration = Duration::from_secs(1);
 /// or attached it.
 pub type Scope = String;
 
+/// [`Shared::been`] holds this many sites for each session, the latest.
+const SITES_MAX: usize = 1000;
+
 /// localStorage to put back for one site ([`Shared::stored`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StoredSite {
@@ -607,6 +610,13 @@ pub struct Shared {
     /// page is there. Left in place they would undo a sign-out, by putting
     /// back on the next page what the last one had removed.
     pub stored: Mutex<HashMap<Scope, Vec<StoredSite>>>,
+    /// The sites (origins) each session's tabs have been on, the latest last:
+    /// the browser keeps the localStorage of those no tab shows any more.
+    pub been: Mutex<HashMap<Scope, Vec<String>>>,
+    /// Tabs (session ids) that get an empty page for every request, and are
+    /// no tab of any session: to read a site's localStorage without asking
+    /// the site for anything.
+    pub empty_pages: Mutex<HashSet<String>>,
     /// Files the pages downloaded (`downloads`, `wait --download`).
     pub downloads: Mutex<super::downloads::Downloads>,
     /// `route` rules per scope, first match wins; requests matching none
@@ -1288,6 +1298,7 @@ impl Shared {
     pub fn move_scope(&self, from: &str, to: &str, keep: bool) {
         // Storage to put back is storage from before, not a setting.
         self.stored.lock().unwrap().remove(from);
+        self.been.lock().unwrap().remove(from);
         self.new_tabs.lock().unwrap().remove(from);
         fn mv<T>(map: &Mutex<HashMap<Scope, T>>, from: &str, to: &str, keep: bool) {
             let mut m = map.lock().unwrap();
@@ -1388,6 +1399,36 @@ impl Shared {
         })
     }
 
+    /// The sites a loaded storage state names that `scope` has had no page
+    /// of since, so that the browser hasn't got their items yet.
+    pub fn stored_waiting(&self, scope: &str) -> Vec<(String, Value)> {
+        let stored = self.stored.lock().unwrap();
+        let waiting = stored.get(scope).into_iter().flatten().filter(|site| !site.back);
+        waiting.map(|site| (site.origin.clone(), site.items.clone())).collect()
+    }
+
+    /// A tab of `scope` is on a page of `origin`.
+    fn is_on(&self, scope: &str, origin: &str) {
+        if !origin.starts_with("http") {
+            return;
+        }
+        let mut been = self.been.lock().unwrap();
+        let sites = been.entry(scope.to_string()).or_default();
+        if sites.last().is_some_and(|last| last == origin) {
+            return;
+        }
+        sites.retain(|site| site != origin);
+        if sites.len() >= SITES_MAX {
+            sites.remove(0);
+        }
+        sites.push(origin.to_string());
+    }
+
+    /// The sites that tabs of `scope` have been on, the latest first.
+    pub fn sites_been(&self, scope: &str) -> Vec<String> {
+        self.been.lock().unwrap().get(scope).into_iter().flatten().rev().cloned().collect()
+    }
+
     /// The sites that tabs of `scope` are on, and what these hold now: that
     /// is what a new browser gets, for a site whose items are back. One that
     /// holds nothing any more (a sign-out) gets nothing.
@@ -1439,6 +1480,7 @@ impl Shared {
     pub fn drop_scope(&self, scope: &str) {
         self.new_tabs.lock().unwrap().remove(scope);
         self.stored.lock().unwrap().remove(scope);
+        self.been.lock().unwrap().remove(scope);
         self.routes.lock().unwrap().remove(scope);
         self.logins.lock().unwrap().remove(scope);
         self.policy.lock().unwrap().remove(scope);
@@ -2446,6 +2488,8 @@ pub(super) fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) 
                     }
                     None => Answer::Send("Fetch.continueRequest", json!({ "requestId": id })),
                 }
+            } else if shared.empty_pages.lock().unwrap().contains(session) {
+                fulfill(&id, 200, &[("Content-Type".into(), "text/html".into())], "")
             } else {
                 let mut answer =
                     route_answer(shared, session, &id, http_method, url, at_response, &frame_id, &resource_type);
@@ -2596,10 +2640,12 @@ pub(super) fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) 
                 params.get("frameId").or_else(|| params.get("frame").and_then(|f| f.get("id"))).and_then(Value::as_str);
             let Some((session, main_frame)) = shared.tab_of(session, frame) else { return };
             let session = session.as_str();
-            if let Some(frame) = params.get("frame").filter(|f| f["id"] == main_frame.as_str()) {
+            let of_a_tab = !shared.empty_pages.lock().unwrap().contains(session);
+            if let Some(frame) = params.get("frame").filter(|f| of_a_tab && f["id"] == main_frame.as_str()) {
                 let origin = frame["securityOrigin"].as_str().unwrap_or("");
-                let done = shared.stored_is_back(&shared.scope_of(session), origin);
-                remove_scripts(client, done);
+                let scope = shared.scope_of(session);
+                shared.is_on(&scope, origin);
+                remove_scripts(client, shared.stored_is_back(&scope, origin));
             }
             if let Some(frame) = frame {
                 if frame != main_frame {

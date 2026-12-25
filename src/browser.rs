@@ -1114,6 +1114,11 @@ pub struct PostedRead {
     target: String,
 }
 
+/// The site a page is on and its localStorage, as a storage state has them.
+const STORAGE_HERE: &str = "() => { try { return { origin: location.origin, \
+     localStorage: Object.entries(localStorage).map(([name, value]) => ({ name, value })) }; } \
+     catch (e) { return null; } }";
+
 /// What [`BrowserSession::storage_read_within`] found.
 pub struct StorageRead {
     /// `{cookies, origins}`, as [`BrowserSession::storage_state`] gives it.
@@ -3310,12 +3315,7 @@ impl BrowserSession {
         let mut origins: Vec<serde_json::Value> = Vec::new();
         let (mut read, mut unread) = (Vec::new(), Vec::new());
         for (i, page) in self.pages.iter().enumerate() {
-            let here = match page.evaluate(
-                "() => { try { return { origin: location.origin, \
-                 localStorage: Object.entries(localStorage).map(([name, value]) => ({ name, value })) }; } \
-                 catch (e) { return null; } }",
-                eval,
-            ) {
+            let here = match page.evaluate(STORAGE_HERE, eval) {
                 Ok(here) => here,
                 Err(e) => {
                     unread.push(format!("tab {i}: {e:#}"));
@@ -3346,6 +3346,79 @@ impl BrowserSession {
                 .collect::<Vec<_>>());
         }
         Ok(StorageRead { state, read, unread })
+    }
+
+    /// [`Self::storage_state`], and the localStorage of the sites this
+    /// session has been on that no tab shows now. Also returns the sites
+    /// whose localStorage is not in it.
+    pub fn storage_state_whole(&self) -> Result<(StorageRead, Vec<String>)> {
+        let shared = self.browser.shared();
+        let mut whole = self.storage_read_within(self.timeout(None))?;
+        let mut rest = shared.sites_been(&self.scope());
+        rest.retain(|site| !whole.read.contains(site));
+        let left_out = if rest.is_empty() { rest } else { self.read_sites(&mut whole, rest) };
+        // What a file said of a site wins over what the session had there,
+        // as it will on the site's next page.
+        for (site, items) in shared.stored_waiting(&self.scope()) {
+            let origins = whole.state["origins"].as_array_mut().context("no origins")?;
+            let at = origins.iter().position(|o| o["origin"] == site.as_str()).unwrap_or(origins.len());
+            if at == origins.len() {
+                origins.push(serde_json::json!({ "origin": site, "localStorage": [] }));
+            }
+            let has = origins[at]["localStorage"].as_array_mut().context("no localStorage")?;
+            for item in items.as_array().into_iter().flatten() {
+                has.retain(|old| old["name"] != item["name"]);
+                has.push(item.clone());
+            }
+        }
+        Ok((whole, left_out))
+    }
+
+    /// The localStorage of `sites` into `whole`, read in a tab of its own in
+    /// the background. That tab gets an empty page for each site, so no site
+    /// hears of it. Returns those it could not read: all of them where a
+    /// session has one tab, and in a browser a person may be using.
+    fn read_sites(&self, whole: &mut StorageRead, sites: Vec<String>) -> Vec<String> {
+        let shared = self.browser.shared();
+        if shared.is_single_target() || self.is_electron() || self.persons_browser() {
+            return sites;
+        }
+        let timeout = self.timeout(None);
+        let until = Instant::now() + timeout;
+        let Ok(page) = self.browser.new_background_page(self.context.as_deref()) else { return sites };
+        shared.empty_pages.lock().unwrap().insert(page.session_id().to_string());
+        let empty = page.send("Fetch.enable", serde_json::json!({ "patterns": [{ "urlPattern": "*" }] }), timeout);
+        // A site's own worker would answer in place of the empty page.
+        let _ = page.send("Network.setBypassServiceWorker", serde_json::json!({ "bypass": true }), timeout);
+        let read = |site: &String| {
+            empty.as_ref().ok()?;
+            let left = until.checked_duration_since(Instant::now())?.min(Duration::from_secs(5));
+            let end = Instant::now() + left;
+            page.send("Page.navigate", serde_json::json!({ "url": format!("{site}/") }), left).ok()?;
+            while Instant::now() < end {
+                let here = page.evaluate(STORAGE_HERE, left).unwrap_or_default();
+                if here["origin"] == site.as_str() {
+                    return Some(here);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            None
+        };
+        let mut left_out = Vec::new();
+        for site in sites {
+            let Some(here) = read(&site) else {
+                left_out.push(site);
+                continue;
+            };
+            let holds = here["localStorage"].as_array().is_some_and(|items| !items.is_empty());
+            if let Some(origins) = whole.state["origins"].as_array_mut().filter(|_| holds) {
+                origins.push(here);
+            }
+            whole.read.push(site);
+        }
+        let _ = page.close_target(timeout);
+        shared.empty_pages.lock().unwrap().remove(page.session_id());
+        left_out
     }
 
     /// Put a [`BrowserSession::storage_state`] file back: its cookies and its
