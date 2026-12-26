@@ -36,7 +36,7 @@ def png_size(path):
 def main():
     os.makedirs(CAP, exist_ok=True)
     ver = subprocess.run([NAV, "--version"], capture_output=True, text=True).stdout.strip()
-    print("navigera:", ver, flush=True)
+    print("navigera:", ver, "CHROME_BIN:", os.environ.get("CHROME_BIN", ""), flush=True)
     p, _ = nav("start")
     print("start", p.returncode, p.stdout.strip()[:200], p.stderr.strip()[:200], flush=True)
     results = []

@@ -50,12 +50,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
-      - name: navigera 0.22.0 and Chrome headless shell
+      - name: navigera 0.22.0 and Chrome headless shell 158.0.8127.88
         run: |
           npm install -g navigera@0.22.0
           navigera --version
-          navigera install-browser chrome-headless-shell
-          navigera install-browser --where
+          # Pin the exact headless-shell build from the Orbis run.
+          curl -fsSL -o /tmp/shell.zip https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.88/linux64/chrome-headless-shell-linux64.zip
+          unzip -q /tmp/shell.zip -d /tmp/shell
+          SHELL_BIN=/tmp/shell/chrome-headless-shell-linux64/chrome-headless-shell
+          "$SHELL_BIN" --version
+          echo "CHROME_BIN=$SHELL_BIN" >> "$GITHUB_ENV"
           pip install tiktoken==0.14.0
       - name: No-model capture
         run: python3 bench/imd-panel/capture.py
