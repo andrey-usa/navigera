@@ -917,7 +917,11 @@ fn a_session_that_hangs_holds_no_tab_of_another() {
     signal("-CONT");
     assert_eq!(asked, ["/page?link other", "/page?new other", "/page?link None", "/page?new None"]);
     // It goes on where it was, and its tab with its settings.
-    eventually("the tab of the session that hung", Duration::from_secs(10), || stopped.ok(&["title"]) == "page");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while stopped.ok(&["title"]) != "page" {
+        assert!(Instant::now() < deadline, "the tab of the session that hung: {}", stopped.ok(&["tab-list"]));
+        std::thread::sleep(Duration::from_millis(200));
+    }
     assert_eq!(pages_asked_for(&site), ["/page?later stopped"]);
 }
 

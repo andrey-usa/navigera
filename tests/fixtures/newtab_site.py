@@ -32,6 +32,8 @@ OTHER = location.origin.replace('127.0.0.1', 'localhost')
 WRITTEN = '<title>written</title><h1>Written</h1><iframe src="/page?inside"></iframe>'
 async function later() {
   await fetch('/wait')
+  // More than the socket of a session holds.
+  for (let i = 0; i < 400; i++) console.log('x'.repeat(1000))
   window.open('/page?later')
 }
 </script>"""

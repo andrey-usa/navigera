@@ -26,6 +26,7 @@ What changed in each release of navigera, newest first. A speed links to the ben
 - On Lightpanda, a click whose script opens another page could return the page being left: 7 of 10 times when navigera and the browser shared one processor core. It returns the new page now.
 - `set locale` changed number and date formats only. A site now also hears that you want the page in that language, through `navigator.language` and the `Accept-Language` header.
 - `errors`, right after you typed and clicked, could say `(no errors)` although the click's script had failed: Chrome tells of it some milliseconds later. `errors` and `console` wait for that now.
+- When one session hung, the others that share its browser could wait up to 5 seconds, and the hung one lost its pages. The others go on at once now, and it finds its pages as they were.
 - `fill` on a button or a checkbox did nothing and said `ok`. It is an error now, and for a checkbox it names `check`.
 - `type`, `press`, `insert-text` and `screenshot` took their options only after the text, the key or the file. `type --label Name Ada` works now.
 - On Lightpanda 1.0.10, `ax` listed what a web component holds twice.

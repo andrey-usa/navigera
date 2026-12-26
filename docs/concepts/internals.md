@@ -16,7 +16,7 @@ The first session starts a small host process, `navigera … browser-host`, whic
 
 Each session has a DevTools session of its own. The host passes commands and answers along, and a session can address only what it opened. When a session's connection closes, for any reason, its pages close with it.
 
-Once you set something, such as a header or a mock, the browser holds each tab that a page opens until it has your settings. The host lets every other session's tabs go at once. If a session hangs, only its own tabs wait.
+Once you set something, such as a header or a mock, the browser holds each tab that a page opens until it has your settings. The host lets every other session's tabs go at once. If a session hangs, only its own tabs wait, and what it hasn't read yet is kept for it, up to 64 MB.
 
 Sessions share a browser when these are the same:
 

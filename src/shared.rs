@@ -28,6 +28,8 @@
 //!   client only its own.
 //! - A client's browser contexts are disposed when its connection ends, a
 //!   killed session server's included.
+//! - A client that hangs holds up nobody: what it hasn't read waits in the
+//!   host (see [`Socket`]), and it goes on where it was.
 //! - The host closes the browser and exits once no client has been
 //!   connected for the grace period (`NAVIGERA_SHARED_GRACE_S`, default
 //!   30 s: the next agent's start is warm), or when the browser dies: every
@@ -44,7 +46,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -252,17 +254,140 @@ pub fn client(stream: Stream, handle: &tokio::runtime::Handle) -> Result<CdpClie
     Ok(CdpClient::connect_framed(reader, writer, codec))
 }
 
-/// Where a client's messages go: its socket, written by whichever thread
-/// routes the message (a client that stops reading for the write timeout
-/// loses its connection, not everyone their answers).
+/// Where a client's messages go.
 enum Out {
-    Socket(Stream),
+    Socket(Socket),
     #[cfg(test)]
     Channel(mpsc::Sender<Vec<u8>>),
 }
 
-/// How long a write to a client may block.
-const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A client's socket, written by whichever thread routes the message, under
+/// the router's lock. That is the fastest way while the client reads. One
+/// that takes nothing for [`SLOW`] (its process is stopped, or gets no
+/// processor) would hold up every other client: what it has not taken goes
+/// to `late` then, and a thread writes it once the client reads again.
+struct Socket {
+    stream: Arc<Stream>,
+    late: Arc<Mutex<Late>>,
+}
+
+/// What a client has not taken yet.
+#[derive(Default)]
+struct Late {
+    bytes: Vec<u8>,
+    /// A thread writes them. All that comes meanwhile lines up behind.
+    writing: bool,
+}
+
+/// How long a write to a client may hold up the others.
+const SLOW: Duration = Duration::from_millis(20);
+
+/// How much may wait for a client that hangs, besides what its thread is
+/// writing. One that lets more come loses its connection.
+const LATE_MAX: usize = 64 * 1024 * 1024;
+
+/// The write timeout of a client's socket. On Windows a write that it ends
+/// may have sent anything, so [`write_now`] asks before it writes there.
+const WRITE_TIMEOUT: Duration = if cfg!(unix) { SLOW } else { Duration::from_secs(5) };
+
+impl Socket {
+    fn new(stream: Stream) -> Socket {
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        Socket { stream: Arc::new(stream), late: Arc::default() }
+    }
+
+    /// Write `parts` one after another, or line them up. An error says that
+    /// the client is gone, or hangs with [`LATE_MAX`] waiting.
+    fn write(&self, parts: &[&[u8]]) -> io::Result<()> {
+        let mut late = self.late.lock().unwrap();
+        if late.writing {
+            if late.bytes.len() > LATE_MAX {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            parts.iter().for_each(|part| late.bytes.extend_from_slice(part));
+            return Ok(());
+        }
+        for (i, part) in parts.iter().enumerate() {
+            let sent = write_now(&self.stream, part)?;
+            if sent < part.len() {
+                late.bytes.extend_from_slice(&part[sent..]);
+                parts[i + 1..].iter().for_each(|part| late.bytes.extend_from_slice(part));
+                late.writing = true;
+                let (stream, late) = (Arc::clone(&self.stream), Arc::clone(&self.late));
+                std::thread::spawn(move || write_late(&stream, &late));
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn close(&self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Write until all is sent or the client has taken nothing for [`SLOW`], and
+/// say how much it took.
+#[cfg(unix)]
+fn write_now(mut stream: &Stream, bytes: &[u8]) -> io::Result<usize> {
+    let mut sent = 0;
+    while sent < bytes.len() {
+        match stream.write(&bytes[sent..]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(sent)
+}
+
+/// As above. A Windows socket with room takes a message of any size at once.
+#[cfg(windows)]
+fn write_now(mut stream: &Stream, bytes: &[u8]) -> io::Result<usize> {
+    use std::os::windows::io::AsRawSocket;
+    #[repr(C)]
+    struct PollFd {
+        socket: usize,
+        events: i16,
+        revents: i16,
+    }
+    const POLLWRNORM: i16 = 0x0010;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAPoll(fds: *mut PollFd, count: u32, timeout_ms: i32) -> i32;
+    }
+    let mut fd = PollFd { socket: stream.as_raw_socket() as usize, events: POLLWRNORM, revents: 0 };
+    // SAFETY: one initialized PollFd that outlives the call, of a socket that
+    // `stream` keeps open.
+    if unsafe { WSAPoll(&mut fd, 1, SLOW.as_millis() as i32) } == 0 {
+        return Ok(0);
+    }
+    stream.write_all(bytes)?;
+    Ok(bytes.len())
+}
+
+/// Write what waits for a client, for as long as it takes. The end of its
+/// connection, or of its process, ends this too.
+fn write_late(mut stream: &Stream, late: &Mutex<Late>) {
+    let _ = stream.set_write_timeout(None);
+    loop {
+        let bytes = {
+            let mut late = late.lock().unwrap();
+            if late.bytes.is_empty() {
+                let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+                late.writing = false;
+                return;
+            }
+            std::mem::take(&mut late.bytes)
+        };
+        if stream.write_all(&bytes).is_err() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+    }
+}
 
 /// A command the browser has yet to answer.
 enum Pending {
@@ -344,10 +469,9 @@ impl Client {
         match &self.out {
             // A failed write ends the connection; its reader sees that and
             // the client goes.
-            Out::Socket(stream) => {
-                let mut writer = stream;
-                if parts.iter().any(|part| writer.write_all(part).is_err()) {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
+            Out::Socket(socket) => {
+                if socket.write(parts).is_err() {
+                    socket.close();
                 }
             }
             #[cfg(test)]
@@ -360,9 +484,7 @@ impl Client {
     /// End the connection.
     fn close(&self) {
         match &self.out {
-            Out::Socket(stream) => {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-            }
+            Out::Socket(socket) => socket.close(),
             #[cfg(test)]
             Out::Channel(_) => {}
         }
@@ -1253,9 +1375,8 @@ pub fn serve_host(config: &SessionConfig, listed: bool) -> ExitCode {
 /// thread of its own reads it and routes what it sends.
 fn serve_client(id: u64, stream: Stream, router: &Arc<Mutex<Router>>) {
     let Ok(read_half) = stream.try_clone() else { return };
-    let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
     if let Ok(mut r) = router.lock() {
-        r.new_client(id, Out::Socket(stream));
+        r.new_client(id, Out::Socket(Socket::new(stream)));
     }
     let router = Arc::clone(router);
     std::thread::spawn(move || {
@@ -1566,6 +1687,92 @@ mod tests {
                 json(std::str::from_utf8(&b).unwrap())
             })
             .collect()
+    }
+
+    /// The host's end of a connection, and the client's.
+    fn sockets() -> (Socket, Stream) {
+        #[cfg(unix)]
+        let (host, client) = Stream::pair().unwrap();
+        #[cfg(windows)]
+        let (host, client) = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = Stream::connect(listener.local_addr().unwrap()).unwrap();
+            (listener.accept().unwrap().0, client)
+        };
+        client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        (Socket::new(host), client)
+    }
+
+    /// One client reads nothing: the other's messages come all the same, and
+    /// its own are all there, in their order, when it goes on.
+    #[test]
+    fn a_client_that_hangs_holds_up_nobody_and_goes_on_where_it_was() {
+        let (mut r, _to_chrome) = router();
+        let [(a, hangs), (b, reads)] = [sockets(), sockets()];
+        let late = Arc::clone(&a.late);
+        r.new_client(1, Out::Socket(a));
+        r.new_client(2, Out::Socket(b));
+        r.on_chrome(r#"{"id":100,"result":{"sessionId":"one"}}"#);
+        r.on_chrome(r#"{"id":101,"result":{"sessionId":"two"}}"#);
+        let event = |session: &str, n: usize| {
+            let text = "x".repeat(1000);
+            format!(r#"{{"method":"Log.entryAdded","params":{{"n":{n},"text":"{text}"}},"sessionId":"{session}"}}"#)
+        };
+        let next = |reader: &mut BufReader<Stream>| {
+            let mut message = Vec::new();
+            reader.read_until(0, &mut message).unwrap();
+            message.pop();
+            json(message)["params"]["n"].as_u64().unwrap() as usize
+        };
+        let (mut hangs, mut reads) = (BufReader::new(hangs), BufReader::new(reads));
+        let started = Instant::now();
+        // More than any system's sockets hold.
+        for n in 0..8000 {
+            r.on_chrome(&event("one", n));
+        }
+        r.on_chrome(&event("two", 7));
+        assert_eq!(next(&mut reads), 7);
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        assert!(late.lock().unwrap().writing);
+        for n in 0..8000 {
+            assert_eq!(next(&mut hangs), n);
+        }
+        // Nothing waits any more: it is written to at once again.
+        while late.lock().unwrap().writing {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::yield_now();
+        }
+        r.on_chrome(&event("one", 8000));
+        assert_eq!(next(&mut hangs), 8000);
+        assert!(!late.lock().unwrap().writing);
+    }
+
+    /// What waits for a client has a bound: past it, its connection ends.
+    #[test]
+    fn a_client_that_hangs_for_good_loses_its_connection() {
+        let (socket, mut hangs) = sockets();
+        let part = vec![b'x'; 1024 * 1024];
+        let taken = (0..200).take_while(|_| socket.write(&[&part]).is_ok()).count();
+        // As much again when the thread took all that waited just before.
+        let bound = LATE_MAX / part.len();
+        assert!((bound..2 * bound + 20).contains(&taken), "{taken}");
+        let late = Arc::downgrade(&socket.late);
+        Client {
+            out: Out::Socket(socket),
+            codec: Codec::Json,
+            root: None,
+            queued: Vec::new(),
+            contexts: HashSet::new(),
+            holds: false,
+        }
+        .write(&[&part]);
+        // It ends, after what was in the socket, and nothing is kept.
+        std::io::copy(&mut hangs, &mut std::io::sink()).ok();
+        let started = Instant::now();
+        while late.strong_count() > 0 {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::yield_now();
+        }
     }
 
     /// The tabs a client's pages open are held once it asks: the host asks
