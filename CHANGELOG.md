@@ -4,6 +4,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-26
+
+Slow data is waited for every time, and a request that is still open is named. navigera works behind a proxy that wants a login, and `--allow-domains` holds there too. Files go to and from a browser on another machine.
+
 ### Security
 
 - A key in the path of a cloud browser's address, as in `wss://browser.example.com/KEY/session`, was printed by `start`, `status` and errors, and kept in the session's files. It no longer is. Neither is a key in an address with a slip in it, such as a missing `wss://`.
@@ -756,6 +760,7 @@ The first public release.
 - `serve` takes commands from a program, and the skill explains navigera to an agent.
 - For Linux, macOS and Windows, from GitHub, npm, PyPI, crates.io, Homebrew and Scoop.
 
+[0.23.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.0
 [0.22.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.22.0
 [0.21.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.21.0
 [0.20.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.20.0
