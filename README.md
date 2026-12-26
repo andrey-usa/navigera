@@ -1,8 +1,8 @@
 <h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/andrey-usa/navigera/master/assets/brand/wordmark-dark.svg"><img alt="navigera" src="https://raw.githubusercontent.com/andrey-usa/navigera/master/assets/brand/wordmark.svg" width="360"></picture></h1>
 
-**A browser that keeps up.** navigera drives Chrome from the command line.
-Open pages, click, fill in forms and call APIs. Your AI agent, your scripts
-and you all use the same short commands.
+**Fast and token-efficient for agents. Easy for you.** navigera drives Chrome
+from the command line. Open pages, click, fill in forms and call APIs. Your AI
+agent, your scripts and you all use the same short commands.
 
 ```console
 $ navigera -s shop click 116
@@ -20,11 +20,12 @@ $ navigera -s shop click 116
   errors, accessibility checks and page speed.
 - **Step in at any time.** `show` puts the browser on your screen for a
   login or a code; `hide` sends it back to work.
-- **Measured.** First page open in 0.31 s; the next agent tool takes 0.73 s
-  ([run](https://github.com/andrey-usa/navigera/actions/runs/51485704073)).
-  An agent's median session: 30.8K tokens, against 103.0K with playwright-cli
+- **Measured.** Fastest of six tools in [13 of 16 timed calls](https://navigera.dev/benchmarks/operations.html).
+  A median agent task takes 30.8K tokens, against 103.0K with playwright-cli
   and 135.2K with agent-browser
   ([run](https://github.com/andrey-usa/navigera/actions/runs/51189648624)).
+  First page open in 0.31 s; the next agent tool takes 0.73 s
+  ([run](https://github.com/andrey-usa/navigera/actions/runs/51485704073)).
 - **One native binary.** No Node, no account, no telemetry. MIT license.
 
 > Less memory, less compute, less energy. More done.

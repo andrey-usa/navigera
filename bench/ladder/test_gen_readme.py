@@ -40,12 +40,17 @@ RUN = {
 }
 
 
+HOME = '<p>Fastest of nine tools in <a href="x">1 of 1 timed calls</a>.</p>'
+
+
 class GenReadme(unittest.TestCase):
-    def pages(self, doc=RUN):
+    def pages(self, doc=RUN, home=HOME):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "docs/concepts").mkdir(parents=True)
-            (root / "README.md").write_text("# x\n\n## Benchmarks\n\nold\n\n## Next\n\nkept\n")
+            (root / "docs-site/home").mkdir(parents=True)
+            (root / "docs-site/home/index.html").write_text(home)
+            (root / "README.md").write_text("# x\n\nFastest of nine tools in [1 of 1 timed calls](x).\n\n## Benchmarks\n\nold\n\n## Next\n\nkept\n")
             for name in ("lightpanda", "obscura-moli"):
                 (root / f"docs/concepts/{name}.md").write_text("Before.\n\nIn the benchmark session old ([run 1](x)).\n\nAfter.\n")
             return {f: (root / f).read_text() for f in g.write(g.Run(doc), root)}
@@ -82,6 +87,17 @@ class GenReadme(unittest.TestCase):
         self.assertIn("Other tools did better on 3 measures on Chrome.", readme)
         self.assertTrue(readme.startswith("# x\n") and readme.endswith("\n## Next\n\nkept\n"), readme)
         self.assertNotIn("old", readme)
+
+    def test_the_calls_navigera_won_are_counted_without_ties_and_losses(self):
+        # Won: a submit and a read. A tie: fill. Lost: the two clicks.
+        pages = self.pages()
+        self.assertIn("Fastest of two tools in [2 of 5 timed calls](x).", pages["README.md"])
+        self.assertEqual(pages["docs-site/home/index.html"],
+                         '<p>Fastest of two tools in <a href="x">2 of 5 timed calls</a>.</p>')
+
+    def test_a_page_without_the_count_is_refused_by_name(self):
+        with self.assertRaisesRegex(SystemExit, "index.html has 0 sentences"):
+            self.pages(home="<p>Fast.</p>")
 
     def test_a_browsers_page_gets_its_own_figures_alone(self):
         pages = self.pages()

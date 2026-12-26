@@ -6,7 +6,9 @@ Usage: gen_readme.py publish.json
 Numbers in the docs come from a run's publish.json, never typed by hand
 (`fetch_publish.py <run id>` fetches it). Written in place:
 
-  README.md                      its Benchmarks section
+  README.md                      its Benchmarks section, and in how many calls
+                                 navigera was the fastest
+  docs-site/home/index.html      the same count
   docs/benchmarks.md             the results
   docs/operations.md             how long each call takes
   docs/losses.md                 every measure another tool won
@@ -640,10 +642,23 @@ def own_figures(run, text, file, contender, name, how):
     return text if n else die(f"{file} has no sentence that opens \"In the benchmark session\"")
 
 
+def fastest_calls(run, text, file):
+    """The page with the count of Chrome calls navigera won outright, a tie not counted."""
+    arms = chrome_arms(run)
+    rows = [row for calls in (EVERYDAY, HARDER) for row in call_table(run, arms, calls)[2:]]
+    won = sum([("**" in cell) for cell in row.split("|")[2:-1]] == [True] + [False] * (len(arms) - 1) for row in rows)
+    text, n = re.subn(r"Fastest of \w+ tools in (\[|<a [^>]*>)\d+ of \d+ timed calls",
+                      lambda m: f"Fastest of {count(len(arms))} tools in {m[1]}{won} of {len(rows)} timed calls", text)
+    return text if n == 1 else die(f"{file} has {n} sentences like \"Fastest of six tools in 13 of 16 timed calls\", not one")
+
+
 def write(run, root):
     pages = {"docs/benchmarks.md": results_page(run), "docs/operations.md": calls_page(run), "docs/losses.md": losses_page(run)}
     files = {name: "\n".join(lines) for name, lines in pages.items()}
-    files["README.md"] = put_section((root / "README.md").read_text(encoding="utf-8"), readme_part(run))
+    readme = put_section((root / "README.md").read_text(encoding="utf-8"), readme_part(run))
+    files["README.md"] = fastest_calls(run, readme, "README.md")
+    home = "docs-site/home/index.html"
+    files[home] = fastest_calls(run, (root / home).read_text(encoding="utf-8"), home)
     for file, contender, name, how in (("docs/concepts/lightpanda.md", "nv-lightpanda", "Lightpanda", ", with one tab,"),
                                        ("docs/concepts/obscura-moli.md", "nv-moli", "Moli", "")):
         files[file] = own_figures(run, (root / file).read_text(encoding="utf-8"), file, contender, name, how)
