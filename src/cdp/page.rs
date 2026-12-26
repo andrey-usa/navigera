@@ -43,11 +43,30 @@ const POST_COMMIT_WAIT: Duration = Duration::from_secs(5);
 /// How often a load wait also looks at the page itself (see `wait_load`).
 const LOAD_LOOK: Duration = Duration::from_secs(2);
 
+/// The status of a proxy that wants a login: no page's own.
+pub(crate) const PROXY_ASKS: u16 = 407;
+
+/// How long the watcher may take over the events that are in already.
+const EVENTS_BY: Duration = Duration::from_millis(250);
+
 /// Which document a load wait is for: the one with this loader id (`""`:
 /// any), or any but this one (a reload).
 enum Loader<'a> {
     Is(&'a str),
     Not(&'a str),
+}
+
+/// The answer was a 204 or a download, so the tab stays on the page it had.
+const NO_PAGE: &str =
+    "the site answered without a page (`network` lists the answer), so the tab still shows the one before";
+
+/// Why a wait for a page's load ended without it.
+enum NotLoaded {
+    /// The site sent nothing in all that time.
+    NoAnswer,
+    TimedOut,
+    /// It is not coming: the tab is gone, or the page is.
+    Never(anyhow::Error),
 }
 
 /// Default auto-wait for an element when the op carries no `timeout_ms`:
@@ -2558,7 +2577,16 @@ const ABANDON_AFTER_COMMIT: Duration = Duration::from_secs(1);
 /// seconds instead of each waiting the full timeout again (three in a row
 /// made one click take 105 s on a loaded macOS runner). The first command
 /// that is answered lifts it.
-const STALLED_WAIT: Duration = Duration::from_secs(3);
+pub(crate) const STALLED_WAIT: Duration = Duration::from_secs(3);
+
+/// Chrome holds back what a page is asked while the next one is awaited. A
+/// click's own quick looks at the page it left end after this long then: the
+/// site is slow, and the wait for the new page is another step's.
+const HELD_BACK: Duration = Duration::from_secs(1);
+
+/// What a command fails with that would be held back so, after a whole wait
+/// for the next page was in vain.
+pub(crate) const NOT_ANSWERED: &str = "the site this tab goes to has not answered";
 
 /// How long a click that changed nothing yet is watched before `click`
 /// says so (`no_effect`). Effects of a click almost always show within a
@@ -4439,7 +4467,7 @@ fn http_origin(url: &str) -> Option<String> {
 /// the page, with the code kept at the end for searching. `engine` names
 /// the browser that refused, where that is the meaning (Lightpanda answers
 /// with Chromium's codes too).
-fn net_error(code: &str, engine: &str) -> String {
+pub(crate) fn net_error(code: &str, engine: &str) -> String {
     let name = code.strip_prefix("net::").unwrap_or(code);
     let named: String;
     let meaning = match name {
@@ -4662,6 +4690,9 @@ pub struct Page {
     pointer: Arc<std::sync::Mutex<Pointer>>,
     /// Set while the tab's last command timed out (see [`STALLED_WAIT`]).
     stalled: Arc<std::sync::atomic::AtomicBool>,
+    /// The navigation, by its generation, that a whole wait was in vain for
+    /// (see [`NOT_ANSWERED`]).
+    in_vain: Arc<std::sync::atomic::AtomicU64>,
     /// What each ref a snapshot printed was (see [`Page::refind`]).
     seen_refs: Arc<std::sync::Mutex<std::collections::HashMap<u64, SeenRef>>>,
     /// The change journal the last tree read armed (see [`JOURNAL_ARM`]):
@@ -4971,6 +5002,7 @@ impl Page {
             worlds: Default::default(),
             pointer: Default::default(),
             stalled: Default::default(),
+            in_vain: Default::default(),
             global: Default::default(),
             gel: Default::default(),
             document: Default::default(),
@@ -5786,9 +5818,19 @@ impl Page {
     }
 
     pub(crate) fn send(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        self.send_as(method, params, timeout, false)
+    }
+
+    /// A quick look at the page (see [`HELD_BACK`]).
+    fn glance(&self, params: Value, timeout: Duration) -> Result<Value> {
+        self.send_as("Runtime.evaluate", params, timeout, true)
+    }
+
+    fn send_as(&self, method: &str, params: Value, timeout: Duration, glance: bool) -> Result<Value> {
         use std::sync::atomic::Ordering;
+        self.can_ask(method)?;
         let timeout = if self.stalled.load(Ordering::SeqCst) { timeout.min(STALLED_WAIT) } else { timeout };
-        let res = self.send_once(method, params, timeout);
+        let res = self.send_once(method, params, timeout, glance);
         match &res {
             Ok(_) => {
                 self.stalled.store(false, Ordering::SeqCst);
@@ -5800,10 +5842,38 @@ impl Page {
         res
     }
 
+    /// Whether the browser asks the page nothing while the next one's site
+    /// has not answered, as Chrome does. The other engines may answer.
+    pub fn holds_back(&self) -> bool {
+        !self.shared.is_single_target() && !matches!(self.shared.engine_name(), "Moli" | "Obscura")
+    }
+
+    /// An error if the browser would hold `method` back until the site of the
+    /// next page answers, and a whole wait for that was in vain: said at
+    /// once, and the page that comes in the end doesn't get a script meant
+    /// for this one.
+    fn can_ask(&self, method: &str) -> Result<()> {
+        let asks_the_page = matches!(method, "Runtime.evaluate" | "Runtime.callFunctionOn" | "Memory.getDOMCounters")
+            || method.starts_with("Accessibility.")
+            || method.starts_with("DOM");
+        if asks_the_page && self.holds_back() && self.waited_in_vain() {
+            bail!("{NOT_ANSWERED}");
+        }
+        Ok(())
+    }
+
+    /// The tab still waits for the site of its next page, and a wait for that
+    /// ended at its limit.
+    pub fn waited_in_vain(&self) -> bool {
+        let nav = self.shared.nav_state(&self.session_id);
+        nav.awaited_since().is_some() && nav.generation == self.in_vain.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// [`Page::send`] for a large result read straight into the caller's
     /// types (see [`CdpClient::send_raw`]).
     fn send_raw(&self, method: &str, params: Value, timeout: Duration) -> Result<RawResult> {
         use std::sync::atomic::Ordering;
+        self.can_ask(method)?;
         let timeout = if self.stalled.load(Ordering::SeqCst) { timeout.min(STALLED_WAIT) } else { timeout };
         let res = self.block_on(self.client.send_raw(method, params, Some(&self.session_id), timeout));
         match &res {
@@ -5824,7 +5894,7 @@ impl Page {
         self.metrics.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn send_once(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+    fn send_once(&self, method: &str, params: Value, timeout: Duration, glance: bool) -> Result<Value> {
         if !matches!(method, "Runtime.evaluate" | "Runtime.callFunctionOn") {
             if method.starts_with("Input.") {
                 self.shared.action_acts(&self.session_id);
@@ -5846,6 +5916,9 @@ impl Page {
                     r = &mut call => return r,
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {
                         let nav = self.shared.nav_state(&self.session_id);
+                        if glance && nav.awaited_since().is_some_and(|t| t.elapsed() >= HELD_BACK) {
+                            bail!("Inspected target navigated or closed: {NOT_ANSWERED}");
+                        }
                         if nav.generation > generation
                             && nav.committed_at.is_some_and(|t| t.elapsed() >= ABANDON_AFTER_COMMIT)
                         {
@@ -5952,7 +6025,8 @@ impl Page {
             read => return read,
         };
         let refused = self.is_loading() && asked.elapsed() < Duration::from_secs(2);
-        if super::client::session_gone(&e) || !(navigated_away(&e) || refused) {
+        let in_vain = format!("{e:#}").contains(NOT_ANSWERED);
+        if in_vain || super::client::session_gone(&e) || !(navigated_away(&e) || refused) {
             return Err(e);
         }
         self.flush_events(Duration::from_millis(100));
@@ -6350,22 +6424,10 @@ impl Page {
         self.block_on(async {
             let mut events = self.client.subscribe();
             let res = self.send_page_op("Page.navigate", json!({ "url": url }), timeout).await;
-            // Unanswered (a server that accepts and never responds): cancel
-            // that navigation, or the tab answers nothing while it is pending
-            // and every op after (the failure's screenshot, `url`, `ax`)
-            // waits its whole timeout too. Stalled if even that goes
-            // unanswered (see STALLED_WAIT).
             if res.as_ref().is_err_and(|e| format!("{e:#}").contains(super::client::NO_ANSWER)) {
-                let stop = self.client.send("Page.stopLoading", json!({}), Some(&self.session_id), STALLED_WAIT).await;
-                if stop.is_ok() {
-                    // It is the site that doesn't answer, not the browser.
-                    bail!(
-                        "no answer from the site within {} ms: the server may be stuck, or busy with another connection \
-                         (--timeout-ms waits longer)",
-                        timeout.as_millis()
-                    );
+                if let Some(e) = self.no_answer(timeout).await {
+                    return Err(e);
                 }
-                self.stalled.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             let res = res?;
             if let Some(error) = res.get("errorText").and_then(Value::as_str) {
@@ -6388,45 +6450,33 @@ impl Page {
             } else {
                 "Page.loadEventFired"
             };
-            // Count load events only after OUR navigation committed (its
-            // frameNavigated carries the loaderId Page.navigate returned), so
-            // a late load event from the previous document can't end the wait.
-            let mut committed = false;
-            let pred = |method: &str, params: &Value| {
-                if method == "Page.frameNavigated" {
-                    let frame = params.get("frame").unwrap_or(&Value::Null);
-                    let main = frame.get("parentId").is_none();
-                    let ours = loader.is_empty()
-                        || frame.get("loaderId").and_then(Value::as_str) == Some(loader.as_str());
-                    if main && ours {
-                        committed = true;
-                    }
-                }
-                committed && method == want
-            };
-            self.wait_load(&mut events, timeout, pred, Loader::Is(&loader), want)
-            .await
-            .map_err(|e| {
-                or_gone(e, || anyhow::anyhow!(
+            self.wait_load(&mut events, timeout, Loader::Is(&loader), want).await.map_err(|e| match e {
+                NotLoaded::Never(e) => e,
+                NotLoaded::NoAnswer | NotLoaded::TimedOut => anyhow::anyhow!(
                     "timed out after {} ms waiting for {} of {url} (a slow subresource? try `goto --wait domcontentloaded`)",
                     timeout.as_millis(),
                     if wait == "domcontentloaded" { "DOMContentLoaded" } else { "load" }
-                ))
-            })?;
-            Ok(())
+                ),
+            })
         })
     }
 
-    /// Wait for an event of THIS tab's session satisfying `pred(method, params)`.
-    async fn wait_event(
-        &self,
-        events: &mut tokio::sync::broadcast::Receiver<Value>,
-        timeout: Duration,
-        mut pred: impl FnMut(&str, &Value) -> bool,
-    ) -> Result<()> {
-        tokio::time::timeout(timeout, self.next_event(events, &mut pred))
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out after {} ms", timeout.as_millis()))?
+    /// The site gave no answer (a server that accepts and never responds):
+    /// cancel what was asked of it, or the tab answers nothing while that is
+    /// pending and every op after (the failure's screenshot, `url`, `ax`)
+    /// waits its whole timeout too. The error to give; None if even this
+    /// goes unanswered: it is the browser that hangs (see STALLED_WAIT).
+    async fn no_answer(&self, waited: Duration) -> Option<anyhow::Error> {
+        let session = Some(self.session_id.as_str());
+        if self.client.send("Page.stopLoading", json!({}), session, STALLED_WAIT).await.is_err() {
+            self.stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+            return None;
+        }
+        Some(anyhow::anyhow!(
+            "no answer from the site within {} ms: the server may be stuck, or busy with another connection \
+             (--timeout-ms waits longer)",
+            waited.as_millis()
+        ))
     }
 
     /// The next event of this tab's session that `pred` accepts.
@@ -6458,61 +6508,105 @@ impl Page {
         }
     }
 
-    /// [`Page::wait_event`] for a load, and every 2 s a look at the page
-    /// itself: its main frame shows the document `loader` (any but `not`)
-    /// and has reached `want`. An event lost on the way (a lagging event
-    /// stream on a slow machine) then costs 2 s, not the whole timeout.
+    /// Wait until the document `loader` has reached `want` (its load, or
+    /// `DOMContentLoaded`), by `events`, which must be from before it was
+    /// asked for: a fast local page is there before the command that asked
+    /// is answered.
+    ///
+    /// Every 2 s, also a look at the page itself: an event lost on the way
+    /// (a lagging event stream on a slow machine) then costs 2 s, not the
+    /// whole timeout.
     async fn wait_load(
         &self,
         events: &mut tokio::sync::broadcast::Receiver<Value>,
         timeout: Duration,
-        mut pred: impl FnMut(&str, &Value) -> bool,
         loader: Loader<'_>,
         want: &str,
-    ) -> Result<()> {
+    ) -> Result<(), NotLoaded> {
         let end = Instant::now() + timeout;
+        // The main frame shows the document: a late load event of the one
+        // before it can't end the wait.
+        let (mut started, mut answered, mut shown) = (false, false, false);
+        let main = Some(self.target_id.as_str());
         loop {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                bail!("timed out after {} ms", timeout.as_millis());
+                return Err(if shown || answered { NotLoaded::TimedOut } else { NotLoaded::NoAnswer });
             }
-            if let Ok(done) = tokio::time::timeout(left.min(LOAD_LOOK), self.next_event(events, &mut pred)).await {
-                return done;
+            let (mut reached, mut asked, mut stopped) = (false, false, false);
+            let mut over = |method: &str, params: &Value| {
+                let text = |path: &str| params.pointer(path).and_then(Value::as_str);
+                match (method, &loader) {
+                    ("Page.frameNavigated", loader) if text("/frame/parentId").is_none() => {
+                        shown |=
+                            !matches!(loader, Loader::Is(id) if !id.is_empty() && text("/frame/loaderId") != Some(id));
+                    }
+                    ("Network.responseReceived", loader) if params["type"] == "Document" => {
+                        answered = true;
+                        // Chrome's headless shell shows what the proxy says as
+                        // if it were the page; a Chrome with windows fails.
+                        asked = matches!(loader, Loader::Is(id) if text("/loaderId") == Some(id))
+                            && params["response"]["status"] == PROXY_ASKS;
+                    }
+                    ("Page.frameStartedLoading", _) => started |= text("/frameId") == main,
+                    ("Page.frameStoppedLoading", _) => stopped = (shown || started) && text("/frameId") == main,
+                    _ => reached = shown && method == want,
+                }
+                reached || asked || stopped
+            };
+            match tokio::time::timeout(left.min(LOAD_LOOK), self.next_event(events, &mut over)).await {
+                Ok(Err(e)) => return Err(NotLoaded::Never(e)),
+                Ok(Ok(())) if reached => return Ok(()),
+                Ok(Ok(())) if asked => {
+                    let error = net_error("net::ERR_INVALID_AUTH_CREDENTIALS", self.shared.engine_name());
+                    return Err(NotLoaded::Never(anyhow::anyhow!(error)));
+                }
+                // The frame stopped loading before that: the page broke off,
+                // or it called `window.stop()` and is as it wants to be.
+                Ok(Ok(())) if shown => {
+                    self.shared.catch_up(&self.client, EVENTS_BY).await;
+                    if let Some(missing) = self.shared.nav_state(&self.session_id).missing {
+                        return Err(NotLoaded::Never(anyhow::anyhow!(missing.why(self.shared.engine_name()))));
+                    }
+                }
+                // Or no page came.
+                Ok(Ok(())) if matches!(loader, Loader::Not(old) if self.stays(old).await) => {
+                    return Err(NotLoaded::Never(anyhow::anyhow!(NO_PAGE)));
+                }
+                _ => {}
             }
-            if self.load_reached(&loader, want).await {
+            let left = end.saturating_duration_since(Instant::now());
+            if self.load_reached(&loader, want, left.clamp(EVENTS_BY, LOAD_LOOK)).await {
                 eprintln!("[page] {want} seen on the page itself, not by its event");
                 return Ok(());
             }
         }
     }
 
+    /// The tab shows the document `old`, and no other is on its way: Chrome
+    /// holds the question back while one is. A stop event alone may be that
+    /// of the old document, whose last picture came.
+    async fn stays(&self, old: &str) -> bool {
+        !old.is_empty() && self.main_loader(LOAD_LOOK).await.as_deref() == Some(old)
+    }
+
     /// The loader id of the main frame's document.
-    async fn main_loader(&self) -> Option<String> {
+    async fn main_loader(&self, max: Duration) -> Option<String> {
         let session = Some(self.session_id.as_str());
-        let tree = self.client.send("Page.getFrameTree", json!({}), session, LOAD_LOOK).await.ok()?;
+        let tree = self.client.send("Page.getFrameTree", json!({}), session, max).await.ok()?;
         tree.pointer("/frameTree/frame/loaderId").and_then(Value::as_str).map(str::to_string)
     }
 
     /// The main frame's document and how far it has loaded.
-    async fn main_document(&self) -> Option<(String, String)> {
-        let session = Some(self.session_id.as_str());
-        let loader = self.main_loader().await?;
-        let state = self
-            .client
-            .send(
-                "Runtime.evaluate",
-                json!({ "expression": "document.readyState", "returnByValue": true }),
-                session,
-                LOAD_LOOK,
-            )
-            .await
-            .ok()?;
-        let state = state.pointer("/result/value").and_then(Value::as_str)?.to_string();
-        Some((loader, state))
+    async fn main_document(&self, max: Duration) -> Option<(String, String)> {
+        let loader = self.main_loader(max).await?;
+        let state = json!({ "expression": "document.readyState", "returnByValue": true });
+        let state = self.client.send("Runtime.evaluate", state, Some(&self.session_id), max).await.ok()?;
+        Some((loader, state.pointer("/result/value").and_then(Value::as_str)?.to_string()))
     }
 
-    async fn load_reached(&self, loader: &Loader<'_>, want: &str) -> bool {
-        let Some((now, state)) = self.main_document().await else { return false };
+    async fn load_reached(&self, loader: &Loader<'_>, want: &str, max: Duration) -> bool {
+        let Some((now, state)) = self.main_document(max).await else { return false };
         let ours = match loader {
             Loader::Is(id) => id.is_empty() || now == *id,
             Loader::Not(old) => now != *old,
@@ -6538,18 +6632,40 @@ impl Page {
         };
         let id = entry.get("id").cloned().unwrap_or(Value::Null);
         self.block_on(async {
+            let before = self.main_loader(LOAD_LOOK).await.unwrap_or_default();
             let mut events = self.client.subscribe();
             self.client
                 .send("Page.navigateToHistoryEntry", json!({ "entryId": id }), Some(&self.session_id), timeout)
                 .await?;
             // Committed (cross-document, back/forward cache) or a
             // same-document history step: either way the URL has changed.
-            self.wait_event(&mut events, timeout, |method, params| match method {
-                "Page.frameNavigated" => params.get("frame").is_some_and(|f| f.get("parentId").is_none()),
-                "Page.navigatedWithinDocument" => true,
-                _ => false,
-            })
-            .await
+            let (mut started, moved) = (false, std::cell::Cell::new(false));
+            let main = self.target_id.as_str();
+            let mut over = |method: &str, params: &Value| match method {
+                "Page.frameNavigated" | "Page.navigatedWithinDocument" => {
+                    moved.set(params.pointer("/frame/parentId").is_none());
+                    moved.get()
+                }
+                "Page.frameStartedLoading" => {
+                    started |= params["frameId"] == main;
+                    false
+                }
+                _ => started && method == "Page.frameStoppedLoading" && params["frameId"] == main,
+            };
+            let end = Instant::now() + timeout;
+            loop {
+                let left = end.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(left, self.next_event(&mut events, &mut over)).await {
+                    Ok(Err(e)) => return Err(e),
+                    Ok(Ok(())) if moved.get() => return Ok(()),
+                    Ok(Ok(())) if self.stays(&before).await => bail!(NO_PAGE),
+                    Ok(Ok(())) => {}
+                    Err(_) => {
+                        let slow = || anyhow::anyhow!("timed out after {} ms", timeout.as_millis());
+                        return Err(self.no_answer(timeout).await.unwrap_or_else(slow));
+                    }
+                }
+            }
         })?;
         self.settle(timeout)
     }
@@ -6557,19 +6673,19 @@ impl Page {
     pub fn reload(&self, timeout: Duration) -> Result<()> {
         self.block_on(async {
             // The document before, so a look at the page can tell the new one.
-            let before = self.main_loader().await.unwrap_or_default();
+            let before = self.main_loader(LOAD_LOOK).await.unwrap_or_default();
             let mut events = self.client.subscribe();
             self.send_page_op("Page.reload", json!({}), timeout).await?;
-            let mut committed = false;
-            let pred = |method: &str, params: &Value| {
-                if method == "Page.frameNavigated" && params.get("frame").is_some_and(|f| f.get("parentId").is_none()) {
-                    committed = true;
-                }
-                committed && method == "Page.loadEventFired"
+            let slow = || {
+                let ms = timeout.as_millis();
+                anyhow::anyhow!("timed out after {ms} ms waiting for the page to load again (a slow subresource?)")
             };
-            self.wait_load(&mut events, timeout, pred, Loader::Not(&before), "Page.loadEventFired")
-                .await
-                .map_err(|e| or_gone(e, || anyhow::anyhow!("timed out waiting for reload")))
+            match self.wait_load(&mut events, timeout, Loader::Not(&before), "Page.loadEventFired").await {
+                Ok(()) => Ok(()),
+                Err(NotLoaded::Never(e)) => Err(e),
+                Err(NotLoaded::NoAnswer) => Err(self.no_answer(timeout).await.unwrap_or_else(slow)),
+                Err(NotLoaded::TimedOut) => Err(slow()),
+            }
         })
     }
 
@@ -6597,6 +6713,7 @@ impl Page {
         let timeout =
             if self.stalled.load(std::sync::atomic::Ordering::SeqCst) { timeout.min(STALLED_WAIT) } else { timeout };
         let end = Instant::now() + timeout;
+        self.in_vain.store(0, std::sync::atomic::Ordering::SeqCst);
         loop {
             let state = self.shared.nav_state(&self.session_id);
             // A request that never starts loading (cancelled, 204, download)
@@ -6613,6 +6730,7 @@ impl Page {
                 return Ok(());
             }
             if Instant::now() >= end {
+                self.in_vain.store(state.generation, std::sync::atomic::Ordering::SeqCst);
                 bail!("timed out after {} ms waiting for a navigation to finish", timeout.as_millis());
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -7651,14 +7769,13 @@ impl Page {
     /// Did the click on a link or a submit button plan a navigation (see
     /// `armNav` in CLICK_PREP)? Stops watching.
     fn nav_planned(&self, timeout: Duration) -> NavVerdict {
-        let read = self.send("Runtime.evaluate", json!({ "expression": NAV_READ, "returnByValue": true }), timeout);
+        let read = self.glance(json!({ "expression": NAV_READ, "returnByValue": true }), timeout);
         NavVerdict::from_page(read.ok().as_ref().and_then(|r| r.pointer("/result/value")))
     }
 
     /// Stop watching a click's effects (see [`Page::click_effect`]).
     fn drop_effects(&self, timeout: Duration) {
-        let _ = self.send(
-            "Runtime.evaluate",
+        let _ = self.glance(
             json!({
                 "expression": "window.__nvFx && window.__nvFx.check(true), window.__nvPath && window.__nvPath.end(), 0",
                 "returnByValue": true,
@@ -7724,34 +7841,28 @@ impl Page {
                 "[window.__nvSeen, window.__nvMissed, window.__nvOff && window.__nvOff(), {listened}{also}{tail_part}]"
             );
             let before = [self.client.commands_sent(), self.client.events_sent()];
-            let seen = self
-                .send(
-                    "Runtime.evaluate",
-                    json!({ "expression": expression, "includeCommandLineAPI": api, "returnByValue": true }),
-                    timeout,
-                )
-                .ok()
-                .map(|r| {
-                    let v = r.pointer("/result/value");
-                    if let Some(read) = v.and_then(|v| v.get(5)).filter(|t| tail.is_some() && t.is_array()) {
-                        let quiet = v.and_then(|v| v.get(6)).and_then(Value::as_bool) == Some(true);
-                        *self.tail_read.lock().unwrap() = Some((before, read.clone(), quiet));
+            let look = json!({ "expression": expression, "includeCommandLineAPI": api, "returnByValue": true });
+            let seen = self.glance(look, timeout).ok().map(|r| {
+                let v = r.pointer("/result/value");
+                if let Some(read) = v.and_then(|v| v.get(5)).filter(|t| tail.is_some() && t.is_array()) {
+                    let quiet = v.and_then(|v| v.get(6)).and_then(Value::as_bool) == Some(true);
+                    *self.tail_read.lock().unwrap() = Some((before, read.clone(), quiet));
+                }
+                if first {
+                    heard = v.and_then(|v| v.get(3)).and_then(Value::as_u64);
+                }
+                if let Some(read) = v.and_then(|v| v.get(4)).and_then(Value::as_array).filter(|_| more) {
+                    if nav {
+                        nav_read = Some(NavVerdict::from_page(read.first()));
                     }
-                    if first {
-                        heard = v.and_then(|v| v.get(3)).and_then(Value::as_u64);
+                    if effect {
+                        first_effect = read.get(1).cloned();
                     }
-                    if let Some(read) = v.and_then(|v| v.get(4)).and_then(Value::as_array).filter(|_| more) {
-                        if nav {
-                            nav_read = Some(NavVerdict::from_page(read.first()));
-                        }
-                        if effect {
-                            first_effect = read.get(1).cloned();
-                        }
-                    }
-                    missed = v.and_then(|v| v.get(1)).and_then(Value::as_str).map(str::to_string);
-                    off = v.and_then(|v| v.get(2)).and_then(Value::as_str).map(str::to_string);
-                    v.and_then(|v| v.get(0)).and_then(Value::as_u64)
-                });
+                }
+                missed = v.and_then(|v| v.get(1)).and_then(Value::as_str).map(str::to_string);
+                off = v.and_then(|v| v.get(2)).and_then(Value::as_str).map(str::to_string);
+                v.and_then(|v| v.get(0)).and_then(Value::as_u64)
+            });
             first = false;
             more = false;
             match seen {

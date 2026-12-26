@@ -72,11 +72,43 @@ pub struct NavState {
     /// changes it; a hash link, `pushState`, a download and a 204 don't,
     /// though Chrome bumps `generation` there.
     pub document: u64,
+    /// When the last navigation was asked for.
+    pub asked_at: Option<std::time::Instant>,
+    /// The document shown did not come, or came in part.
+    pub missing: Option<Missing>,
+    /// The last document that failed, by [`document_id`], and the browser's
+    /// code for it: the browser's own error page says neither.
+    failed: Option<(u64, String)>,
+}
+
+/// What did not come of the document a tab shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Missing {
+    /// Its address, where nothing came and the tab shows the browser's own
+    /// error page; None where the part that came is shown.
+    pub url: Option<String>,
+    /// The browser's code for it (`net::ERR_…`), where it gave one.
+    pub error: Option<String>,
+}
+
+impl Missing {
+    /// Why, in words for the one who asked for the page; the code stays at
+    /// the end for searching.
+    pub fn why(&self, engine: &str) -> String {
+        match (&self.url, self.error.as_deref()) {
+            (Some(_), Some(error)) => super::net_error(error, engine),
+            (Some(_), None) => "`goto` it to see why".into(),
+            (None, error) => format!(
+                "the page stopped coming halfway, so the tab shows only a part of it: read that, or `goto` it again ({})",
+                error.unwrap_or("net::ERR_FAILED")
+            ),
+        }
+    }
 }
 
 /// A document's id, from its loader's: each load has its own, and a page the
 /// browser brings back from its back/forward cache has the one it had.
-fn document_id(loader: &str) -> u64 {
+pub(crate) fn document_id(loader: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     loader.hash(&mut hasher);
@@ -84,6 +116,78 @@ fn document_id(loader: &str) -> u64 {
 }
 
 impl NavState {
+    /// What a page event of the tab's main frame says.
+    fn saw(&mut self, method: &str, params: &Value) {
+        let now = Some(std::time::Instant::now());
+        match method {
+            "Page.frameRequestedNavigation" => {
+                (self.requested_at, self.asked_at) = (now, now);
+                self.generation += 1;
+                self.url_seq += 1;
+            }
+            "Page.frameStartedLoading" => {
+                // Asked for before: by a request, or by the first of two such
+                // events that Chrome may send for one document.
+                let shown = self.committed_at.take().is_some();
+                if self.requested_at.take().is_none() && shown || self.asked_at.is_none() {
+                    self.asked_at = now;
+                }
+                self.loading = true;
+                self.dom_ready = false;
+                self.generation += 1;
+                self.url_seq += 1;
+            }
+            "Page.frameNavigated" => {
+                self.committed_at = now;
+                // The tab's URL changes here, not at the request or the
+                // load's start: a crash record taken in between (a slow form
+                // POST) held the old URL, and nothing after the commit said
+                // it was stale.
+                self.url_seq += 1;
+                let loader = params.pointer("/frame/loaderId").and_then(Value::as_str);
+                self.document = loader.map_or(self.document.wrapping_add(1), document_id);
+                let url = params.pointer("/frame/unreachableUrl").and_then(Value::as_str);
+                self.missing = url.filter(|url| !url.is_empty()).map(|url| Missing {
+                    url: Some(url.to_string()),
+                    error: self.failed.take().filter(|(id, _)| *id == self.document).map(|(_, error)| error),
+                });
+            }
+            "Page.frameStoppedLoading" => {
+                self.loading = false;
+                self.dom_ready = true;
+                self.requested_at = None;
+            }
+            "Page.navigatedWithinDocument" => {
+                self.requested_at = None;
+                self.url_seq += 1;
+            }
+            _ => self.dom_ready = true,
+        }
+    }
+
+    /// A document's own request failed: the one shown came in part (its
+    /// server closed the connection early), or one is not coming, and the
+    /// browser's error page takes its place. A page that stops its own
+    /// loading (`window.stop()`) has what it wants.
+    fn document_failed(&mut self, params: &Value) {
+        let text = |key: &str| params.get(key).and_then(Value::as_str);
+        let (Some(id), Some(error)) = (text("requestId").map(document_id), text("errorText")) else { return };
+        if params["canceled"] == true {
+            return;
+        }
+        if self.committed_at.is_some() && self.document == id {
+            self.missing = Some(Missing { url: None, error: Some(error.to_string()) });
+        }
+        self.failed = Some((id, error.to_string()));
+    }
+
+    /// Since when the next document is awaited: its load has started, and
+    /// the site has not answered. Until it does, Chrome holds back every
+    /// command to the page before it.
+    pub fn awaited_since(&self) -> Option<std::time::Instant> {
+        self.asked_at.filter(|_| self.loading && self.committed_at.is_none())
+    }
+
     /// The tab shows another document than `document`, or is on its way to
     /// one: asked for, or started and not here yet.
     pub fn left(&self, document: u64) -> bool {
@@ -1686,12 +1790,21 @@ impl Shared {
     /// Seed a freshly attached tab's navigation state: its load may have
     /// started before we attached (a popup), so no start event will come.
     /// Events that arrive later update it as usual. `loader`: its document's
-    /// loader id.
-    pub fn seed_nav(&self, session_id: &str, ready_state: &str, pending_url: bool, loader: Option<&str>) {
+    /// loader id. `unreachable`: the address that failed, where it shows the
+    /// browser's own error page.
+    pub fn seed_nav(
+        &self,
+        session_id: &str,
+        ready_state: &str,
+        pending_url: bool,
+        loader: Option<&str>,
+        unreachable: Option<&str>,
+    ) {
         let mut nav = self.nav.lock().unwrap();
         let state = nav.entry(session_id.to_string()).or_default();
         if state.document == 0 {
             state.document = loader.map_or(0, document_id);
+            state.missing = unreachable.map(|url| Missing { url: Some(url.to_string()), error: None });
         }
         if state.generation > 0 {
             return; // events already arrived after attach: they're newer
@@ -1807,6 +1920,16 @@ impl Shared {
             std::thread::sleep(Duration::from_micros(200));
         }
         true
+    }
+
+    /// [`Shared::caught_up`] for a task of the engine's own runtime, which
+    /// must not sleep there.
+    pub async fn catch_up(&self, client: &CdpClient, max: Duration) {
+        let target = client.events_sent();
+        let deadline = std::time::Instant::now() + max;
+        while self.processed.load(Ordering::SeqCst) < target && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// The watcher has not yet handled every event that arrived: no wait,
@@ -2607,6 +2730,9 @@ pub(super) fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) 
         | "Network.loadingFinished"
         | "Network.loadingFailed" => {
             note_network(shared, method, &params, session);
+            if method == "Network.loadingFailed" && params["type"] == "Document" {
+                shared.nav.lock().unwrap().entry(session.to_string()).or_default().document_failed(&params);
+            }
         }
         "Network.webSocketCreated" | "Network.webTransportCreated" => note_unpaused(shared, &params, session),
         "Target.targetCreated" => {
@@ -2692,46 +2818,13 @@ pub(super) fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) 
                 return;
             }
             let mut nav = shared.nav.lock().unwrap();
-            let state = nav.entry(session.to_string()).or_default();
-            match method {
-                "Page.frameRequestedNavigation" => {
-                    state.requested_at = Some(std::time::Instant::now());
-                    state.generation += 1;
-                    state.url_seq += 1;
+            if method == "Page.frameStartedLoading" {
+                // The old document's requests die with it.
+                if let Some(net) = shared.net.lock().unwrap().get_mut(session) {
+                    net.new_document();
                 }
-                "Page.frameStartedLoading" => {
-                    // The old document's requests die with it.
-                    if let Some(net) = shared.net.lock().unwrap().get_mut(session) {
-                        net.new_document();
-                    }
-                    state.loading = true;
-                    state.dom_ready = false;
-                    state.requested_at = None;
-                    state.committed_at = None;
-                    state.generation += 1;
-                    state.url_seq += 1;
-                }
-                "Page.frameNavigated" => {
-                    state.committed_at = Some(std::time::Instant::now());
-                    // The tab's URL changes here, not at the request or
-                    // the load's start: a crash record taken in between
-                    // (a slow form POST) held the old URL, and nothing
-                    // after the commit said it was stale.
-                    state.url_seq += 1;
-                    let loader = params.pointer("/frame/loaderId").and_then(Value::as_str);
-                    state.document = loader.map_or(state.document.wrapping_add(1), document_id);
-                }
-                "Page.frameStoppedLoading" => {
-                    state.loading = false;
-                    state.dom_ready = true;
-                    state.requested_at = None;
-                }
-                "Page.navigatedWithinDocument" => {
-                    state.requested_at = None;
-                    state.url_seq += 1;
-                }
-                _ => state.dom_ready = true,
             }
+            nav.entry(session.to_string()).or_default().saw(method, &params);
         }
         _ => {}
     }
@@ -2754,11 +2847,50 @@ mod tests {
         let here = NavState { document: document_id("A"), ..NavState::default() };
         let left = |nav: NavState| nav.left(document_id("A"));
         assert!(!here.left(document_id("A")));
-        assert!(left(NavState { document: document_id("B"), ..here }));
-        assert!(left(NavState { requested_at: ago(1000), ..here }));
-        assert!(!left(NavState { requested_at: ago(2100), ..here }));
-        assert!(left(NavState { loading: true, ..here }));
-        assert!(!left(NavState { loading: true, committed_at: ago(10), ..here }));
+        assert!(left(NavState { document: document_id("B"), ..here.clone() }));
+        assert!(left(NavState { requested_at: ago(1000), ..here.clone() }));
+        assert!(!left(NavState { requested_at: ago(2100), ..here.clone() }));
+        assert!(left(NavState { loading: true, ..here.clone() }));
+        assert!(!left(NavState { loading: true, committed_at: ago(10), ..here.clone() }));
+    }
+
+    /// What a tab knows of the page it shows and of the one it goes to: a
+    /// page that broke off or never came, until the next one is there, and
+    /// since when a site has not answered.
+    #[test]
+    fn a_tab_knows_a_page_that_did_not_come() {
+        let mut nav = NavState::default();
+        let page = |id: &str| json!({ "frame": { "id": "f", "loaderId": id } });
+        let failed = |id: &str, canceled: bool| json!({ "requestId": id, "type": "Document", "errorText": "net::ERR_X", "canceled": canceled });
+        let half = Some(Missing { url: None, error: Some("net::ERR_X".into()) });
+        nav.saw("Page.frameStartedLoading", &Value::Null);
+        assert!(nav.awaited_since().is_some());
+        nav.saw("Page.frameNavigated", &page("A"));
+        assert!(nav.awaited_since().is_none() && nav.missing.is_none());
+        // A frame's document, and a load that the page stopped itself.
+        nav.document_failed(&failed("frame", false));
+        nav.document_failed(&failed("A", true));
+        assert_eq!(nav.missing, None);
+        nav.document_failed(&failed("A", false));
+        assert_eq!(nav.missing, half);
+        nav.saw("Page.frameStoppedLoading", &Value::Null);
+
+        // A link: asked for when it was clicked, awaited from its start.
+        nav.saw("Page.frameRequestedNavigation", &Value::Null);
+        let asked = nav.asked_at;
+        assert!(asked.is_some() && nav.awaited_since().is_none());
+        nav.saw("Page.frameStartedLoading", &Value::Null);
+        nav.saw("Page.frameStartedLoading", &Value::Null);
+        assert_eq!((nav.committed_at, nav.awaited_since()), (None, asked));
+        // Its server is gone.
+        nav.document_failed(&failed("B", false));
+        assert_eq!(nav.missing, half, "that is still the page shown");
+        let error_page = json!({ "frame": { "id": "f", "loaderId": "B", "unreachableUrl": "http://x.test/" } });
+        nav.saw("Page.frameNavigated", &error_page);
+        let gone = Missing { url: Some("http://x.test/".into()), error: Some("net::ERR_X".into()) };
+        assert_eq!(nav.missing, Some(gone));
+        nav.saw("Page.frameNavigated", &page("C"));
+        assert_eq!(nav.missing, None);
     }
 
     /// An event names its tab by the session navigera has on it, or by the
@@ -2782,10 +2914,10 @@ mod tests {
     #[test]
     fn a_tab_is_met_with_its_document() {
         let shared = Shared::default();
-        shared.seed_nav("s", "complete", false, Some("A"));
+        shared.seed_nav("s", "complete", false, Some("A"), None);
         assert_eq!(shared.nav_state("s").document, document_id("A"));
         shared.nav.lock().unwrap().insert("t".into(), NavState { document: document_id("B"), ..NavState::default() });
-        shared.seed_nav("t", "complete", false, Some("A"));
+        shared.seed_nav("t", "complete", false, Some("A"), None);
         assert_eq!(shared.nav_state("t").document, document_id("B"));
     }
 

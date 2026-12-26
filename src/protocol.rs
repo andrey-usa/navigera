@@ -3311,6 +3311,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
         }
         _ => command,
     };
+    // `reload --timeout-ms 3000`: no field of its own, so as before it.
+    if let Some(ms) = timeout_ms.filter(|_| command.opens_a_page() && op_timeout_ms(&command).is_none()) {
+        config.timeout_ms = ms;
+    }
     parsed(config, Some(command), false, None)
 }
 
@@ -3596,6 +3600,9 @@ pub struct Driver {
     /// What to add for such a document (its fields and the note), until
     /// the op's outcome takes it.
     doc_said: std::cell::RefCell<Option<(Value, String)>>,
+    /// The last document that an answer told of as one that did not come, or
+    /// came in part (see [`BrowserSession::missing`]).
+    missing_said: std::cell::Cell<u64>,
     again: Again,
     /// How the last read's wait for the page's requests ended.
     waited: std::cell::Cell<crate::cdp::Waited>,
@@ -3759,6 +3766,15 @@ impl Engine {
     pub fn run_op(&mut self, command: &Command) -> anyhow::Result<Outcome> {
         match self {
             Self::Chrome(d) => d.run_op(command),
+            Self::WebDriver(d) => d.run_op(command),
+        }
+    }
+
+    /// See [`Driver::run_op_until`]; a WebDriver session has one limit for
+    /// every command.
+    fn run_op_until(&mut self, command: &Command, until: Option<Instant>) -> anyhow::Result<Outcome> {
+        match self {
+            Self::Chrome(d) => d.run_op_until(command, until),
             Self::WebDriver(d) => d.run_op(command),
         }
     }
@@ -4649,6 +4665,7 @@ impl Driver {
                 turn_wanted: Default::default(),
                 doc_seen: Default::default(),
                 doc_said: Default::default(),
+                missing_said: Default::default(),
                 again: Again::default(),
                 waited: Default::default(),
                 compact: false,
@@ -4682,6 +4699,7 @@ impl Driver {
                 turn_wanted: Default::default(),
                 doc_seen: Default::default(),
                 doc_said: Default::default(),
+                missing_said: Default::default(),
                 again: Again::default(),
                 waited: Default::default(),
                 compact: false,
@@ -4723,6 +4741,7 @@ impl Driver {
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
             doc_said: Default::default(),
+            missing_said: Default::default(),
             again: Again::default(),
             waited: Default::default(),
             compact: false,
@@ -4767,6 +4786,7 @@ impl Driver {
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
             doc_said: Default::default(),
+            missing_said: Default::default(),
             again: Again::default(),
             waited: Default::default(),
             compact: false,
@@ -4824,6 +4844,7 @@ impl Driver {
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
             doc_said: Default::default(),
+            missing_said: Default::default(),
             again: Again::default(),
             waited: Default::default(),
             compact: false,
@@ -5419,8 +5440,17 @@ impl Driver {
         if failed {
             aside.dialogs.extend(self.session.take_dialogs());
             aside.notes.extend(self.thrown_note());
+            aside.notes.extend(self.missing_note());
         }
         aside
+    }
+
+    /// The page the tab was sent to did not come, or came in part: once per
+    /// document, in the first answer after it.
+    fn missing_note(&self) -> Option<String> {
+        let (document, note) = self.session.missing(self.missing_said.get())?;
+        self.missing_said.set(document);
+        Some(note)
     }
 
     /// Uncaught exceptions since the last note (a handler that crashed is
@@ -5691,6 +5721,14 @@ impl Driver {
                 outcome.recovered = Some(r.info);
             }
             (Err(e), Some(r)) => *e = anyhow::anyhow!("{e:#} (before it ran, {})", r.note),
+            // It is the site that doesn't answer, not the browser.
+            (Err(e), None) => {
+                let said = format!("{e:#}");
+                let at = [crate::cdp::NO_ANSWER, crate::cdp::NOT_ANSWERED].iter().find_map(|words| said.find(words));
+                if let (Some(at), Some(why)) = (at, self.session.unanswered()) {
+                    *e = anyhow::anyhow!("{}{why}", &said[..at]);
+                }
+            }
             _ => {}
         }
         result
@@ -6199,7 +6237,7 @@ impl Driver {
                 | Command::Pdf { .. }
         );
         if reads_page {
-            self.session.settle_within(budget);
+            self.session.settle_before(op_timeout_ms(command));
         }
         let mut read_of = self.session.page_identity();
         self.waited.set(crate::cdp::Waited::default());
@@ -6455,6 +6493,9 @@ impl Driver {
             notes.push(format!("this click closed its tab; tab {} is active now", self.session.active_page()));
         }
         let dialogs = if result.is_ok() { self.session.take_dialogs() } else { Vec::new() };
+        if result.is_err() && command.opens_a_page() {
+            self.missing_note(); // its error says so
+        }
         let mut result = match (result, new_tabs.is_empty() && notes.is_empty()) {
             // A click that opened a tab: report the state of the new tab.
             (Ok(r), false) if r.get("tab").is_some() => Ok(self.state_json()),
@@ -6488,6 +6529,10 @@ impl Driver {
                 map.extend(add.clone());
             }
             notes.push(note);
+        }
+        notes.extend(self.missing_note());
+        if result.get("loading").is_some() {
+            notes.extend(self.session.waited_in_vain());
         }
         // Last: what this snapshot itself waited for, if anything. It goes
         // after the tree notes so their order does not change.
@@ -7837,6 +7882,19 @@ impl Command {
         Ok(())
     }
 
+    /// Whether it sends the tab to a page, and fails if that does not come.
+    fn opens_a_page(&self) -> bool {
+        matches!(
+            self,
+            Command::Open { url: Some(_) }
+                | Command::Goto { .. }
+                | Command::Back {}
+                | Command::Forward {}
+                | Command::Reload {}
+                | Command::TabNew { url: Some(_) }
+        )
+    }
+
     /// Whether it needs an element and none is named.
     fn lacks_target(&self) -> bool {
         let without = matches!(
@@ -8150,7 +8208,7 @@ pub(crate) fn handle_line(driver: &mut Engine, raw: &str) -> Option<(Vec<Respons
 }
 
 fn handle_value(driver: &mut Engine, value: Value) -> (Response, bool) {
-    let (id, command, compact) = match value {
+    let (id, command, compact, limit) = match value {
         Value::Object(mut map) => {
             let id = map.remove("id").unwrap_or(Value::Null);
             let compact = map.remove("compact").and_then(|c| c.as_bool()).unwrap_or(false);
@@ -8162,8 +8220,11 @@ fn handle_value(driver: &mut Engine, value: Value) -> (Response, bool) {
             if map.remove("defer").and_then(|d| d.as_bool()) == Some(true) && compact {
                 driver.defer_report(id.clone());
             }
+            // `--timeout-ms` before a command that opens a page and has no
+            // such field (`reload`).
+            let limit = map.get("timeout_ms").and_then(Value::as_f64);
             match serde_json::from_value::<Command>(Value::Object(map)) {
-                Ok(command) => (id, command, compact),
+                Ok(command) => (id, command, compact, limit),
                 Err(e) => return (err_response(id, format!("bad command: {e}"), Instant::now()), false),
             }
         }
@@ -8171,7 +8232,12 @@ fn handle_value(driver: &mut Engine, value: Value) -> (Response, bool) {
     };
     let started = Instant::now();
     let is_quit = matches!(command, Command::Quit { .. });
-    let mut response = match driver.run_op(&command) {
+    let limit = limit.filter(|_| command.opens_a_page() && op_timeout_ms(&command).is_none());
+    let ran = match limit.map(|ms| time_ms(ms, "timeout_ms")).transpose() {
+        Ok(limit) => driver.run_op_until(&command, limit.map(|ms| started + Duration::from_secs_f64(ms / 1000.0))),
+        Err(e) => Err(anyhow::Error::msg(e)),
+    };
+    let mut response = match ran {
         Ok(outcome) => outcome_response(id, outcome, started),
         Err(e) => err_response(id, format!("{e:#}"), started),
     };

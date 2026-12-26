@@ -33,21 +33,23 @@ pub(crate) mod snap;
 pub(crate) mod transport;
 
 pub use browser::{chromium_name, Browser, LaunchOptions, TabView};
-pub(crate) use client::lone_surrogates_replaced;
 pub use client::CdpClient;
 pub use client::CLOSED as CONNECTION_CLOSED;
 pub use client::NEVER_REACHED;
+pub(crate) use client::{lone_surrogates_replaced, NO_ANSWER};
 pub use client::{session_gone, SESSION_GONE};
 pub use client::{NeverReached, NEVER_REACHED_CODE};
 pub(crate) use events::ACTION_LONG_REQUEST;
+pub(crate) use events::{document_id, NavState};
 pub use events::{
-    glob_match, DialogPolicy, HarEntry, Route, RouteAction, StoredSite, Waited, SIDE_EFFECTS_CHECKED, SIDE_EFFECTS_RUN,
+    glob_match, DialogPolicy, HarEntry, Missing, Route, RouteAction, StoredSite, Waited, SIDE_EFFECTS_CHECKED,
+    SIDE_EFFECTS_RUN,
 };
-pub(crate) use page::PLACEHOLDER_WORDS;
 pub use page::{
     locate_fn as locate_js, presses, AxOptions, ClickOptions, Locator, Page, Pressed, RawCdp, Restated, Target, DEEP,
     DEFAULT_ELEMENT_WAIT,
 };
+pub(crate) use page::{net_error, NOT_ANSWERED, PLACEHOLDER_WORDS, PROXY_ASKS, STALLED_WAIT};
 pub use transport::electron_exit_note;
 
 /// Element functions shared with the session layer.

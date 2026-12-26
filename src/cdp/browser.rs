@@ -762,7 +762,7 @@ impl Browser {
             let ready = doc.get(0).and_then(Value::as_str).unwrap_or("complete");
             let href = if new { doc.get(1).and_then(Value::as_str) } else { frame("url") };
             let pending = href == Some("about:blank") && !target_url.is_empty() && target_url != "about:blank";
-            self.shared.seed_nav(&session_id, ready, pending, frame("loaderId"));
+            self.shared.seed_nav(&session_id, ready, pending, frame("loaderId"), frame("unreachableUrl"));
             Ok(page)
         })
     }

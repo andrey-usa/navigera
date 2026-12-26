@@ -34,7 +34,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 - `fill` on a button or a checkbox did nothing and said `ok`. It is an error now, and for a checkbox it names `check`.
 - `type`, `press`, `insert-text` and `screenshot` took their options only after the text, the key or the file. `type --label Name Ada` works now.
 - On Lightpanda 1.0.10, `ax` listed what a web component holds twice.
-- When a site took the connection and sent nothing, `goto` said that the browser did not answer. It says now that the site did not.
+- When a page broke off halfway, `goto` waited its whole limit, 35 seconds by default, and suspected a slow part of the page. It says at once now that the page stopped coming.
+- When a page never came, for example because its server had stopped, `reload`, `back` and a click on a link said `ok` on the browser's error page. `reload`, `back` and `forward` are errors now, and after a click a note names the page and the reason.
+- When a site took the connection and sent nothing, the messages blamed the browser. They name the site now. After a `reload` or `back` that gives up, the tab answers again at once: before, each later command waited for that site too.
+- `reload`, `back`, `forward` and `tab-new` paid no attention to `--timeout-ms`. It is how long they wait for the page now, as with `goto`.
 - `show` with a Chrome build that has no window (`chrome-headless-shell`) restarted the browser and said `visible: true`. It says now that there is no window, and leaves the session as it is.
 - A command without its element, such as a bare `click`, ends with exit code 2 and its usage, as other incomplete commands do.
 - `state save` kept the localStorage of the sites in open tabs only. If you were signed in to two sites through localStorage, the file lost one of them, and nothing said so. It keeps every site the session has been on now. So do `show` and `hide`.

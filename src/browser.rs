@@ -4127,8 +4127,22 @@ impl BrowserSession {
 
     /// [`BrowserSession::settle`] bounded by `budget` (an op's own
     /// timeout). Only a wait that used the whole navigation timeout marks
-    /// the load abandoned; a shorter op budget leaves it for the next op.
+    /// the load abandoned: the ops after it wait a little more (the page may
+    /// just be slow), not that long again. A shorter budget leaves the load
+    /// for the next op.
     pub fn settle_within(&self, budget: Duration) -> bool {
+        self.settle_again(budget, budget.min(cdp::STALLED_WAIT))
+    }
+
+    /// [`Self::settle`] before an op, for as long as the op's own
+    /// `timeout_ms` says if it gave one, an abandoned load too.
+    pub fn settle_before(&self, timeout_ms: Option<f64>) -> bool {
+        let budget = self.timeout(timeout_ms);
+        self.settle_again(budget, if timeout_ms.is_some() { budget } else { budget.min(cdp::STALLED_WAIT) })
+    }
+
+    /// Up to `budget`, or `again` for a load that was abandoned.
+    fn settle_again(&self, budget: Duration, again: Duration) -> bool {
         // A navigation the last command started may already be reported
         // (Lightpanda sends it before the command's response), or be
         // reported only once the engine handles another message (one a
@@ -4139,7 +4153,7 @@ impl BrowserSession {
         let tab = self.active_tab();
         let key = (tab.target_id().to_string(), tab.nav_generation());
         if self.abandoned.lock().ok().is_some_and(|a| a.as_ref() == Some(&key)) {
-            return false;
+            return tab.holds_back() && tab.settle(again).is_ok();
         }
         if tab.settle(budget).is_ok() {
             return true;
@@ -4480,6 +4494,11 @@ impl BrowserSession {
                 }
             }
         }
+        if status == cdp::PROXY_ASKS {
+            let asked_at = self.browser.shared().nav_state(self.active_tab().session_id()).asked_at;
+            let why = self.proxy_asks(url, asked_at.unwrap_or_else(std::time::Instant::now));
+            return Some((serde_json::json!({ "status": status }), format!("this is no page of the site: {why}")));
+        }
         crate::docstatus::report(status, challenge)
     }
 
@@ -4498,8 +4517,12 @@ impl BrowserSession {
         logins.get(&self.scope()).is_some_and(|s| s.refused(shared.asks(), page))
     }
 
-    /// What to do when the proxy on the way out wants a login.
-    fn proxy_asks(&self) -> String {
+    /// What to do when the proxy on the way to `at` wants a login, or what
+    /// it said to the one it got since then.
+    fn proxy_asks(&self, at: &str, since: std::time::Instant) -> String {
+        if let Some(why) = self.relay.as_ref().and_then(|r| r.failed_since(since, at)) {
+            return why;
+        }
         let how = if self.attached {
             "`set credentials <user> <password>`, then `goto` the page again"
         } else if self.relay.is_none() && crate::proxy::login_named(&chrome_flags()) {
@@ -4508,6 +4531,122 @@ impl BrowserSession {
             "put them in its address, http://user:password@host:port, and start the session again"
         };
         format!("the proxy asks for a name and password: {how}")
+    }
+
+    /// Why the page at `at` did not open, where navigera knows more than the
+    /// browser says (`said`, with its `net::ERR_…` code): the list that
+    /// refused it, the login that it or the proxy wants, an answer without a
+    /// page. `status`: what was answered. `since`: when the page was asked
+    /// for; an older refusal is not this one's.
+    fn refusal(&self, at: &str, said: &str, since: std::time::Instant, status: Option<u64>) -> Option<String> {
+        if status == Some(cdp::PROXY_ASKS.into()) {
+            return Some(format!("{} (net::ERR_INVALID_AUTH_CREDENTIALS)", self.proxy_asks(at, since)));
+        }
+        if let (true, Some(code)) = (said.contains("ERR_HTTP_RESPONSE_CODE_FAILURE"), status) {
+            return Some(format!(
+                "the server answered {code} with no page; the tab now shows Chrome's error page \
+                 (net::ERR_HTTP_RESPONSE_CODE_FAILURE)"
+            ));
+        }
+        // The session's list refused it: name the host and the flag. The
+        // host is the page's own, or one refused while it was asked for (a
+        // redirect's target): a route rule's abort is not taken for the
+        // list's.
+        if said.contains("ERR_BLOCKED_BY_CLIENT") {
+            let shared = self.browser.shared();
+            let own = crate::domains::refusal_host(at);
+            let host = match shared.denied_summary(&self.scope()).iter().any(|(h, _)| *h == own) {
+                true => own,
+                false => shared.last_denied_since(&self.scope(), since)?,
+            };
+            return (!host.is_empty()).then(|| {
+                format!(
+                    "refused by --allow-domains: {host} is not in this session's allowlist, \
+                     so the navigation was blocked (net::ERR_BLOCKED_BY_CLIENT)"
+                )
+            });
+        }
+        if said.contains("ERR_INVALID_AUTH_CREDENTIALS") {
+            if self.login_refused(at) {
+                return Some("the site refused the name and password given (net::ERR_INVALID_AUTH_CREDENTIALS)".into());
+            }
+            return Some(format!("{said}: {}", crate::docstatus::login_hint(&crate::signin::site(at))));
+        }
+        None
+    }
+
+    /// [`Self::refusal`] for a page that could not be reached: what the
+    /// proxy said, or what to try in a session closed to its list.
+    fn way_failed(&self, at: &str, said: &str, since: std::time::Instant) -> Option<String> {
+        if let Some(why) = self.relay.as_ref().and_then(|r| r.failed_since(since, at)) {
+            return Some(match said.rfind("(net::") {
+                Some(code) => format!("{why} {}", &said[code..]),
+                None => format!("{said}; {why}"),
+            });
+        }
+        let hint = self.allow_policy()?.hint(at, said, self.relay.is_some())?;
+        Some(format!("{said}; {hint}"))
+    }
+
+    /// What did not come of the document the active tab shows, and the tab's
+    /// state with it.
+    fn missing_here(&self) -> Option<(cdp::NavState, cdp::Missing)> {
+        let nav = self.browser.shared().nav_state(self.active_tab().session_id());
+        let missing = nav.missing.clone()?;
+        Some((nav, missing))
+    }
+
+    /// The active tab is on its way to a page whose site has not answered
+    /// yet: what to say then. The browser answers nothing about the page
+    /// before it either.
+    pub fn unanswered(&self) -> Option<String> {
+        let since = self.browser.shared().nav_state(self.active_tab().session_id()).awaited_since()?;
+        let open = |r: &cdp::logs::Request| r.kind == "Document" && r.status.is_none() && r.ended.is_none();
+        let to = self.requests(false).into_iter().rev().find(open)?;
+        Some(format!(
+            "{} has not answered in the {} s since it was asked for: `wait` for what it shows (a longer --timeout-ms), \
+             or `goto` another page",
+            crate::signin::bare(&to.url),
+            since.elapsed().as_secs()
+        ))
+    }
+
+    /// The same, once a command has waited for that site in vain. A page on
+    /// its way that nobody waited for in full is no news.
+    pub fn waited_in_vain(&self) -> Option<String> {
+        self.active_tab().waited_in_vain().then(|| self.unanswered()).flatten()
+    }
+
+    /// The document the active tab shows did not come, or came in part: its
+    /// id, and what to say of it. None if it is `said`, one that a caller
+    /// told of already.
+    pub fn missing(&self, said: u64) -> Option<(u64, String)> {
+        let (nav, missing) = self.missing_here().filter(|(nav, _)| nav.document != said)?;
+        let own = |r: &cdp::logs::Request| r.kind == "Document" && cdp::document_id(&r.id) == nav.document;
+        let request = self.requests(false).into_iter().rev().find(own);
+        let status = request.as_ref().and_then(|r| r.status);
+        let at = missing.url.clone().or(request.map(|r| r.url)).unwrap_or_default();
+        let since = nav.asked_at.unwrap_or_else(std::time::Instant::now);
+        let why = missing.why(self.browser.shared().engine_name());
+        let refusal = self.refusal(&at, &why, since, status);
+        let note = match &missing.url {
+            None => refusal.unwrap_or(why),
+            Some(url) => {
+                let why = refusal.or_else(|| self.way_failed(&at, &why, since)).unwrap_or(why);
+                let url = crate::signin::bare(url);
+                format!("{url} did not open, so the tab shows the browser's own error page: {why}")
+            }
+        };
+        Some((nav.document, note))
+    }
+
+    /// An error if the page that `go` sent the active tab to did not come,
+    /// or came in part; else what `go` gave.
+    fn arrive(&self, go: impl FnOnce(&Page) -> Result<()>) -> Result<()> {
+        let before = self.active_tab().document_id();
+        let went = go(self.active_tab());
+        self.browser.caught_up();
+        self.missing(before).map_or(went, |(_, why)| Err(anyhow::anyhow!(why)))
     }
 
     /// Current page URL.
@@ -4557,46 +4696,8 @@ impl BrowserSession {
                     let status = || documents().filter_map(|r| r.status).next_back();
                     // Where a redirect led, perhaps.
                     let at = || documents().next_back().map_or_else(|| url.to_string(), |r| r.url);
-                    let unproxied = || self.relay.as_ref()?.failed_since(nav_started, &at());
-                    if msg.contains("ERR_HTTP_RESPONSE_CODE_FAILURE") {
-                        if let Some(code) = status() {
-                            bail!(
-                                "the server answered {code} with no page; the tab now shows Chrome's error page \
-                                 (net::ERR_HTTP_RESPONSE_CODE_FAILURE)"
-                            );
-                        }
-                    }
-                    // A navigation the session's allowlist refused: name the
-                    // host and the flag, not just Chrome's error code. The
-                    // host is this navigation's own, or a host refused
-                    // during it (a redirect's target): a route rule's abort
-                    // is never misreported as an allowlist refusal.
-                    if msg.contains("ERR_BLOCKED_BY_CLIENT") {
-                        let host = crate::domains::refusal_host(url);
-                        let denied_here = !host.is_empty()
-                            && self.browser.shared().denied_summary(&self.scope()).iter().any(|(h, _)| *h == host);
-                        let host = if denied_here {
-                            host
-                        } else {
-                            self.browser.shared().last_denied_since(&self.scope(), nav_started).unwrap_or_default()
-                        };
-                        if !host.is_empty() {
-                            bail!(
-                                "refused by --allow-domains: {host} is not in this session's allowlist, \
-                                 so the navigation was blocked (net::ERR_BLOCKED_BY_CLIENT)"
-                            );
-                        }
-                    }
-                    if msg.contains("ERR_INVALID_AUTH_CREDENTIALS") {
-                        if status() == Some(407) {
-                            let why = unproxied().unwrap_or_else(|| self.proxy_asks());
-                            bail!("{why} (net::ERR_INVALID_AUTH_CREDENTIALS)");
-                        }
-                        let at = at();
-                        if self.login_refused(&at) {
-                            bail!("the site refused the name and password given (net::ERR_INVALID_AUTH_CREDENTIALS)");
-                        }
-                        bail!("{msg}: {}", crate::docstatus::login_hint(&crate::signin::site(&at)));
+                    if let Some(why) = self.refusal(&at(), &msg, nav_started, status()) {
+                        bail!("{why}");
                     }
                     if msg.contains("ERR_ABORTED") {
                         if let Some(code @ (204 | 205)) = status() {
@@ -4623,16 +4724,12 @@ impl BrowserSession {
                         std::thread::sleep(Duration::from_millis(500 * attempt as u64));
                         continue;
                     }
-                    if let Some(why) = unproxied() {
-                        match msg.rfind("(net::") {
-                            Some(code) => bail!("{why} {}", &msg[code..]),
-                            None => bail!("{msg}; {why}"),
-                        }
+                    // A page that came halfway was let through.
+                    let halfway = || self.missing_here().is_some_and(|(_, m)| m.url.is_none());
+                    match self.way_failed(&at(), &msg, nav_started).filter(|_| !halfway()) {
+                        Some(why) => bail!("{why}"),
+                        None => return Err(e),
                     }
-                    if let Some(hint) = self.allow_policy().and_then(|l| l.hint(url, &msg, self.relay.is_some())) {
-                        bail!("{msg}; {hint}");
-                    }
-                    return Err(e);
                 }
             }
         }
@@ -4644,15 +4741,15 @@ impl BrowserSession {
     }
 
     pub fn back(&self) -> Result<()> {
-        self.active_tab().history(-1, self.timeout(None))
+        self.arrive(|tab| tab.history(-1, self.timeout(None)))
     }
 
     pub fn forward(&self) -> Result<()> {
-        self.active_tab().history(1, self.timeout(None))
+        self.arrive(|tab| tab.history(1, self.timeout(None)))
     }
 
     pub fn reload(&self) -> Result<()> {
-        self.active_tab().reload(self.timeout(None))
+        self.arrive(|tab| tab.reload(self.timeout(None)))
     }
 
     /// Run a JS expression in the active tab; result must be JSON.

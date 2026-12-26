@@ -23,7 +23,7 @@ You can leave out the beginning: `example.com` opens over `https://`, and `local
 
 ## back, forward and reload
 
-As the buttons in any browser do.
+As the buttons in any browser do. When the page doesn't come, they end with an error that says why, as `goto` does.
 
 ```sh
 navigera -s shop back

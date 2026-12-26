@@ -173,6 +173,243 @@ fn a_goto_nobody_answers_leaves_the_tab_usable() {
     }
 }
 
+/// What a [`Fickle`] server does with a request.
+enum Does {
+    Page(String),
+    /// The page, but the connection ends before all of it came.
+    Half(&'static str),
+    /// No page: a 204.
+    Nothing,
+    /// The request is taken and never answered.
+    Silence,
+}
+
+/// A server on a port of its own that may answer another way each time:
+/// `does(path, how often that path was asked for before)`.
+struct Fickle {
+    base: String,
+    port: u16,
+    over: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Fickle {
+    fn start(does: impl Fn(&str, usize) -> Does + Send + 'static) -> Fickle {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ends = over.clone();
+        let thread = std::thread::spawn(move || {
+            let (mut asked, mut held) = (std::collections::HashMap::<String, usize>::new(), Vec::new());
+            for mut c in listener.incoming().flatten() {
+                if ends.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+                let (mut head, mut buffer) = (Vec::new(), [0u8; 4096]);
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut buffer) {
+                        Ok(n) if n > 0 => head.extend_from_slice(&buffer[..n]),
+                        _ => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                // A connection opened ahead, and never used.
+                let Some(path) = head.split(' ').nth(1) else { continue };
+                let before = asked.entry(path.to_string()).or_default();
+                let top =
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\n";
+                let answer = match does(path, *before) {
+                    Does::Page(body) => format!("{top}Content-Length: {}\r\n\r\n{body}", body.len()),
+                    Does::Half(body) => format!("{top}Content-Length: {}\r\n\r\n{body}", body.len() + 400),
+                    Does::Nothing => "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
+                    Does::Silence => {
+                        held.push(c);
+                        continue;
+                    }
+                };
+                *before += 1;
+                let _ = c.write_all(answer.as_bytes());
+                let _ = c.shutdown(std::net::Shutdown::Write);
+            }
+        });
+        Fickle { base: format!("http://127.0.0.1:{port}"), port, over, thread: Some(thread) }
+    }
+
+    /// From here on nothing answers on that port.
+    fn gone(&mut self) {
+        self.over.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        let _ = self.thread.take().map(|t| t.join());
+    }
+}
+
+impl Drop for Fickle {
+    fn drop(&mut self) {
+        self.gone();
+    }
+}
+
+fn a_page(title: &str, body: &str) -> Does {
+    Does::Page(format!("<!doctype html><title>{title}</title><h1>{title}</h1>{body}"))
+}
+
+/// Whether `r` was there long before the command's limit, 30 s.
+fn soon(took: Duration) -> bool {
+    took < Duration::from_secs(12)
+}
+
+/// A page that stops coming halfway is told at once, not after the whole
+/// limit: by the command that asked for it as an error, by any other once as
+/// a note. The part that came can be read. A page that stops its own load is
+/// as it wants to be.
+#[test]
+fn a_page_that_breaks_off_is_told_at_once() {
+    if !chrome_available() {
+        return;
+    }
+    const HALF: &str = "<!doctype html><title>half</title><h1>Half of it</h1><p>the rest";
+    let site = Fickle::start(|path, before| match path {
+        "/half" => Does::Half(HALF),
+        // Whole the first time.
+        "/once" if before == 0 => a_page("whole", "<a href=/half>on</a>"),
+        "/once" => Does::Half(HALF),
+        "/stops" => a_page("stops", "<script>window.stop()</script><p>never read"),
+        _ => a_page("whole", "<a href=/half>on</a>"),
+    });
+    let s = Session::start("halfway");
+    let at = |path: &str| format!("{}{path}", site.base);
+    let fails = |args: &[&str]| {
+        let (r, took) = s.run(&[args, &["--timeout-ms", "30000"]].concat());
+        let said = r["error"].as_str().unwrap_or_default().to_string();
+        assert!(said.contains("stopped coming halfway") && said.contains("net::ERR_"), "{args:?}: {r}");
+        assert!(soon(took), "{args:?} took {took:?}");
+    };
+    fails(&["goto", &at("/half")]);
+    let (r, _) = s.run(&["ax"]);
+    assert!(r["result"].as_str().unwrap().contains("Half of it") && r.get("notes").is_none(), "said once: {r}");
+    fails(&["goto", &at("/half"), "--wait", "domcontentloaded"]);
+
+    s.ok(&["goto", &at("/once")]);
+    fails(&["reload"]);
+    s.ok(&["goto", &at("/two")]);
+    fails(&["back"]);
+    s.ok(&["goto", &at("/three")]);
+    let (r, took) = s.run(&["click", "--text", "on", "--timeout-ms", "30000"]);
+    assert!(r["ok"] == true && r["notes"].to_string().contains("stopped coming halfway"), "{r}");
+    assert!(soon(took), "the click took {took:?}");
+    let (r, _) = s.run(&["url"]);
+    assert!(r["ok"] == true && r.get("notes").is_none(), "said once: {r}");
+
+    let (r, took) = s.run(&["goto", &at("/stops"), "--timeout-ms", "30000"]);
+    assert!(r["ok"] == true && r.get("notes").is_none() && soon(took), "{took:?}: {r}");
+}
+
+/// The server is gone: a command that opens a page fails and says why, and
+/// one that led there says it in a note, once. `ok` on the browser's own
+/// error page told an agent that all was well.
+#[test]
+fn a_page_that_never_came_is_told() {
+    if !chrome_available() {
+        return;
+    }
+    let mut site = Fickle::start(|path, _| {
+        a_page(
+            path,
+            "<a href=/away>away</a> <a href=/new target=_blank>tab</a> <button onclick=\"location='/go'\">go</button>",
+        )
+    });
+    let s = Session::start("gone");
+    let at = |path: &str| format!("{}{path}", site.base);
+    let (one, two, away, new, go) = (at("/one"), at("/two"), at("/away"), at("/new"), at("/go"));
+    // Tabs that are on their page before the server goes.
+    for _ in 0..3 {
+        s.ok(&["goto", &one]);
+        s.ok(&["goto", &two]);
+        s.ok(&["tab-new", &two]);
+    }
+    site.gone();
+    let refused = "nothing answered on that port";
+    for (args, address) in [(&["reload"][..], &two), (&["goto", &one], &one)] {
+        let (r, _) = s.run(args);
+        let said = r["error"].as_str().unwrap_or_default();
+        assert!(r["ok"] == false && said.contains(address.as_str()) && said.contains(refused), "{args:?}: {r}");
+    }
+    for (text, address, why) in [("away", &away, refused), ("go", &go, refused), ("tab", &new, "`goto` it to see why")]
+    {
+        s.ok(&["tab-close"]);
+        let (r, _) = s.run(&["click", "--text", text]);
+        let said = r["notes"].to_string();
+        assert!(r["ok"] == true && said.contains(address.as_str()) && said.contains(why), "{text}: {r}");
+        let (r, _) = s.run(&["url"]);
+        assert!(r["ok"] == true && r.get("notes").is_none(), "{text}, said once: {r}");
+    }
+    // The last tab is the one the link opened: the one before it went back.
+    s.ok(&["tab-close"]);
+    let (r, _) = s.run(&["back"]);
+    assert!(r["ok"] == false && r["error"].as_str().unwrap().contains(refused), "{r}");
+}
+
+/// A site that stops answering: `reload` and `back` end at their limit and
+/// leave the tab as it was, as `goto` does. After a click the tab is on its
+/// way still: each answer names the site it waits for, and the browser is
+/// not blamed.
+#[test]
+fn a_site_that_stops_answering_is_named_and_leaves_the_tab_usable() {
+    if !chrome_available() {
+        return;
+    }
+    let site = Fickle::start(|path, before| match before {
+        1.. if path != "/other" => Does::Silence,
+        _ => a_page(path, "<a href=/one>first</a>"),
+    });
+    let s = Session::start("silent");
+    let at = |path: &str| format!("{}{path}", site.base);
+    s.ok(&["goto", &at("/one")]);
+    s.ok(&["goto", &at("/two")]);
+    // The limit after the command, and before it.
+    for args in [&["reload", "--timeout-ms", "1500"][..], &["--timeout-ms", "1500", "back"]] {
+        let (r, took) = s.run(args);
+        assert!(r["error"].as_str().unwrap_or_default().contains("no answer from the site within"), "{args:?}: {r}");
+        assert!(took < Duration::from_secs(8), "{args:?} took {took:?}");
+        let (r, took) = s.run(&["url"]);
+        assert_eq!(r["result"]["title"], "/two", "{r}");
+        assert!(took < Duration::from_secs(2), "url after {args:?} took {took:?}");
+    }
+    let (r, took) = s.run(&["click", "--text", "first", "--timeout-ms", "1500"]);
+    let waits_for = format!("{} has not answered in the ", at("/one"));
+    assert!(r["result"]["loading"] == true && r["notes"].to_string().contains(&waits_for), "{r}");
+    assert!(took < Duration::from_secs(8), "the click took {took:?}");
+    let (r, took) = s.run(&["ax", "--timeout-ms", "1500"]);
+    let said = r["error"].as_str().unwrap_or_default();
+    assert!(said.contains(&waits_for) && !said.contains("the browser did not answer"), "{r}");
+    assert!(took < Duration::from_secs(5), "ax took {took:?}");
+    s.ok(&["goto", &at("/other")]);
+}
+
+/// `reload` and `back` onto an answer without a page (a 204): the tab stays
+/// where it was, and the command says so at once.
+#[test]
+fn a_reload_that_brings_no_page_says_so() {
+    if !chrome_available() {
+        return;
+    }
+    let site = Fickle::start(|path, before| match path {
+        "/one" if before > 0 => Does::Nothing,
+        _ => a_page(path, ""),
+    });
+    let s = Session::start("nopage");
+    s.ok(&["goto", &format!("{}/one", site.base)]);
+    for (args, stays) in [("reload", "/one"), ("back", "/two")] {
+        let (r, took) = s.run(&[args, "--timeout-ms", "30000"]);
+        assert!(r["error"].as_str().unwrap_or_default().contains("answered without a page"), "{args}: {r}");
+        assert!(soon(took), "{args} took {took:?}");
+        assert_eq!(s.ok(&["url"])["title"], stays);
+        s.ok(&["goto", &format!("{}/two", site.base)]);
+    }
+}
+
 /// With the default pipe transport, the first command after the browser
 /// dies fails at once and says why.
 #[cfg(target_os = "linux")]
