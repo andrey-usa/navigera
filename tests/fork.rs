@@ -160,6 +160,39 @@ fn routes_and_dialog_answers_are_each_sessions_own() {
     owner.session().close();
 }
 
+/// Two sessions of one browser record at the same time: each has its own
+/// tab's pictures, from the first to the last.
+#[test]
+fn each_session_records_its_own_tab() {
+    if site().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let owner = Driver::launch(&SessionConfig::default()).expect("launch");
+    let mut forks = [owner.fork().expect("fork"), owner.fork().expect("fork")];
+    let blue = |n: usize| format!("document.body.style.background = 'rgb({}, 0, 255)'", n * 60);
+    for (i, d) in forks.iter_mut().enumerate() {
+        op(d, &["goto", "data:text/html,<body>"]);
+        op(d, &["eval", &blue(i)]);
+        op(d, &["screencast", "start", dir.path().join(i.to_string()).to_str().unwrap()]);
+    }
+    for n in 2..5 {
+        for (i, d) in forks.iter_mut().enumerate() {
+            op(d, &["eval", &blue(n - i)]);
+        }
+    }
+    let mut ends = Vec::new();
+    for (i, d) in forks.iter_mut().enumerate() {
+        let frames = op(d, &["screencast", "stop"])["frames"].as_u64().unwrap();
+        let picture = |n: u64| std::fs::read(dir.path().join(format!("{i}/frame-{n:05}.jpg"))).unwrap();
+        ends.push((picture(1), picture(frames)));
+    }
+    // The first tab went from colour 0 to 4, the second from 1 to 3.
+    let all = [&ends[0].0, &ends[1].0, &ends[1].1, &ends[0].1];
+    assert!(all.windows(2).all(|two| two[0] != two[1]), "four colours");
+    owner.session().close();
+}
+
 #[test]
 fn each_session_saves_downloads_where_it_was_told() {
     let Some((_site, url)) = site() else { return };

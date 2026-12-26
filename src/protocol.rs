@@ -6306,6 +6306,17 @@ impl Driver {
                 self.session.journal_prime(id, entry);
             }
         }
+        // After it the tab is behind another, or gone.
+        if matches!(
+            command,
+            Command::TabNew { .. }
+                | Command::TabSelect { .. }
+                | Command::TabClose { .. }
+                | Command::ClosePage { .. }
+                | Command::Reset { .. }
+        ) {
+            self.session.screencast_look();
+        }
         let mut result = self.dispatch_said(command);
         // What the read waited for made the page leave (a reload once the
         // data is saved, a redirect): it was read as it went, or half of the
@@ -6324,8 +6335,6 @@ impl Driver {
             }
         }
         self.again.read_of = snapshot.then_some(read_of);
-        // A recording goes on in the tab this command left the session on.
-        self.session.screencast_follow();
         // A ref the page re-rendered (a list redrawn, a button replaced
         // after a state change): the same element is acted on, found again
         // by the role, name and place the snapshot showed, when that is
@@ -7664,6 +7673,7 @@ impl Driver {
             }
             Command::TabNew { url } => {
                 self.session.new_page().map_err(|e| e.context("tab-new"))?;
+                self.session.screencast_follow();
                 if let Some(url) = url {
                     self.goto(url, None, None)?;
                 }

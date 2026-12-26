@@ -8,17 +8,21 @@
 //! browser, and a test report can show it as it is.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::cdp::CdpClient;
 
-/// How long the start, the stop and each frame's acknowledgement may take.
+/// How long the start and the stop may take.
 const SEND: Duration = Duration::from_secs(5);
+
+/// How long a tab's first frame may take.
+const FIRST_FRAME: Duration = Duration::from_secs(1);
 
 /// What `screencast start` asks Chrome for.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +60,15 @@ impl Options {
         }
         Ok(o)
     }
+
+    /// How many frames Chrome may send before one is acknowledged, for a
+    /// moment when navigera is held up: Chrome's own 3 are 50 ms of a moving
+    /// page. As many as 64 MB of pixels hold, so that large pictures don't
+    /// fill the browser's memory.
+    fn ahead(&self) -> u64 {
+        let picture = 4 * u64::from(self.max_width) * u64::from(self.max_height);
+        ((64 << 20) / picture.max(1)).clamp(3, 30)
+    }
 }
 
 /// One frame: its file in the recording's directory, and when the page
@@ -70,7 +83,10 @@ pub struct Frame {
 /// frames.
 struct Tab {
     session_id: String,
-    stop: oneshot::Sender<()>,
+    /// Its first frame is there, or none will come.
+    first: Option<oneshot::Receiver<()>>,
+    /// Chrome says it can be seen: one behind another draws nothing.
+    visible: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -115,6 +131,8 @@ impl Recording {
             client: client.clone(),
         };
         r.follow(session_id)?;
+        // What the next command changes is seen to change.
+        r.first_frame();
         Ok(r)
     }
 
@@ -122,20 +140,28 @@ impl Recording {
         &self.dir
     }
 
+    /// The CDP session of the tab being recorded.
+    pub fn session_id(&self) -> Option<&str> {
+        self.tab.as_ref().map(|t| t.session_id.as_str())
+    }
+
     /// Record the tab of `session_id` from now on (the session moved to
-    /// another tab). The same tab: nothing to do.
+    /// another tab), beginning with what it shows. The same tab: nothing to
+    /// do.
     pub fn follow(&mut self, session_id: &str) -> Result<()> {
-        if self.tab.as_ref().is_some_and(|t| t.session_id == session_id) {
+        if self.session_id() == Some(session_id) {
             return Ok(());
         }
         self.leave_tab();
-        // Subscribe before the start, so the first frame isn't missed.
-        let rx = self.client.subscribe();
-        let (stop, stopped) = oneshot::channel();
+        // Before the start, so the first frame isn't missed.
+        let rx = self.client.frames_of(session_id);
+        let (is_in, first) = oneshot::channel();
+        let visible = Arc::new(AtomicBool::new(true));
         let task = self.handle.spawn(write_frames(
             self.client.clone(),
             rx,
-            stopped,
+            is_in,
+            visible.clone(),
             session_id.to_string(),
             self.dir.clone(),
             self.started,
@@ -147,15 +173,40 @@ impl Recording {
             "quality": self.opts.quality,
             "maxWidth": self.opts.max_width,
             "maxHeight": self.opts.max_height,
+            "maxFramesInFlight": self.opts.ahead(),
+            "sendLastFrame": true,
         });
         let started =
             self.handle.block_on(self.client.send_harmless("Page.startScreencast", params, Some(session_id), SEND));
-        self.tab = Some(Tab { session_id: session_id.to_string(), stop, task });
+        self.tab = Some(Tab { session_id: session_id.to_string(), first: Some(first), visible, task });
         if let Err(e) = started {
             self.leave_tab();
             return Err(e.context("screencast: Page.startScreencast"));
         }
         Ok(())
+    }
+
+    /// Wait until the tab's first frame is in.
+    fn first_frame(&mut self) {
+        if let Some(first) = self.tab.as_mut().and_then(|t| t.first.take()) {
+            let _ = self.handle.block_on(async { tokio::time::timeout(FIRST_FRAME, first).await });
+        }
+    }
+
+    /// The CDP session of the tab being recorded, while it can be seen.
+    pub fn sees(&self) -> Option<&str> {
+        self.tab.as_ref().filter(|t| t.visible.load(Ordering::Relaxed)).map(|t| t.session_id.as_str())
+    }
+
+    /// Have what the tab shows now, before the recording stops or leaves it.
+    /// A frame comes some time after the page has drawn it; each start sends
+    /// what is there at once.
+    pub fn look(&mut self) {
+        let Some(session_id) = self.session_id().map(str::to_string) else { return };
+        self.leave_tab();
+        if self.follow(&session_id).is_ok() {
+            self.first_frame();
+        }
     }
 
     /// Stop recording the current tab (its last frames written). A tab that
@@ -168,7 +219,8 @@ impl Recording {
             Some(&tab.session_id),
             SEND,
         ));
-        let _ = tab.stop.send(());
+        // The frames sent before that answer are in: the task writes them.
+        self.client.end_frames(&tab.session_id);
         let _ = self.handle.block_on(async { tokio::time::timeout(SEND, tab.task).await });
     }
 
@@ -213,61 +265,58 @@ fn is_frame_name(name: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The task that writes one tab's frames: each `Page.screencastFrame` of
-/// `session_id` becomes the next file, and is acknowledged (Chrome sends no
-/// more frames until it is). After the stop, frames already sent are kept.
+/// The task that writes one tab's frames: each one becomes the next file,
+/// and is acknowledged. Chrome drops what the page draws while too many wait
+/// for that, so nothing here waits for an answer. `is_in` says that the first
+/// frame is there, or that none will come.
 #[allow(clippy::too_many_arguments)]
 async fn write_frames(
     client: CdpClient,
-    mut rx: broadcast::Receiver<Value>,
-    mut stopped: oneshot::Receiver<()>,
+    mut rx: mpsc::UnboundedReceiver<Value>,
+    is_in: oneshot::Sender<()>,
+    visible: Arc<AtomicBool>,
     session_id: String,
     dir: PathBuf,
     started: f64,
     frames: Arc<Mutex<Vec<Frame>>>,
     error: Arc<Mutex<Option<String>>>,
 ) {
-    let on_event = |event: Value| -> Option<i64> {
-        if event.get("method").and_then(Value::as_str) != Some("Page.screencastFrame")
-            || event.get("sessionId").and_then(Value::as_str) != Some(session_id.as_str())
-        {
-            return None;
-        }
+    let mut is_in = Some(is_in);
+    while let Some(event) = rx.recv().await {
         let p = &event["params"];
-        let ack = p.get("sessionId").and_then(Value::as_i64);
-        if let Err(e) = save_frame(p, &dir, started, &frames) {
-            error.lock().unwrap().get_or_insert(format!("{e:#}"));
+        // `Page.screencastVisibilityChanged`, which each start sends too.
+        if let Some(seen) = p["visible"].as_bool() {
+            visible.store(seen, Ordering::Relaxed);
+            if seen {
+                continue;
+            }
+        } else {
+            if let Err(e) = save_frame(p, &dir, started, &frames) {
+                error.lock().unwrap().get_or_insert(format!("{e:#}"));
+            }
+            if let Some(ack) = p.get("sessionId").and_then(Value::as_i64) {
+                client.post_harmless("Page.screencastFrameAck", json!({ "sessionId": ack }), Some(&session_id));
+            }
         }
-        ack
-    };
-    loop {
-        tokio::select! {
-            _ = &mut stopped => break,
-            got = rx.recv() => match got {
-                Ok(event) => {
-                    if let Some(ack) = on_event(event) {
-                        let _ = client
-                            .send_harmless("Page.screencastFrameAck", json!({ "sessionId": ack }), Some(&session_id), SEND)
-                            .await;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return,
-            },
+        if let Some(is_in) = is_in.take() {
+            let _ = is_in.send(());
         }
-    }
-    while let Ok(event) = rx.try_recv() {
-        on_event(event);
     }
 }
 
+/// One that shows what the last one did is left out: each start sends what is
+/// there, and Chrome a still page's picture again now and then.
 fn save_frame(p: &Value, dir: &Path, started: f64, frames: &Mutex<Vec<Frame>>) -> Result<()> {
     use base64::Engine as _;
     let data = p.get("data").and_then(Value::as_str).context("screencast: a frame without data")?;
     let bytes = base64::engine::general_purpose::STANDARD.decode(data).context("screencast: a frame's data")?;
     // When the page showed it (seconds since the epoch), else now.
     let at = p["metadata"]["timestamp"].as_f64().map(|s| s * 1000.0).unwrap_or_else(epoch_ms);
-    push_frame(dir, started, &mut frames.lock().unwrap(), &bytes, at)
+    let mut frames = frames.lock().unwrap();
+    if frames.last().and_then(|last| std::fs::read(dir.join(&last.file)).ok()).is_some_and(|last| last == bytes) {
+        return Ok(());
+    }
+    push_frame(dir, started, &mut frames, &bytes, at)
 }
 
 /// `bytes` (a JPEG) as the next frame of the recording in `dir`, shown at
@@ -358,6 +407,17 @@ mod tests {
         assert!(html.contains(r#"{"frames":[["frame-00001.jpg",0],["frame-00002.jpg",340]],"ms":900}"#), "{html}");
         assert!(!html.contains("/*DATA*/"));
         assert_eq!(html.matches("</script>").count(), 1);
+    }
+
+    #[test]
+    fn a_picture_that_comes_again_is_one_frame() {
+        use base64::Engine as _;
+        let (dir, frames) = (tempfile::tempdir().unwrap(), Mutex::default());
+        for (picture, at) in [("a", 1.1), ("a", 1.2), ("b", 1.3), ("a", 1.4)] {
+            let data = base64::engine::general_purpose::STANDARD.encode(picture);
+            save_frame(&json!({ "data": data, "metadata": { "timestamp": at } }), dir.path(), 1000.0, &frames).unwrap();
+        }
+        assert_eq!(frames.lock().unwrap().iter().map(|f| f.ms).collect::<Vec<_>>(), [100, 300, 400]);
     }
 
     #[test]

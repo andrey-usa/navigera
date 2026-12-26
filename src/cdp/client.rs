@@ -215,9 +215,17 @@ pub enum Frame<'a> {
 pub type RawHandler = Box<dyn FnMut(Frame<'_>) + Send>;
 type RawTap = Arc<Mutex<Option<RawHandler>>>;
 
-/// The queue of the one reader that must not miss an event (see
-/// [`CdpClient::watch`]).
-type Watch = Arc<Mutex<Option<mpsc::UnboundedSender<Value>>>>;
+type Watch = Arc<Mutex<Watchers>>;
+
+/// The queues of the readers that must not miss an event.
+#[derive(Default)]
+struct Watchers {
+    /// Of every event (see [`CdpClient::watch`]).
+    all: Option<mpsc::UnboundedSender<Value>>,
+    /// Of what the recorded tabs send, by CDP session (see
+    /// [`CdpClient::frames_of`]).
+    frames: HashMap<String, mpsc::UnboundedSender<Value>>,
+}
 
 pub struct CdpClient {
     inner: Arc<Inner>,
@@ -268,7 +276,7 @@ type OnClose = Arc<Mutex<Vec<Box<dyn Fn() + Send + 'static>>>>;
 fn close_all(closed: &AtomicBool, watch: &Watch, raw: &RawTap, on_close: &OnClose) {
     closed.store(true, Ordering::SeqCst);
     // The watcher ends once it has read what came before.
-    watch.lock().unwrap().take();
+    *watch.lock().unwrap() = Watchers::default();
     for hook in std::mem::take(&mut *on_close.lock().unwrap()) {
         hook();
     }
@@ -841,11 +849,31 @@ impl CdpClient {
     /// It may fall behind ([`CdpClient::subscribe`] then drops events).
     pub fn watch(&self) -> mpsc::UnboundedReceiver<Value> {
         let (tx, rx) = mpsc::unbounded_channel();
+        let mut watch = self.inner.watch.lock().unwrap();
         // Of a connection that has ended, nothing comes any more.
         if !self.is_closed() {
-            *self.inner.watch.lock().unwrap() = Some(tx);
+            watch.all = Some(tx);
         }
         rx
+    }
+
+    /// The `Page.screencast…` events of `session_id` from now on, for the
+    /// one reader that must not miss any: the browser sends no more frames
+    /// until those before are acknowledged. No other reader gets them. They
+    /// end with [`CdpClient::end_frames`].
+    pub fn frames_of(&self, session_id: &str) -> mpsc::UnboundedReceiver<Value> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut watch = self.inner.watch.lock().unwrap();
+        if !self.is_closed() {
+            watch.frames.insert(session_id.to_string(), tx);
+        }
+        rx
+    }
+
+    /// No more frames of `session_id`: their reader gets those that have
+    /// come, and the end.
+    pub fn end_frames(&self, session_id: &str) {
+        self.inner.watch.lock().unwrap().frames.remove(session_id);
     }
 
     /// Subscribe to CDP events (method-keyed messages without `id`).
@@ -1178,8 +1206,16 @@ impl Route<'_> {
                     }
                 }
             }
+            let watch = self.watch.lock().unwrap();
+            if method.starts_with("Page.screencast") {
+                let session = value.get("sessionId").and_then(Value::as_str);
+                if let Some(reader) = session.and_then(|session| watch.frames.get(session)) {
+                    let _ = reader.send(value);
+                    return;
+                }
+            }
             self.sent.fetch_add(1, Ordering::SeqCst);
-            match &*self.watch.lock().unwrap() {
+            match &watch.all {
                 None => drop(self.events.send(value)),
                 Some(watcher) => {
                     if self.events.receiver_count() > 0 {

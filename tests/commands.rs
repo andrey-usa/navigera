@@ -1737,18 +1737,20 @@ fn a_screencast_records_frames_with_times_and_follows_the_session_to_a_new_tab()
     let a = Agent::new("screencast", engine, bin);
     let dir = tempfile::tempdir().unwrap();
     let rec = dir.path().join("rec");
-    let page = "data:text/html,<body><button onclick=\"let n = 0; const t = setInterval(() => { \
-        document.body.style.background = 'hsl(' + n * 40 + ',70%,60%)'; if (++n > 5) clearInterval(t); }, 60)\">go</button>";
+    // Each colour stays until it has been drawn, however slow the machine is.
+    let page = "data:text/html,<body><button onclick=\"let n = 0; const next = () => { \
+        document.body.style.background = 'hsl(' + n * 40 + ',70%,60%)'; if (++n > 5) return done = true; \
+        setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(next)), 40) }; next()\">go</button>";
     assert!(a.err(&["screencast", "stop"]).contains("nothing is recording"));
     a.ok(&["goto", page]);
     let r = a.ok(&["screencast", "start", rec.to_str().unwrap(), "--size", "320x240", "--quality", "50"]);
     assert_eq!(r["screencast"], rec.display().to_string(), "{r}");
     assert!(a.err(&["screencast", "start", rec.to_str().unwrap()]).contains("already recording"));
     a.ok(&["click", "--text", "go"]);
-    a.ok(&["wait", "--ms", "600"]);
+    a.ok(&["wait", "--js", "window.done"]);
     a.ok(&["tab-new", page]);
     a.ok(&["click", "--text", "go"]);
-    a.ok(&["wait", "--ms", "600"]);
+    a.ok(&["wait", "--js", "window.done"]);
     let r = a.ok(&["screencast", "stop"]);
     let frames = r["frames"].as_u64().unwrap();
     assert!(frames >= 8, "the colour changes of both tabs: {r}");
@@ -1761,6 +1763,44 @@ fn a_screencast_records_frames_with_times_and_follows_the_session_to_a_new_tab()
     let first = std::fs::read(rec.join("frame-00001.jpg")).unwrap();
     assert_eq!(&first[..2], &[0xFF, 0xD8], "a JPEG");
     assert!(std::fs::metadata(rec.join(format!("frame-{frames:05}.jpg"))).is_ok());
+}
+
+/// A recording has what the last command did, also when it stops, or goes on
+/// in another tab, right after that command. And it begins with what the tab
+/// showed before the first one.
+#[test]
+fn a_screencast_has_what_the_first_command_found_and_the_last_one_did() {
+    let Some((engine, bin)) = engines().into_iter().find(|(e, _)| *e == "chrome") else { return };
+    let a = Agent::new("lastframe", engine, bin);
+    let dir = tempfile::tempdir().unwrap();
+    // A recording while `during` runs: its pictures.
+    let record = |name: &str, during: &[&[&str]]| -> Vec<Vec<u8>> {
+        let rec = dir.path().join(name);
+        a.ok(&["screencast", "start", rec.to_str().unwrap(), "--size", "320x240"]);
+        during.iter().for_each(|args| drop(a.ok(args)));
+        let frames = a.ok(&["screencast", "stop"])["frames"].as_u64().unwrap();
+        (1..=frames).map(|n| std::fs::read(rec.join(format!("frame-{n:05}.jpg"))).unwrap()).collect()
+    };
+    let page = "data:text/html,<body><script>n = 0; onkeydown = () => \
+        document.body.style.background = `hsl(${n += 40},70%,60%)`</script>";
+    a.ok(&["goto", page]);
+    let mut shown = record("still", &[]);
+    assert_eq!(shown.len(), 1, "a still page is one picture");
+    for round in 0..6 {
+        let tab: &[&[&str]] = &[&["press", "a"], &["tab-new", "data:text/html,<p>other"]];
+        let moves = round % 2 == 1;
+        let got = record(&format!("rec{round}"), if moves { tab } else { &tab[..1] });
+        if moves {
+            a.ok(&["tab-close"]);
+        }
+        let after = record(&format!("still{round}"), &[]);
+        assert_eq!(after.len(), 1);
+        assert_ne!(after, shown, "the key changed the page");
+        assert_eq!(got[0], shown[0], "round {round}: what the page showed before");
+        let did = if moves { got.contains(&after[0]) } else { got.last() == after.last() };
+        assert!(did, "round {round}: what the key did isn't in the {} pictures", got.len());
+        shown = after;
+    }
 }
 
 /// `clock`: a page's dates and timers at the test's command, in later

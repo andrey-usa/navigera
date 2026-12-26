@@ -61,7 +61,7 @@ $ navigera -s shop press Enter
 $ navigera -s shop wait --text "Nickel Hinge"
 {"waited_ms":357.0}
 $ navigera -s shop screencast stop
-{"frames":2,"ms":383,"player":"/home/you/project/rec/index.html","screencast":"/home/you/project/rec"}
+{"frames":4,"ms":449,"player":"/home/you/project/rec/index.html","screencast":"/home/you/project/rec"}
 ```
 
 Open `rec/index.html` to watch it. The space bar plays and pauses, and the arrow keys go from picture to picture.
@@ -71,7 +71,9 @@ Open `rec/index.html` to watch it. The space bar plays and pauses, and the arrow
 | `--size <w>x<h>` | The largest picture (1280x720) |
 | `--quality <0-100>` | The pictures' quality (60) |
 
-A picture is taken each time the page changes, so a page that stands still adds nothing. The recording follows you when you go to another tab.
+The first picture is what the page shows when you start. After that one is taken each time the page changes, so a page that stands still adds nothing.
+
+What your last command did is in the recording too, even if you stop right after it. The recording follows you when you go to another tab, or when a click opens one.
 
 ## upload
 

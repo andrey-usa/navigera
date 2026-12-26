@@ -2610,6 +2610,7 @@ impl BrowserSession {
                 }
             }
         }
+        self.screencast_follow();
         adopted
     }
 
@@ -3624,8 +3625,19 @@ impl BrowserSession {
         Ok(serde_json::json!({ "screencast": dir.display().to_string(), "recording": self.url() }))
     }
 
+    /// Have what the recorded tab shows now, before the recording stops or
+    /// leaves it: what the last command did is part of it.
+    pub fn screencast_look(&self) {
+        let mut slot = self.screencast.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(r) = slot.as_mut() else { return };
+        let Some(page) = self.pages.iter().find(|p| r.sees() == Some(p.session_id())) else { return };
+        page.wait_frame(Duration::from_millis(250));
+        r.look();
+    }
+
     /// `screencast stop`: the recording's frames and its player.
     pub fn screencast_stop(&self) -> Result<serde_json::Value> {
+        self.screencast_look();
         match self.screencast.lock().unwrap().take() {
             Some(r) => r.stop(),
             None => bail!("screencast: nothing is recording; `screencast start <dir>` first"),
@@ -3634,12 +3646,17 @@ impl BrowserSession {
 
     /// A recording goes on in the tab the session acts on now.
     pub fn screencast_follow(&self) {
-        let mut slot = self.screencast.lock().unwrap();
-        let Some(r) = slot.as_mut() else { return };
         if self.pages.is_empty() {
             return;
         }
-        if let Err(e) = r.follow(self.active_tab().session_id()) {
+        let now = self.active_tab().session_id();
+        let moves = |r: &crate::screencast::Recording| r.session_id() != Some(now);
+        if self.screencast.lock().unwrap().as_ref().is_some_and(moves) {
+            self.screencast_look();
+        }
+        let mut slot = self.screencast.lock().unwrap();
+        let Some(r) = slot.as_mut() else { return };
+        if let Err(e) = r.follow(now) {
             eprintln!("[browser] screencast in the new tab: {e:#}");
         }
     }
@@ -5312,6 +5329,7 @@ impl BrowserSession {
         // session into a failed process exit.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // A recording still running keeps what it has, player included.
+            self.screencast_look();
             if let Some(r) = self.screencast.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = r.stop();
             }
