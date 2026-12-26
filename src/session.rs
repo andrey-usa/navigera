@@ -28,8 +28,6 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -60,14 +58,15 @@ pub(crate) mod endpoint_unix {
         UnixStream::connect(path)
     }
 
-    /// Which socket file `path` names: its device, inode and change time
-    /// (an inode number alone can come back for a socket made later).
-    pub type Identity = (u64, u64, i64, i64);
+    /// Which socket file `path` names: its device, its inode, and when it was
+    /// made, where the file system says so. (Not when it last changed: a
+    /// `chown -R` of the folder doesn't make it another file.)
+    pub type Identity = (u64, u64, Option<std::time::SystemTime>);
 
     pub fn identity(path: &Path) -> io::Result<Identity> {
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::symlink_metadata(path)?;
-        Ok((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+        Ok((meta.dev(), meta.ino(), meta.created().ok()))
     }
 
     impl Listener {
@@ -168,6 +167,19 @@ pub(crate) mod endpoint_windows {
             stream.set_read_timeout(None)?;
             Ok(stream)
         }
+    }
+}
+
+/// Whether the socket file at `path` is still the one that this process made
+/// there, just now. When the folder it is in is deleted (a test's temp folder,
+/// a temp cleaner), nobody reaches the process any more, and another one can
+/// take the path. An error other than "not found" says nothing: still there.
+pub(crate) fn still_ours(path: &std::path::Path) -> impl Fn() -> bool + Send + Sync {
+    let made = endpoint::identity(path).ok();
+    let path = path.to_path_buf();
+    move || match endpoint::identity(&path) {
+        Ok(now) => made.as_ref().is_none_or(|made| *made == now),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
@@ -330,10 +342,8 @@ pub fn serve_socket(config: &SessionConfig, name: &str) -> ExitCode {
     };
     eprintln!("navigera: session listening on {} ({})", path.display(), crate::cdp::attach::shown(&driver.endpoint()));
 
-    let last_activity = Arc::new(AtomicU64::new(now_s()));
-    if config.idle_timeout_s > 0 {
-        spawn_idle_watchdog(path.clone(), Arc::clone(&last_activity), config.idle_timeout_s);
-    }
+    let reachable = still_ours(&path);
+    let mut last_activity = now_s();
     let parent = config.parent_pid.and_then(crate::proc::ParentWatch::new);
     match (config.parent_pid, &parent) {
         (Some(pid), None) => {
@@ -346,9 +356,6 @@ pub fn serve_socket(config: &SessionConfig, name: &str) -> ExitCode {
         _ => {}
     }
     let server = ServerInfo { pid: std::process::id(), started_at: now_s(), parent: config.parent_pid };
-    if let Some(parent) = parent {
-        spawn_parent_watchdog(path.clone(), parent);
-    }
 
     // Connections are taken as they come and served one at a time; one
     // that came in while another was being served gets a note (two
@@ -366,20 +373,28 @@ pub fn serve_socket(config: &SessionConfig, name: &str) -> ExitCode {
     // up (the next process can connect before this loop sees it gone).
     let mut free_since = Instant::now();
     let mut callers = Callers::default();
-    // Set once the session took its socket file away early (shared browser
-    // gone for good).
-    let mut retired = false;
     driver.serving();
     loop {
+        // Is it time to end? Looked at on every turn: someone who keeps asking
+        // (`sessions` in a loop) never leaves a whole tick free. A command
+        // that waits already goes first.
+        let idle_s = now_s().saturating_sub(last_activity);
+        let over = is_over(config.idle_timeout_s, idle_s, parent.as_ref(), &reachable);
         // Between commands: a storage snapshot an op skipped for being too
         // soon after the last one is taken once the session is idle, and a
         // page a `goto` loaded is read ahead of its `ax` once it is quiet
         // (looked for often while one is due, as is a WebDriver recording's
         // next look).
-        let tick = driver.tick();
+        let tick = if over.is_some() { Duration::ZERO } else { driver.tick() };
         let (stream, arrived) = match incoming.recv_timeout(tick) {
             Ok(next) => next,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(why) = over {
+                    eprintln!("navigera: {why}, shutting the session down");
+                    // In a browser of yours, its own tabs close.
+                    protocol::handle_line(&mut driver, r#"{"op":"quit"}"#);
+                    break;
+                }
                 driver.pre_read_if_idle();
                 driver.snapshot_if_idle();
                 continue;
@@ -388,7 +403,7 @@ pub fn serve_socket(config: &SessionConfig, name: &str) -> ExitCode {
         };
         let waited = arrived < free_since;
         let (quit, answered) =
-            serve_connection(&mut driver, stream, &last_activity, &server, waited, &mut callers, &path, &mut retired);
+            serve_connection(&mut driver, stream, &mut last_activity, &server, waited, &mut callers, &path, &reachable);
         if let Some(at) = answered {
             free_since = at;
         }
@@ -409,8 +424,8 @@ pub fn serve_socket(config: &SessionConfig, name: &str) -> ExitCode {
     crate::timing::report();
     // Log first: a client that finds the socket gone quotes this line.
     eprintln!("navigera: session {} shut down", path.display());
-    // Not when it went early: by now the path can be a new session's.
-    if !retired {
+    // Not one that a new session made at that path.
+    if reachable() {
         let _ = std::fs::remove_file(&path);
     }
     ExitCode::SUCCESS
@@ -435,12 +450,12 @@ pub const SHARED_NAME_NOTE: &str = "another command was running on this session 
 fn serve_connection(
     driver: &mut Engine,
     stream: Stream,
-    last: &AtomicU64,
+    last: &mut u64,
     server: &ServerInfo,
     waited: bool,
     callers: &mut Callers,
     path: &std::path::Path,
-    retired: &mut bool,
+    reachable: &dyn Fn() -> bool,
 ) -> (bool, Option<Instant>) {
     let reader = match stream.try_clone() {
         Ok(read_half) => BufReader::new(read_half),
@@ -461,10 +476,7 @@ fn serve_connection(
             Err(_) => (false, false, None),
         };
         let caller_note = caller.as_deref().and_then(|c| callers.before(c, driver));
-        let idle_s = now_s().saturating_sub(last.load(Ordering::Relaxed));
-        if !probe {
-            last.store(now_s(), Ordering::Relaxed);
-        }
+        let idle_s = now_s().saturating_sub(*last);
         let Some((mut responses, is_quit)) = protocol::handle_line(driver, &raw) else {
             continue;
         };
@@ -494,10 +506,9 @@ fn serve_connection(
         // server on its way out. (`quit` keeps the file to the end: its
         // client waits for the file to go.) Log first: a client that finds
         // the socket gone quotes this line.
-        if driver.shared_browser_gone() && !*retired {
+        if driver.shared_browser_gone() && reachable() {
             eprintln!("navigera: the shared browser is gone; shutting the session down");
             let _ = std::fs::remove_file(path);
-            *retired = true;
         }
         // The command is over before its answer leaves: a client that
         // reads the answer and starts the next process at once would
@@ -507,7 +518,7 @@ fn serve_connection(
         let written = responses.iter().try_for_each(|response| protocol::write_response(&mut writer, response, false));
         // A `sessions` probe is no one's command.
         if !probe {
-            last.store(now_s(), Ordering::Relaxed);
+            *last = now_s();
             ran = Some(done);
         }
         if is_quit {
@@ -520,32 +531,25 @@ fn serve_connection(
     (false, ran)
 }
 
-/// After `idle_s` without traffic, send ourselves a `quit` over the socket so
-/// the browser shuts down through the normal path.
-fn spawn_idle_watchdog(path: PathBuf, last: Arc<AtomicU64>, idle_s: u64) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(idle_s.clamp(1, 5)));
-        if now_s().saturating_sub(last.load(Ordering::Relaxed)) < idle_s {
-            continue;
-        }
-        eprintln!("navigera: idle for {idle_s}s, shutting the session down");
-        quit_session(&path);
-        break;
-    });
-}
-
-/// `--parent`: once that process exits, the session quits (an agent that
-/// crashed leaves no session behind).
-fn spawn_parent_watchdog(path: PathBuf, parent: crate::proc::ParentWatch) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(500));
-        if parent.alive() {
-            continue;
-        }
-        eprintln!("navigera: process {} (--parent) exited, shutting the session down", parent.pid());
-        quit_session(&path);
-        break;
-    });
+/// Why a session that has been left alone for `idle_s` ends by itself, if it
+/// does: its `--parent` is gone, or that is its limit (0 is none, as long as
+/// it can be reached). The session looks for itself, not over its socket
+/// file, which can be gone or another session's by then (see [`still_ours`]).
+fn is_over(
+    limit_s: u64,
+    idle_s: u64,
+    parent: Option<&crate::proc::ParentWatch>,
+    reachable: &dyn Fn() -> bool,
+) -> Option<String> {
+    if let Some(parent) = parent.filter(|p| !p.alive()) {
+        return Some(format!("process {} (--parent) exited", parent.pid()));
+    }
+    let limit_s = match limit_s {
+        0 if idle_s < protocol::DEFAULT_IDLE_TIMEOUT_S || reachable() => return None,
+        0 => protocol::DEFAULT_IDLE_TIMEOUT_S,
+        s => s,
+    };
+    (idle_s >= limit_s).then(|| format!("idle for {limit_s}s"))
 }
 
 /// Send a session a `quit` and wait for its answer.
@@ -1074,6 +1078,43 @@ pub fn start(config: &SessionConfig, name: &str, output: &mut dyn Write) -> Exit
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    /// A session ends by itself when its `--parent` is gone or its limit is
+    /// over. Without a limit it stays, unless nobody can reach it any more.
+    #[test]
+    fn a_session_left_alone_knows_when_it_is_over() {
+        let over = |limit, idle, reachable| is_over(limit, idle, None, &move || reachable);
+        assert_eq!(over(5, 4, true), None);
+        assert_eq!(over(5, 5, true).as_deref(), Some("idle for 5s"));
+        assert_eq!(over(5, 4, false), None, "its folder may only have moved");
+        assert_eq!(over(5, 5, false).as_deref(), Some("idle for 5s"));
+        assert_eq!(over(0, 90_000, true), None);
+        assert_eq!(over(0, 599, false), None);
+        assert_eq!(over(0, 600, false).as_deref(), Some("idle for 600s"));
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let parent = crate::proc::ParentWatch::new(child.id()).unwrap();
+        assert_eq!(is_over(0, 0, Some(&parent), &|| true), None);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(is_over(0, 0, Some(&parent), &|| true).unwrap().contains("(--parent) exited"));
+    }
+
+    /// The socket file a session made is its own until it is deleted, and
+    /// another one at the same path never is.
+    #[test]
+    fn a_session_knows_its_own_socket_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let first = endpoint::Listener::bind(&path).unwrap();
+        let ours = still_ours(&path);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(ours());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!ours());
+        let second = endpoint::Listener::bind(&path).unwrap();
+        assert!(!ours() && still_ours(&path)());
+        drop((first, second));
+    }
 
     #[test]
     fn a_server_that_never_listens_is_reported_with_its_log() {

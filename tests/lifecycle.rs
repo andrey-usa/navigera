@@ -180,6 +180,39 @@ fn an_idle_session_ends() {
     eventually("the idle session ends", Duration::from_secs(10), || dir.names().is_empty());
 }
 
+/// The socket file of a session is deleted while it runs, with the folder it
+/// is in as a rule (a test's temp folder). Its limit still ends it, and not
+/// the session that was started at the same path since: it asked for its own
+/// end over that file.
+#[test]
+fn a_session_whose_file_is_gone_ends_and_not_the_next_one() {
+    if !chrome() {
+        return;
+    }
+    // One that is over but that nobody has waited for (a zombie) doesn't run.
+    let runs = |pid: u32| {
+        !std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| stat.contains(") Z "))
+            && navigera::proc::ParentWatch::new(pid).is_some()
+    };
+    let dir = Dir::new();
+    let path = dir.root.path().join("shop");
+    let shop = path.to_str().unwrap();
+    let pid = || dir.ok(&["-s", shop, "status"])["result"]["server"]["pid"].as_u64().unwrap() as u32;
+    dir.ok(&["-s", shop, "start", "--idle", "3"]);
+    let first = pid();
+    std::fs::remove_file(&path).unwrap();
+    dir.ok(&["-s", shop, "start", "--idle", "120"]);
+    let second = pid();
+    assert_ne!(first, second);
+    eventually("the first session ends", Duration::from_secs(20), || {
+        assert_eq!(pid(), second);
+        !runs(first)
+    });
+    assert_eq!(pid(), second, "the second one's file is still there");
+    dir.ok(&["-s", shop, "quit"]);
+    assert!(!path.exists());
+}
+
 /// A command that came in while another client's command ran on the same
 /// session is told the name is shared; one after the other, no note.
 #[test]

@@ -1228,19 +1228,8 @@ pub fn serve_host(config: &SessionConfig, listed: bool) -> ExitCode {
     let pid_file = socket.with_extension("pid");
     let pid_text = format!("{}\n", std::process::id());
     let _ = std::fs::write(&pid_file, &pid_text);
-    // Whether a session can still reach this host: its socket is still the
-    // one it bound. When the directory is removed (a test's temp dir, a
-    // temp cleaner) nobody can, and after a session makes the directory
-    // again the paths can be a new host's. An error other than "not found"
-    // says nothing either way: reachable, as before.
-    let reachable: Arc<dyn Fn() -> bool + Send + Sync> = {
-        let bound = endpoint::identity(&socket).ok();
-        let socket = socket.clone();
-        Arc::new(move || match endpoint::identity(&socket) {
-            Ok(now) => bound.as_ref().is_none_or(|b| *b == now),
-            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-        })
-    };
+    // Whether a session can still reach this host.
+    let reachable: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(crate::session::still_ours(&socket));
 
     // Death shows on the process long before the pipe reads end (the
     // browser's children hold its write end open), so watch both: a
