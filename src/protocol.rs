@@ -3599,7 +3599,7 @@ pub struct Driver {
     doc_seen: std::cell::Cell<Option<f64>>,
     /// What to add for such a document (its fields and the note), until
     /// the op's outcome takes it.
-    doc_said: std::cell::RefCell<Option<(Value, String)>>,
+    doc_said: std::cell::RefCell<Option<(Value, Option<String>)>>,
     /// The last document that an answer told of as one that did not come, or
     /// came in part (see [`BrowserSession::missing`]).
     missing_said: std::cell::Cell<u64>,
@@ -4929,7 +4929,11 @@ impl Driver {
         if let Some(doc) = doc {
             let seen = self.doc_seen.replace(Some(doc.origin));
             if seen != Some(doc.origin) {
-                *self.doc_said.borrow_mut() = self.session.doc_report(&doc, &url);
+                // Why the browser shows an error page of its own is said
+                // apart (see `missing_note`).
+                let own = url.starts_with("chrome-error:");
+                let report = self.session.doc_report(&doc, &url);
+                *self.doc_said.borrow_mut() = report.map(|(fields, note)| (fields, (!own).then_some(note)));
                 if seen.is_some() && last.is_some_and(|l| l["url"] == json!(url)) {
                     self.again.seen.set(true);
                 }
@@ -5637,7 +5641,7 @@ impl Driver {
             if let Some((now, add)) = now.as_object_mut().zip(fields.as_object()) {
                 now.extend(add.clone());
             }
-            self.aside.notes.push(note);
+            self.aside.notes.extend(note);
         }
         let (more, state) = split_state(&now);
         let mut own = match short {
@@ -6528,7 +6532,7 @@ impl Driver {
             {
                 map.extend(add.clone());
             }
-            notes.push(note);
+            notes.extend(note);
         }
         notes.extend(self.missing_note());
         if result.get("loading").is_some() {

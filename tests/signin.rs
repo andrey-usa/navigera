@@ -275,6 +275,8 @@ fn a_site_that_asks_and_one_that_refuses() {
     for path in ["/", "/empty"] {
         let r = said(&["goto", &site.at("", path)]);
         assert!(r.contains("asks for a name and password") && r.contains(&hint), "{r}");
+        let (ok, r) = s.run(&["url"]);
+        assert!(ok && r.get("notes").is_none(), "{path}, said once: {r}");
     }
     let r = said(&["goto", &site.other(&format!("/open?<a href={}>x</a>", site.at("", "/empty")))]);
     assert!(!r.contains("name and password"), "{r}");

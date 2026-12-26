@@ -180,6 +180,8 @@ enum Does {
     Half(&'static str),
     /// No page: a 204.
     Nothing,
+    /// This status, and no page.
+    Fails(&'static str),
     /// The request is taken and never answered.
     Silence,
 }
@@ -224,6 +226,9 @@ impl Fickle {
                     Does::Page(body) => format!("{top}Content-Length: {}\r\n\r\n{body}", body.len()),
                     Does::Half(body) => format!("{top}Content-Length: {}\r\n\r\n{body}", body.len() + 400),
                     Does::Nothing => "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
+                    Does::Fails(status) => {
+                        format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    }
                     Does::Silence => {
                         held.push(c);
                         continue;
@@ -307,8 +312,8 @@ fn a_page_that_breaks_off_is_told_at_once() {
 }
 
 /// The server is gone: a command that opens a page fails and says why, and
-/// one that led there says it in a note, once. `ok` on the browser's own
-/// error page told an agent that all was well.
+/// one that led there says it in a note, both of them once. `ok` on the
+/// browser's own error page told an agent that all was well.
 #[test]
 fn a_page_that_never_came_is_told() {
     if !chrome_available() {
@@ -331,11 +336,14 @@ fn a_page_that_never_came_is_told() {
     }
     site.gone();
     let refused = "nothing answered on that port";
-    for (args, address) in [(&["reload"][..], &two), (&["goto", &one], &one)] {
+    for (args, address) in [(&["reload"][..], &two), (&["goto", &one], &one), (&["tab-new", &one], &one)] {
         let (r, _) = s.run(args);
         let said = r["error"].as_str().unwrap_or_default();
         assert!(r["ok"] == false && said.contains(address.as_str()) && said.contains(refused), "{args:?}: {r}");
+        let (r, _) = s.run(&["ax"]);
+        assert!(r["ok"] == true && r.get("notes").is_none(), "{args:?}, said once: {r}");
     }
+    s.ok(&["tab-close"]);
     for (text, address, why) in [("away", &away, refused), ("go", &go, refused), ("tab", &new, "`goto` it to see why")]
     {
         s.ok(&["tab-close"]);
@@ -349,6 +357,31 @@ fn a_page_that_never_came_is_told() {
     s.ok(&["tab-close"]);
     let (r, _) = s.run(&["back"]);
     assert!(r["ok"] == false && r["error"].as_str().unwrap().contains(refused), "{r}");
+}
+
+/// An error status with no page to it is told once, by the command that led
+/// there: Chrome shows an error page of its own then, its headless shell an
+/// empty one.
+#[test]
+fn an_error_without_a_page_is_told_once() {
+    if !chrome_available() {
+        return;
+    }
+    let site = Fickle::start(|path, _| match path {
+        "/broken" => Does::Fails("500 Internal Server Error"),
+        _ => a_page(path, "<a href=/broken>broken</a>"),
+    });
+    let s = Session::start("no-page");
+    let (home, broken) = (format!("{}/", site.base), format!("{}/broken", site.base));
+    for args in [&["click", "--text", "broken"][..], &["goto", &broken]] {
+        s.ok(&["goto", &home]);
+        let (r, _) = s.run(args);
+        let mut said = r["notes"].as_array().cloned().unwrap_or_default();
+        said.extend(r.get("error").cloned());
+        assert!(said.len() == 1 && said[0].as_str().unwrap().contains("the server answered 500"), "{args:?}: {r}");
+        let (r, _) = s.run(&["url"]);
+        assert!(r["ok"] == true && r.get("notes").is_none(), "{args:?}, said once: {r}");
+    }
 }
 
 /// A site that stops answering: `reload` and `back` end at their limit and

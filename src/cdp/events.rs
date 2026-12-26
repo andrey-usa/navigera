@@ -76,6 +76,9 @@ pub struct NavState {
     pub asked_at: Option<std::time::Instant>,
     /// The document shown did not come, or came in part.
     pub missing: Option<Missing>,
+    /// The document that did not come as an error said already (see
+    /// [`Shared::nav_told`]), by [`document_id`].
+    pub told: Option<u64>,
     /// The last document that failed, by [`document_id`], and the browser's
     /// code for it: the browser's own error page says neither.
     failed: Option<(u64, String)>,
@@ -1865,6 +1868,14 @@ impl Shared {
         let state = nav.entry(session_id.to_string()).or_default();
         state.loading = true;
         state.dom_ready = false;
+    }
+
+    /// The error of the `goto` that asked for the document of `loader` says
+    /// why it does not come: the browser's error page, which takes its place
+    /// some time later, is no news.
+    pub fn nav_told(&self, session_id: &str, loader: &str) {
+        let mut nav = self.nav.lock().unwrap();
+        nav.entry(session_id.to_string()).or_default().told = Some(document_id(loader));
     }
 
     /// The dialogs answered in `scope` since the last call; other scopes'

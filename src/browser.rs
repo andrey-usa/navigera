@@ -4561,10 +4561,7 @@ impl BrowserSession {
             return Some(format!("{} (net::ERR_INVALID_AUTH_CREDENTIALS)", self.proxy_asks(at, since)));
         }
         if let (true, Some(code)) = (said.contains("ERR_HTTP_RESPONSE_CODE_FAILURE"), status) {
-            return Some(format!(
-                "the server answered {code} with no page; the tab now shows Chrome's error page \
-                 (net::ERR_HTTP_RESPONSE_CODE_FAILURE)"
-            ));
+            return Some(format!("the server answered {code} with no page (net::ERR_HTTP_RESPONSE_CODE_FAILURE)"));
         }
         // The session's list refused it: name the host and the flag. The
         // host is the page's own, or one refused while it was asked for (a
@@ -4639,7 +4636,8 @@ impl BrowserSession {
     /// id, and what to say of it. None if it is `said`, one that a caller
     /// told of already.
     pub fn missing(&self, said: u64) -> Option<(u64, String)> {
-        let (nav, missing) = self.missing_here().filter(|(nav, _)| nav.document != said)?;
+        let news = |nav: &cdp::NavState| nav.document != said && nav.told != Some(nav.document);
+        let (nav, missing) = self.missing_here().filter(|(nav, _)| news(nav))?;
         let own = |r: &cdp::logs::Request| r.kind == "Document" && cdp::document_id(&r.id) == nav.document;
         let request = self.requests(false).into_iter().rev().find(own);
         let status = request.as_ref().and_then(|r| r.status);

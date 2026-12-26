@@ -6477,6 +6477,9 @@ impl Page {
             }
             let res = res?;
             if let Some(error) = res.get("errorText").and_then(Value::as_str) {
+                if let Some(loader) = res.get("loaderId").and_then(Value::as_str) {
+                    self.shared.nav_told(&self.session_id, loader);
+                }
                 bail!("{}", net_error(error, self.shared.engine_name()));
             }
             if wait == "commit" {
