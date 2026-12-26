@@ -1,0 +1,75 @@
+name: imd-panel
+
+# IMD Explorer panel replication: navigera ax snapshot vs navigera
+# screenshot on the 12 public pages / 22 records published 2026-12-25
+# (explorer.imd.fun job 14ac2db3). A push runs the no-model capture
+# only. The model arms (DeepSeek via DeepInfra, key in the `main`
+# environment) run only on manual dispatch with mode=model.
+
+on:
+  push:
+    branches: [experiment-89]
+    paths:
+      - bench/imd-panel/**
+      - .github/workflows/imd-panel.yml
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "capture (no model) or model (paid, capped)"
+        default: "capture"
+      reps:
+        description: "repetitions per arm (model mode)"
+        default: "2"
+      max_spend:
+        description: "cumulative spend cap in USD (model mode)"
+        default: "0.25"
+      max_frames:
+        description: "max screenshot frames per page (model mode)"
+        default: "4"
+
+permissions:
+  contents: read
+
+jobs:
+  panel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: main
+    env:
+      DEEPINFRA_API_KEY: ${{ secrets.DEEPINFRA_API_KEY }}
+      REPS: ${{ inputs.reps || '2' }}
+      MAX_SPEND: ${{ inputs.max_spend || '0.25' }}
+      MAX_FRAMES: ${{ inputs.max_frames || '4' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - name: navigera 0.22.0 and Chrome headless shell
+        run: |
+          npm install -g navigera@0.22.0
+          navigera --version
+          navigera install-browser chrome-headless-shell
+          navigera install-browser --where
+          pip install tiktoken==0.14.0
+      - name: No-model capture
+        run: python3 bench/imd-panel/capture.py
+      - name: Model arms (manual dispatch only)
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'model'
+        run: python3 bench/imd-panel/run.py
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: imd-panel-results
+          path: |
+            bench/imd-panel/capture-results.json
+            bench/imd-panel/capture/
+            bench/imd-panel/model-results.json
+            bench/imd-panel/shot-*.png
+          if-no-files-found: ignore
