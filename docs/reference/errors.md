@@ -35,7 +35,7 @@ error: click text "Buy now": no element with text "Buy now" within 500 ms (run `
 | Message | What to do |
 |---|---|
 | `net::ERR_CONNECTION_REFUSED` | Nothing answers there. Check that your server runs, and on which port |
-| `no answer from the site within 35000 ms` | The server took the connection and sent nothing. It may be stuck, or able to serve only one connection at a time: Chrome opens a spare one |
+| `no answer from the site within … ms` | The server took the connection and sent nothing. It may be stuck, or able to serve only one connection at a time: Chrome opens a spare one |
 | `net::ERR_NAME_NOT_RESOLVED` | The name is wrong, or there's no network |
 | `net::ERR_CERT_AUTHORITY_INVALID` | The browser doesn't trust the site's certificate, for example a self-signed one. For your own test server, start the session with `NAVIGERA_EXTRA_FLAGS=--ignore-certificate-errors` |
 | `the site asks for a name and password` | It's behind basic auth. Give it a login: `set credentials <user> <password> <site>` |
