@@ -857,10 +857,11 @@ impl CdpClient {
         rx
     }
 
-    /// The `Page.screencast…` events of `session_id` from now on, for the
-    /// one reader that must not miss any: the browser sends no more frames
-    /// until those before are acknowledged. No other reader gets them. They
-    /// end with [`CdpClient::end_frames`].
+    /// The recording's events of `session_id` (`Page.screencastFrame` and
+    /// `Page.screencastVisibilityChanged`) from now on, for the one reader
+    /// that must not miss any: the browser sends no more frames until those
+    /// before are acknowledged. No other reader gets them. They end with
+    /// [`CdpClient::end_frames`].
     pub fn frames_of(&self, session_id: &str) -> mpsc::UnboundedReceiver<Value> {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut watch = self.inner.watch.lock().unwrap();
@@ -1207,7 +1208,7 @@ impl Route<'_> {
                 }
             }
             let watch = self.watch.lock().unwrap();
-            if method.starts_with("Page.screencast") {
+            if matches!(method, "Page.screencastFrame" | "Page.screencastVisibilityChanged") {
                 let session = value.get("sessionId").and_then(Value::as_str);
                 if let Some(reader) = session.and_then(|session| watch.frames.get(session)) {
                     let _ = reader.send(value);
