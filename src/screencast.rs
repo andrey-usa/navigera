@@ -16,7 +16,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::cdp::CdpClient;
+use crate::cdp::{CdpClient, Drawn};
 
 /// How long the start and the stop may take.
 const SEND: Duration = Duration::from_secs(5);
@@ -85,8 +85,10 @@ struct Tab {
     session_id: String,
     /// Its first frame is there.
     first: Option<oneshot::Receiver<()>>,
-    /// Chrome says it can be seen: one behind another draws nothing.
+    /// Chrome says it can be seen: of one that can't it draws nothing.
     visible: Arc<AtomicBool>,
+    /// It couldn't be, and is drawn until the recording leaves it.
+    drawn: Option<Drawn>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -115,6 +117,7 @@ impl Recording {
         handle: &tokio::runtime::Handle,
         client: &CdpClient,
         session_id: &str,
+        drawn: Option<Drawn>,
         dir: &Path,
         opts: Options,
     ) -> Result<Recording> {
@@ -130,7 +133,7 @@ impl Recording {
             handle: handle.clone(),
             client: client.clone(),
         };
-        r.follow(session_id)?;
+        r.follow(session_id, drawn)?;
         // What the next command changes is seen to change.
         r.first_frame();
         Ok(r)
@@ -147,8 +150,8 @@ impl Recording {
 
     /// Record the tab of `session_id` from now on (the session moved to
     /// another tab), beginning with what it shows. The same tab: nothing to
-    /// do.
-    pub fn follow(&mut self, session_id: &str) -> Result<()> {
+    /// do. A hidden one shows nothing unless it is `drawn`.
+    pub fn follow(&mut self, session_id: &str, drawn: Option<Drawn>) -> Result<()> {
         if self.session_id() == Some(session_id) {
             return Ok(());
         }
@@ -178,7 +181,7 @@ impl Recording {
         });
         let started =
             self.handle.block_on(self.client.send_harmless("Page.startScreencast", params, Some(session_id), SEND));
-        self.tab = Some(Tab { session_id: session_id.to_string(), first: Some(first), visible, task });
+        self.tab = Some(Tab { session_id: session_id.to_string(), first: Some(first), visible, drawn, task });
         if let Err(e) = started {
             self.leave_tab();
             return Err(e.context("screencast: Page.startScreencast"));
@@ -193,18 +196,26 @@ impl Recording {
         }
     }
 
-    /// The CDP session of the tab being recorded, while it can be seen.
-    pub fn sees(&self) -> Option<&str> {
-        self.tab.as_ref().filter(|t| t.visible.load(Ordering::Relaxed)).map(|t| t.session_id.as_str())
+    /// The tab being recorded can't be seen, and isn't drawn for that.
+    pub fn hidden(&self) -> bool {
+        self.tab.as_ref().is_some_and(|t| t.drawn.is_none() && !t.visible.load(Ordering::Relaxed))
+    }
+
+    /// It is `drawn` now.
+    pub fn draw(&mut self, drawn: Drawn) {
+        if let Some(tab) = self.tab.as_mut() {
+            tab.drawn = Some(drawn);
+        }
     }
 
     /// Have what the tab shows now, before the recording stops or leaves it.
     /// A frame comes some time after the page has drawn it; each start sends
     /// what is there at once.
     pub fn look(&mut self) {
-        let Some(session_id) = self.session_id().map(str::to_string) else { return };
+        let Some(tab) = self.tab.as_mut() else { return };
+        let (session_id, drawn) = (tab.session_id.clone(), tab.drawn.take());
         self.leave_tab();
-        if self.follow(&session_id).is_ok() {
+        if self.follow(&session_id, drawn).is_ok() {
             self.first_frame();
         }
     }
@@ -284,9 +295,7 @@ async fn write_frames(
     let mut is_in = Some(is_in);
     while let Some(event) = rx.recv().await {
         let p = &event["params"];
-        // `Page.screencastVisibilityChanged`, which each start sends too. A
-        // tab that can't be seen has a frame to send all the same, its last
-        // one, right after; so has one that is still coming to the front.
+        // `Page.screencastVisibilityChanged`, which each start sends too.
         if let Some(seen) = p["visible"].as_bool() {
             visible.store(seen, Ordering::Relaxed);
             continue;

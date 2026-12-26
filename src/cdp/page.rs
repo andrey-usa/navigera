@@ -36,6 +36,21 @@ pub fn presses() -> u64 {
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Chrome draws a tab for as long as its focus is emulated, hidden or not.
+const DRAW: &str = "Emulation.setFocusEmulationEnabled";
+
+/// A tab that is drawn, until this is dropped: see [`Page::draw`].
+pub struct Drawn {
+    client: CdpClient,
+    session_id: String,
+}
+
+impl Drop for Drawn {
+    fn drop(&mut self) {
+        self.client.post_harmless(DRAW, json!({ "enabled": false }), Some(&self.session_id));
+    }
+}
+
 /// How long, after a navigation commits, ops wait for its DOMContentLoaded
 /// before working on the partly parsed document.
 const POST_COMMIT_WAIT: Duration = Duration::from_secs(5);
@@ -5201,6 +5216,22 @@ impl Page {
         if !emulated || self.wait_frame(Duration::from_millis(250)) {
             let _ = self.screenshot_as(Duration::from_secs(1), false, Some(1));
         }
+    }
+
+    /// The browser counts the tab as hidden, and draws nothing of it: one
+    /// behind another, one in a minimized window, and on a Mac with several
+    /// windows the one in front, for a while after another was closed.
+    pub fn is_hidden(&self) -> bool {
+        self.evaluate("document.visibilityState", Duration::from_millis(250)).is_ok_and(|state| state == "hidden")
+    }
+
+    /// Have the tab drawn, hidden or not. Its page is told that it is
+    /// visible.
+    pub fn draw(&self) -> Drawn {
+        let drawn = Drawn { client: self.client.clone(), session_id: self.session_id.clone() };
+        let on = json!({ "enabled": true });
+        let _ = self.block_on(self.client.send_harmless(DRAW, on, Some(&self.session_id), CMD_TIMEOUT));
+        drawn
     }
 
     /// One turn of the page's event loop: a zero-delay timer queued now,

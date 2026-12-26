@@ -1765,6 +1765,18 @@ fn a_screencast_records_frames_with_times_and_follows_the_session_to_a_new_tab()
     assert!(std::fs::metadata(rec.join(format!("frame-{frames:05}.jpg"))).is_ok());
 }
 
+/// The pictures of a recording into `dir` while `during` runs.
+fn recorded(a: &Agent, dir: &std::path::Path, during: &[&[&str]]) -> Vec<Vec<u8>> {
+    a.ok(&["screencast", "start", dir.to_str().unwrap(), "--size", "320x240"]);
+    during.iter().for_each(|args| drop(a.ok(args)));
+    let frames = a.ok(&["screencast", "stop"])["frames"].as_u64().unwrap();
+    (1..=frames).map(|n| std::fs::read(dir.join(format!("frame-{n:05}.jpg"))).unwrap()).collect()
+}
+
+/// A page that each key gives another colour.
+const A_KEY_PAINTS: &str = "data:text/html,<body><script>n = 0; onkeydown = () => \
+    document.body.style.background = `hsl(${n += 40},70%,60%)`</script>";
+
 /// A recording has what the last command did, also when it stops, or goes on
 /// in another tab, right after that command. And it begins with what the tab
 /// showed before the first one.
@@ -1773,17 +1785,8 @@ fn a_screencast_has_what_the_first_command_found_and_the_last_one_did() {
     let Some((engine, bin)) = engines().into_iter().find(|(e, _)| *e == "chrome") else { return };
     let a = Agent::new("lastframe", engine, bin);
     let dir = tempfile::tempdir().unwrap();
-    // A recording while `during` runs: its pictures.
-    let record = |name: &str, during: &[&[&str]]| -> Vec<Vec<u8>> {
-        let rec = dir.path().join(name);
-        a.ok(&["screencast", "start", rec.to_str().unwrap(), "--size", "320x240"]);
-        during.iter().for_each(|args| drop(a.ok(args)));
-        let frames = a.ok(&["screencast", "stop"])["frames"].as_u64().unwrap();
-        (1..=frames).map(|n| std::fs::read(rec.join(format!("frame-{n:05}.jpg"))).unwrap()).collect()
-    };
-    let page = "data:text/html,<body><script>n = 0; onkeydown = () => \
-        document.body.style.background = `hsl(${n += 40},70%,60%)`</script>";
-    a.ok(&["goto", page]);
+    let record = |name: &str, during: &[&[&str]]| recorded(&a, &dir.path().join(name), during);
+    a.ok(&["goto", A_KEY_PAINTS]);
     let mut shown = record("still", &[]);
     assert_eq!(shown.len(), 1, "a still page is one picture");
     for round in 0..6 {
@@ -1800,6 +1803,53 @@ fn a_screencast_has_what_the_first_command_found_and_the_last_one_did() {
         let did = if moves { got.contains(&after[0]) } else { got.last() == after.last() };
         assert!(did, "round {round}: what the key did isn't in the {} pictures", got.len());
         shown = after;
+    }
+}
+
+/// So has the recording of a tab that can't be seen, or no longer: another is
+/// in front of it, as in a person's browser, or its window is minimized. It is
+/// drawn for the recording only.
+#[test]
+fn a_screencast_has_what_a_hidden_tab_does() {
+    let Some((engine, bin)) = engines().into_iter().find(|(e, _)| *e == "chrome") else { return };
+    if navigera::browser::resolve_executable_for(None, true).is_some_and(|exe| exe.contains("headless-shell")) {
+        return; // It shows every tab.
+    }
+    let a = Agent::new("hiddencast", engine, bin);
+    let dir = tempfile::tempdir().unwrap();
+    let raw = |method: &str, params: Value| a.ok(&["cdp", method, &params.to_string(), "--browser"])["result"].clone();
+    let hidden_by = |how: &str, method: &str, params: Value| {
+        let params = params.to_string();
+        let hide = ["cdp", method, &params, "--browser"];
+        // The first and the last picture, of as many states of the page.
+        let record = |name: &str, states: usize, during: &[&[&str]]| {
+            let got = recorded(&a, &dir.path().join(how).join(name), during);
+            assert!(got.len() >= states, "{how}, {name}: {states} states, {} pictures", got.len());
+            (got[0].clone(), got[got.len() - 1].clone())
+        };
+        let seen = "new Promise(r => { setTimeout(() => r('no'), 3000); \
+            requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => r('yes'), 200))) })";
+        let before = record("before", 1, &[]);
+        let meanwhile = record("meanwhile", 3, &[&hide, &["press", "a"], &["eval", seen], &["press", "a"]]);
+        a.ok(&["wait", "--js", "document.hidden"]);
+        let between = record("between", 1, &[]);
+        let all_along = record("all along", 3, &[&["press", "a"], &["eval", seen], &["press", "a"]]);
+        let after = record("after", 1, &[]);
+        a.ok(&["wait", "--js", "document.hidden"]);
+        assert!(meanwhile.0 == before.1 && meanwhile.1 == between.0, "{how}, meanwhile: from the first to the last");
+        assert!(all_along.0 == between.1 && all_along.1 == after.0, "{how}, all along: from the first to the last");
+    };
+    a.ok(&["goto", A_KEY_PAINTS]);
+    let own = a.ok(&["cdp", "Target.getTargetInfo"])["result"]["targetInfo"].clone();
+    let behind = json!({ "url": "about:blank", "background": true, "browserContextId": own["browserContextId"] });
+    let other = raw("Target.createTarget", behind)["targetId"].clone();
+    hidden_by("behind another tab", "Target.activateTarget", json!({ "targetId": other }));
+    if cfg!(target_os = "linux") {
+        raw("Target.activateTarget", json!({ "targetId": own["targetId"] }));
+        a.ok(&["wait", "--js", "!document.hidden"]);
+        let window = raw("Browser.getWindowForTarget", json!({ "targetId": own["targetId"] }))["windowId"].clone();
+        let bounds = json!({ "windowId": window, "bounds": { "windowState": "minimized" } });
+        hidden_by("in a minimized window", "Browser.setWindowBounds", bounds);
     }
 }
 

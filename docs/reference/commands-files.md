@@ -75,6 +75,8 @@ The first picture is what the page shows when you start. After that one is taken
 
 What your last command did is in the recording too, even if you stop right after it. The recording follows you when you go to another tab, or when a click opens one.
 
+A tab that nobody sees is recorded as well: one behind another tab, or in a minimized window. Until the recording ends, its page is told that it is visible.
+
 ## upload
 
 Puts files into a file input, as the file picker would. A field that takes a folder gets one the same way.

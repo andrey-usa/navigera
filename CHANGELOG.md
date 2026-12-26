@@ -35,7 +35,7 @@ Slow data is waited for every time, and a request that is still open is named. n
 - `errors`, right after you typed and clicked, could say `(no errors)` although the click's script had failed: Chrome tells of it some milliseconds later. `errors` and `console` wait for that now.
 - A session whose folder was deleted while it ran, as happens with a test's temp folder, never ended and kept its browser open. If a new session was started at the same path, the old one's time limit ended that one instead. Now the old one ends by itself.
 - When one session hung, the others that share its browser could wait up to 5 seconds, and the hung one lost its pages. The others go on at once now, and it finds its pages as they were.
-- A `screencast` that you stopped right after a click left out what the click had done, and a tab that a click opened wasn't recorded at all. Both are in now, and every recording begins with what the page showed at the start.
+- A `screencast` that you stopped right after a click left out what the click had done, and a tab that a click opened wasn't recorded at all. Both are in now, and every recording begins with what the page showed at the start. A hidden tab, behind another one or in a minimized window, is recorded too.
 - `fill` on a button or a checkbox did nothing and said `ok`. It is an error now, and for a checkbox it names `check`.
 - `type`, `press`, `insert-text` and `screenshot` took their options only after the text, the key or the file. `type --label Name Ada` works now.
 - On Lightpanda 1.0.10, `ax` listed what a web component holds twice.

@@ -3652,9 +3652,11 @@ impl BrowserSession {
             bail!("screencast: already recording into {}; `screencast stop` first", r.dir().display());
         }
         let page = self.active_tab();
+        let drawn = page.is_hidden().then(|| page.draw());
         // It begins with what the command before it did.
         page.wait_shown();
-        let r = crate::screencast::Recording::start(page.runtime(), page.client(), page.session_id(), dir, opts)?;
+        let (runtime, client, session) = (page.runtime(), page.client(), page.session_id());
+        let r = crate::screencast::Recording::start(runtime, client, session, drawn, dir, opts)?;
         *slot = Some(r);
         Ok(serde_json::json!({ "screencast": dir.display().to_string(), "recording": self.url() }))
     }
@@ -3664,7 +3666,14 @@ impl BrowserSession {
     pub fn screencast_look(&self) {
         let mut slot = self.screencast.lock().unwrap_or_else(|e| e.into_inner());
         let Some(r) = slot.as_mut() else { return };
-        let Some(page) = self.pages.iter().find(|p| r.sees() == Some(p.session_id())) else { return };
+        let Some(page) = self.pages.iter().find(|p| r.session_id() == Some(p.session_id())) else { return };
+        if r.hidden() {
+            // By the tab in front of it, which the session has gone on to.
+            if page.session_id() != self.active_tab().session_id() {
+                return;
+            }
+            r.draw(page.draw());
+        }
         page.wait_shown();
         r.look();
     }
@@ -3678,19 +3687,26 @@ impl BrowserSession {
         }
     }
 
-    /// A recording goes on in the tab the session acts on now.
+    /// A recording goes on in the tab the session acts on now, hidden or not.
     pub fn screencast_follow(&self) {
         if self.pages.is_empty() {
             return;
         }
-        let now = self.active_tab().session_id();
-        let moves = |r: &crate::screencast::Recording| r.session_id() != Some(now);
-        if self.screencast.lock().unwrap().as_ref().is_some_and(moves) {
+        let page = self.active_tab();
+        let (moves, hidden) = match self.screencast.lock().unwrap().as_ref() {
+            Some(r) => (r.session_id() != Some(page.session_id()), r.hidden()),
+            None => return,
+        };
+        if moves || hidden {
             self.screencast_look();
         }
+        if !moves {
+            return;
+        }
+        let drawn = page.is_hidden().then(|| page.draw());
         let mut slot = self.screencast.lock().unwrap();
         let Some(r) = slot.as_mut() else { return };
-        if let Err(e) = r.follow(now) {
+        if let Err(e) = r.follow(page.session_id(), drawn) {
             eprintln!("[browser] screencast in the new tab: {e:#}");
         }
     }

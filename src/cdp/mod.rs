@@ -46,8 +46,8 @@ pub use events::{
     SIDE_EFFECTS_RUN,
 };
 pub use page::{
-    locate_fn as locate_js, presses, AxOptions, ClickOptions, Locator, Page, Pressed, RawCdp, Restated, Target, DEEP,
-    DEFAULT_ELEMENT_WAIT,
+    locate_fn as locate_js, presses, AxOptions, ClickOptions, Drawn, Locator, Page, Pressed, RawCdp, Restated, Target,
+    DEEP, DEFAULT_ELEMENT_WAIT,
 };
 pub(crate) use page::{net_error, NOT_ANSWERED, PLACEHOLDER_WORDS, PROXY_ASKS, STALLED_WAIT};
 pub use transport::electron_exit_note;
