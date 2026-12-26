@@ -286,8 +286,10 @@ jobs:
             python bench/ladder/annotate.py "$RUNNER_TEMP/test-tail.log" "cargo test failure (windows)"
             exit 1
           fi
-          # Which tests ran (a skipped e2e test would show up as missing).
-          grep -E '^     Running|^test .* \.\.\. |^test result' "$log" | grep -v '^test cdp::\|^test protocol::' > "$RUNNER_TEMP/test-summary.log" || true
+          # Which tests ran (a skipped e2e test would show up as missing). Unit
+          # tests, the names with a `::`, are only counted: GitHub keeps 10
+          # notices per step, and more fail it.
+          grep -E '^     Running|^test .* \.\.\. |^test result' "$log" | grep -v '^test [a-z0-9_]*::' > "$RUNNER_TEMP/test-summary.log" || true
           python bench/ladder/annotate.py "$RUNNER_TEMP/test-summary.log" "cargo test summary (windows)"
       - name: Clippy
         if: success() || failure()
@@ -333,8 +335,10 @@ jobs:
             python bench/ladder/annotate.py "$RUNNER_TEMP/test-tail.log" "cargo test failure (macos)"
             exit 1
           fi
-          # Which tests ran (a skipped e2e test would show up as missing).
-          grep -E '^     Running|^test .* \.\.\. |^test result' "$log" | grep -v '^test cdp::\|^test protocol::' > "$RUNNER_TEMP/test-summary.log" || true
+          # Which tests ran (a skipped e2e test would show up as missing). Unit
+          # tests, the names with a `::`, are only counted: GitHub keeps 10
+          # notices per step, and more fail it.
+          grep -E '^     Running|^test .* \.\.\. |^test result' "$log" | grep -v '^test [a-z0-9_]*::' > "$RUNNER_TEMP/test-summary.log" || true
           python bench/ladder/annotate.py "$RUNNER_TEMP/test-summary.log" "cargo test summary (macos)"
       - name: Clippy
         if: success() || failure()
