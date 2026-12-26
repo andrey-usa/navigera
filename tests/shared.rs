@@ -345,6 +345,57 @@ fn a_killed_session_leaves_no_context_behind() {
     assert_eq!(b.text(&["eval", "1 + 1"]), "2");
 }
 
+/// A session has the proxy, the time zone and the language of its own
+/// environment, whatever browser is there already. So it is with a network
+/// of its own, where the test may make one.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_session_has_the_surroundings_it_was_started_in() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let browser = Browser::new("around", 2);
+    let start = |name: &str, program: &[&str], around: &[(&str, &str)]| {
+        let (s, exe) = (browser.session(name), tool_exe());
+        let mut words = program.iter().copied().chain([exe.as_str()]);
+        let mut cmd = Command::new(words.next().unwrap());
+        cmd.args(words);
+        for (name, value) in browser.command().get_envs() {
+            match value {
+                Some(value) => cmd.env(name, value),
+                None => cmd.env_remove(name),
+            };
+        }
+        for name in ["TZ", "LANGUAGE", "all_proxy", "ALL_PROXY", "http_proxy", "HTTP_PROXY", "XDG_CURRENT_DESKTOP"] {
+            cmd.env_remove(name);
+        }
+        cmd.envs(around.iter().copied());
+        let r = s.run_with(cmd, &["start"]);
+        assert!(r.0 && r.1["ok"] == true, "start {name}: {}", r.1);
+        s
+    };
+    let of = |s: &Session| {
+        s.ok(&["goto", &format!("{}/download", site.url)]);
+        let page = "Intl.DateTimeFormat().resolvedOptions().timeZone + ' ' + navigator.language";
+        (s.text(&["eval", page]), s.fails(&["goto", "http://shop.test/"]))
+    };
+    let usual = [("TZ", "UTC"), ("LANGUAGE", "en")];
+    let plain = start("plain", &[], &usual);
+    let (page, error) = of(&plain);
+    assert!(page == "UTC en-US" && error.contains("ERR_NAME_NOT_RESOLVED"), "{page}, {error}");
+    // Nobody is at that proxy.
+    let around = [("TZ", "Asia/Tokyo"), ("LANGUAGE", "de"), ("http_proxy", "http://127.0.0.1:9")];
+    let own = start("own", &[], &around);
+    let (page, error) = of(&own);
+    assert!(page.starts_with("Asia/Tokyo de") && error.contains("ERR_PROXY_CONNECTION_FAILED"), "{page}, {error}");
+    let _same = start("same", &[], &around);
+    assert_eq!(own.sessions_on_browser(), "shared (2 sessions)");
+    let apart = ["unshare", "--net"];
+    if Command::new(apart[0]).args([apart[1], "true"]).output().is_ok_and(|out| out.status.success()) {
+        let cut_off = start("cut-off", &apart, &usual);
+        assert_eq!(cut_off.sessions_on_browser(), "shared (1 session)", "in a network of its own");
+    }
+    assert_eq!(plain.sessions_on_browser(), "shared (1 session)");
+}
+
 /// `--own-browser`: a browser per session, as before.
 #[test]
 fn own_browser_keeps_a_browser_per_session() {

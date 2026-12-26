@@ -121,16 +121,20 @@ pub fn of_browser(flags: &[String], list: Option<&DomainPolicy>) -> Way {
     Way::Through(proxies)
 }
 
+/// Whether a flag or a variable gives a proxy's address with a login in it.
+pub fn login_named(flags: &[String]) -> bool {
+    let variable = |(name, value): (std::ffi::OsString, std::ffi::OsString)| {
+        name.to_string_lossy().to_ascii_lowercase().ends_with("_proxy") && value.to_string_lossy().contains('@')
+    };
+    flags.iter().any(|f| f.starts_with("--proxy-server=") && f.contains('@')) || std::env::vars_os().any(variable)
+}
+
 /// The proxies of a Chrome launched with `flags`, if the address of one has
 /// a login in it. Chrome leaves that out and asks its user, so that no page
 /// opens where there is none.
 pub fn with_a_login(flags: &[String]) -> Option<Proxies> {
-    let variable = |(name, value): (std::ffi::OsString, std::ffi::OsString)| {
-        name.to_string_lossy().to_ascii_lowercase().ends_with("_proxy") && value.to_string_lossy().contains('@')
-    };
     // Seldom: only then is the system asked, which takes a program of its own.
-    if !flags.iter().any(|f| f.starts_with("--proxy-server=") && f.contains('@')) && !std::env::vars_os().any(variable)
-    {
+    if !login_named(flags) {
         return None;
     }
     match of_browser(flags, None) {
@@ -207,22 +211,41 @@ fn system_proxy() -> Way {
     }
 }
 
+/// The variables that lead Chrome to a proxy, in the order it reads them;
+/// each name in lower case first, then in capitals.
+const VARIABLES: [[&str; 2]; 5] = [
+    ["auto_proxy", "AUTO_PROXY"],
+    ["all_proxy", "ALL_PROXY"],
+    ["https_proxy", "HTTPS_PROXY"],
+    ["http_proxy", "HTTP_PROXY"],
+    ["socks_server", "SOCKS_SERVER"],
+];
+
+/// The one of the two names that is set, and to what.
+fn set(names: [&'static str; 2], var: &dyn Fn(&str) -> Option<String>) -> Option<(&'static str, String)> {
+    names.into_iter().find_map(|n| Some((n, var(n)?.trim().to_string())).filter(|(_, v)| !v.is_empty()))
+}
+
+/// All of the environment that Chrome looks at for a proxy, for telling one
+/// environment from another: without the logins, which it leaves out.
+pub fn surroundings(var: &dyn Fn(&str) -> Option<String>) -> String {
+    let others = [["socks_version", "SOCKS_VERSION"], ["no_proxy", "NO_PROXY"], ["XDG_CURRENT_DESKTOP"; 2]];
+    let mut text = String::new();
+    for names in VARIABLES.into_iter().chain(others) {
+        let Some((_, value)) = set(names, var) else { continue };
+        let scheme = value.find("://").map_or(0, |at| at + 3);
+        let place = value.rfind('@').map_or(scheme, |at| at + 1).max(scheme);
+        text.push_str(&format!("{} {}{}\n", names[0], &value[..scheme], &value[place..]));
+    }
+    text
+}
+
 /// The environment as Chrome reads it: `auto_proxy`, then `all_proxy`, then
-/// one for each kind of address, then `socks_server`; each name in lower
-/// case first, then in capitals.
+/// one for each kind of address, then `socks_server`.
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
 fn environment(var: &dyn Fn(&str) -> Option<String>) -> Way {
-    const NAMES: [[&str; 2]; 5] = [
-        ["auto_proxy", "AUTO_PROXY"],
-        ["all_proxy", "ALL_PROXY"],
-        ["https_proxy", "HTTPS_PROXY"],
-        ["http_proxy", "HTTP_PROXY"],
-        ["socks_server", "SOCKS_SERVER"],
-    ];
-    let set = |[lower, upper]: [&'static str; 2]| {
-        [lower, upper].into_iter().find_map(|n| Some((n, var(n)?.trim().to_string())).filter(|(_, v)| !v.is_empty()))
-    };
-    let [auto, all, secure, http, socks] = NAMES.map(set);
+    let set = |names| set(names, var);
+    let [auto, all, secure, http, socks] = VARIABLES.map(set);
     let unknown = |name: &str| Way::Unknown(format!("${name} names a proxy"));
     if let Some((name, _)) = auto {
         return unknown(name);

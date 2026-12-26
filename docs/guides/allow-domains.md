@@ -34,7 +34,7 @@ To set it for every session, use `NAVIGERA_ALLOW_DOMAINS`. The [MCP server](../a
 
 ## Behind a proxy
 
-Many sandboxes and company networks let you out through a proxy only. On Linux, navigera finds it where Chrome does: in `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy`, in small letters or capitals. The list covers everything there too, because only its sites get through to the proxy.
+Some sandboxes and company networks let you out through a proxy only. On Linux, navigera finds it where Chrome does: in `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy`, in small letters or capitals. The list covers everything there too, because only its sites get through to the proxy.
 
 If your proxy is set another way, name it when you start:
 

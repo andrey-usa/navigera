@@ -4500,9 +4500,12 @@ impl BrowserSession {
 
     /// What to do when the proxy on the way out wants a login.
     fn proxy_asks(&self) -> String {
-        let how = match self.attached {
-            true => "`set credentials <user> <password>`, then `goto` the page again",
-            false => "put them in its address, http://user:password@host:port, and start the session again",
+        let how = if self.attached {
+            "`set credentials <user> <password>`, then `goto` the page again"
+        } else if self.relay.is_none() && crate::proxy::login_named(&chrome_flags()) {
+            "navigera can only give it the ones in its address if that begins with http://"
+        } else {
+            "put them in its address, http://user:password@host:port, and start the session again"
         };
         format!("the proxy asks for a name and password: {how}")
     }

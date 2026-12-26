@@ -8,7 +8,8 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 - A key in the path of a cloud browser's address, as in `wss://browser.example.com/KEY/session`, was printed by `start`, `status` and errors, and kept in the session's files. It no longer is. Neither is a key in an address with a slip in it, such as a missing `wss://`.
 - A hostile browser that you attached to could name a download so that another file of yours was moved into your download folder. No such name leads out of the folder now.
-- `--allow-domains` covers everything a page sends behind a proxy too, as in most sandboxes for agents. Until now it covered only the pages and what they load there. On Linux navigera finds the proxy by itself, elsewhere [you name it](https://navigera.dev/guides/allow-domains.html#behind-a-proxy).
+- On Linux, a session that you started with a proxy in the environment could go out without it, and nothing said so. That happened when another session had started its browser without that proxy. The same went for a network of its own (`ip netns exec`), a time zone in `TZ` and a language in `LANG`. Sessions share a browser now only when all of these are the same.
+- `--allow-domains` covers everything a page sends behind a proxy too, as in some sandboxes for agents. Until now it covered only the pages and what they load there. On Linux navigera finds the proxy by itself, elsewhere [you name it](https://navigera.dev/guides/allow-domains.html#behind-a-proxy).
 
 ### Added
 

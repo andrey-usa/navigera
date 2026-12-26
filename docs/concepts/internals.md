@@ -22,7 +22,9 @@ Sessions share a browser when these are the same:
 
 - navigera's version and the browser's file;
 - headless or not, natural mode or not;
-- the extra Chrome flags.
+- the extra Chrome flags;
+- the time zone in the environment they start in;
+- on Linux, the proxy and the language there too, and the network (`ip netns`).
 
 `--attach`, `--profile`, `--electron`, `--transport ws`, Lightpanda, Moli and Obscura always get a browser of their own.
 

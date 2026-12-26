@@ -38,11 +38,12 @@
 //! - Which browser: one per launch key (navigera's version, the executable,
 //!   headless or not, natural mode, the launch flags including
 //!   `NAVIGERA_EXTRA_FLAGS`, `NAVIGERA_DROP_FLAGS` and
-//!   `NAVIGERA_NO_SANDBOX`; sessions with a list, `--allow-domains`, share
-//!   one of theirs, without WebRTC's UDP), per OS user (the session directory is the
-//!   user's own). A file lock around find-or-launch makes two sessions
-//!   starting at once share one browser, and keeps the host from closing
-//!   the browser while a session is joining it.
+//!   `NAVIGERA_NO_SANDBOX`, and what Chrome has from where it was started;
+//!   sessions with a list, `--allow-domains`, share one of theirs, without
+//!   WebRTC's UDP), per OS user (the session directory is the user's own). A
+//!   file lock around find-or-launch makes two sessions starting at once
+//!   share one browser, and keeps the host from closing the browser while a
+//!   session is joining it.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -144,8 +145,38 @@ impl Spec {
             text.push_str(&flag);
             text.push('\n');
         }
+        text.push_str(&surroundings(self.headless, &|name| std::env::var(name).ok()));
         format!("{:016x}", fnv1a(text.as_bytes()))
     }
+}
+
+/// What Chrome has from where it was started, and a page, or who watches the
+/// network, can tell: the proxies and the language (macOS and Windows have
+/// those in their settings), the time zone, the network itself where Linux
+/// gives a program one of its own (`ip netns exec`), and the screen for a
+/// window.
+fn surroundings(headless: bool, var: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut text = format!("zone {}\n", var("TZ").unwrap_or_default());
+    if let Ok(network) = std::fs::read_link("/proc/self/ns/net") {
+        text.push_str(&format!("network {}\n", network.display()));
+    }
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        text.push_str(&format!("{}language {}\n", crate::proxy::surroundings(var), language(var)));
+        for screen in ["DISPLAY", "WAYLAND_DISPLAY"].iter().filter(|_| !headless) {
+            text.push_str(&format!("{screen} {}\n", var(screen).unwrap_or_default()));
+        }
+    }
+    text
+}
+
+/// The languages Chrome looks for, by the first of these that is set (as
+/// glib reads them), without the one it has anyway: American English, as
+/// which it takes `C`, too.
+fn language(var: &dyn Fn(&str) -> Option<String>) -> String {
+    let names = ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"];
+    let set = names.iter().find_map(|name| var(name).filter(|value| !value.is_empty())).unwrap_or_default();
+    let known = set.split(':').map(|one| one.split(['.', '@']).next().unwrap_or_default());
+    known.filter(|one| !matches!(*one, "" | "C" | "POSIX" | "en" | "en_US")).collect::<Vec<_>>().join(":")
 }
 
 /// FNV-1a: stable across builds and platforms, unlike std's hasher.
@@ -1555,6 +1586,40 @@ mod tests {
         assert_ne!(a, spec("/opt/chrome", true, false).key());
         assert_ne!(a, Spec { listed: true, ..spec("/usr/bin/chrome", true, false) }.key());
         assert_eq!(a.len(), 16);
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn a_browser_is_shared_by_sessions_with_the_same_surroundings() {
+        let of = |headless, set: &[(&str, &str)]| {
+            surroundings(headless, &|name| set.iter().find(|(n, _)| *n == name).map(|(_, value)| value.to_string()))
+        };
+        let plain = of(true, &[]);
+        for same in [
+            &[("LANG", "en_US.UTF-8")][..],
+            &[("LC_ALL", "C.UTF-8"), ("LANG", "de_DE.UTF-8")],
+            &[("LANGUAGE", "en_US:en"), ("LANG", "de_DE.UTF-8")],
+            &[("LANG", "C"), ("http_proxy", " "), ("DISPLAY", ":1")],
+        ] {
+            assert_eq!(of(true, same), plain, "{same:?}");
+        }
+        for other in [
+            [("TZ", "Asia/Tokyo")],
+            [("LANG", "de_DE.UTF-8")],
+            [("LC_ALL", "en_GB.UTF-8")],
+            [("LANGUAGE", "de:en")],
+            [("https_proxy", "http://p.test:3128")],
+            [("HTTP_PROXY", "http://p.test:3128")],
+            [("all_proxy", "socks5://p.test:1080")],
+            [("no_proxy", "shop.test")],
+        ] {
+            assert_ne!(of(true, &other), plain, "{other:?}");
+        }
+        assert_ne!(of(false, &[("DISPLAY", ":1")]), of(false, &[("DISPLAY", ":0")]));
+        // Chrome leaves the login out, and so does the text.
+        let (ann, ben) = ([("http_proxy", "http://ann:p@ss@p.test:1")], [("http_proxy", "http://p.test:1")]);
+        assert_eq!(of(true, &ann), of(true, &ben));
+        assert!(!of(true, &ann).contains("ss@"));
     }
 
     /// A client's message is bounded as the browser's are: one of exactly
