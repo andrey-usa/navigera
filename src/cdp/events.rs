@@ -204,6 +204,12 @@ pub struct NetState {
     /// which. The page's own requests there are background traffic; an
     /// action's hold the snapshot after it as any other.
     pub slow: HashSet<String>,
+    /// Methods and URLs that answered in whole in under [`LONG_REQUEST`]:
+    /// data, so a slow one of these is no long poll, and the page's own
+    /// requests there hold a read as any other. When it was: only if no
+    /// request there followed at once is it known, since a long poll that
+    /// brought a message is sent again.
+    pub quick: HashMap<String, Option<std::time::Instant>>,
     /// When one of the page's own to a slow URL last ended. No read waited
     /// for it, but the page may still be drawing what it brought.
     pub slow_ended: Option<std::time::Instant>,
@@ -273,9 +279,11 @@ impl NetState {
     }
 
     /// Whether requests to `target` are background traffic: anyone's to a
-    /// long poll's or a beacon's URL, the page's own to a slow one.
+    /// long poll's or a beacon's URL, the page's own to a slow one that
+    /// never was [`NetState::quick`].
     fn is_background(&self, target: &str, by_action: bool) -> bool {
-        self.brings_nothing(target) || (!by_action && self.slow.contains(target))
+        let quick = || self.quick.get(target).is_some_and(|at| at.is_none_or(|at| at.elapsed() > ACTION_CHAIN));
+        self.brings_nothing(target) || (!by_action && self.slow.contains(target) && !quick())
     }
 
     fn brings_nothing(&self, target: &str) -> bool {
@@ -318,6 +326,7 @@ impl NetState {
         }
         // Answered, and not sent again before the page went: data.
         self.long.retain(|_, long| long.last.is_none());
+        self.quick.values_mut().for_each(|at| *at = None);
         self.slow_ended = None;
         self.starts.clear();
         self.synced = None;
@@ -340,8 +349,17 @@ impl NetState {
         if held && sent.by_action {
             self.action_request_ended = Some(now);
         }
-        // A long poll's end is background too.
-        if self.is_background(&sent.target, sent.by_action) {
+        // A page that needs only the answer's start sends a long poll again
+        // before it has ended.
+        let again = |s: &Sent| s.target == sent.target && sent.answered.is_some_and(|at| s.started >= at);
+        let open = || self.pending.values().chain(self.background_pending.values());
+        if whole && !sent.target.is_empty() && sent.since.elapsed() < LONG_REQUEST && !open().any(again) {
+            self.quick.entry(sent.target.clone()).or_insert(Some(now));
+        }
+        // A long poll's end is background too. No read waited for one that
+        // was when it started, whatever its URL turned out to be since.
+        let unseen = !held && !sent.by_action && self.slow.contains(&sent.target);
+        if unseen || self.is_background(&sent.target, sent.by_action) {
             if !self.brings_nothing(&sent.target) {
                 self.slow_ended = Some(now);
             }
@@ -383,6 +401,11 @@ impl NetState {
     /// long poll's last one was answered after the action began, and was open
     /// before it or for [`ACTION_LONG_REQUEST`].
     fn goes_on(&mut self, target: &str) -> Option<Sent> {
+        match self.quick.get_mut(target) {
+            Some(Some(at)) if at.elapsed() <= ACTION_CHAIN => drop(self.quick.remove(target)),
+            Some(at) => *at = None,
+            None => {}
+        }
         let ended = self.long.get_mut(target).and_then(|long| long.last.take());
         // A page that needs only the answer's start sends the next one
         // before the last has ended.
@@ -2937,6 +2960,56 @@ mod tests {
         shared.mark_action("s", 0);
         ev("Network.requestWillBeSent", sent("g"));
         assert_eq!(shared.net_state("s").0, 1);
+    }
+
+    /// One address can serve all of a site's data. After a slow answer there
+    /// the pages that follow have their own quick ones waited for. A long
+    /// poll that a message answered is sent again at once, and holds no read.
+    #[test]
+    fn a_slow_query_leaves_the_quick_ones_to_its_address_waited_for() {
+        let s = Duration::from_secs_f64;
+        let shared = Shared::default();
+        let ev = |method: &str, params: Value| note_network(&shared, method, &params, "s");
+        let sends = |id: &str| {
+            let request = json!({ "url": "http://x.test/api?q=1", "method": "GET" });
+            ev("Network.requestWillBeSent", json!({ "requestId": id, "type": "Fetch", "request": request }));
+            shared.net_state("s").0
+        };
+        let ends = |id: &str| ev("Network.loadingFinished", json!({ "requestId": id }));
+        let next_page = || shared.net.lock().unwrap().get_mut("s").unwrap().new_document();
+        let slow = |id: &str| {
+            let sent = aged(s(1.5), false);
+            shared.net.lock().unwrap().entry("s".into()).or_default().pending.insert(id.into(), sent);
+            assert_eq!(shared.net_state("s").0, 0);
+        };
+        // The page's own long poll, or a slow answer: not known which.
+        slow("a");
+        next_page();
+        assert_eq!(sends("b"), 0);
+        // A message, and the poll again; as often as it likes.
+        for (one, next) in [("b", "c"), ("c", "d"), ("d", "e")] {
+            ends(one);
+            assert_eq!(sends(next), 0, "{next}");
+        }
+        // Also before its answer has ended.
+        for (one, next) in [("e", "e2"), ("e2", "e3")] {
+            ev("Network.responseReceived", json!({ "requestId": one, "response": { "status": 200 } }));
+            assert_eq!(sends(next), 0, "{next}");
+            ends(one);
+        }
+        next_page();
+        assert_eq!(sends("f"), 0);
+        // An answer that nothing follows was data.
+        ends("f");
+        std::thread::sleep(ACTION_CHAIN + Duration::from_millis(50));
+        assert_eq!(sends("g"), 1);
+        ends("g");
+        slow("h");
+        for id in ["i", "j", "k"] {
+            next_page();
+            assert_eq!(sends(id), 1, "{id}");
+            ends(id);
+        }
     }
 
     /// Data that is slow each time is waited for and said each time. Two in a
