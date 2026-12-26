@@ -23,7 +23,9 @@ $ navigera -s other goto localhost:3000/account
 {"title":"Your orders — Acme Supply"}
 ```
 
-The file holds every cookie, the open tabs' localStorage and any [passkeys](#passkey). It is the same storage-state format Playwright uses, so each tool can read the other's.
+The file holds every cookie, the localStorage of every site the session has been on, and any [passkeys](#passkey). It is the same storage-state format Playwright uses, so each tool can read the other's.
+
+With Lightpanda, or in your own browser (`--attach`), it has the localStorage of the open tabs only. If that leaves a site out, the answer names it under `left_out`.
 
 Loading adds to what the session has. A cookie or a stored value with the same name is replaced, and the rest stays.
 

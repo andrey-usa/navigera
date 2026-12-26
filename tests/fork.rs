@@ -1,5 +1,6 @@
-//! Several drivers on one browser (`Driver::fork`): each in a browser
-//! context of its own, usable from its own thread.
+//! navigera as a library: several drivers on one browser (`Driver::fork`),
+//! each in a browser context of its own, usable from its own thread; and one
+//! limit for several commands.
 
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
@@ -40,6 +41,36 @@ fn site() -> Option<(Site, String)> {
     BufReader::new(site.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let url = line.trim().strip_prefix("LISTENING ").unwrap().to_string();
     Some((Site(site), url))
+}
+
+/// A command ends with its caller's limit, whatever its own is. The next one
+/// has its own again.
+#[test]
+fn a_command_is_over_when_its_callers_time_is() {
+    let Some((_site, url)) = site() else { return };
+    let mut driver = Driver::launch(&SessionConfig::default()).expect("launch");
+    let page = format!("{url}/effects");
+    op(&mut driver, &["goto", &page]);
+    let hangs = format!("{url}/hold?ms=20000");
+    for words in [
+        &["wait", "--ms", "20000"][..],
+        &["wait", "--text", "never there"],
+        &["wait", "--idle", "--timeout-ms", "20000", "--js", "false"],
+        &["wait", "--download", "*.zip"],
+        &["click", "--text", "never there", "--timeout-ms", "20000"],
+        &["eval", "new Promise(() => {})"],
+        &["goto", &hangs],
+        &["goto", &hangs, "--timeout-ms", "20000"],
+    ] {
+        let parsed = parse_args(std::iter::once("navigera").chain(words.iter().copied()).map(String::from)).unwrap();
+        let started = std::time::Instant::now();
+        let limit = started + std::time::Duration::from_millis(800);
+        let said = driver.run_op_until(&parsed.command.expect("a command"), Some(limit)).map(|o| o.result);
+        let took = started.elapsed().as_millis();
+        assert!(said.is_err() && (780..4000).contains(&took), "{words:?}: {took} ms, {said:?}");
+    }
+    op(&mut driver, &["goto", &page]);
+    op(&mut driver, &["wait", "--ms", "900"]);
 }
 
 #[test]
@@ -126,6 +157,41 @@ fn routes_and_dialog_answers_are_each_sessions_own() {
     assert_eq!(op(&mut a, &["downloads", "--json"]).as_array().map(Vec::len), Some(0));
     a.session().close();
     b.session().close();
+    owner.session().close();
+}
+
+/// Two sessions of one browser record at the same time: each has its own
+/// tab's pictures, from the first to the last.
+#[test]
+fn each_session_records_its_own_tab() {
+    if site().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let owner = Driver::launch(&SessionConfig::default()).expect("launch");
+    let mut forks = [owner.fork().expect("fork"), owner.fork().expect("fork")];
+    let blue = |n: usize| format!("document.body.style.background = 'rgb({}, 0, 255)'", n * 60);
+    for (i, d) in forks.iter_mut().enumerate() {
+        op(d, &["goto", "data:text/html,<body>"]);
+        op(d, &["eval", &blue(i)]);
+        op(d, &["screencast", "start", dir.path().join(i.to_string()).to_str().unwrap()]);
+    }
+    for n in 2..5 {
+        for (i, d) in forks.iter_mut().enumerate() {
+            op(d, &["eval", &blue(n - i)]);
+        }
+    }
+    let mut ends = Vec::new();
+    for (i, d) in forks.iter_mut().enumerate() {
+        let frames = op(d, &["screencast", "stop"])["frames"].as_u64().unwrap();
+        let picture = |n: u64| std::fs::read(dir.path().join(format!("{i}/frame-{n:05}.jpg"))).unwrap();
+        ends.push((picture(1), picture(frames)));
+    }
+    // The first tab went from colour 0 to 4, the second from 1 to 3.
+    let all = [("0 begins", &ends[0].0), ("1 begins", &ends[1].0), ("1 ends", &ends[1].1), ("0 ends", &ends[0].1)];
+    for two in all.windows(2) {
+        assert!(two[0].1 != two[1].1, "{} and {} with the same picture", two[0].0, two[1].0);
+    }
     owner.session().close();
 }
 

@@ -321,15 +321,185 @@ fn what_the_list_refused_is_named() {
     s.quit();
 }
 
-/// Where the browser goes through a proxy, the list holds for the requests
-/// Chrome shows navigera, and `start` and `status` say so.
+/// A proxy that alone knows the names of the sites, and what it was asked
+/// for.
+struct Proxy {
+    child: Child,
+    /// With the login it asks for.
+    address: String,
+    log: tempfile::NamedTempFile,
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Proxy {
+    /// `login`: one it asks for (`ann:p@ss`), or nothing.
+    fn start(login: &str) -> Proxy {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/connect_proxy.py");
+        let mut child = Command::new(python())
+            .arg(script)
+            .arg(log.path())
+            .args(["--names-are-here", login].iter().filter(|a| !a.is_empty()))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut port = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut port).unwrap();
+        let login = if login.is_empty() { String::new() } else { login.replacen('@', "%40", 1) + "@" };
+        Proxy { child, address: format!("http://{login}127.0.0.1:{}", port.trim()), log }
+    }
+
+    /// The sites it went to since the last look. A page's icon comes when
+    /// it likes, and is left out.
+    fn seen(&self) -> std::collections::BTreeSet<String> {
+        let seen = std::fs::read_to_string(self.log.path()).unwrap();
+        std::fs::write(self.log.path(), "").unwrap();
+        let site =
+            |l: &str| l.split_whitespace().nth(1)?.trim_start_matches("http://").split(':').next().map(str::to_string);
+        seen.lines().filter(|l| !l.ends_with("/favicon.ico")).filter_map(site).collect()
+    }
+
+    fn run(&self, session: &std::path::Path, args: &[&str]) -> Value {
+        behind(&self.address, session, args)
+    }
+}
+
+/// Where Chrome looks for a proxy in the environment. Elsewhere it asks the
+/// system, and a flag names another.
+const IN_THE_ENVIRONMENT: bool = cfg!(target_os = "linux");
+
+/// Runs one command with this proxy as the way out.
+fn behind(proxy: &str, session: &std::path::Path, args: &[&str]) -> Value {
+    let mut cmd = Command::new(tool_exe());
+    cmd.arg("--session").arg(session).args(args).env("NAVIGERA_OUTPUT", "json");
+    for other in ["all_proxy", "ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "XDG_CURRENT_DESKTOP"] {
+        cmd.env_remove(other);
+    }
+    if IN_THE_ENVIRONMENT {
+        cmd.env("http_proxy", proxy).env("https_proxy", proxy).env("no_proxy", "around.test");
+    } else {
+        let more = std::env::var("NAVIGERA_EXTRA_FLAGS").unwrap_or_default();
+        cmd.env("NAVIGERA_EXTRA_FLAGS", format!("{more} --proxy-server={proxy}"));
+    }
+    let out = cmd.output().unwrap();
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{args:?}: {e}: {out:?}"))
+}
+
+/// Where the sites are only reached through a proxy, a page reaches the
+/// listed ones through it and nothing else, by any way. Each session of a
+/// shared browser has its own list there.
+#[test]
+fn behind_a_proxy_too_a_page_reaches_only_the_listed_sites() {
+    if !chrome_available() {
+        return;
+    }
+    let (site, proxy, dir) = (site(), Proxy::start("ann:p@ss"), tempfile::tempdir().unwrap());
+    let at = |host: &str| format!("http://{host}:{}/", site.port);
+    let ok = |session: &str, args: &[&str]| {
+        let r = proxy.run(&dir.path().join(session), args);
+        assert_eq!(r["ok"], true, "{session} {args:?}: {r}");
+        r
+    };
+    let started = ok("shop", &["start", "--allow-domains", "shop.test,around.test"]);
+    assert!(started["notes"].is_null(), "nothing is left out: {started}");
+    ok("books", &["start", "--allow-domains", "books.test"]);
+    assert!(ok("shop", &["status"])["result"]["allow_domains"]["covers"].is_null());
+    ok("shop", &["goto", &at("shop.test")]);
+    ok("books", &["goto", &at("books.test")]);
+    assert_eq!(proxy.seen().into_iter().collect::<Vec<_>>(), ["books.test", "shop.test"]);
+
+    // From each page, to the other's site and to one of its own.
+    for (session, own, others) in [("shop", "shop.test", "books.test"), ("books", "books.test", "shop.test")] {
+        let (away, listed) = (Elsewhere::at(others), Elsewhere::at(own));
+        ok(session, &["eval", away.script()]);
+        assert_eq!(away.arrivals(), Vec::<&str>::new(), "{session}");
+        assert!(!proxy.seen().contains(others), "the proxy was asked for {others}");
+        ok(session, &["eval", listed.script()]);
+        let came = listed.arrivals_with(&["websocket", "webrtc turn", "shared worker"]);
+        assert!(!came.contains(&"webrtc stun"), "WebRTC's UDP asks no proxy: {came:?}");
+        assert_eq!(proxy.seen().into_iter().collect::<Vec<_>>(), [own]);
+    }
+
+    // `no_proxy` holds: this name isn't looked for at the proxy.
+    if IN_THE_ENVIRONMENT {
+        let r = proxy.run(&dir.path().join("shop"), &["goto", &at("around.test")]);
+        assert!(r["error"].as_str().unwrap_or_default().contains("ERR_NAME_NOT_RESOLVED"), "{r}");
+    }
+    // Why the proxy didn't open a site is said.
+    ok("no", &["start", "--allow-domains", "forbidden.test"]);
+    let r = proxy.run(&dir.path().join("no"), &["goto", "https://forbidden.test/"]);
+    let from = if IN_THE_ENVIRONMENT { "$https_proxy" } else { "--proxy-server" };
+    let why = format!("(from {from}) refused the tunnel to forbidden.test:443: HTTP/1.1 403 Forbidden");
+    assert!(r["error"].as_str().unwrap_or_default().contains(&why), "{r}");
+    assert_eq!(proxy.seen().len(), 0);
+    // A session that drops its list still gets out.
+    ok("shop", &["reset", "--all"]);
+    ok("shop", &["goto", &at("books.test")]);
+    for session in ["shop", "books", "no"] {
+        proxy.run(&dir.path().join(session), &["quit"]);
+    }
+
+    // The control: without a list the same ways lead there.
+    let (proxy, away) = (Proxy::start(""), Elsewhere::at("books.test"));
+    let run = |args: &[&str]| {
+        let r = proxy.run(&dir.path().join("free"), args);
+        assert_eq!(r["ok"], true, "{args:?}: {r}");
+    };
+    run(&["start", "--own-browser"]);
+    run(&["goto", &at("shop.test")]);
+    run(&["eval", away.script()]);
+    away.arrivals_with(&["websocket", "webrtc turn", "shared worker"]);
+    run(&["quit"]);
+}
+
+/// Chrome takes no login from a proxy's address. The proxy gets it, and one
+/// that is wrong or missing is told apart from a site's.
+#[test]
+fn a_proxy_gets_the_login_in_its_address() {
+    if !chrome_available() {
+        return;
+    }
+    let (site, proxy, dir) = (site(), Proxy::start("ann:p@ss"), tempfile::tempdir().unwrap());
+    let page = format!("http://shop.test:{}/", site.port);
+    // A WebSocket takes a tunnel, as a page over https does.
+    let ws = format!("new Promise(r => new WebSocket('ws://shop.test:{}/').onclose = () => r(1))", site.port);
+    for start in [&["start"][..], &["start", "--own-browser"]] {
+        let session = dir.path().join(start.last().unwrap());
+        for args in [start, &["goto", &page], &["eval", &ws], &["quit"]] {
+            let r = proxy.run(&session, args);
+            assert_eq!(r["ok"], true, "{start:?} {args:?}: {r}");
+        }
+        let log = std::fs::read_to_string(proxy.log.path()).unwrap();
+        std::fs::write(proxy.log.path(), "").unwrap();
+        assert!(log.contains("GET http://shop.test") && log.contains("CONNECT shop.test"), "{start:?}: {log}");
+    }
+    let place = proxy.address.rsplit('@').next().unwrap();
+    for (login, says) in [("ann:no@", "turned down the credentials"), ("", "the proxy asks for a name and password")] {
+        let (session, address) = (dir.path().join("other"), format!("http://{login}{place}"));
+        assert_eq!(behind(&address, &session, &["start", "--own-browser"])["ok"], true);
+        for page in [&page, "https://shop.test/"] {
+            let r = behind(&address, &session, &["goto", page]);
+            assert!(r["error"].as_str().unwrap_or_default().contains(says), "{login:?} {page}: {r}");
+        }
+        behind(&address, &session, &["quit"]);
+    }
+}
+
+/// Where a proxy is of a kind that navigera can't go through, the list
+/// holds for the requests Chrome shows it, and `start` and `status` say so.
 #[test]
 fn a_list_behind_a_proxy_says_what_it_covers() {
     if !chrome_available() {
         return;
     }
-    let flag = ("NAVIGERA_EXTRA_FLAGS", "--proxy-server=127.0.0.1:9", "the browser has --proxy-server");
-    let variable = ("https_proxy", "http://127.0.0.1:9", "$https_proxy names a proxy");
+    let flag = ("NAVIGERA_EXTRA_FLAGS", "--proxy-server=socks5://127.0.0.1:9", "the browser has --proxy-server");
+    let variable = ("all_proxy", "socks5://127.0.0.1:9", "$all_proxy names a proxy");
     for (name, value, why) in [flag, variable] {
         if name == variable.0 && !cfg!(target_os = "linux") {
             continue; // Chrome asks the system there

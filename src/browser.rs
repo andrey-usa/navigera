@@ -16,6 +16,8 @@ use crate::cdp::{
     SIDE_EFFECTS_RUN,
 };
 use crate::domains::{DomainPolicy, Hold};
+use crate::proxy::Way;
+use crate::relay::Relay;
 use crate::signin::{Asks, Login};
 
 /// Tokio runtime for the CDP engine: 2 workers is plenty for a sequential
@@ -958,7 +960,7 @@ fn launch_chrome(
             &LaunchOptions {
                 exe: exe.clone(),
                 headless,
-                chrome_flags: flags,
+                chrome_flags: flags.into_iter().map(crate::proxy::without_login).collect(),
                 debugging_port: None,
                 pipe: transport == "pipe",
                 pipe_codec,
@@ -1026,12 +1028,29 @@ pub fn launch_host(
     Ok((runtime, browser))
 }
 
-/// How a strict list is held to in a Chrome of navigera's own.
-fn hold(list: &DomainPolicy, headless: bool) -> Hold {
-    match crate::proxy::of_browser(&launch_flags(headless, true), list) {
-        None => Hold::Network,
-        Some(why) => Hold::Requests(why),
-    }
+/// How a strict list is held to in a Chrome of navigera's own, and the way
+/// out through navigera ([`crate::relay`]) for a session that needs one.
+fn hold(
+    list: Option<&DomainPolicy>,
+    runtime: &tokio::runtime::Handle,
+) -> Result<(Hold, Option<std::sync::Arc<Relay>>)> {
+    let flags = chrome_flags();
+    let (proxies, hold) = match list {
+        None => (crate::proxy::with_a_login(&flags), Hold::Network),
+        Some(_) => match crate::proxy::of_browser(&flags, list) {
+            Way::Straight => (None, Hold::Network),
+            Way::Through(proxies) => (Some(proxies), Hold::Network),
+            Way::Unknown(why) => (None, Hold::Requests(why)),
+        },
+    };
+    let relay = proxies.map(|proxies| Relay::open(runtime, list, proxies)).transpose()?;
+    Ok((hold, relay.map(std::sync::Arc::new)))
+}
+
+/// The network settings that a session's browser context is made with, if
+/// it needs any: closed to `list`, or a way out of its own.
+fn context_params(list: Option<&DomainPolicy>, relay: Option<&Relay>) -> Option<serde_json::Value> {
+    relay.map(Relay::context_params).or_else(|| list.map(DomainPolicy::closed_context))
 }
 
 /// How it is held to in any other browser, whose network settings are not
@@ -1114,6 +1133,11 @@ pub struct PostedRead {
     target: String,
 }
 
+/// The site a page is on and its localStorage, as a storage state has them.
+const STORAGE_HERE: &str = "() => { try { return { origin: location.origin, \
+     localStorage: Object.entries(localStorage).map(([name, value]) => ({ name, value })) }; } \
+     catch (e) { return null; } }";
+
 /// What [`BrowserSession::storage_read_within`] found.
 pub struct StorageRead {
     /// `{cookies, origins}`, as [`BrowserSession::storage_state`] gives it.
@@ -1139,6 +1163,9 @@ pub struct BrowserSession {
     /// (`lightpanda`, `obscura`, `moli`).
     engine: &'static str,
     timeout_ms: f64,
+    /// When the op under way has to be over, whatever its own limits are
+    /// (see [`crate::protocol::Driver::run_op_until`]).
+    until: std::sync::Mutex<Option<std::time::Instant>>,
     /// (tab target, navigation generation) whose load we stopped waiting
     /// for after a full navigation timeout (a page that streams forever,
     /// a hung server). Later ops don't wait on it again.
@@ -1211,6 +1238,8 @@ pub struct BrowserSession {
     /// one: its contexts are closed to the list, or only its requests are
     /// checked.
     hold: Hold,
+    /// The way out through navigera, where the session needs one.
+    relay: Option<std::sync::Arc<Relay>>,
     /// False for a session `fork` made: closing it closes its context, not
     /// the browser.
     owner: bool,
@@ -1281,19 +1310,17 @@ impl BrowserSession {
             launch_chrome(&handle, headless, only.is_some(), executable, &transport, pipe_codec())?
         };
         crate::timing::record("browser_up", launch_started);
-        let hold = match only {
-            Some(list) if server.is_none() => hold(list, headless),
-            _ => hold_requests("this engine"),
+        let (hold, relay) = match server {
+            None => hold(only, &handle)?,
+            Some(_) => (hold_requests("this engine"), None),
         };
         let page_started = std::time::Instant::now();
         let (context, page) = if lightpanda {
             (None, browser.new_page_lightpanda(Some("about:blank"))?)
         } else {
             let first = || -> Result<(Option<String>, Page)> {
-                let context = match only.filter(|_| hold == Hold::Network) {
-                    Some(list) => Some(browser.create_context(Some(list))?),
-                    None => None,
-                };
+                let params = context_params(only.filter(|_| hold == Hold::Network), relay.as_deref());
+                let context = params.map(|params| browser.create_context(params)).transpose()?;
                 let page = browser.new_page_with(Some("about:blank"), false, context.as_deref())?;
                 Ok((context, page))
             };
@@ -1318,10 +1345,12 @@ impl BrowserSession {
             lightpanda,
             engine: server.map_or("chrome", CdpServer::name),
             timeout_ms: nav_timeout_ms,
+            until: std::sync::Mutex::new(None),
             abandoned: std::sync::Mutex::new(None),
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             context,
             hold,
+            relay,
             owner: true,
             shared: false,
             attached: false,
@@ -1403,9 +1432,10 @@ impl BrowserSession {
         // Other sessions' tabs are in this browser too: popups and closed
         // tabs count only when they are this session's (as for a fork).
         browser.shared().forked.store(true, std::sync::atomic::Ordering::Relaxed);
-        let hold = only.map_or(Hold::Network, |list| hold(list, headless));
+        let (hold, relay) = hold(only, &handle)?;
+        let params = context_params(only.filter(|_| hold == Hold::Network), relay.as_deref());
         let context = browser
-            .create_context(only.filter(|_| hold == Hold::Network))
+            .create_context(params.unwrap_or_else(|| serde_json::json!({})))
             .context("a browser context on the shared browser")?;
         if let Ok(dir) = download_dir() {
             let _ = browser.enable_downloads_in(Some(&dir), Some(&context));
@@ -1422,10 +1452,12 @@ impl BrowserSession {
             lightpanda: false,
             engine: "chrome",
             timeout_ms: nav_timeout_ms,
+            until: std::sync::Mutex::new(None),
             abandoned: std::sync::Mutex::new(None),
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             context: Some(context),
             hold,
+            relay,
             owner: false,
             shared: true,
             attached: false,
@@ -1617,10 +1649,12 @@ impl BrowserSession {
             lightpanda: false,
             engine: "chrome",
             timeout_ms: nav_timeout_ms,
+            until: std::sync::Mutex::new(None),
             abandoned: std::sync::Mutex::new(None),
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             context: None,
             hold: hold_requests(if profile_dir.is_some() { "a profile's browser" } else { "your own browser" }),
+            relay: None,
             owner: true,
             shared: false,
             attached: true,
@@ -1743,10 +1777,12 @@ impl BrowserSession {
             lightpanda: false,
             engine: "chrome",
             timeout_ms: nav_timeout_ms,
+            until: std::sync::Mutex::new(None),
             abandoned: std::sync::Mutex::new(None),
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             context: None,
             hold: hold_requests("an Electron app"),
+            relay: None,
             owner: true,
             shared: false,
             attached: false,
@@ -1802,18 +1838,32 @@ impl BrowserSession {
         }
     }
 
-    fn timeout(&self, override_ms: Option<f64>) -> Duration {
-        Duration::from_secs_f64(override_ms.unwrap_or(self.timeout_ms) / 1000.0)
+    /// An op's time limit: its own `timeout_ms`, else the session's.
+    pub(crate) fn timeout(&self, override_ms: Option<f64>) -> Duration {
+        self.within(Duration::from_secs_f64(override_ms.unwrap_or(self.timeout_ms) / 1000.0))
+    }
+
+    /// The op under way ends by then, None: when its own limits say.
+    pub(crate) fn set_until(&self, until: Option<std::time::Instant>) {
+        *self.until.lock().unwrap() = until;
+    }
+
+    /// `limit`, or what the op under way has left if that is less.
+    pub(crate) fn within(&self, limit: Duration) -> Duration {
+        let left = |until: std::time::Instant| until.saturating_duration_since(std::time::Instant::now());
+        // Not zero, which some calls take for no limit.
+        self.until.lock().unwrap().map_or(limit, |until| limit.min(left(until).max(Duration::from_millis(1))))
     }
 
     /// (element auto-wait, CDP command timeout) for an element op: the op's
     /// own `timeout_ms` bounds the wait; without one, the element wait is
     /// [`element_wait`] (by default 5 s: fast feedback on a wrong selector).
-    fn element_budget(&self, override_ms: Option<f64>) -> (Duration, Duration) {
+    pub(crate) fn element_budget(&self, override_ms: Option<f64>) -> (Duration, Duration) {
         let wait = match override_ms {
             Some(ms) => Duration::from_secs_f64(ms / 1000.0),
             None => element_wait(),
         };
+        let wait = self.within(wait);
         (wait, self.timeout(None).max(wait + Duration::from_secs(1)))
     }
 
@@ -1854,6 +1904,13 @@ impl BrowserSession {
         std::fs::create_dir_all(dir).with_context(|| format!("download directory {}", dir.display()))?;
         // Not `canonicalize` (see `download_dir`).
         let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+        // A browser on another machine saves in a folder there, and
+        // `wait --download` brings the files to this one.
+        let far = self.is_attached() && !self.active_tab().sees_folder(&dir).unwrap_or(true);
+        self.browser.shared().downloads.lock().unwrap().there = far.then(|| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            format!("/tmp/navigera-downloads-{:x}", now.as_micros())
+        });
         self.browser.enable_downloads_in(Some(&dir), self.context.as_deref())?;
         self.downloads_dir = Some(dir.clone());
         Ok(dir)
@@ -1872,8 +1929,13 @@ impl BrowserSession {
     /// `wait --download`: the oldest download whose file name matches `glob`
     /// (`*`, `?`; empty: any) that no earlier wait took, once it finishes
     /// (see [`cdp::downloads::next_for_wait`]). A canceled one is an error,
-    /// and the next wait takes the one after it.
-    pub fn wait_download(&self, glob: &str, timeout_ms: Option<f64>) -> Result<cdp::downloads::Download> {
+    /// and the next wait takes the one after it. One that isn't on this
+    /// machine is brought here; if that can't be, a note says where it is.
+    pub fn wait_download(
+        &self,
+        glob: &str,
+        timeout_ms: Option<f64>,
+    ) -> Result<(cdp::downloads::Download, Option<String>)> {
         let (wait, _) = self.element_budget(timeout_ms.or(Some(self.timeout_ms)));
         let deadline = std::time::Instant::now() + wait;
         loop {
@@ -1884,15 +1946,49 @@ impl BrowserSession {
                 let d = &items[i];
                 self.take_download(d.n);
                 if d.state == "canceled" {
-                    bail!("{}", cdp::downloads::canceled_text(d));
+                    let own = if d.dir.is_none() {
+                        ". A headless browser of yours may save nothing until `downloads --dir <folder>` says where"
+                    } else {
+                        ""
+                    };
+                    bail!("{}{own}", cdp::downloads::canceled_text(d));
                 }
-                return Ok(d.clone());
+                let mut d = d.clone();
+                if d.path.is_some() {
+                    return Ok((d, None));
+                }
+                let Some(there) = d.there.clone() else {
+                    let note = format!("the browser kept {} in its own download folder", d.suggested);
+                    return Ok((d, Some(note)));
+                };
+                return Ok(match self.bring_download(&mut d, &there) {
+                    Ok(()) => (d, None),
+                    Err(e) => {
+                        let note = format!("{} is on the browser's machine, at {there}: {e:#}", d.suggested);
+                        (d, Some(note))
+                    }
+                });
             }
             if std::time::Instant::now() >= deadline {
                 bail!("{}", cdp::downloads::none_text(&items, glob, wait));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Bring a finished download here from the browser's machine, to the
+    /// folder it would be in had the browser been on this one.
+    fn bring_download(&self, d: &mut cdp::downloads::Download, there: &str) -> Result<()> {
+        let dir = d.dir.clone().map_or_else(download_dir, Ok)?;
+        std::fs::create_dir_all(&dir).with_context(|| format!("download directory {}", dir.display()))?;
+        self.active_tab().bring_file(there, d.received.max(d.total), &dir.join(&d.guid))?;
+        let mut all = self.browser.shared().downloads.lock().unwrap();
+        let taken: Vec<_> = all.items.iter().filter_map(|x| x.path.clone()).collect();
+        d.path = cdp::downloads::settle(&dir, &d.guid, &d.suggested, &taken);
+        if let Some(item) = all.items.iter_mut().find(|x| x.n == d.n) {
+            item.path = d.path.clone();
+        }
+        Ok(())
     }
 
     /// A download a wait answered with is not the answer to the next one.
@@ -1975,6 +2071,10 @@ impl BrowserSession {
         self.browser.caught_up();
         let timeout = self.timeout(None);
         let only = self.closed_to().filter(|_| !all);
+        let relay = match all && self.hold == Hold::Network {
+            true => hold(None, self.browser.handle())?.1,
+            false => self.relay.clone(),
+        };
         // In a browser navigera started, the old tabs and their context go
         // before the new ones start, as a test runner ends one test's
         // context before the next test's. The other way round, both tabs'
@@ -1993,7 +2093,8 @@ impl BrowserSession {
                 let _ = self.browser.dispose_context(old);
             }
         }
-        let made = self.browser.create_context(only.as_ref()).and_then(|context| {
+        let params = context_params(only.as_ref(), relay.as_deref()).unwrap_or_else(|| serde_json::json!({}));
+        let made = self.browser.create_context(params).and_then(|context| {
             if all {
                 self.downloads_dir = None;
             }
@@ -2048,6 +2149,7 @@ impl BrowserSession {
         if all {
             self.passkeys = Default::default();
         }
+        self.relay = relay;
         self.passkeys.ids.clear();
         self.apply_passkeys(&page, &[]);
         if !close_first {
@@ -2095,7 +2197,8 @@ impl BrowserSession {
             bail!("the lightpanda engine has one context per process: start another session instead");
         }
         self.browser.shared().forked.store(true, std::sync::atomic::Ordering::Relaxed);
-        let context = self.browser.create_context(self.closed_to().as_ref())?;
+        let params = context_params(self.closed_to().as_ref(), self.relay.as_deref());
+        let context = self.browser.create_context(params.unwrap_or_else(|| serde_json::json!({})))?;
         let dir = if self.attached && self.profile_dir.is_none() { None } else { download_dir().ok() };
         let _ = self.browser.enable_downloads_in(dir.as_deref(), Some(&context));
         let page = self.browser.new_page_with(Some("about:blank"), false, Some(&context))?;
@@ -2107,6 +2210,7 @@ impl BrowserSession {
             lightpanda: false,
             engine: self.engine,
             timeout_ms: self.timeout_ms,
+            until: std::sync::Mutex::new(None),
             abandoned: std::sync::Mutex::new(None),
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             attached: self.attached,
@@ -2131,6 +2235,7 @@ impl BrowserSession {
             published: Default::default(),
             context: Some(context),
             hold: self.hold.clone(),
+            relay: self.relay.clone(),
             owner: false,
             shared: self.shared,
             _runtime: std::sync::Arc::clone(&self._runtime),
@@ -2537,6 +2642,7 @@ impl BrowserSession {
                 }
             }
         }
+        self.screencast_follow();
         adopted
     }
 
@@ -2637,8 +2743,16 @@ impl BrowserSession {
         vec![note]
     }
 
+    /// Whether the browser is a build that has windows. One that names itself
+    /// `HeadlessChrome` as its product has none; a Chrome that only runs
+    /// headless doesn't.
+    pub fn can_show(&self) -> bool {
+        !self.browser.product().is_ok_and(|product| product.starts_with("Headless"))
+    }
+
     /// The active tab's console log, oldest first (`clear` empties it).
     pub fn console(&self, clear: bool) -> Vec<cdp::logs::ConsoleEntry> {
+        self.active_tab().one_turn();
         self.browser.caught_up();
         let mut logs = self.browser.shared().logs.lock().unwrap();
         match logs.tabs.get_mut(self.active_tab().session_id()) {
@@ -2770,19 +2884,22 @@ impl BrowserSession {
         &mut self,
         kind: &'static str,
         calls: Vec<(&'static str, serde_json::Value)>,
-        reset: Vec<(&'static str, serde_json::Value)>,
+        mut reset: Vec<(&'static str, serde_json::Value)>,
     ) -> Result<()> {
         let timeout = self.timeout(None);
+        let mut overrides = self.overrides.clone();
+        if calls.is_empty() {
+            overrides.remove(kind);
+        } else {
+            overrides.insert(kind, calls);
+        }
+        crate::emulate::agent_with_languages(&mut overrides, &mut reset);
         for page in &self.pages {
-            for (method, params) in reset.iter().chain(calls.iter()) {
+            for (method, params) in reset.iter().chain(overrides.get(kind).into_iter().flatten()) {
                 self.send_override(page, method, params, timeout)?;
             }
         }
-        if calls.is_empty() {
-            self.overrides.remove(kind);
-        } else {
-            self.overrides.insert(kind, calls);
-        }
+        self.overrides = overrides;
         if kind == "ua" {
             self.ua_by_device = false;
         }
@@ -2844,7 +2961,7 @@ impl BrowserSession {
     /// tab has, open or new.
     pub fn set_device_ua(&mut self, ua: Option<&'static str>) -> Result<()> {
         use crate::emulate::UaStep;
-        let call = "Emulation.setUserAgentOverride";
+        let call = crate::emulate::AGENT;
         match crate::emulate::device_ua_step(ua, self.ua_by_device) {
             UaStep::Set(ua) => {
                 self.set_override("ua", vec![(call, serde_json::json!({ "userAgent": ua }))], vec![])?;
@@ -3075,7 +3192,7 @@ impl BrowserSession {
     /// enabled, not checked: false (true for `hidden`), after a short wait.
     pub fn is_state(&self, target: &Target, state: &str, timeout_ms: Option<f64>) -> Result<bool> {
         let (_, timeout) = self.element_budget(timeout_ms);
-        let wait = timeout_ms.map(|ms| Duration::from_secs_f64(ms / 1000.0)).unwrap_or(Duration::from_millis(500));
+        let wait = self.timeout(timeout_ms.or(Some(500.0)));
         match self.active_tab().on_element(
             target,
             "is",
@@ -3242,12 +3359,7 @@ impl BrowserSession {
         let mut origins: Vec<serde_json::Value> = Vec::new();
         let (mut read, mut unread) = (Vec::new(), Vec::new());
         for (i, page) in self.pages.iter().enumerate() {
-            let here = match page.evaluate(
-                "() => { try { return { origin: location.origin, \
-                 localStorage: Object.entries(localStorage).map(([name, value]) => ({ name, value })) }; } \
-                 catch (e) { return null; } }",
-                eval,
-            ) {
+            let here = match page.evaluate(STORAGE_HERE, eval) {
                 Ok(here) => here,
                 Err(e) => {
                     unread.push(format!("tab {i}: {e:#}"));
@@ -3278,6 +3390,79 @@ impl BrowserSession {
                 .collect::<Vec<_>>());
         }
         Ok(StorageRead { state, read, unread })
+    }
+
+    /// [`Self::storage_state`], and the localStorage of the sites this
+    /// session has been on that no tab shows now. Also returns the sites
+    /// whose localStorage is not in it.
+    pub fn storage_state_whole(&self) -> Result<(StorageRead, Vec<String>)> {
+        let shared = self.browser.shared();
+        let mut whole = self.storage_read_within(self.timeout(None))?;
+        let mut rest = shared.sites_been(&self.scope());
+        rest.retain(|site| !whole.read.contains(site));
+        let left_out = if rest.is_empty() { rest } else { self.read_sites(&mut whole, rest) };
+        // What a file said of a site wins over what the session had there,
+        // as it will on the site's next page.
+        for (site, items) in shared.stored_waiting(&self.scope()) {
+            let origins = whole.state["origins"].as_array_mut().context("no origins")?;
+            let at = origins.iter().position(|o| o["origin"] == site.as_str()).unwrap_or(origins.len());
+            if at == origins.len() {
+                origins.push(serde_json::json!({ "origin": site, "localStorage": [] }));
+            }
+            let has = origins[at]["localStorage"].as_array_mut().context("no localStorage")?;
+            for item in items.as_array().into_iter().flatten() {
+                has.retain(|old| old["name"] != item["name"]);
+                has.push(item.clone());
+            }
+        }
+        Ok((whole, left_out))
+    }
+
+    /// The localStorage of `sites` into `whole`, read in a tab of its own in
+    /// the background. That tab gets an empty page for each site, so no site
+    /// hears of it. Returns those it could not read: all of them where a
+    /// session has one tab, and in a browser a person may be using.
+    fn read_sites(&self, whole: &mut StorageRead, sites: Vec<String>) -> Vec<String> {
+        let shared = self.browser.shared();
+        if shared.is_single_target() || self.is_electron() || self.persons_browser() {
+            return sites;
+        }
+        let timeout = self.timeout(None);
+        let until = Instant::now() + timeout;
+        let Ok(page) = self.browser.new_background_page(self.context.as_deref()) else { return sites };
+        shared.empty_pages.lock().unwrap().insert(page.session_id().to_string());
+        let empty = page.send("Fetch.enable", serde_json::json!({ "patterns": [{ "urlPattern": "*" }] }), timeout);
+        // A site's own worker would answer in place of the empty page.
+        let _ = page.send("Network.setBypassServiceWorker", serde_json::json!({ "bypass": true }), timeout);
+        let read = |site: &String| {
+            empty.as_ref().ok()?;
+            let left = until.checked_duration_since(Instant::now())?.min(Duration::from_secs(5));
+            let end = Instant::now() + left;
+            page.send("Page.navigate", serde_json::json!({ "url": format!("{site}/") }), left).ok()?;
+            while Instant::now() < end {
+                let here = page.evaluate(STORAGE_HERE, left).unwrap_or_default();
+                if here["origin"] == site.as_str() {
+                    return Some(here);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            None
+        };
+        let mut left_out = Vec::new();
+        for site in sites {
+            let Some(here) = read(&site) else {
+                left_out.push(site);
+                continue;
+            };
+            let holds = here["localStorage"].as_array().is_some_and(|items| !items.is_empty());
+            if let Some(origins) = whole.state["origins"].as_array_mut().filter(|_| holds) {
+                origins.push(here);
+            }
+            whole.read.push(site);
+        }
+        let _ = page.close_target(timeout);
+        shared.empty_pages.lock().unwrap().remove(page.session_id());
+        left_out
     }
 
     /// Put a [`BrowserSession::storage_state`] file back: its cookies and its
@@ -3467,27 +3652,61 @@ impl BrowserSession {
             bail!("screencast: already recording into {}; `screencast stop` first", r.dir().display());
         }
         let page = self.active_tab();
-        let r = crate::screencast::Recording::start(page.runtime(), page.client(), page.session_id(), dir, opts)?;
+        let drawn = page.is_hidden().then(|| page.draw());
+        // It begins with what the command before it did.
+        page.wait_shown();
+        let (runtime, client, session) = (page.runtime(), page.client(), page.session_id());
+        let r = crate::screencast::Recording::start(runtime, client, session, drawn, dir, opts)?;
         *slot = Some(r);
         Ok(serde_json::json!({ "screencast": dir.display().to_string(), "recording": self.url() }))
     }
 
+    /// Have what the recorded tab shows now, before the recording stops or
+    /// leaves it: what the last command did is part of it.
+    pub fn screencast_look(&self) {
+        let mut slot = self.screencast.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(r) = slot.as_mut() else { return };
+        let Some(page) = self.pages.iter().find(|p| r.session_id() == Some(p.session_id())) else { return };
+        if r.hidden() {
+            // By the tab in front of it, which the session has gone on to.
+            if page.session_id() != self.active_tab().session_id() {
+                return;
+            }
+            r.draw(page.draw());
+        }
+        page.wait_shown();
+        r.look();
+    }
+
     /// `screencast stop`: the recording's frames and its player.
     pub fn screencast_stop(&self) -> Result<serde_json::Value> {
+        self.screencast_look();
         match self.screencast.lock().unwrap().take() {
             Some(r) => r.stop(),
             None => bail!("screencast: nothing is recording; `screencast start <dir>` first"),
         }
     }
 
-    /// A recording goes on in the tab the session acts on now.
+    /// A recording goes on in the tab the session acts on now, hidden or not.
     pub fn screencast_follow(&self) {
-        let mut slot = self.screencast.lock().unwrap();
-        let Some(r) = slot.as_mut() else { return };
         if self.pages.is_empty() {
             return;
         }
-        if let Err(e) = r.follow(self.active_tab().session_id()) {
+        let page = self.active_tab();
+        let (moves, hidden) = match self.screencast.lock().unwrap().as_ref() {
+            Some(r) => (r.session_id() != Some(page.session_id()), r.hidden()),
+            None => return,
+        };
+        if moves || hidden {
+            self.screencast_look();
+        }
+        if !moves {
+            return;
+        }
+        let drawn = page.is_hidden().then(|| page.draw());
+        let mut slot = self.screencast.lock().unwrap();
+        let Some(r) = slot.as_mut() else { return };
+        if let Err(e) = r.follow(page.session_id(), drawn) {
             eprintln!("[browser] screencast in the new tab: {e:#}");
         }
     }
@@ -3926,8 +4145,22 @@ impl BrowserSession {
 
     /// [`BrowserSession::settle`] bounded by `budget` (an op's own
     /// timeout). Only a wait that used the whole navigation timeout marks
-    /// the load abandoned; a shorter op budget leaves it for the next op.
+    /// the load abandoned: the ops after it wait a little more (the page may
+    /// just be slow), not that long again. A shorter budget leaves the load
+    /// for the next op.
     pub fn settle_within(&self, budget: Duration) -> bool {
+        self.settle_again(budget, budget.min(cdp::STALLED_WAIT))
+    }
+
+    /// [`Self::settle`] before an op, for as long as the op's own
+    /// `timeout_ms` says if it gave one, an abandoned load too.
+    pub fn settle_before(&self, timeout_ms: Option<f64>) -> bool {
+        let budget = self.timeout(timeout_ms);
+        self.settle_again(budget, if timeout_ms.is_some() { budget } else { budget.min(cdp::STALLED_WAIT) })
+    }
+
+    /// Up to `budget`, or `again` for a load that was abandoned.
+    fn settle_again(&self, budget: Duration, again: Duration) -> bool {
         // A navigation the last command started may already be reported
         // (Lightpanda sends it before the command's response), or be
         // reported only once the engine handles another message (one a
@@ -3938,12 +4171,12 @@ impl BrowserSession {
         let tab = self.active_tab();
         let key = (tab.target_id().to_string(), tab.nav_generation());
         if self.abandoned.lock().ok().is_some_and(|a| a.as_ref() == Some(&key)) {
-            return false;
+            return tab.holds_back() && tab.settle(again).is_ok();
         }
         if tab.settle(budget).is_ok() {
             return true;
         }
-        if budget >= self.timeout(None) {
+        if budget.as_secs_f64() * 1000.0 >= self.timeout_ms {
             if let Ok(mut a) = self.abandoned.lock() {
                 *a = Some(key);
             }
@@ -3954,9 +4187,7 @@ impl BrowserSession {
     /// Settle after an action: up to the op's own `timeout_ms` if it gave
     /// one, else the navigation timeout.
     fn settle_for(&self, timeout_ms: Option<f64>) -> bool {
-        self.settle_within(
-            timeout_ms.map(|ms| Duration::from_secs_f64(ms / 1000.0)).unwrap_or_else(|| self.timeout(None)),
-        )
+        self.settle_within(self.timeout(timeout_ms))
     }
 
     /// Let fetch/XHR data the active tab is loading arrive before a read
@@ -3976,8 +4207,13 @@ impl BrowserSession {
     }
 
     /// [`Page::given_up`] on the active tab.
-    pub fn given_up(&self, placeholder: bool) -> Vec<(String, Duration)> {
-        self.active_tab().given_up(placeholder)
+    pub fn given_up(&self, placeholder: bool, waited: cdp::Waited) -> Vec<(String, Duration)> {
+        self.active_tab().given_up(placeholder, waited)
+    }
+
+    /// [`Page::late_answer`] on the active tab.
+    pub fn late_answer(&self, since: Option<std::time::Instant>) -> Duration {
+        self.active_tab().late_answer(since)
     }
 
     /// [`cdp::Page::wait_answered`] on the active tab.
@@ -4276,6 +4512,11 @@ impl BrowserSession {
                 }
             }
         }
+        if status == cdp::PROXY_ASKS {
+            let asked_at = self.browser.shared().nav_state(self.active_tab().session_id()).asked_at;
+            let why = self.proxy_asks(url, asked_at.unwrap_or_else(std::time::Instant::now));
+            return Some((serde_json::json!({ "status": status }), format!("this is no page of the site: {why}")));
+        }
         crate::docstatus::report(status, challenge)
     }
 
@@ -4292,6 +4533,136 @@ impl BrowserSession {
         let shared = self.browser.shared();
         let logins = shared.logins.lock().unwrap();
         logins.get(&self.scope()).is_some_and(|s| s.refused(shared.asks(), page))
+    }
+
+    /// What to do when the proxy on the way to `at` wants a login, or what
+    /// it said to the one it got since then.
+    fn proxy_asks(&self, at: &str, since: std::time::Instant) -> String {
+        if let Some(why) = self.relay.as_ref().and_then(|r| r.failed_since(since, at)) {
+            return why;
+        }
+        let how = if self.attached {
+            "`set credentials <user> <password>`, then `goto` the page again"
+        } else if self.relay.is_none() && crate::proxy::login_named(&chrome_flags()) {
+            "navigera can only give it the ones in its address if that begins with http://"
+        } else {
+            "put them in its address, http://user:password@host:port, and start the session again"
+        };
+        format!("the proxy asks for a name and password: {how}")
+    }
+
+    /// Why the page at `at` did not open, where navigera knows more than the
+    /// browser says (`said`, with its `net::ERR_…` code): the list that
+    /// refused it, the login that it or the proxy wants, an answer without a
+    /// page. `status`: what was answered. `since`: when the page was asked
+    /// for; an older refusal is not this one's.
+    fn refusal(&self, at: &str, said: &str, since: std::time::Instant, status: Option<u64>) -> Option<String> {
+        if status == Some(cdp::PROXY_ASKS.into()) {
+            return Some(format!("{} (net::ERR_INVALID_AUTH_CREDENTIALS)", self.proxy_asks(at, since)));
+        }
+        if let (true, Some(code)) = (said.contains("ERR_HTTP_RESPONSE_CODE_FAILURE"), status) {
+            return Some(format!("the server answered {code} with no page (net::ERR_HTTP_RESPONSE_CODE_FAILURE)"));
+        }
+        // The session's list refused it: name the host and the flag. The
+        // host is the page's own, or one refused while it was asked for (a
+        // redirect's target): a route rule's abort is not taken for the
+        // list's.
+        if said.contains("ERR_BLOCKED_BY_CLIENT") {
+            let shared = self.browser.shared();
+            let own = crate::domains::refusal_host(at);
+            let host = match shared.denied_summary(&self.scope()).iter().any(|(h, _)| *h == own) {
+                true => own,
+                false => shared.last_denied_since(&self.scope(), since)?,
+            };
+            return (!host.is_empty()).then(|| {
+                format!(
+                    "refused by --allow-domains: {host} is not in this session's allowlist, \
+                     so the navigation was blocked (net::ERR_BLOCKED_BY_CLIENT)"
+                )
+            });
+        }
+        if said.contains("ERR_INVALID_AUTH_CREDENTIALS") {
+            if self.login_refused(at) {
+                return Some("the site refused the name and password given (net::ERR_INVALID_AUTH_CREDENTIALS)".into());
+            }
+            return Some(format!("{said}: {}", crate::docstatus::login_hint(&crate::signin::site(at))));
+        }
+        None
+    }
+
+    /// [`Self::refusal`] for a page that could not be reached: what the
+    /// proxy said, or what to try in a session closed to its list.
+    fn way_failed(&self, at: &str, said: &str, since: std::time::Instant) -> Option<String> {
+        if let Some(why) = self.relay.as_ref().and_then(|r| r.failed_since(since, at)) {
+            return Some(match said.rfind("(net::") {
+                Some(code) => format!("{why} {}", &said[code..]),
+                None => format!("{said}; {why}"),
+            });
+        }
+        let hint = self.allow_policy()?.hint(at, said, self.relay.is_some())?;
+        Some(format!("{said}; {hint}"))
+    }
+
+    /// What did not come of the document the active tab shows, and the tab's
+    /// state with it.
+    fn missing_here(&self) -> Option<(cdp::NavState, cdp::Missing)> {
+        let nav = self.browser.shared().nav_state(self.active_tab().session_id());
+        let missing = nav.missing.clone()?;
+        Some((nav, missing))
+    }
+
+    /// The active tab is on its way to a page whose site has not answered
+    /// yet: what to say then. The browser answers nothing about the page
+    /// before it either.
+    pub fn unanswered(&self) -> Option<String> {
+        let since = self.browser.shared().nav_state(self.active_tab().session_id()).awaited_since()?;
+        let open = |r: &cdp::logs::Request| r.kind == "Document" && r.status.is_none() && r.ended.is_none();
+        let to = self.requests(false).into_iter().rev().find(open)?;
+        Some(format!(
+            "{} has not answered in the {} s since it was asked for: `wait` for what it shows (a longer --timeout-ms), \
+             or `goto` another page",
+            crate::signin::bare(&to.url),
+            since.elapsed().as_secs()
+        ))
+    }
+
+    /// The same, once a command has waited for that site in vain. A page on
+    /// its way that nobody waited for in full is no news.
+    pub fn waited_in_vain(&self) -> Option<String> {
+        self.active_tab().waited_in_vain().then(|| self.unanswered()).flatten()
+    }
+
+    /// The document the active tab shows did not come, or came in part: its
+    /// id, and what to say of it. None if it is `said`, one that a caller
+    /// told of already.
+    pub fn missing(&self, said: u64) -> Option<(u64, String)> {
+        let news = |nav: &cdp::NavState| nav.document != said && nav.told != Some(nav.document);
+        let (nav, missing) = self.missing_here().filter(|(nav, _)| news(nav))?;
+        let own = |r: &cdp::logs::Request| r.kind == "Document" && cdp::document_id(&r.id) == nav.document;
+        let request = self.requests(false).into_iter().rev().find(own);
+        let status = request.as_ref().and_then(|r| r.status);
+        let at = missing.url.clone().or(request.map(|r| r.url)).unwrap_or_default();
+        let since = nav.asked_at.unwrap_or_else(std::time::Instant::now);
+        let why = missing.why(self.browser.shared().engine_name());
+        let refusal = self.refusal(&at, &why, since, status);
+        let note = match &missing.url {
+            None => refusal.unwrap_or(why),
+            Some(url) => {
+                let why = refusal.or_else(|| self.way_failed(&at, &why, since)).unwrap_or(why);
+                let url = crate::signin::bare(url);
+                format!("{url} did not open, so the tab shows the browser's own error page: {why}")
+            }
+        };
+        Some((nav.document, note))
+    }
+
+    /// An error if the page that `go` sent the active tab to did not come,
+    /// or came in part; else what `go` gave.
+    fn arrive(&self, go: impl FnOnce(&Page) -> Result<()>) -> Result<()> {
+        let before = self.active_tab().document_id();
+        let went = go(self.active_tab());
+        self.browser.caught_up();
+        self.missing(before).map_or(went, |(_, why)| Err(anyhow::anyhow!(why)))
     }
 
     /// Current page URL.
@@ -4339,42 +4710,10 @@ impl BrowserSession {
                     let documents =
                         || self.requests(false).into_iter().filter(|r| r.n > requests_before && r.kind == "Document");
                     let status = || documents().filter_map(|r| r.status).next_back();
-                    if msg.contains("ERR_HTTP_RESPONSE_CODE_FAILURE") {
-                        if let Some(code) = status() {
-                            bail!(
-                                "the server answered {code} with no page; the tab now shows Chrome's error page \
-                                 (net::ERR_HTTP_RESPONSE_CODE_FAILURE)"
-                            );
-                        }
-                    }
-                    // A navigation the session's allowlist refused: name the
-                    // host and the flag, not just Chrome's error code. The
-                    // host is this navigation's own, or a host refused
-                    // during it (a redirect's target): a route rule's abort
-                    // is never misreported as an allowlist refusal.
-                    if msg.contains("ERR_BLOCKED_BY_CLIENT") {
-                        let host = crate::domains::refusal_host(url);
-                        let denied_here = !host.is_empty()
-                            && self.browser.shared().denied_summary(&self.scope()).iter().any(|(h, _)| *h == host);
-                        let host = if denied_here {
-                            host
-                        } else {
-                            self.browser.shared().last_denied_since(&self.scope(), nav_started).unwrap_or_default()
-                        };
-                        if !host.is_empty() {
-                            bail!(
-                                "refused by --allow-domains: {host} is not in this session's allowlist, \
-                                 so the navigation was blocked (net::ERR_BLOCKED_BY_CLIENT)"
-                            );
-                        }
-                    }
-                    if msg.contains("ERR_INVALID_AUTH_CREDENTIALS") {
-                        // Where a redirect led, perhaps.
-                        let at = documents().next_back().map_or_else(|| url.to_string(), |r| r.url);
-                        if self.login_refused(&at) {
-                            bail!("the site refused the name and password given (net::ERR_INVALID_AUTH_CREDENTIALS)");
-                        }
-                        bail!("{msg}: {}", crate::docstatus::login_hint(&crate::signin::site(&at)));
+                    // Where a redirect led, perhaps.
+                    let at = || documents().next_back().map_or_else(|| url.to_string(), |r| r.url);
+                    if let Some(why) = self.refusal(&at(), &msg, nav_started, status()) {
+                        bail!("{why}");
                     }
                     if msg.contains("ERR_ABORTED") {
                         if let Some(code @ (204 | 205)) = status() {
@@ -4401,10 +4740,12 @@ impl BrowserSession {
                         std::thread::sleep(Duration::from_millis(500 * attempt as u64));
                         continue;
                     }
-                    if let Some(hint) = self.allow_policy().and_then(|list| list.hint(url, &msg)) {
-                        bail!("{msg}; {hint}");
+                    // A page that came halfway was let through.
+                    let halfway = || self.missing_here().is_some_and(|(_, m)| m.url.is_none());
+                    match self.way_failed(&at(), &msg, nav_started).filter(|_| !halfway()) {
+                        Some(why) => bail!("{why}"),
+                        None => return Err(e),
                     }
-                    return Err(e);
                 }
             }
         }
@@ -4416,15 +4757,15 @@ impl BrowserSession {
     }
 
     pub fn back(&self) -> Result<()> {
-        self.active_tab().history(-1, self.timeout(None))
+        self.arrive(|tab| tab.history(-1, self.timeout(None)))
     }
 
     pub fn forward(&self) -> Result<()> {
-        self.active_tab().history(1, self.timeout(None))
+        self.arrive(|tab| tab.history(1, self.timeout(None)))
     }
 
     pub fn reload(&self) -> Result<()> {
-        self.active_tab().reload(self.timeout(None))
+        self.arrive(|tab| tab.reload(self.timeout(None)))
     }
 
     /// Run a JS expression in the active tab; result must be JSON.
@@ -5157,6 +5498,7 @@ impl BrowserSession {
         // session into a failed process exit.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // A recording still running keeps what it has, player included.
+            self.screencast_look();
             if let Some(r) = self.screencast.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = r.stop();
             }

@@ -553,7 +553,9 @@ impl Browser {
     pub fn enable_downloads_in(&self, dir: Option<&std::path::Path>, context: Option<&str>) -> Result<()> {
         let mut params = match dir {
             Some(d) => {
-                json!({ "behavior": "allowAndName", "downloadPath": d.display().to_string(), "eventsEnabled": true })
+                let there = self.shared.downloads.lock().unwrap().there.clone();
+                let path = there.unwrap_or_else(|| d.display().to_string());
+                json!({ "behavior": "allowAndName", "downloadPath": path, "eventsEnabled": true })
             }
             None => json!({ "behavior": "default", "eventsEnabled": true }),
         };
@@ -760,7 +762,7 @@ impl Browser {
             let ready = doc.get(0).and_then(Value::as_str).unwrap_or("complete");
             let href = if new { doc.get(1).and_then(Value::as_str) } else { frame("url") };
             let pending = href == Some("about:blank") && !target_url.is_empty() && target_url != "about:blank";
-            self.shared.seed_nav(&session_id, ready, pending, frame("loaderId"));
+            self.shared.seed_nav(&session_id, ready, pending, frame("loaderId"), frame("unreachableUrl"));
             Ok(page)
         })
     }
@@ -798,10 +800,9 @@ impl Browser {
     }
 
     /// A new browser context: its own cookies, storage and cache, as a
-    /// fresh incognito profile has. `only`: its network is closed to
-    /// everything but this list ([`crate::domains`]).
-    pub fn create_context(&self, only: Option<&crate::domains::DomainPolicy>) -> Result<String> {
-        let params = only.map_or_else(|| json!({}), |list| list.context_params());
+    /// fresh incognito profile has. `params`: the settings of its network
+    /// ([`crate::domains`]), or nothing.
+    pub fn create_context(&self, params: Value) -> Result<String> {
         let r = self.block_on(self.client.send("Target.createBrowserContext", params, None, CMD_TIMEOUT))?;
         r.get("browserContextId")
             .and_then(Value::as_str)
@@ -834,6 +835,11 @@ impl Browser {
     /// A tab, in a window of its own or not, in a context or the default one.
     pub fn new_page_with(&self, url: Option<&str>, new_window: bool, context: Option<&str>) -> Result<Page> {
         self.new_page_opts(url, new_window, false, context)
+    }
+
+    /// A tab in the background, in a context or the default one.
+    pub fn new_background_page(&self, context: Option<&str>) -> Result<Page> {
+        self.new_page_opts(None, false, true, context)
     }
 
     fn new_page_opts(

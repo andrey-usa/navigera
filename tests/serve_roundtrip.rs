@@ -83,6 +83,14 @@ fn navigera_serve_protocol_roundtrip() {
     assert_eq!(bad["id"], 7);
     assert_eq!(bad["ok"], false);
 
+    // A time that is none -> ok:false; it ended the session.
+    for (field, ms) in [("timeout_ms", -1.0), ("timeout_ms", 1e300), ("ms", 1e300)] {
+        let mut wait = serde_json::json!({ "op": "wait", "text": "Go" });
+        wait[field] = ms.into();
+        let bad = roundtrip(&mut stdin, &mut stdout, &wait);
+        assert!(bad["error"].as_str().is_some_and(|e| e.contains(field)), "{bad}");
+    }
+
     let page: String = "data:text/html,".to_string()
         + &"<title>Tool%20Test</title><h1>Hello</h1><input id='kw' value=''>".replace(' ', "%20");
 

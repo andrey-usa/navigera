@@ -275,6 +275,8 @@ fn a_site_that_asks_and_one_that_refuses() {
     for path in ["/", "/empty"] {
         let r = said(&["goto", &site.at("", path)]);
         assert!(r.contains("asks for a name and password") && r.contains(&hint), "{r}");
+        let (ok, r) = s.run(&["url"]);
+        assert!(ok && r.get("notes").is_none(), "{path}, said once: {r}");
     }
     let r = said(&["goto", &site.other(&format!("/open?<a href={}>x</a>", site.at("", "/empty")))]);
     assert!(!r.contains("name and password"), "{r}");
@@ -381,7 +383,10 @@ fn show_and_hide_keep_the_logins() {
     let s = Session::start(&[]);
     s.ok(&["set", "credentials", "ada", PASSWORD[0]]);
     assert_eq!(s.open(&site.at("bob:pw-of-bob@", "/")), BOB);
-    for to in ["show", "hide"] {
+    // A Chrome build with no window can't show, only start again.
+    let version = s.ok(&["cdp", "--browser", "Browser.getVersion"]).to_string();
+    let shows = !version.contains("\"HeadlessChrome/");
+    for to in ["show", "hide"].into_iter().filter(|to| shows || *to == "hide") {
         s.ok(&[to]);
         assert_eq!(s.greeting(), BOB, "the page {to} opens again");
         assert_eq!(s.open(&site.other("/")), ADA, "after {to}, any other site");

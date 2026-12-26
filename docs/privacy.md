@@ -38,7 +38,7 @@ Only what you, or the agent you run, direct:
   you install from there.
 - **A remote browser or WebDriver server** you name with `--attach` or
   `--webdriver` (a cloud browser service, a Selenium grid) receives the
-  session's traffic under its own terms.
+  session's traffic, and the files you upload, under its own terms.
 
 ## The AI model you use
 
@@ -53,8 +53,8 @@ may not share with your provider.
 A password you write in a command stays in your shell's history. Keep it in an
 environment variable instead ([how](guides/sign-in.md)). navigera reads a
 two-factor key only from there. A password in a site's address is hidden wherever
-navigera prints it. So is the key in a cloud browser's address: what follows
-`?`, and what stands before `@`.
+navigera prints it. So is the key in a cloud browser's address, before `@`,
+after `?` or in the path.
 
 `navigera history` lists what was typed into the page, with `***` for a
 password or a one-time code. It is kept in memory and gone when the session

@@ -1411,6 +1411,7 @@ impl Bidi {
                     received: 0,
                     total: 0,
                     path: None,
+                    there: None,
                     scope: String::new(),
                     dir: None,
                     taken: false,

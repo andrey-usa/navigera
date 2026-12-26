@@ -27,6 +27,7 @@ error: click text "Buy now": no element with text "Buy now" within 500 ms (run `
 | `the element is covered by …` | Something is in front of it. The message names it, with its buttons. [More on this](../concepts/clicks-and-waits.md#something-covers-the-element) |
 | `the element is disabled …` | The page wants something else first, often a field you haven't filled in |
 | `it has no box on screen …` | It's hidden. Open the menu or the section it is in |
+| `the element is not an <input type=file> …` | A button often only opens the file picker. Name the field behind it: `upload --selector "input[type=file]" --file <path>` |
 | `the field is …; a user can't type into it` | It's read-only or disabled. A button or another field may turn it on |
 
 ## Opening a page and waiting
@@ -34,11 +35,19 @@ error: click text "Buy now": no element with text "Buy now" within 500 ms (run `
 | Message | What to do |
 |---|---|
 | `net::ERR_CONNECTION_REFUSED` | Nothing answers there. Check that your server runs, and on which port |
+| `no answer from the site within … ms` | The server took the connection and sent nothing. It may be stuck, or able to serve only one connection at a time: Chrome opens a spare one |
+| `… has not answered in the … s since it was asked for` | A click sent the tab to a page whose server sends nothing yet. `wait --text` waits for that page, `goto` opens another |
+| `… did not open, so the tab shows the browser's own error page: …` | The page that the tab went to never came. The reason stands behind it |
+| `the page stopped coming halfway …` | The server closed the connection too early. You can read the part that came, or `goto` the page again |
+| `the site answered without a page …` | The answer was a download, or empty, so the tab stays on its page. `network` lists the answer |
 | `net::ERR_NAME_NOT_RESOLVED` | The name is wrong, or there's no network |
 | `net::ERR_CERT_AUTHORITY_INVALID` | The browser doesn't trust the site's certificate, for example a self-signed one. For your own test server, start the session with `NAVIGERA_EXTRA_FLAGS=--ignore-certificate-errors` |
 | `the site asks for a name and password` | It's behind basic auth. Give it a login: `set credentials <user> <password> <site>` |
 | `the site refused the name and password given` | Check both. In an address, write `/` as `%2F`, `?` as `%3F` and `#` as `%23` |
 | `refused by --allow-domains …` | The site isn't on [the session's list](../guides/allow-domains.md) |
+| `net::ERR_TUNNEL_CONNECTION_FAILED`, `the proxy … refused the tunnel to …` | Your network's proxy doesn't let you through to that site |
+| `net::ERR_PROXY_CONNECTION_FAILED` | The proxy that `https_proxy` or `http_proxy` names doesn't answer. Check the address |
+| `the proxy asks for a name and password` | Put them in [the proxy's address](flags.md#browsers), then start the session again |
 | `timed out after … waiting for …` | The page is slow, or never finishes. Try `goto <url> --wait domcontentloaded`, then `wait --text` |
 | `… not seen within …`, `… still there after …` | A `wait` ran out of time. Look at the page with `ax`, or give it longer with `--timeout-ms` |
 

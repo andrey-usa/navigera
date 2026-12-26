@@ -152,11 +152,14 @@ impl Session {
     }
 }
 
+/// `set locale de-DE`: number formats, the page's languages, the header.
+const GERMAN: &str = "de-DE de-DE,de de-DE,de;q=0.9";
+
 /// What the page of [`Session::set_all`] sees, with `stored` in its
 /// localStorage.
 fn all(stored: Value) -> Value {
     json!({
-        "header": "1", "script": true, "zone": "Asia/Tokyo", "locale": "de-DE", "year": 2001, "dark": true, "width": 700,
+        "header": "1", "script": true, "zone": "Asia/Tokyo", "locale": GERMAN, "year": 2001, "dark": true, "width": 700,
         "agent": "Mine/1.0", "stored": stored,
     })
 }
@@ -210,7 +213,7 @@ fn each_setting_comes_and_goes_alone() {
         ("stored", json!("yes"), &["state", "load", &stored][..], &["eval", "localStorage.clear()"][..]),
         ("header", json!("1"), &["set", "headers", "X-Mine: 1"], &["set", "headers", "off"]),
         ("agent", json!("Mine/1.0"), &["set", "ua", "Mine/1.0"], &["set", "ua", "off"]),
-        ("locale", json!("de-DE"), &["set", "locale", "de-DE"], &["set", "locale", "off"]),
+        ("locale", json!(GERMAN), &["set", "locale", "de-DE"], &["set", "locale", "off"]),
         ("zone", json!("Asia/Tokyo"), &["set", "timezone", "Asia/Tokyo"], &["set", "timezone", "off"]),
         ("dark", json!(true), &["set", "media", "dark"], &["set", "media", "off"]),
         ("width", json!(700), &["set", "viewport", "700", "500"], &["set", "viewport", "off"]),
@@ -263,6 +266,40 @@ fn the_first_request_of_a_new_tab_is_routed_and_signed_in() {
 fn the_first_request_of_a_new_tab_is_routed_and_signed_in_on_moli() {
     let Some(site) = moli().then(Site::start).flatten() else { return };
     requests_are_the_sessions(&site, &["--engine", "moli"]);
+}
+
+/// A recording goes on in the tab that a click opens, and in the first one
+/// again when that tab closes itself.
+#[test]
+fn a_recording_goes_where_the_session_goes() {
+    let Some(site) = chrome().then(Site::start).flatten() else { return };
+    let s = Session::start(&[]);
+    // The pictures of a recording while `during` runs.
+    let record = |name: &str, during: &[&[&str]]| -> Vec<Vec<u8>> {
+        let dir = s.dir.path().join(name);
+        s.ok(&["screencast", "start", dir.to_str().unwrap()]);
+        during.iter().for_each(|args| drop(s.run(args)));
+        let frames = s.ok(&["screencast", "stop"])["frames"].as_u64().unwrap();
+        (1..=frames).map(|n| std::fs::read(dir.join(format!("frame-{n:05}.jpg"))).unwrap()).collect()
+    };
+    s.ok(&["goto", &site.base]);
+    let there = record("there", &[&["click", "--text", "open"]]);
+    assert_eq!(s.ok(&["title"]), "page");
+    let page = record("page", &[]);
+    assert_eq!(page.len(), 1, "a still page is one picture");
+    assert!(
+        there.first() != page.last() && there.last() == page.last(),
+        "{} pictures, the last is the page's",
+        there.len()
+    );
+    let back = record("back", &[&["eval", "close()"], &["title"]]);
+    assert_eq!(s.ok(&["title"]), "start");
+    let start = record("start", &[]);
+    assert!(
+        back.first() == page.last() && back.last() == start.last(),
+        "{} pictures, the last is the start's",
+        back.len()
+    );
 }
 
 /// What an init script does to the document holds in a page that keeps the

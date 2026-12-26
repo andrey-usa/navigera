@@ -61,7 +61,7 @@ $ navigera -s shop press Enter
 $ navigera -s shop wait --text "Nickel Hinge"
 {"waited_ms":357.0}
 $ navigera -s shop screencast stop
-{"frames":2,"ms":383,"player":"/home/you/project/rec/index.html","screencast":"/home/you/project/rec"}
+{"frames":4,"ms":449,"player":"/home/you/project/rec/index.html","screencast":"/home/you/project/rec"}
 ```
 
 Open `rec/index.html` to watch it. The space bar plays and pauses, and the arrow keys go from picture to picture.
@@ -71,11 +71,15 @@ Open `rec/index.html` to watch it. The space bar plays and pauses, and the arrow
 | `--size <w>x<h>` | The largest picture (1280x720) |
 | `--quality <0-100>` | The pictures' quality (60) |
 
-A picture is taken each time the page changes, so a page that stands still adds nothing. The recording follows you when you go to another tab.
+The first picture is what the page shows when you start. After that one is taken each time the page changes, so a page that stands still adds nothing.
+
+What your last command did is in the recording too, even if you stop right after it. The recording follows you when you go to another tab, or when a click opens one.
+
+A tab that nobody sees is recorded as well: one behind another tab, or in a minimized window. Until the recording ends, its page is told that it is visible.
 
 ## upload
 
-Puts files into a file input, as the file picker would.
+Puts files into a file input, as the file picker would. A field that takes a folder gets one the same way.
 
 ```console
 $ echo "Order 1042 arrived broken" > note.txt
@@ -86,6 +90,8 @@ $ navigera -s shop upload --label "Attachment" note.txt
 ```
 
 With `--selector`, name the file with `--file <path>`.
+
+A browser on another machine, or in a container, can't read your disk. navigera sends it what is in the files, up to 50 MB in all. A folder can't be sent.
 
 ## downloads
 
@@ -108,4 +114,6 @@ $ navigera -s shop downloads
 | `--clear` | Empties the list |
 | `--json` | JSON, not lines |
 
-In your own browser, files go to that browser's own download folder.
+In your own browser, files go to that browser's own download folder, unless you name one with `--dir`.
+
+If the browser runs on another machine, or in a container, `wait --download` brings the file to this one, up to 50 MB.

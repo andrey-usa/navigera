@@ -28,6 +28,8 @@
 //!   client only its own.
 //! - A client's browser contexts are disposed when its connection ends, a
 //!   killed session server's included.
+//! - A client that hangs holds up nobody: what it hasn't read waits in the
+//!   host (see [`Socket`]), and it goes on where it was.
 //! - The host closes the browser and exits once no client has been
 //!   connected for the grace period (`NAVIGERA_SHARED_GRACE_S`, default
 //!   30 s: the next agent's start is warm), or when the browser dies: every
@@ -36,15 +38,16 @@
 //! - Which browser: one per launch key (navigera's version, the executable,
 //!   headless or not, natural mode, the launch flags including
 //!   `NAVIGERA_EXTRA_FLAGS`, `NAVIGERA_DROP_FLAGS` and
-//!   `NAVIGERA_NO_SANDBOX`; sessions with a list, `--allow-domains`, share
-//!   one of theirs, without WebRTC's UDP), per OS user (the session directory is the
-//!   user's own). A file lock around find-or-launch makes two sessions
-//!   starting at once share one browser, and keeps the host from closing
-//!   the browser while a session is joining it.
+//!   `NAVIGERA_NO_SANDBOX`, and what Chrome has from where it was started;
+//!   sessions with a list, `--allow-domains`, share one of theirs, without
+//!   WebRTC's UDP), per OS user (the session directory is the user's own). A
+//!   file lock around find-or-launch makes two sessions starting at once
+//!   share one browser, and keeps the host from closing the browser while a
+//!   session is joining it.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -142,8 +145,38 @@ impl Spec {
             text.push_str(&flag);
             text.push('\n');
         }
+        text.push_str(&surroundings(self.headless, &|name| std::env::var(name).ok()));
         format!("{:016x}", fnv1a(text.as_bytes()))
     }
+}
+
+/// What Chrome has from where it was started, and a page, or who watches the
+/// network, can tell: the proxies and the language (macOS and Windows have
+/// those in their settings), the time zone, the network itself where Linux
+/// gives a program one of its own (`ip netns exec`), and the screen for a
+/// window.
+fn surroundings(headless: bool, var: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut text = format!("zone {}\n", var("TZ").unwrap_or_default());
+    if let Ok(network) = std::fs::read_link("/proc/self/ns/net") {
+        text.push_str(&format!("network {}\n", network.display()));
+    }
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        text.push_str(&format!("{}language {}\n", crate::proxy::surroundings(var), language(var)));
+        for screen in ["DISPLAY", "WAYLAND_DISPLAY"].iter().filter(|_| !headless) {
+            text.push_str(&format!("{screen} {}\n", var(screen).unwrap_or_default()));
+        }
+    }
+    text
+}
+
+/// The languages Chrome looks for, by the first of these that is set (as
+/// glib reads them), without the one it has anyway: American English, as
+/// which it takes `C`, too.
+fn language(var: &dyn Fn(&str) -> Option<String>) -> String {
+    let names = ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"];
+    let set = names.iter().find_map(|name| var(name).filter(|value| !value.is_empty())).unwrap_or_default();
+    let known = set.split(':').map(|one| one.split(['.', '@']).next().unwrap_or_default());
+    known.filter(|one| !matches!(*one, "" | "C" | "POSIX" | "en" | "en_US")).collect::<Vec<_>>().join(":")
 }
 
 /// FNV-1a: stable across builds and platforms, unlike std's hasher.
@@ -252,17 +285,140 @@ pub fn client(stream: Stream, handle: &tokio::runtime::Handle) -> Result<CdpClie
     Ok(CdpClient::connect_framed(reader, writer, codec))
 }
 
-/// Where a client's messages go: its socket, written by whichever thread
-/// routes the message (a client that stops reading for the write timeout
-/// loses its connection, not everyone their answers).
+/// Where a client's messages go.
 enum Out {
-    Socket(Stream),
+    Socket(Socket),
     #[cfg(test)]
     Channel(mpsc::Sender<Vec<u8>>),
 }
 
-/// How long a write to a client may block.
-const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A client's socket, written by whichever thread routes the message, under
+/// the router's lock. That is the fastest way while the client reads. One
+/// that takes nothing for [`SLOW`] (its process is stopped, or gets no
+/// processor) would hold up every other client: what it has not taken goes
+/// to `late` then, and a thread writes it once the client reads again.
+struct Socket {
+    stream: Arc<Stream>,
+    late: Arc<Mutex<Late>>,
+}
+
+/// What a client has not taken yet.
+#[derive(Default)]
+struct Late {
+    bytes: Vec<u8>,
+    /// A thread writes them. All that comes meanwhile lines up behind.
+    writing: bool,
+}
+
+/// How long a write to a client may hold up the others.
+const SLOW: Duration = Duration::from_millis(20);
+
+/// How much may wait for a client that hangs, besides what its thread is
+/// writing. One that lets more come loses its connection.
+const LATE_MAX: usize = 64 * 1024 * 1024;
+
+/// The write timeout of a client's socket. On Windows a write that it ends
+/// may have sent anything, so [`write_now`] asks before it writes there.
+const WRITE_TIMEOUT: Duration = if cfg!(unix) { SLOW } else { Duration::from_secs(5) };
+
+impl Socket {
+    fn new(stream: Stream) -> Socket {
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        Socket { stream: Arc::new(stream), late: Arc::default() }
+    }
+
+    /// Write `parts` one after another, or line them up. An error says that
+    /// the client is gone, or hangs with [`LATE_MAX`] waiting.
+    fn write(&self, parts: &[&[u8]]) -> io::Result<()> {
+        let mut late = self.late.lock().unwrap();
+        if late.writing {
+            if late.bytes.len() > LATE_MAX {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            parts.iter().for_each(|part| late.bytes.extend_from_slice(part));
+            return Ok(());
+        }
+        for (i, part) in parts.iter().enumerate() {
+            let sent = write_now(&self.stream, part)?;
+            if sent < part.len() {
+                late.bytes.extend_from_slice(&part[sent..]);
+                parts[i + 1..].iter().for_each(|part| late.bytes.extend_from_slice(part));
+                late.writing = true;
+                let (stream, late) = (Arc::clone(&self.stream), Arc::clone(&self.late));
+                std::thread::spawn(move || write_late(&stream, &late));
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn close(&self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Write until all is sent or the client has taken nothing for [`SLOW`], and
+/// say how much it took.
+#[cfg(unix)]
+fn write_now(mut stream: &Stream, bytes: &[u8]) -> io::Result<usize> {
+    let mut sent = 0;
+    while sent < bytes.len() {
+        match stream.write(&bytes[sent..]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(sent)
+}
+
+/// As above. A Windows socket with room takes a message of any size at once.
+#[cfg(windows)]
+fn write_now(mut stream: &Stream, bytes: &[u8]) -> io::Result<usize> {
+    use std::os::windows::io::AsRawSocket;
+    #[repr(C)]
+    struct PollFd {
+        socket: usize,
+        events: i16,
+        revents: i16,
+    }
+    const POLLWRNORM: i16 = 0x0010;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAPoll(fds: *mut PollFd, count: u32, timeout_ms: i32) -> i32;
+    }
+    let mut fd = PollFd { socket: stream.as_raw_socket() as usize, events: POLLWRNORM, revents: 0 };
+    // SAFETY: one initialized PollFd that outlives the call, of a socket that
+    // `stream` keeps open.
+    if unsafe { WSAPoll(&mut fd, 1, SLOW.as_millis() as i32) } == 0 {
+        return Ok(0);
+    }
+    stream.write_all(bytes)?;
+    Ok(bytes.len())
+}
+
+/// Write what waits for a client, for as long as it takes. The end of its
+/// connection, or of its process, ends this too.
+fn write_late(mut stream: &Stream, late: &Mutex<Late>) {
+    let _ = stream.set_write_timeout(None);
+    loop {
+        let bytes = {
+            let mut late = late.lock().unwrap();
+            if late.bytes.is_empty() {
+                let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+                late.writing = false;
+                return;
+            }
+            std::mem::take(&mut late.bytes)
+        };
+        if stream.write_all(&bytes).is_err() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+    }
+}
 
 /// A command the browser has yet to answer.
 enum Pending {
@@ -344,10 +500,9 @@ impl Client {
         match &self.out {
             // A failed write ends the connection; its reader sees that and
             // the client goes.
-            Out::Socket(stream) => {
-                let mut writer = stream;
-                if parts.iter().any(|part| writer.write_all(part).is_err()) {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
+            Out::Socket(socket) => {
+                if socket.write(parts).is_err() {
+                    socket.close();
                 }
             }
             #[cfg(test)]
@@ -360,9 +515,7 @@ impl Client {
     /// End the connection.
     fn close(&self) {
         match &self.out {
-            Out::Socket(stream) => {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-            }
+            Out::Socket(socket) => socket.close(),
             #[cfg(test)]
             Out::Channel(_) => {}
         }
@@ -1075,19 +1228,8 @@ pub fn serve_host(config: &SessionConfig, listed: bool) -> ExitCode {
     let pid_file = socket.with_extension("pid");
     let pid_text = format!("{}\n", std::process::id());
     let _ = std::fs::write(&pid_file, &pid_text);
-    // Whether a session can still reach this host: its socket is still the
-    // one it bound. When the directory is removed (a test's temp dir, a
-    // temp cleaner) nobody can, and after a session makes the directory
-    // again the paths can be a new host's. An error other than "not found"
-    // says nothing either way: reachable, as before.
-    let reachable: Arc<dyn Fn() -> bool + Send + Sync> = {
-        let bound = endpoint::identity(&socket).ok();
-        let socket = socket.clone();
-        Arc::new(move || match endpoint::identity(&socket) {
-            Ok(now) => bound.as_ref().is_none_or(|b| *b == now),
-            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-        })
-    };
+    // Whether a session can still reach this host.
+    let reachable: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(crate::session::still_ours(&socket));
 
     // Death shows on the process long before the pipe reads end (the
     // browser's children hold its write end open), so watch both: a
@@ -1253,9 +1395,8 @@ pub fn serve_host(config: &SessionConfig, listed: bool) -> ExitCode {
 /// thread of its own reads it and routes what it sends.
 fn serve_client(id: u64, stream: Stream, router: &Arc<Mutex<Router>>) {
     let Ok(read_half) = stream.try_clone() else { return };
-    let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
     if let Ok(mut r) = router.lock() {
-        r.new_client(id, Out::Socket(stream));
+        r.new_client(id, Out::Socket(Socket::new(stream)));
     }
     let router = Arc::clone(router);
     std::thread::spawn(move || {
@@ -1436,6 +1577,40 @@ mod tests {
         assert_eq!(a.len(), 16);
     }
 
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn a_browser_is_shared_by_sessions_with_the_same_surroundings() {
+        let of = |headless, set: &[(&str, &str)]| {
+            surroundings(headless, &|name| set.iter().find(|(n, _)| *n == name).map(|(_, value)| value.to_string()))
+        };
+        let plain = of(true, &[]);
+        for same in [
+            &[("LANG", "en_US.UTF-8")][..],
+            &[("LC_ALL", "C.UTF-8"), ("LANG", "de_DE.UTF-8")],
+            &[("LANGUAGE", "en_US:en"), ("LANG", "de_DE.UTF-8")],
+            &[("LANG", "C"), ("http_proxy", " "), ("DISPLAY", ":1")],
+        ] {
+            assert_eq!(of(true, same), plain, "{same:?}");
+        }
+        for other in [
+            [("TZ", "Asia/Tokyo")],
+            [("LANG", "de_DE.UTF-8")],
+            [("LC_ALL", "en_GB.UTF-8")],
+            [("LANGUAGE", "de:en")],
+            [("https_proxy", "http://p.test:3128")],
+            [("HTTP_PROXY", "http://p.test:3128")],
+            [("all_proxy", "socks5://p.test:1080")],
+            [("no_proxy", "shop.test")],
+        ] {
+            assert_ne!(of(true, &other), plain, "{other:?}");
+        }
+        assert_ne!(of(false, &[("DISPLAY", ":1")]), of(false, &[("DISPLAY", ":0")]));
+        // Chrome leaves the login out, and so does the text.
+        let (ann, ben) = ([("http_proxy", "http://ann:p@ss@p.test:1")], [("http_proxy", "http://p.test:1")]);
+        assert_eq!(of(true, &ann), of(true, &ben));
+        assert!(!of(true, &ann).contains("ss@"));
+    }
+
     /// A client's message is bounded as the browser's are: one of exactly
     /// the bound is read, one byte more is refused after reading only that
     /// byte, and the last message may end with the stream.
@@ -1566,6 +1741,92 @@ mod tests {
                 json(std::str::from_utf8(&b).unwrap())
             })
             .collect()
+    }
+
+    /// The host's end of a connection, and the client's.
+    fn sockets() -> (Socket, Stream) {
+        #[cfg(unix)]
+        let (host, client) = Stream::pair().unwrap();
+        #[cfg(windows)]
+        let (host, client) = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = Stream::connect(listener.local_addr().unwrap()).unwrap();
+            (listener.accept().unwrap().0, client)
+        };
+        client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        (Socket::new(host), client)
+    }
+
+    /// One client reads nothing: the other's messages come all the same, and
+    /// its own are all there, in their order, when it goes on.
+    #[test]
+    fn a_client_that_hangs_holds_up_nobody_and_goes_on_where_it_was() {
+        let (mut r, _to_chrome) = router();
+        let [(a, hangs), (b, reads)] = [sockets(), sockets()];
+        let late = Arc::clone(&a.late);
+        r.new_client(1, Out::Socket(a));
+        r.new_client(2, Out::Socket(b));
+        r.on_chrome(r#"{"id":100,"result":{"sessionId":"one"}}"#);
+        r.on_chrome(r#"{"id":101,"result":{"sessionId":"two"}}"#);
+        let event = |session: &str, n: usize| {
+            let text = "x".repeat(1000);
+            format!(r#"{{"method":"Log.entryAdded","params":{{"n":{n},"text":"{text}"}},"sessionId":"{session}"}}"#)
+        };
+        let next = |reader: &mut BufReader<Stream>| {
+            let mut message = Vec::new();
+            reader.read_until(0, &mut message).unwrap();
+            message.pop();
+            json(message)["params"]["n"].as_u64().unwrap() as usize
+        };
+        let (mut hangs, mut reads) = (BufReader::new(hangs), BufReader::new(reads));
+        let started = Instant::now();
+        // More than any system's sockets hold.
+        for n in 0..8000 {
+            r.on_chrome(&event("one", n));
+        }
+        r.on_chrome(&event("two", 7));
+        assert_eq!(next(&mut reads), 7);
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        assert!(late.lock().unwrap().writing);
+        for n in 0..8000 {
+            assert_eq!(next(&mut hangs), n);
+        }
+        // Nothing waits any more: it is written to at once again.
+        while late.lock().unwrap().writing {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::yield_now();
+        }
+        r.on_chrome(&event("one", 8000));
+        assert_eq!(next(&mut hangs), 8000);
+        assert!(!late.lock().unwrap().writing);
+    }
+
+    /// What waits for a client has a bound: past it, its connection ends.
+    #[test]
+    fn a_client_that_hangs_for_good_loses_its_connection() {
+        let (socket, mut hangs) = sockets();
+        let part = vec![b'x'; 1024 * 1024];
+        let taken = (0..200).take_while(|_| socket.write(&[&part]).is_ok()).count();
+        // As much again when the thread took all that waited just before.
+        let bound = LATE_MAX / part.len();
+        assert!((bound..2 * bound + 20).contains(&taken), "{taken}");
+        let late = Arc::downgrade(&socket.late);
+        Client {
+            out: Out::Socket(socket),
+            codec: Codec::Json,
+            root: None,
+            queued: Vec::new(),
+            contexts: HashSet::new(),
+            holds: false,
+        }
+        .write(&[&part]);
+        // It ends, after what was in the socket, and nothing is kept.
+        std::io::copy(&mut hangs, &mut std::io::sink()).ok();
+        let started = Instant::now();
+        while late.strong_count() > 0 {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::yield_now();
+        }
     }
 
     /// The tabs a client's pages open are held once it asks: the host asks

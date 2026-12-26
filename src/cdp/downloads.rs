@@ -18,9 +18,11 @@ pub struct Download {
     pub state: String,
     pub received: u64,
     pub total: u64,
-    /// Where it was saved, once complete (none when the browser keeps it,
-    /// as with `--attach`).
+    /// Where it is, once complete, if that is on this machine.
     pub path: Option<PathBuf>,
+    /// Where the browser has it, if that isn't: it runs on another machine,
+    /// or keeps to a disk of its own.
+    pub there: Option<String>,
     /// The scope (browser context) of the tab that started it.
     pub scope: String,
     /// The directory the browser saves it in (its scope's, when it has
@@ -107,6 +109,9 @@ pub struct Downloads {
     /// A browser context's own directory (`downloads --dir`, a fork's or a
     /// `reset`'s new context), by scope; others use `dir`.
     pub dirs: std::collections::HashMap<String, PathBuf>,
+    /// The folder a browser that doesn't see `dir` saves in instead, on the
+    /// machine it runs on.
+    pub there: Option<String>,
     pub items: Vec<Download>,
     next: u64,
 }
@@ -115,7 +120,8 @@ impl Downloads {
     /// `scope`: the scope of the tab the download started in (see
     /// `events::Scope`), for `downloadWillBegin`.
     pub fn on_event(&mut self, method: &str, params: &Value, scope: &str) {
-        let guid = params.get("guid").and_then(Value::as_str).unwrap_or("").to_string();
+        // It names a file in the folder, so it may not lead out of it either.
+        let guid = safe_name(params.get("guid").and_then(Value::as_str).unwrap_or(""));
         match method {
             "Browser.downloadWillBegin" => {
                 self.next += 1;
@@ -129,6 +135,7 @@ impl Downloads {
                     received: 0,
                     total: 0,
                     path: None,
+                    there: None,
                     scope: scope.to_string(),
                     dir: self.dirs.get(scope).or(self.dir.as_ref()).cloned(),
                     taken: false,
@@ -146,8 +153,16 @@ impl Downloads {
                 d.total = params.get("totalBytes").and_then(Value::as_f64).unwrap_or(0.0) as u64;
                 let state = params.get("state").and_then(Value::as_str).unwrap_or("inProgress");
                 if state == "completed" && d.state != "completed" {
-                    if let Some(dir) = d.dir.clone() {
-                        d.path = Some(settle(&dir, &d.guid, &d.suggested, &taken));
+                    // Chrome says where it put it.
+                    let told = params.get("filePath").and_then(Value::as_str);
+                    let told = told.filter(|p| !p.is_empty() && !p.contains(char::is_control));
+                    d.path = match &d.dir {
+                        Some(dir) => settle(dir, &d.guid, &d.suggested, &taken),
+                        None => told.map(PathBuf::from).filter(|p| just_saved(p, d.received.max(d.total))),
+                    };
+                    if d.path.is_none() {
+                        let asked = self.there.clone().or(d.dir.as_ref().map(|dir| dir.display().to_string()));
+                        d.there = told.map(str::to_string).or(asked.map(|dir| format!("{dir}/{}", d.guid)));
                     }
                 }
                 d.state = state.to_string();
@@ -157,9 +172,16 @@ impl Downloads {
     }
 }
 
+/// Whether this is the file the browser says it has just saved, and not one
+/// of the same name on this machine while the browser is on another.
+fn just_saved(path: &Path, size: u64) -> bool {
+    let fresh = |t: std::time::SystemTime| t.elapsed().is_ok_and(|age| age.as_secs() < 60);
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() == size && m.modified().is_ok_and(fresh))
+}
+
 /// Rename `<dir>/<guid>` to the suggested name (`name (2).ext` if taken).
-/// Left under its id when the rename fails.
-fn settle(dir: &Path, guid: &str, suggested: &str, taken: &[PathBuf]) -> PathBuf {
+/// Left under its id when the rename fails; none when it isn't there.
+pub fn settle(dir: &Path, guid: &str, suggested: &str, taken: &[PathBuf]) -> Option<PathBuf> {
     let from = dir.join(guid);
     let (stem, ext) = match suggested.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
@@ -171,15 +193,16 @@ fn settle(dir: &Path, guid: &str, suggested: &str, taken: &[PathBuf]) -> PathBuf
         if to.exists() || taken.contains(&to) {
             continue;
         }
-        return match std::fs::rename(&from, &to) {
-            Ok(()) => to,
-            Err(_) => from,
-        };
+        if std::fs::rename(&from, &to).is_ok() {
+            return Some(to);
+        }
+        break;
     }
-    from
+    from.exists().then_some(from)
 }
 
-/// A file name the page can't use to leave the directory.
+/// A file name the page, or a browser on another machine, can't use to leave
+/// the directory.
 fn safe_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
     let clean: String = base
@@ -208,6 +231,7 @@ mod tests {
             received: 0,
             total: 0,
             path: None,
+            there: None,
             scope: String::new(),
             dir: None,
             taken: false,
@@ -234,6 +258,18 @@ mod tests {
         assert_eq!(safe_name("a\\b\\report.csv"), "report.csv");
         assert_eq!(safe_name(".."), "download");
         assert_eq!(safe_name("q?.txt"), "q_.txt");
+        // The browser's own name for a download is one it can choose too.
+        let outer = tempfile::tempdir().unwrap();
+        let dir = outer.path().join("downloads");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(outer.path().join("mine.txt"), "mine").unwrap();
+        let mut d = Downloads { dir: Some(dir.clone()), ..Default::default() };
+        let begin = json!({"guid": "../mine.txt", "url": "http://x/r.csv", "suggestedFilename": "r.csv"});
+        d.on_event("Browser.downloadWillBegin", &begin, "");
+        let end = json!({"guid": "../mine.txt", "receivedBytes": 4, "totalBytes": 4, "state": "completed"});
+        d.on_event("Browser.downloadProgress", &end, "");
+        assert_eq!(std::fs::read_to_string(outer.path().join("mine.txt")).unwrap(), "mine");
+        assert_eq!((d.items[0].guid.as_str(), &d.items[0].path), ("mine.txt", &None));
     }
 
     #[test]

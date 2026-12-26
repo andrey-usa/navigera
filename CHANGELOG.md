@@ -4,6 +4,52 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-26
+
+Slow data is waited for every time, and a request that is still open is named. navigera works behind a proxy that wants a login, and `--allow-domains` holds there too. Files go to and from a browser on another machine.
+
+### Security
+
+- A key in the path of a cloud browser's address, as in `wss://browser.example.com/KEY/session`, was printed by `start`, `status` and errors, and kept in the session's files. It no longer is. Neither is a key in an address with a slip in it, such as a missing `wss://`.
+- A hostile browser that you attached to could name a download so that another file of yours was moved into your download folder. No such name leads out of the folder now.
+- On Linux, a session that you started with a proxy in the environment could go out without it, and nothing said so. That happened when another session had started its browser without that proxy. The same went for a network of its own (`ip netns exec`), a time zone in `TZ` and a language in `LANG`. Sessions share a browser now only when all of these are the same.
+- `--allow-domains` covers everything a page sends behind a proxy too, as in some sandboxes for agents. Until now it covered only the pages and what they load there. On Linux navigera finds the proxy by itself, elsewhere [you name it](https://navigera.dev/guides/allow-domains.html#behind-a-proxy).
+
+### Added
+
+- `upload` works in a browser that can't read your disk: one in the cloud, on another machine or in a container. navigera sends it what is in the files, up to 50 MB. Until now a page in Chrome got an empty file, and `upload` reported success.
+- `wait --download` brings the file here when the browser saved it on another machine, up to 50 MB.
+- For Rust programs that use navigera as a library, `Driver::run_op_until` ends a command at the time you give, whatever its own limit is.
+
+### Fixed
+
+- Behind a proxy that wants a login, no page opened, and the error said that the site asked for it. navigera now gives the proxy the name and password in its address, as in `https_proxy=http://ada:secret@proxy.example.com:3128`. When a proxy wants a login or refuses a site, the error says so.
+- One request that took over 3 seconds made navigera ignore its address for the rest of the session. A site that gets all its data from one address, as with GraphQL, was then read before the data came, and nothing said so. Slow data is waited for each time now.
+- A click or `ax` could show a page without its data and not say so: when the data came just as the wait ended, when one slow request followed another, and on the second read. The output now names the request that is still open each time.
+- Only the first save to an address was waited for when the server answers saves with no content. Every `PUT`, `PATCH` and `DELETE` is now, and every `POST` that a click sends to the page's own site.
+- `wait --download` and `downloads` gave no path for a file that your own browser saved. They do now.
+- A time below zero, as in `--timeout-ms -1`, ended the session. Now it is an error that says which times are taken: 0 to a day.
+- `downloads --dir` made every download fail in a browser that couldn't write to that folder. It saves in one of its own now, and `wait --download` brings the file into yours.
+- On Lightpanda, a click whose script opens another page could return the page being left: 7 of 10 times when navigera and the browser shared one processor core. It returns the new page now.
+- `set locale` changed number and date formats only. A site now also hears that you want the page in that language, through `navigator.language` and the `Accept-Language` header.
+- `errors`, right after you typed and clicked, could say `(no errors)` although the click's script had failed: Chrome tells of it some milliseconds later. `errors` and `console` wait for that now.
+- A session whose folder was deleted while it ran, as happens with a test's temp folder, never ended and kept its browser open. If a new session was started at the same path, the old one's time limit ended that one instead. Now the old one ends by itself.
+- When one session hung, the others that share its browser could wait up to 5 seconds, and the hung one lost its pages. The others go on at once now, and it finds its pages as they were.
+- A `screencast` that you stopped right after a click left out what the click had done, and a tab that a click opened wasn't recorded at all. Both are in now, and every recording begins with what the page showed at the start. A hidden tab, behind another one or in a minimized window, is recorded too.
+- `fill` on a button or a checkbox did nothing and said `ok`. It is an error now, and for a checkbox it names `check`.
+- `type`, `press`, `insert-text` and `screenshot` took their options only after the text, the key or the file. `type --label Name Ada` works now.
+- On Lightpanda 1.0.10, `ax` listed what a web component holds twice.
+- When a page broke off halfway, `goto` waited its whole limit, 35 seconds by default, and suspected a slow part of the page. It says at once now that the page stopped coming.
+- When a page never came, for example because its server had stopped, `reload`, `back` and a click on a link said `ok` on the browser's error page. `reload`, `back` and `forward` are errors now, and after a click a note names the page and the reason.
+- When a site took the connection and sent nothing, the messages blamed the browser. They name the site now. After a `reload` or `back` that gives up, the tab answers again at once: before, each later command waited for that site too.
+- `reload`, `back`, `forward` and `tab-new` paid no attention to `--timeout-ms`. It is how long they wait for the page now, as with `goto`.
+- `show` with a Chrome build that has no window (`chrome-headless-shell`) restarted the browser and said `visible: true`. It says now that there is no window, and leaves the session as it is.
+- A command without its element, such as a bare `click`, ends with exit code 2 and its usage, as other incomplete commands do.
+- `state save` kept the localStorage of the sites in open tabs only. If you were signed in to two sites through localStorage, the file lost one of them, and nothing said so. It keeps every site the session has been on now. So do `show` and `hide`.
+- With no locale set, as in many containers, Chrome lost a file whose name has an accent or isn't in Latin letters, and `upload` reported success.
+- `upload` reported success for two files in a field that takes one, and for a folder in a field that takes files. Both are errors now.
+- `upload` gives a link its own name, not that of the file it leads to.
+
 ## [0.22.0] - 2026-12-25
 
 Passwords stay out of what navigera prints, `--allow-domains` covers what a page could still send, and clicks say more of what changed. The docs are written anew.
@@ -714,6 +760,7 @@ The first public release.
 - `serve` takes commands from a program, and the skill explains navigera to an agent.
 - For Linux, macOS and Windows, from GitHub, npm, PyPI, crates.io, Homebrew and Scoop.
 
+[0.23.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.0
 [0.22.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.22.0
 [0.21.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.21.0
 [0.20.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.20.0

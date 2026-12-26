@@ -136,11 +136,12 @@ pub struct TargetArgs {
 
 impl TargetArgs {
     pub(crate) fn target(&self, op: &str) -> anyhow::Result<Target> {
-        self.optional(op)?.ok_or_else(|| {
-            anyhow::anyhow!(
-                "{op} needs a target: a ref from `ax` (`{op} 12`), --selector <css> or --text <visible text>"
-            )
-        })
+        self.optional(op)?.ok_or_else(|| anyhow::anyhow!("{op} needs {}", TargetArgs::what(op)))
+    }
+
+    /// What a command without its element is told to name.
+    fn what(op: &str) -> String {
+        format!("a target: a ref from `ax` (`{op} 12`), --selector <css> or --text <visible text>")
     }
 
     fn locator(&self) -> bool {
@@ -1385,7 +1386,7 @@ const OPS: &[(&str, &str, &str)] = &[
     ("cookies", "[set <name> <value> [--url <u> | --domain <d>] [--path <p>] [--expires <unix s>] [--http-only] [--secure] [--same-site Lax|Strict|None] | delete <name> [--url <u>] | clear] [--all] [--values] [--json]", "the current page's cookies (--all: every cookie), or set, delete or clear them; an HttpOnly cookie's value (a session's key) is shown only with --values or --json"),
     ("pdf", "[--path <f.pdf>] [--landscape] [--background]", "the page as a PDF file"),
     ("storage", "[local|session] [get [<key>] | set <key> <value> | remove <key> | clear]", "the current page's localStorage (or sessionStorage)"),
-    ("state", "save|load <file.json>", "every cookie and the open tabs' localStorage to a file, or back (`{cookies, origins}`, the common storage-state format): sign in once, reuse it in later sessions"),
+    ("state", "save|load <file.json>", "every cookie and the localStorage of the sites you were on to a file, or back (`{cookies, origins}`, the common storage-state format): sign in once, reuse it in later sessions"),
     ("set", "viewport <w> <h> [--scale <dpr>] [--mobile] | device <name> | media dark|light|print|reduced-motion | geo <lat> <lon> | offline on|off | network slow-3g|fast-3g|4g|<latency ms> <down kbit/s> [<up>] | cpu <slowdown>|mid-tier|low-end | headers <Name: value>… | ua <string> | locale <tag> | timezone <zone> | credentials <user> <password> [<site>] | permissions grant|deny|reset <name>…  (`off` resets)", "emulate a device or network condition in every tab (and in tabs opened later)"),
     ("route", "[<url glob> [--abort | --status <n> [--body <text> | --body-file <f>] [--content-type <t>] [--header 'Name: value'] | --modify [--set-header 'Name: value'] [--replace <from> <to>]]] [--har <f> [--not-found abort|continue]]", "fail, answer, or change the responses of requests whose URL matches (* and ? globs); --har answers from a recorded HAR; no flags = fail; no pattern = list the rules"),
     ("unroute", "[<url glob>]", "remove one route rule, or all"),
@@ -1768,6 +1769,20 @@ fn parse_f64(raw: &str, flag: &str) -> Result<f64, String> {
     raw.parse::<f64>().map_err(|_| format!("{flag} must be a number, got {raw:?}"))
 }
 
+/// The longest time a command takes, in ms: a day.
+const MAX_TIME_MS: f64 = 86_400_000.0;
+
+/// `ms`, when it is a time to wait. One below zero, and one past what a clock
+/// counts, would end the session.
+fn time_ms(ms: f64, name: &str) -> Result<f64, String> {
+    let ok = (0.0..=MAX_TIME_MS).contains(&ms);
+    ok.then_some(ms).ok_or_else(|| format!("{name} takes 0 to {MAX_TIME_MS} ms (a day), got {ms:?}"))
+}
+
+fn parse_ms(raw: &str, flag: &str) -> Result<f64, String> {
+    time_ms(parse_f64(raw, flag)?, flag)
+}
+
 fn parse_index(raw: &str) -> Result<usize, String> {
     raw.parse::<usize>().map_err(|_| format!("tab index must be a number, got {raw:?}"))
 }
@@ -1898,7 +1913,7 @@ fn consume_globals(args: &mut std::collections::VecDeque<String>, config: &mut S
         config.from_profile = Some(from_profile);
     }
     if let Some(raw) = extract_value(args, "--wait-ms")? {
-        config.wait_ms = Some(parse_f64(&raw, "--wait-ms")?);
+        config.wait_ms = Some(parse_ms(&raw, "--wait-ms")?);
     }
     if let Some(dir) = extract_value(args, "--download-dir")? {
         config.download_dir = Some(caller_path(dir));
@@ -1945,6 +1960,10 @@ fn num_flag(args: &mut Args, flag: &str) -> Result<Option<f64>, ArgsError> {
     }
 }
 
+fn ms_flag(args: &mut Args, flag: &str) -> Result<Option<f64>, ArgsError> {
+    str_flag(args, flag)?.map(|raw| parse_ms(&raw, flag)).transpose().map_err(ArgsError::Invalid)
+}
+
 /// `--selector` / `--ref` / `--text` flags, or a leading positional: a ref
 /// (`12`, `@12`, `e12`, `ref=12`) when it parses as one, else a selector.
 fn target_args(args: &mut Args, positional_target: bool) -> Result<TargetArgs, ArgsError> {
@@ -1972,22 +1991,32 @@ fn target_args(args: &mut Args, positional_target: bool) -> Result<TargetArgs, A
         frame: str_flag(args, "--frame")?,
         no_wait: extract_present(args, "--no-wait"),
     };
-    // A bare first word is the target when no flag names one; `--nth`,
-    // `--near` and `--frame` only narrow it (`click .row --nth 2`).
-    let named = t.node_ref.is_some() || t.text.is_some() || t.selector.is_some() || t.locator();
-    if positional_target && !named {
-        if let Some(first) = args.front().filter(|a| !a.starts_with("--")).cloned() {
-            args.pop_front();
-            match parse_ref(&first) {
-                Some(r) => t.node_ref = Some(r),
-                None => t.selector = Some(first),
-            }
-        }
+    if positional_target {
+        first_word_target(args, &mut t);
     }
+    role_word(&mut t);
+    Ok(t)
+}
+
+/// A bare first word is the target when no flag names one; `--nth`,
+/// `--near` and `--frame` only narrow it (`click .row --nth 2`).
+fn first_word_target(args: &mut Args, t: &mut TargetArgs) {
+    let named = t.node_ref.is_some() || t.text.is_some() || t.selector.is_some() || t.locator();
+    if let Some(first) = args.front().filter(|a| !named && !a.starts_with("--")).cloned() {
+        args.pop_front();
+        match parse_ref(&first) {
+            Some(r) => t.node_ref = Some(r),
+            None => t.selector = Some(first),
+        }
+        role_word(t);
+    }
+}
+
+/// `click button --name Save`: a role where a selector may stand.
+fn role_word(t: &mut TargetArgs) {
     if t.role.is_none() && t.selector.as_deref().is_some_and(|s| ROLE_WORDS.contains(&s)) {
         t.role = t.selector.take();
     }
-    Ok(t)
 }
 
 /// An `eval` error, with what to do instead when it is the page's `fetch`
@@ -2249,7 +2278,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
             "--bidi" => config.bidi = true,
             "--timeout-ms" => {
                 let raw = value("--timeout-ms")?;
-                config.timeout_ms = parse_f64(&raw, "--timeout-ms").map_err(ArgsError::Invalid)?;
+                config.timeout_ms = parse_ms(&raw, "--timeout-ms").map_err(ArgsError::Invalid)?;
             }
             "--pretty" => config.pretty = true,
             "--raw" => set_output(&mut config, "raw").map_err(ArgsError::Invalid)?,
@@ -2284,7 +2313,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
             "--download-dir" => config.download_dir = Some(caller_path(value("--download-dir")?)),
             "--wait-ms" => {
                 let raw = value("--wait-ms")?;
-                config.wait_ms = Some(parse_f64(&raw, "--wait-ms").map_err(ArgsError::Invalid)?);
+                config.wait_ms = Some(parse_ms(&raw, "--wait-ms").map_err(ArgsError::Invalid)?);
             }
             "--idle-timeout-s" => {
                 let raw = value("--idle-timeout-s")?;
@@ -2384,7 +2413,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
     match op.as_str() {
         "serve" | "start" => {
             if let Some(raw) = str_flag(&mut args, "--timeout-ms")? {
-                config.timeout_ms = parse_f64(&raw, "--timeout-ms").map_err(ArgsError::Invalid)?;
+                config.timeout_ms = parse_ms(&raw, "--timeout-ms").map_err(ArgsError::Invalid)?;
             }
             if let Some(raw) = str_flag(&mut args, "--idle")? {
                 config.idle_timeout_s = raw
@@ -2398,7 +2427,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
         }
         "mcp" => {
             if let Some(raw) = str_flag(&mut args, "--timeout-ms")? {
-                config.timeout_ms = parse_f64(&raw, "--timeout-ms").map_err(ArgsError::Invalid)?;
+                config.timeout_ms = parse_ms(&raw, "--timeout-ms").map_err(ArgsError::Invalid)?;
             }
             if let Some(extra) = args.front() {
                 return invalid(format!("unexpected argument {extra:?} after mcp"));
@@ -2493,7 +2522,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
         _ => {}
     }
 
-    let timeout_ms = num_flag(&mut args, "--timeout-ms")?;
+    let timeout_ms = ms_flag(&mut args, "--timeout-ms")?;
     let need = |name: &str, what: &str| {
         ArgsError::Invalid(format!("{op} needs {what}\n{}", op_usage(&program, name).unwrap_or_default()))
     };
@@ -2592,18 +2621,20 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
             Command::Select { target, value, timeout_ms, add }
         }
         "press" => {
+            let target = target_args(&mut args, false)?;
             let key = match str_flag(&mut args, "--key")? {
                 Some(k) => k,
                 None => positional(&mut args).ok_or_else(|| need("press", "a key (Enter, Tab, Control+a, …)"))?,
             };
-            Command::Press { key, target: target_args(&mut args, false)?, timeout_ms }
+            Command::Press { key, target, timeout_ms }
         }
         "type" => {
+            let target = target_args(&mut args, false)?;
             let value = match str_flag(&mut args, "--value")? {
                 Some(v) => v,
                 None => positional(&mut args).ok_or_else(|| need("type", "the text to type"))?,
             };
-            Command::Type { value, target: target_args(&mut args, false)?, timeout_ms }
+            Command::Type { value, target, timeout_ms }
         }
         "scroll" => {
             let mut by = num_flag(&mut args, "--by")?;
@@ -2650,7 +2681,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
                 gone: str_flag(&mut args, "--gone")?,
                 js: str_flag(&mut args, "--js")?,
                 frame: str_flag(&mut args, "--frame")?,
-                ms: num_flag(&mut args, "--ms")?,
+                ms: ms_flag(&mut args, "--ms")?,
                 idle: extract_present(&mut args, "--idle")
                     || match str_flag(&mut args, "--load")?.as_deref() {
                         None => false,
@@ -2795,11 +2826,13 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
             }
         }
         "insert-text" => {
+            let mut target = target_args(&mut args, false)?;
             let value = match str_flag(&mut args, "--value")? {
                 Some(v) => v,
                 None => positional(&mut args).ok_or_else(|| need("insert-text", "the text"))?,
             };
-            Command::InsertText { value, target: target_args(&mut args, true)?, timeout_ms }
+            first_word_target(&mut args, &mut target);
+            Command::InsertText { value, target, timeout_ms }
         }
         "eval" | "evaluate" => {
             let main = extract_present(&mut args, "--main");
@@ -3127,7 +3160,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
                     "cdp --listen takes event names, Domain.event or Domain.* (Network.requestWillBeSent), got {bad:?}"
                 ));
             }
-            let for_ms = num_flag(&mut args, "--for")?;
+            let for_ms = ms_flag(&mut args, "--for")?;
             if let Some(ms) = for_ms {
                 if !(0.0..=CDP_LISTEN_MAX_MS).contains(&ms) {
                     return invalid(format!("cdp --for takes 0 to {CDP_LISTEN_MAX_MS} ms, got {ms}"));
@@ -3226,16 +3259,17 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
                 }
                 t
             },
-            path: match str_flag(&mut args, "--path")? {
-                Some(p) => Some(p),
-                None => positional(&mut args),
-            },
+            // Before the path, which may come after it.
             quality: match str_flag(&mut args, "--quality")? {
                 Some(q) => match q.parse::<u8>() {
                     Ok(n) if (1..=100).contains(&n) => Some(n),
                     _ => return invalid(format!("screenshot --quality takes 1 to 100, not {q:?}")),
                 },
                 None => None,
+            },
+            path: match str_flag(&mut args, "--path")? {
+                Some(p) => Some(p),
+                None => positional(&mut args),
             },
             timeout_ms,
         },
@@ -3262,6 +3296,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
     if let Some(m) = command.clone().target_mut().and_then(|t| t.conflict()) {
         return invalid(format!("{op}: {m}"));
     }
+    if command.lacks_target() {
+        return Err(need(&op, &TargetArgs::what(&op)));
+    }
     // `--wait-ms` on one command: that op's element wait, unless it names
     // its own timeout. `wait` for a condition counts: accepted and ignored,
     // the flag read as working when it didn't.
@@ -3274,6 +3311,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<ParsedArgs,
         }
         _ => command,
     };
+    // `reload --timeout-ms 3000`: no field of its own, so as before it.
+    if let Some(ms) = timeout_ms.filter(|_| command.opens_a_page() && op_timeout_ms(&command).is_none()) {
+        config.timeout_ms = ms;
+    }
     parsed(config, Some(command), false, None)
 }
 
@@ -3558,8 +3599,13 @@ pub struct Driver {
     doc_seen: std::cell::Cell<Option<f64>>,
     /// What to add for such a document (its fields and the note), until
     /// the op's outcome takes it.
-    doc_said: std::cell::RefCell<Option<(Value, String)>>,
+    doc_said: std::cell::RefCell<Option<(Value, Option<String>)>>,
+    /// The last document that an answer told of as one that did not come, or
+    /// came in part (see [`BrowserSession::missing`]).
+    missing_said: std::cell::Cell<u64>,
     again: Again,
+    /// How the last read's wait for the page's requests ended.
+    waited: std::cell::Cell<crate::cdp::Waited>,
     /// The last report was compact: an agent reads what actions change.
     compact: bool,
     /// Reads are an agent's that reads again (the MCP server's), whatever
@@ -3720,6 +3766,15 @@ impl Engine {
     pub fn run_op(&mut self, command: &Command) -> anyhow::Result<Outcome> {
         match self {
             Self::Chrome(d) => d.run_op(command),
+            Self::WebDriver(d) => d.run_op(command),
+        }
+    }
+
+    /// See [`Driver::run_op_until`]; a WebDriver session has one limit for
+    /// every command.
+    fn run_op_until(&mut self, command: &Command, until: Option<Instant>) -> anyhow::Result<Outcome> {
+        match self {
+            Self::Chrome(d) => d.run_op_until(command, until),
             Self::WebDriver(d) => d.run_op(command),
         }
     }
@@ -4610,7 +4665,9 @@ impl Driver {
                 turn_wanted: Default::default(),
                 doc_seen: Default::default(),
                 doc_said: Default::default(),
+                missing_said: Default::default(),
                 again: Again::default(),
+                waited: Default::default(),
                 compact: false,
                 agent_reads: false,
                 read_answer: None,
@@ -4642,7 +4699,9 @@ impl Driver {
                 turn_wanted: Default::default(),
                 doc_seen: Default::default(),
                 doc_said: Default::default(),
+                missing_said: Default::default(),
                 again: Again::default(),
+                waited: Default::default(),
                 compact: false,
                 agent_reads: false,
                 read_answer: None,
@@ -4682,7 +4741,9 @@ impl Driver {
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
             doc_said: Default::default(),
+            missing_said: Default::default(),
             again: Again::default(),
+            waited: Default::default(),
             compact: false,
             agent_reads: false,
             read_answer: None,
@@ -4725,7 +4786,9 @@ impl Driver {
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
             doc_said: Default::default(),
+            missing_said: Default::default(),
             again: Again::default(),
+            waited: Default::default(),
             compact: false,
             agent_reads: false,
             read_answer: None,
@@ -4781,7 +4844,9 @@ impl Driver {
             turn_wanted: Default::default(),
             doc_seen: Default::default(),
             doc_said: Default::default(),
+            missing_said: Default::default(),
             again: Again::default(),
+            waited: Default::default(),
             compact: false,
             agent_reads: false,
             read_answer: None,
@@ -4864,7 +4929,11 @@ impl Driver {
         if let Some(doc) = doc {
             let seen = self.doc_seen.replace(Some(doc.origin));
             if seen != Some(doc.origin) {
-                *self.doc_said.borrow_mut() = self.session.doc_report(&doc, &url);
+                // Why the browser shows an error page of its own is said
+                // apart (see `missing_note`).
+                let own = url.starts_with("chrome-error:");
+                let report = self.session.doc_report(&doc, &url);
+                *self.doc_said.borrow_mut() = report.map(|(fields, note)| (fields, (!own).then_some(note)));
                 if seen.is_some() && last.is_some_and(|l| l["url"] == json!(url)) {
                     self.again.seen.set(true);
                 }
@@ -5022,6 +5091,12 @@ impl Driver {
             state["note"] = json!("this tab is in front of the user now, and theirs: quit leaves it open");
             return Ok(state);
         }
+        if visible && !self.session.can_show() {
+            anyhow::bail!(
+                "show: this build of Chrome has no window (chrome-headless-shell); \
+                 start the session with CHROME_BIN set to a full Chrome or Chromium"
+            );
+        }
         let urls = self.session.tab_urls();
         let active = self.session.active_page();
         let exe = self.session.profile_executable().unwrap_or(self.session.executable()).to_string();
@@ -5031,7 +5106,7 @@ impl Driver {
         let state = match self.session.profile_dir() {
             Some(_) => None,
             None => {
-                let read = self.session.storage_read_within(self.session.nav_timeout())?;
+                let (read, _) = self.session.storage_state_whole()?;
                 self.session.stored_holds(&read);
                 Some(read.state)
             }
@@ -5355,7 +5430,7 @@ impl Driver {
     /// [`still_open_note`] for the page's requests no read has said yet;
     /// `placeholder`: the page still shows it is waiting for something.
     fn still_open(&self, placeholder: bool) -> Option<String> {
-        let open = self.session.given_up(placeholder);
+        let open = self.session.given_up(placeholder, self.waited.get());
         if open.is_empty() {
             return None;
         }
@@ -5369,8 +5444,17 @@ impl Driver {
         if failed {
             aside.dialogs.extend(self.session.take_dialogs());
             aside.notes.extend(self.thrown_note());
+            aside.notes.extend(self.missing_note());
         }
         aside
+    }
+
+    /// The page the tab was sent to did not come, or came in part: once per
+    /// document, in the first answer after it.
+    fn missing_note(&self) -> Option<String> {
+        let (document, note) = self.session.missing(self.missing_said.get())?;
+        self.missing_said.set(document);
+        Some(note)
     }
 
     /// Uncaught exceptions since the last note (a handler that crashed is
@@ -5557,7 +5641,7 @@ impl Driver {
             if let Some((now, add)) = now.as_object_mut().zip(fields.as_object()) {
                 now.extend(add.clone());
             }
-            self.aside.notes.push(note);
+            self.aside.notes.extend(note);
         }
         let (more, state) = split_state(&now);
         let mut own = match short {
@@ -5572,9 +5656,19 @@ impl Driver {
         short
     }
 
+    /// [`Self::run_op`], over by `until` whatever the command's own limits
+    /// are: for a caller that gives several commands one limit.
+    pub fn run_op_until(&mut self, command: &Command, until: Option<Instant>) -> anyhow::Result<Outcome> {
+        self.session.set_until(until);
+        let result = self.run_op(command);
+        self.session.set_until(None);
+        result
+    }
+
     /// Run one op, after relaunching the shared browser if it died since the
     /// last one; its outcome says so, and what was lost.
     pub fn run_op(&mut self, command: &Command) -> anyhow::Result<Outcome> {
+        command.check_times()?;
         self.pre_read_before(command);
         self.whole_look_before(command);
         let mut recovered = if self.session.is_shared()
@@ -5631,6 +5725,14 @@ impl Driver {
                 outcome.recovered = Some(r.info);
             }
             (Err(e), Some(r)) => *e = anyhow::anyhow!("{e:#} (before it ran, {})", r.note),
+            // It is the site that doesn't answer, not the browser.
+            (Err(e), None) => {
+                let said = format!("{e:#}");
+                let at = [crate::cdp::NO_ANSWER, crate::cdp::NOT_ANSWERED].iter().find_map(|words| said.find(words));
+                if let (Some(at), Some(why)) = (at, self.session.unanswered()) {
+                    *e = anyhow::anyhow!("{}{why}", &said[..at]);
+                }
+            }
             _ => {}
         }
         result
@@ -5977,20 +6079,30 @@ impl Driver {
         }
         // After an action's own requests, end the wait on proof of
         // a settled render rather than waiting out the window.
-        let (_, waited) = if after_action {
+        let (mut quiet, waited) = if after_action {
             self.session.action_settle_wait(window, budget, document)
         } else {
             self.session.quiet_or_left(window, budget, document)
         };
+        let over = std::time::Instant::now();
         // Slow data the wait gave up on, on a page that says it is
         // loading: its answer, and what it starts, are waited for too.
-        let (placeholder, more) = self.session.placeholder_wait(budget.saturating_sub(waited));
+        let (placeholder, mut more) = self.session.placeholder_wait(budget.saturating_sub(waited));
+        let answers = more.is_zero();
+        if answers {
+            // The page may not have drawn yet what came just now, and with
+            // nothing open any more, nothing would say so.
+            more = self.session.late_answer(quiet.then_some(over));
+        } else if !placeholder {
+            self.session.wait_answered();
+        }
         let mut waited = waited + more;
         if !more.is_zero() && !placeholder {
-            self.session.wait_answered();
             let window = window.min(AFTER_ACTION_QUIET);
-            waited += self.session.quiet_or_left(window, budget.saturating_sub(waited), document).1;
+            let last = self.session.quiet_or_left(window, budget.saturating_sub(waited), document);
+            (quiet, waited) = (last.0, waited + last.1);
         }
+        self.waited.set(crate::cdp::Waited { out: !quiet || placeholder, answers });
         let still_open = if self.inner_read { None } else { self.still_open(placeholder) };
         (waited.as_millis() as u64, still_open)
     }
@@ -6115,9 +6227,7 @@ impl Driver {
                     ..
                 }
         );
-        let budget = op_timeout_ms(command)
-            .map(|ms| std::time::Duration::from_secs_f64(ms / 1000.0))
-            .unwrap_or_else(|| self.session.nav_timeout());
+        let budget = self.session.timeout(op_timeout_ms(command));
         let until = std::time::Instant::now() + budget;
         // Snapshots read what the page shows. What takes the whole page in
         // waits as they do: an audit or a PDF of the placeholder would say
@@ -6131,9 +6241,10 @@ impl Driver {
                 | Command::Pdf { .. }
         );
         if reads_page {
-            self.session.settle_within(budget);
+            self.session.settle_before(op_timeout_ms(command));
         }
         let mut read_of = self.session.page_identity();
+        self.waited.set(crate::cdp::Waited::default());
         if snapshot && !command.no_wait() && !self.session.quiet_synced() {
             (quiet_waited_ms, still_open) = self.quiet_before_read(budget, read_of.1);
         }
@@ -6237,6 +6348,17 @@ impl Driver {
                 self.session.journal_prime(id, entry);
             }
         }
+        // After it the tab is behind another, or gone.
+        if matches!(
+            command,
+            Command::TabNew { .. }
+                | Command::TabSelect { .. }
+                | Command::TabClose { .. }
+                | Command::ClosePage { .. }
+                | Command::Reset { .. }
+        ) {
+            self.session.screencast_look();
+        }
         let mut result = self.dispatch_said(command);
         // What the read waited for made the page leave (a reload once the
         // data is saved, a redirect): it was read as it went, or half of the
@@ -6255,8 +6377,6 @@ impl Driver {
             }
         }
         self.again.read_of = snapshot.then_some(read_of);
-        // A recording goes on in the tab this command left the session on.
-        self.session.screencast_follow();
         // A ref the page re-rendered (a list redrawn, a button replaced
         // after a state change): the same element is acted on, found again
         // by the role, name and place the snapshot showed, when that is
@@ -6358,10 +6478,7 @@ impl Driver {
         if !opened.is_empty() {
             // The op opened a tab and the session switched to it: let its
             // page load before reporting it (bounded like any settle).
-            let budget = op_timeout_ms(command)
-                .map(|ms| std::time::Duration::from_secs_f64(ms / 1000.0))
-                .unwrap_or_else(|| self.session.nav_timeout());
-            self.session.settle_within(budget);
+            self.session.settle_within(self.session.timeout(op_timeout_ms(command)));
         }
         new_tabs.extend(opened);
         // The click saw its tab's session end before the browser said so:
@@ -6380,6 +6497,9 @@ impl Driver {
             notes.push(format!("this click closed its tab; tab {} is active now", self.session.active_page()));
         }
         let dialogs = if result.is_ok() { self.session.take_dialogs() } else { Vec::new() };
+        if result.is_err() && command.opens_a_page() {
+            self.missing_note(); // its error says so
+        }
         let mut result = match (result, new_tabs.is_empty() && notes.is_empty()) {
             // A click that opened a tab: report the state of the new tab.
             (Ok(r), false) if r.get("tab").is_some() => Ok(self.state_json()),
@@ -6412,7 +6532,11 @@ impl Driver {
             {
                 map.extend(add.clone());
             }
-            notes.push(note);
+            notes.extend(note);
+        }
+        notes.extend(self.missing_note());
+        if result.get("loading").is_some() {
+            notes.extend(self.session.waited_in_vain());
         }
         // Last: what this snapshot itself waited for, if anything. It goes
         // after the tree notes so their order does not change.
@@ -6481,8 +6605,7 @@ impl Driver {
         point: &mut Value,
     ) -> (u32, String) {
         let s = &self.session;
-        let wait =
-            timeout_ms.map(|ms| Duration::from_secs_f64(ms / 1000.0)).unwrap_or_else(crate::browser::element_wait);
+        let (wait, _) = s.element_budget(timeout_ms);
         let mut clicks = 1;
         // Lightpanda's clicks are DOM events navigera does not watch, so no
         // `no_effect` comes back: the page before a click (the second on),
@@ -6813,11 +6936,17 @@ impl Driver {
             }
             Command::Wait { selector, text, url, gone, js, frame, ms, idle, timeout_ms, download } => {
                 if let Some(ms) = ms {
-                    std::thread::sleep(std::time::Duration::from_secs_f64(ms.max(0.0) / 1000.0));
+                    let asked = Duration::from_secs_f64(ms.max(0.0) / 1000.0);
+                    let left = s.within(asked);
+                    std::thread::sleep(left);
+                    if left < asked {
+                        anyhow::bail!("wait: {} of {ms} ms", left.as_millis());
+                    }
                 }
                 if let Some(glob) = download {
                     let started = std::time::Instant::now();
-                    let d = s.wait_download(glob, *timeout_ms).map_err(|e| e.context("wait"))?;
+                    let (d, note) = s.wait_download(glob, *timeout_ms).map_err(|e| e.context("wait"))?;
+                    self.aside.notes.extend(note);
                     if [selector, text, url, gone, js].iter().all(|c| c.is_none()) && !*idle {
                         let mut state = self.state_json();
                         state["download"] = d.to_json();
@@ -6826,9 +6955,7 @@ impl Driver {
                     }
                 }
                 if *idle {
-                    let max = timeout_ms
-                        .map(|ms| std::time::Duration::from_secs_f64(ms / 1000.0))
-                        .unwrap_or(std::time::Duration::from_secs(10));
+                    let max = s.timeout(timeout_ms.or(Some(10_000.0)));
                     let started = std::time::Instant::now();
                     if !s.network_quiet(self.session.network_quiet_window(), max) {
                         anyhow::bail!("wait: the network was not idle within {} ms", max.as_millis());
@@ -6899,7 +7026,12 @@ impl Driver {
                 Ok(json!({ "dir": dir.display().to_string() }))
             }
             Command::Downloads { clear, format, dir: None } => {
-                Ok(downloads_answer(&s.downloads(*clear), format.as_deref() == Some("json")))
+                let all = s.downloads(*clear);
+                if let Some(d) = all.iter().find(|d| d.there.is_some() && d.path.is_none() && !d.taken && !*clear) {
+                    let note = format!("{} is on the browser's machine; `wait --download` brings it here", d.suggested);
+                    self.aside.notes.push(note);
+                }
+                Ok(downloads_answer(&all, format.as_deref() == Some("json")))
             }
             Command::Dialog { accept, prompt_text } => {
                 let accept = accept.unwrap_or(true);
@@ -7169,7 +7301,8 @@ impl Driver {
                 }
             }
             Command::State { action, path } if action == "save" => {
-                let state = self.session.storage_state()?;
+                let (read, left_out) = self.session.storage_state_whole()?;
+                let state = read.state;
                 let (cookies, origins) =
                     (state["cookies"].as_array().map_or(0, Vec::len), state["origins"].as_array().map_or(0, Vec::len));
                 write_private(path, (serde_json::to_string_pretty(&state)? + "\n").as_bytes())
@@ -7177,6 +7310,11 @@ impl Driver {
                 let mut out = json!({ "saved": path, "cookies": cookies, "origins": origins });
                 if let Some(p) = state["credentials"].as_array() {
                     out["passkeys"] = json!(p.len());
+                }
+                if !left_out.is_empty() {
+                    out["left_out"] = json!(left_out);
+                    out["note"] =
+                        json!("the file lacks the localStorage of the sites in left_out: no tab is on them now");
                 }
                 Ok(out)
             }
@@ -7478,7 +7616,7 @@ impl Driver {
                         "webmcp-call {name}: the page doesn't mark this tool read-only, so it may change things (place an order, send a message, change a setting); call it with --confirm only if the user asked for that"
                     );
                 }
-                let timeout = Duration::from_millis(timeout_ms.unwrap_or(self.session.timeout_ms()).max(1.0) as u64);
+                let timeout = self.session.timeout(timeout_ms.map(|ms| ms.max(1.0)));
                 let output = self
                     .session
                     .webmcp_invoke(tool, params.clone().unwrap_or_else(|| json!({})), timeout)
@@ -7502,8 +7640,8 @@ impl Driver {
                 if let Some(why) = method.as_deref().and_then(cdp_refusal) {
                     anyhow::bail!("{why}");
                 }
-                let timeout = Duration::from_millis(timeout_ms.unwrap_or(self.session.timeout_ms()).max(1.0) as u64);
-                let wait = Duration::from_millis(for_ms.unwrap_or(if listen.is_empty() { 0.0 } else { 1000.0 }) as u64);
+                let timeout = self.session.timeout(timeout_ms.map(|ms| ms.max(1.0)));
+                let wait = s.timeout(for_ms.or(Some(if listen.is_empty() { 0.0 } else { 1000.0 })));
                 let label = method.as_deref().unwrap_or("--listen");
                 let params = params.clone().unwrap_or_else(|| json!({}));
                 let raw = self
@@ -7584,6 +7722,7 @@ impl Driver {
             }
             Command::TabNew { url } => {
                 self.session.new_page().map_err(|e| e.context("tab-new"))?;
+                self.session.screencast_follow();
                 if let Some(url) = url {
                     self.goto(url, None, None)?;
                 }
@@ -7735,10 +7874,46 @@ impl Driver {
     }
 }
 
-/// `example.com` -> `https://example.com`; `localhost:3000` -> `http://…`.
-/// Anything with a scheme (http:, file:, data:, about:) is left alone.
-/// The op's own `timeout_ms`, if it carries one.
 impl Command {
+    /// The times it was given are ones to wait for (see [`time_ms`]).
+    pub(crate) fn check_times(&self) -> anyhow::Result<()> {
+        let fields = serde_json::to_value(self).unwrap_or_default();
+        for name in ["timeout_ms", "ms", "for_ms"] {
+            if let Some(ms) = fields.get(name).and_then(Value::as_f64) {
+                time_ms(ms, name).map_err(anyhow::Error::msg)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether it sends the tab to a page, and fails if that does not come.
+    fn opens_a_page(&self) -> bool {
+        matches!(
+            self,
+            Command::Open { url: Some(_) }
+                | Command::Goto { .. }
+                | Command::Back {}
+                | Command::Forward {}
+                | Command::Reload {}
+                | Command::TabNew { url: Some(_) }
+        )
+    }
+
+    /// Whether it needs an element and none is named.
+    fn lacks_target(&self) -> bool {
+        let without = matches!(
+            self,
+            Command::Press { .. }
+                | Command::Type { .. }
+                | Command::Scroll { .. }
+                | Command::InsertText { .. }
+                | Command::Screenshot { .. }
+                | Command::Mouse { .. }
+                | Command::Ax { .. }
+        );
+        !without && self.clone().targets_mut().iter().any(|t| matches!(t.unframed(""), Ok(None)))
+    }
+
     /// Every element it names.
     fn targets_mut(&mut self) -> Vec<&mut TargetArgs> {
         match self {
@@ -7762,6 +7937,7 @@ impl Command {
             | Command::Is { target, .. }
             | Command::Dblclick { target, .. }
             | Command::Focus { target, .. }
+            | Command::Locate { target, .. }
             | Command::SetChecked { target, .. }
             | Command::InsertText { target, .. }
             | Command::Screenshot { target, .. } => Some(target),
@@ -7963,11 +8139,14 @@ fn op_name(command: &Command) -> String {
     }
 }
 
+/// The op's own `timeout_ms`, if it carries one.
 fn op_timeout_ms(command: &Command) -> Option<f64> {
     let v = serde_json::to_value(command).ok()?;
     v.get("timeout_ms").and_then(Value::as_f64)
 }
 
+/// `example.com` -> `https://example.com`; `localhost:3000` -> `http://…`.
+/// Anything with a scheme (http:, file:, data:, about:) is left alone.
 pub fn normalize_url(url: &str) -> String {
     let u = url.trim();
     // Schemes whose addresses may have an `@` right after the colon. In any
@@ -8033,7 +8212,7 @@ pub(crate) fn handle_line(driver: &mut Engine, raw: &str) -> Option<(Vec<Respons
 }
 
 fn handle_value(driver: &mut Engine, value: Value) -> (Response, bool) {
-    let (id, command, compact) = match value {
+    let (id, command, compact, limit) = match value {
         Value::Object(mut map) => {
             let id = map.remove("id").unwrap_or(Value::Null);
             let compact = map.remove("compact").and_then(|c| c.as_bool()).unwrap_or(false);
@@ -8045,8 +8224,11 @@ fn handle_value(driver: &mut Engine, value: Value) -> (Response, bool) {
             if map.remove("defer").and_then(|d| d.as_bool()) == Some(true) && compact {
                 driver.defer_report(id.clone());
             }
+            // `--timeout-ms` before a command that opens a page and has no
+            // such field (`reload`).
+            let limit = map.get("timeout_ms").and_then(Value::as_f64);
             match serde_json::from_value::<Command>(Value::Object(map)) {
-                Ok(command) => (id, command, compact),
+                Ok(command) => (id, command, compact, limit),
                 Err(e) => return (err_response(id, format!("bad command: {e}"), Instant::now()), false),
             }
         }
@@ -8054,7 +8236,12 @@ fn handle_value(driver: &mut Engine, value: Value) -> (Response, bool) {
     };
     let started = Instant::now();
     let is_quit = matches!(command, Command::Quit { .. });
-    let mut response = match driver.run_op(&command) {
+    let limit = limit.filter(|_| command.opens_a_page() && op_timeout_ms(&command).is_none());
+    let ran = match limit.map(|ms| time_ms(ms, "timeout_ms")).transpose() {
+        Ok(limit) => driver.run_op_until(&command, limit.map(|ms| started + Duration::from_secs_f64(ms / 1000.0))),
+        Err(e) => Err(anyhow::Error::msg(e)),
+    };
+    let mut response = match ran {
         Ok(outcome) => outcome_response(id, outcome, started),
         Err(e) => err_response(id, format!("{e:#}"), started),
     };
@@ -8447,8 +8634,6 @@ fn elapsed_ms(started: Instant) -> f64 {
     (started.elapsed().as_secs_f64() * 1_000_000.0).round() / 1000.0
 }
 
-/// `click ref 12: …`, naming the op once: the finder's own `click: ` at the
-/// start of its error goes.
 /// What a submit the browser held back says (a click, or Enter on the
 /// WebDriver engines): the fields that failed their checks, each with the
 /// browser's own message, and what to do.
@@ -8466,6 +8651,8 @@ pub(crate) fn not_submitted(bad: &Value) -> String {
     format!("the browser did not submit the form: {}{more}. Fill in {them}, then submit again", fields.join("; "))
 }
 
+/// `click ref 12: …`, naming the op once: the finder's own `click: ` at the
+/// start of its error goes.
 fn on_target(op: &str, t: &Target, e: anyhow::Error) -> anyhow::Error {
     let msg = format!("{e:#}");
     let word = op.split(' ').next().unwrap_or(op);
@@ -11415,6 +11602,50 @@ mod tests {
         );
     }
 
+    /// An option may stand before the word it doesn't belong to.
+    #[test]
+    fn options_may_come_first() {
+        for (last, first) in [
+            (&["type", "ada", "--label", "Name"][..], &["type", "--label", "Name", "ada"][..]),
+            (&["press", "End", "--selector", "#n"], &["press", "--selector", "#n", "End"]),
+            (&["insert-text", "ada", "--label", "Name"], &["insert-text", "--label", "Name", "ada"]),
+            (&["insert-text", "ada", "--nth", "1", "#n"], &["insert-text", "--nth", "1", "ada", "#n"]),
+            (&["screenshot", "a.jpg", "--quality", "60"], &["screenshot", "--quality", "60", "a.jpg"]),
+        ] {
+            assert_eq!(cmd(last), cmd(first));
+        }
+        assert!(matches!(cmd(&["insert-text", "12", "7"]), Command::InsertText { value, target, .. }
+            if value == "12" && target.node_ref == Some(7)));
+    }
+
+    /// Without its element a command is refused with its usage, before
+    /// anything is sent.
+    #[test]
+    fn a_command_without_its_element_is_refused() {
+        for words in [
+            &["click"][..],
+            &["click", "--timeout-ms", "50"],
+            &["dblclick"],
+            &["hover"],
+            &["focus"],
+            &["check"],
+            &["uncheck"],
+            &["locate"],
+            &["get", "text"],
+            &["get", "attr", "href"],
+            &["is", "visible"],
+            &["fill", "--value", "ada"],
+        ] {
+            let all = [&["navigera"][..], words].concat();
+            let Err(ArgsError::Invalid(said)) = parse_args(argv(&all)) else { panic!("{words:?} was taken") };
+            let op = words[0];
+            assert!(said.starts_with(&format!("{op} needs a target: ")) && said.contains("usage: "), "{said}");
+        }
+        for words in [&["press", "Enter"][..], &["type", "ada"], &["scroll", "300"], &["ax"], &["screenshot"]] {
+            cmd(words);
+        }
+    }
+
     #[test]
     fn urls_get_a_scheme() {
         assert_eq!(normalize_url("example.com"), "https://example.com");
@@ -11519,6 +11750,30 @@ mod tests {
         {
             Some(Command::Wait { timeout_ms, ms, .. }) => assert_eq!((timeout_ms, ms), (None, Some(50.0))),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_time_is_zero_to_a_day() {
+        let parses = |words: &[&str]| parse_args(argv(&[&["navigera", "-s", "x"], words].concat())).is_ok();
+        for flag in [
+            &["click", "Go", "--timeout-ms"][..],
+            &["wait", "--ms"],
+            &["cdp", "Page.reload", "--listen", "Page.*", "--for"],
+            &["url", "--wait-ms"],
+            &["start", "--timeout-ms"],
+        ] {
+            for (ms, ok) in [
+                ("0", true),
+                ("1500.5", true),
+                ("60000", true),
+                ("-1", false),
+                ("1e300", false),
+                ("nan", false),
+                ("inf", false),
+            ] {
+                assert_eq!(parses(&[flag, &[ms]].concat()), ok, "{flag:?} {ms}");
+            }
         }
     }
 
@@ -11784,10 +12039,7 @@ mod tests {
         assert!(driver_free.target("click").is_err(), "selector and ref are mutually exclusive");
         driver_free = TargetArgs::default();
         assert!(driver_free.target("click").is_err(), "a target is required");
-        assert!(parse_args(argv(&["navigera", "fill", "--value", "x"])).is_ok_and(|p| matches!(
-            p.command,
-            Some(Command::Fill { ref target, .. }) if *target == TargetArgs::default()
-        )));
+        assert!(invalid(&["navigera", "fill", "--value", "x"]).contains("fill needs a target"));
     }
 
     #[test]

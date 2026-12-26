@@ -1,6 +1,6 @@
 [package]
 name = "navigera"
-version = "0.22.0"
+version = "0.23.0"
 edition = "2021"
 default-run = "navigera"
 description = "Drive Chrome and Electron apps from the command line: open pages, click, fill in forms and call APIs, one short command per step. For AI agents, scripts and people."

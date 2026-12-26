@@ -1728,6 +1728,17 @@ fn thousands(n: usize) -> String {
     out
 }
 
+/// Whether the tree has every named element `SHADOW_AX` found: the engine's
+/// goes into shadow roots itself, as Lightpanda 1.0.10's does.
+pub fn lists_all(tree: &str, found: &[Value]) -> bool {
+    let named = |e: &Value| {
+        let name = e.get("name")?.as_str().filter(|name| !name.is_empty())?;
+        Some(format!("- {} {}", e.get("role")?.as_str()?, serde_json::to_string(name).ok()?))
+    };
+    let mut lines = found.iter().filter_map(named).peekable();
+    lines.peek().is_some() && lines.all(|line| tree.contains(&line))
+}
+
 /// Lines for what [`crate::cdp::page`]'s `SHADOW_AX` found inside shadow
 /// roots (and, where the engine's tree leaves them out, same-origin frames),
 /// appended to the snapshot of an engine whose tree has no such nodes

@@ -24,7 +24,9 @@ page "Shop — Acme Supply" http://localhost:3000/shop
 - main: status: Showing 12 of 60 products
 ```
 
-A page that asks its server for news every few seconds doesn't hold you up: navigera sees the pattern and leaves those requests out.
+When data takes longer, the output names the request that is still open. So does the next read, so you know that the page isn't complete yet.
+
+A page that asks its server for news every few seconds, or keeps a request open to hear of it, doesn't hold you up: navigera sees the pattern and leaves those requests out.
 
 ## Something covers the element
 
@@ -76,7 +78,7 @@ It never repeats a click that the page may have heard, so an order isn't placed 
 | `synthetic_click` | The mouse couldn't reach the element, so navigera sent the click directly |
 | `note: … dialog … was accepted` | The page asked something with an `alert` or `confirm`. [`dialog`](../reference/commands-sessions.md#dialog) sets the answer |
 | `note: the page threw …` | The page's own code failed during your step. `errors` lists the messages |
-| `note: … still open after 3.0 s` | A request hadn't finished when the page was read. If something is missing, read again |
+| `note: still open after 3.0 s: GET /orders …` | This request hadn't finished when the page was read. If something is missing, read again |
 
 ## Wait for something yourself
 

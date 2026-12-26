@@ -426,8 +426,8 @@ impl Logs {
                     .and_then(Value::as_str)
                     .or_else(|| d.pointer("/exception/value").and_then(Value::as_str))
                     .or_else(|| d.get("text").and_then(Value::as_str))
-                    .unwrap_or("exception")
-                    .to_string();
+                    .unwrap_or("exception");
+                let text = text.strip_prefix("Uncaught (in promise) ").unwrap_or(text).to_string();
                 let loc = location(d.get("url").and_then(Value::as_str), d.get("lineNumber").and_then(Value::as_u64));
                 let first = text.lines().next().unwrap_or("").to_string();
                 self.tab(session).unreported_exceptions.push(first);
@@ -464,6 +464,11 @@ impl Logs {
             }
             "Network.requestWillBeSent" => {
                 let Some(id) = params.get("requestId").and_then(Value::as_str) else { return };
+                let page = params.get("documentURL").and_then(Value::as_str).unwrap_or("");
+                if page.starts_with("chrome-error:") {
+                    // A picture of the browser's own error page.
+                    return;
+                }
                 let req = params.get("request").unwrap_or(&Value::Null);
                 // A redirect reuses the request id: close the hop that
                 // redirected, then log the next one as its own entry.
@@ -485,7 +490,7 @@ impl Logs {
                     method: req.get("method").and_then(Value::as_str).unwrap_or("GET").to_string(),
                     url: kept_url(req.get("url").and_then(Value::as_str).unwrap_or("")),
                     kind: params.get("type").and_then(Value::as_str).unwrap_or("Other").to_string(),
-                    by: crate::signin::site(params.get("documentURL").and_then(Value::as_str).unwrap_or("")),
+                    by: crate::signin::site(page),
                     request_headers: kept_headers(req.get("headers")),
                     post_data: req.get("postData").and_then(Value::as_str).map(kept_post_data),
                     has_post_data: req.get("hasPostData").and_then(Value::as_bool) == Some(true),
@@ -850,6 +855,25 @@ mod tests {
         assert!(text.contains("[exception] TypeError: cart is undefined"), "{text}");
         assert_eq!(logs.take_exceptions("s1"), vec!["TypeError: cart is undefined".to_string()]);
         assert!(logs.take_exceptions("s1").is_empty());
+    }
+
+    /// A rejected promise's text is the error's own, and the pictures of the
+    /// browser's page for a failed load are no requests of the site.
+    #[test]
+    fn what_the_browser_adds_is_left_out() {
+        let mut logs = Logs::default();
+        let thrown = json!({"exceptionDetails": {"text": "Uncaught (in promise) SyntaxError: bad json"}});
+        logs.on_event("Runtime.exceptionThrown", &thrown, "s1");
+        assert_eq!(logs.take_exceptions("s1"), ["SyntaxError: bad json"]);
+        for (id, page, url) in [
+            ("1", "http://h/", "http://h/"),
+            ("2", "chrome-error://chromewebdata/", "data:image/png;base64,iVBORw0KGgo="),
+        ] {
+            let sent = json!({"requestId": id, "documentURL": page, "request": {"url": url, "method": "GET"}});
+            logs.on_event("Network.requestWillBeSent", &sent, "s1");
+        }
+        let urls: Vec<_> = logs.tabs["s1"].requests.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(urls, ["http://h/"]);
     }
 
     /// A refusal by the session's list and a `route` rule's abort reach the

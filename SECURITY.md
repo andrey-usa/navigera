@@ -18,6 +18,7 @@ navigera remembers that a machine has no sandbox, until the browser changes or t
 
 - On Linux and macOS, only you can open the folder with the sessions and their logs. navigera refuses to use it if it is a symlink, or belongs to someone else.
 - On Windows, a session listens on a local port, and drops any program that doesn't open with the session's secret token. The token is in your own temporary folder.
+- Behind a proxy, a session with `--allow-domains`, or with a login in the proxy's address, opens a local port for its browser. On Linux, other people's programs can't use that login. On macOS and Windows they could, while the session runs.
 
 ### From a changed download
 

@@ -6,7 +6,7 @@ skill, `navigera`, that teaches an agent to use the
 single native binary (Rust, no Node) that drives its own Chrome and
 Electron apps over the DevTools Protocol. The skill covers driving
 navigera's own browser; the full command reference is in the
-[documentation](https://andrey-usa.github.io/navigera/).
+[documentation](https://navigera.dev/).
 
 What an agent gets:
 
@@ -44,7 +44,7 @@ driving each tool through its own skill
 
 Per-operation timings, the method, and the operations where another tool
 is faster are published with every release:
-[Benchmarks](https://andrey-usa.github.io/navigera/benchmarks/results.html).
+[Benchmarks](https://navigera.dev/benchmarks/results.html).
 
 ## Install
 
@@ -60,7 +60,7 @@ then `/plugin install navigera@navigera`.
 The skill needs the `navigera` binary on the machine. Its first step
 checks for it and, when it is missing, asks the user to install it
 from the project's install instructions
-(https://andrey-usa.github.io/navigera/). The skill downloads nothing
+(https://navigera.dev/). The skill downloads nothing
 itself. The same binary is the `navigera` package on
 [crates.io](https://crates.io/crates/navigera),
 [npm](https://www.npmjs.com/package/navigera) and
@@ -85,14 +85,14 @@ itself. The same binary is the `navigera` package on
 navigera collects nothing: it runs on your machine, with no account,
 telemetry or server of its own. What the agent reads through it goes to
 the model provider you use, under that provider's policy.
-[Privacy policy](https://andrey-usa.github.io/navigera/project/privacy.html)
-· [Terms of use](https://andrey-usa.github.io/navigera/project/terms.html)
+[Privacy policy](https://navigera.dev/project/privacy.html)
+· [Terms of use](https://navigera.dev/project/terms.html)
 
 ## More
 
-- [Documentation](https://andrey-usa.github.io/navigera/)
-- [Skill, as a page](https://andrey-usa.github.io/navigera/agents/skill.html)
-- [MCP server](https://andrey-usa.github.io/navigera/agents/mcp.html), for
+- [Documentation](https://navigera.dev/)
+- [Skill, as a page](https://navigera.dev/agents/skill.html)
+- [MCP server](https://navigera.dev/agents/mcp.html), for
   clients without a shell
 - [Issues](https://github.com/andrey-usa/navigera/issues)
 

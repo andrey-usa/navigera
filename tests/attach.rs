@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 fn tool_exe() -> String {
     env!("CARGO_BIN_EXE_navigera").to_string()
@@ -734,6 +734,104 @@ fn a_request_whose_answer_the_page_shows_is_not_called_open() {
     let (read, answer) = run(&s, &["ax"], &[]);
     assert!(read && answer["result"].to_string().contains("Alpha"), "{answer}");
     assert!(!answer["notes"].to_string().contains("still open"), "{answer}");
+    ok(&s, &["quit"]);
+}
+
+/// A browser on another machine reads no file of this one, and keeps what it
+/// downloads on its own disk. `upload` sends it what is in the files, and
+/// `wait --download` brings the download here.
+#[cfg(target_os = "linux")]
+#[test]
+fn files_go_to_a_browser_on_another_machine_and_come_from_it() {
+    let Some(exe) = chrome() else { return };
+    let (_user, profile, port, _) = users_browser(&exe);
+    let relay = Fixture::start("devtools_relay.py", &[port.to_string()]);
+    let site = Fixture::start("interactions_site.py", &[]);
+    let (_, path) = active_port(profile.path(), Duration::from_secs(5)).unwrap();
+    let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let s = session_name("far");
+    ok(&s, &["start", "--attach", &format!("ws://127.0.0.1:{}{path}", relay.1)]);
+    devtools_get(relay.1, &format!("/far{}", there.path().display()));
+    ok(&s, &["goto", &format!("http://127.0.0.1:{}/form-checks", site.1)]);
+    ok(
+        &s,
+        &[
+            "eval",
+            "() => { document.body.innerHTML = '<input type=file id=one><input type=file id=many multiple>'
+                 + '<input type=file id=folder webkitdirectory>'
+                 + '<a id=csv download=orders.csv href=\"data:text/csv,order,total\">Export</a>'
+               window.heard = []
+               for (const e of ['input', 'change']) document.body.addEventListener(e, () => heard.push(e))
+               window.held = async (id) => Promise.all([...document.getElementById(id).files].map(async (f) => {
+                 let sum = 0
+                 for (const b of new Uint8Array(await f.arrayBuffer())) sum = (sum * 31 + b) >>> 0
+                 return [f.name, f.type, f.size, f.lastModified, sum] })) }",
+        ],
+    );
+
+    // Several parts long, none of them even; an empty one; one by its ref.
+    let bytes: Vec<u8> = (0..1_300_001u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let file = |name: &str, bytes: &[u8]| {
+        let path = here.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let time = path.metadata().unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let sum = bytes.iter().fold(0u32, |sum, b| sum.wrapping_mul(31).wrapping_add(u32::from(*b)));
+        (path.display().to_string(), json!([bytes.len(), time.as_millis() as u64, sum]))
+    };
+    let (scan, scan_is) = file("r\u{e9}sum\u{e9} 1.pdf", &bytes);
+    let (empty, empty_is) = file("empty.csv", b"");
+    let (note, note_is) = file("note.txt", b"broken");
+    let held = |id: &str| ok(&s, &["eval", &format!("held('{id}')")]);
+    let with = |name: &str, kind: &str, about: &Value| json!([name, kind, about[0], about[1], about[2]]);
+    ok(&s, &["upload", "--selector", "#many", &scan, &empty]);
+    let want =
+        json!([with("r\u{e9}sum\u{e9} 1.pdf", "application/pdf", &scan_is), with("empty.csv", "text/csv", &empty_is)]);
+    assert_eq!(held("many"), want);
+    assert_eq!(ok(&s, &["eval", "heard.splice(0)"]), json!(["input", "change"]));
+    let tree = ok(&s, &["ax"]).as_str().unwrap_or_default().to_string();
+    let one = tree.split("ref=").nth(1).and_then(|r| r.split([']', ',']).next()).expect("the first field's ref");
+    ok(&s, &["upload", one, &note]);
+    assert_eq!(held("one"), json!([with("note.txt", "text/plain", &note_is)]));
+
+    // What can't be sent is said, and the field keeps what it had.
+    let big = here.path().join("big.bin");
+    std::fs::File::create(&big).unwrap().set_len(50_000_001).unwrap();
+    let folder = here.path().display().to_string();
+    for (field, file, why) in [("#one", big.to_str().unwrap(), "51 MB"), ("#folder", &folder, "a folder can't be sent")]
+    {
+        let (took, answer) = run(&s, &["upload", "--selector", field, file], &[]);
+        assert!(!took && answer.to_string().contains(why), "{answer}");
+    }
+    assert_eq!(held("one"), json!([with("note.txt", "text/plain", &note_is)]));
+
+    // Its disk has no such folder, and it may not make one there.
+    let same = there.path().join(here.path().strip_prefix("/").unwrap());
+    std::fs::create_dir_all(same.parent().unwrap()).unwrap();
+    std::fs::write(&same, "").unwrap();
+    let into = here.path().join("into");
+    ok(&s, &["downloads", "--dir", into.to_str().unwrap()]);
+    ok(&s, &["click", "--selector", "#csv"]);
+    let got = ok(&s, &["wait", "--download", "*.csv"])["download"].clone();
+    assert_eq!(got["path"], json!(into.join("orders.csv").display().to_string()), "{got}");
+    assert_eq!(std::fs::read_to_string(into.join("orders.csv")).unwrap(), "order,total");
+    ok(&s, &["quit"]);
+}
+
+/// Your own browser saves a download in its own folder, and says where.
+#[test]
+fn a_download_in_your_own_browser_has_its_path() {
+    let Some(exe) = chrome() else { return };
+    let (_user, _profile, port, _) = users_browser(&exe);
+    let folder = tempfile::tempdir().unwrap();
+    let s = session_name("own-download");
+    ok(&s, &["start", "--attach", &port.to_string()]);
+    let own = json!({ "behavior": "allow", "downloadPath": folder.path(), "eventsEnabled": true });
+    ok(&s, &["cdp", "Browser.setDownloadBehavior", &own.to_string(), "--browser"]);
+    ok(&s, &["goto", "data:text/html,<a download=orders.csv href='data:text/csv,order,total'>Export</a>"]);
+    ok(&s, &["click", "--text", "Export"]);
+    let got = ok(&s, &["wait", "--download"])["download"].clone();
+    let path = std::path::PathBuf::from(got["path"].as_str().unwrap_or_else(|| panic!("no path: {got}")));
+    assert_eq!(std::fs::canonicalize(&path).unwrap(), folder.path().canonicalize().unwrap().join("orders.csv"));
     ok(&s, &["quit"]);
 }
 

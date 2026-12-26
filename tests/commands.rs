@@ -338,6 +338,75 @@ fn state_saved_in_one_session_loads_in_another() {
     }
 }
 
+/// A state file has the localStorage of every site the session has been on
+/// or was given, not only of the one a tab is on, and no site is asked for
+/// anything. Lightpanda has one tab: it names the sites it left out.
+#[test]
+fn a_state_file_has_the_sites_no_tab_is_on() {
+    use std::io::{BufRead, BufReader, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let pages = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = pages.clone();
+    std::thread::spawn(move || {
+        for mut asks in server.incoming().flatten() {
+            let count = count.clone();
+            // Each in its own thread: Chrome opens a connection ahead of
+            // time and may send nothing on it for long.
+            std::thread::spawn(move || {
+                let head: Vec<String> =
+                    BufReader::new(&asks).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                if head.first().is_some_and(|line| line.starts_with("GET / ")) {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let page = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 19\r\nConnection: close\r\n\r\n<title>site</title>";
+                let _ = asks.write_all(page.as_bytes());
+            });
+        }
+    });
+    let (one, two) = (format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"));
+    for (engine, bin) in engines() {
+        let file = std::env::temp_dir().join(format!("nv-sites-{engine}-{}.json", std::process::id()));
+        let file = file.to_str().unwrap();
+        // What the file says each site holds.
+        let saved = || -> std::collections::BTreeMap<String, Value> {
+            let state: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+            let sites = state["origins"].as_array().unwrap().iter();
+            sites.map(|o| (o["origin"].as_str().unwrap().to_string(), o["localStorage"].clone())).collect()
+        };
+        let token = |value: &str| json!([{ "name": "token", "value": value }]);
+        let a = Agent::new("sites", engine, bin.clone());
+        for (site, value) in [(&one, "1"), (&two, "2")] {
+            a.ok(&["goto", site]);
+            a.ok(&["storage", "set", "token", value]);
+        }
+        let before = pages.load(std::sync::atomic::Ordering::SeqCst);
+        let r = a.ok(&["state", "save", file]);
+        if engine == "lightpanda" {
+            assert_eq!((&r["left_out"], r["origins"].as_u64()), (&json!([one]), Some(1)), "{r}");
+            assert!(r["note"].as_str().unwrap().contains("localStorage"), "{r}");
+            let _ = std::fs::remove_file(file);
+            continue;
+        }
+        let both = std::collections::BTreeMap::from([(one.clone(), token("1")), (two.clone(), token("2"))]);
+        assert_eq!(saved(), both, "[{engine}] {r}");
+        assert_eq!(pages.load(std::sync::atomic::Ordering::SeqCst), before, "[{engine}] a site was asked for a page");
+        assert_eq!(a.ok(&["tab-list"])["tabs"].as_array().unwrap().len(), 1, "[{engine}]");
+        // Loaded, and saved again from one of the two.
+        let b = Agent::new("sites-again", engine, bin);
+        b.ok(&["state", "load", file]);
+        b.ok(&["goto", &one]);
+        b.ok(&["state", "save", file]);
+        assert_eq!(saved(), both, "[{engine}] loaded and saved again");
+        // A sign-out counts when the tab has left the site, too.
+        b.ok(&["storage", "clear"]);
+        b.ok(&["goto", "about:blank"]);
+        b.ok(&["state", "save", file]);
+        assert_eq!(saved(), std::collections::BTreeMap::from([(two.clone(), token("2"))]), "[{engine}] signed out");
+        let _ = std::fs::remove_file(file);
+    }
+}
+
 /// Loaded localStorage waits for the site's first page: one that failed to
 /// open (the server is not up yet) is not it, and one opened with a
 /// password in its address is. A frame that comes before it gets the items
@@ -1668,18 +1737,20 @@ fn a_screencast_records_frames_with_times_and_follows_the_session_to_a_new_tab()
     let a = Agent::new("screencast", engine, bin);
     let dir = tempfile::tempdir().unwrap();
     let rec = dir.path().join("rec");
-    let page = "data:text/html,<body><button onclick=\"let n = 0; const t = setInterval(() => { \
-        document.body.style.background = 'hsl(' + n * 40 + ',70%,60%)'; if (++n > 5) clearInterval(t); }, 60)\">go</button>";
+    // Each colour stays until it has been drawn, however slow the machine is.
+    let page = "data:text/html,<body><button onclick=\"let n = 0; const next = () => { \
+        document.body.style.background = 'hsl(' + n * 40 + ',70%,60%)'; if (++n > 5) return done = true; \
+        setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(next)), 40) }; next()\">go</button>";
     assert!(a.err(&["screencast", "stop"]).contains("nothing is recording"));
     a.ok(&["goto", page]);
     let r = a.ok(&["screencast", "start", rec.to_str().unwrap(), "--size", "320x240", "--quality", "50"]);
     assert_eq!(r["screencast"], rec.display().to_string(), "{r}");
     assert!(a.err(&["screencast", "start", rec.to_str().unwrap()]).contains("already recording"));
     a.ok(&["click", "--text", "go"]);
-    a.ok(&["wait", "--ms", "600"]);
+    a.ok(&["wait", "--js", "window.done"]);
     a.ok(&["tab-new", page]);
     a.ok(&["click", "--text", "go"]);
-    a.ok(&["wait", "--ms", "600"]);
+    a.ok(&["wait", "--js", "window.done"]);
     let r = a.ok(&["screencast", "stop"]);
     let frames = r["frames"].as_u64().unwrap();
     assert!(frames >= 8, "the colour changes of both tabs: {r}");
@@ -1692,6 +1763,94 @@ fn a_screencast_records_frames_with_times_and_follows_the_session_to_a_new_tab()
     let first = std::fs::read(rec.join("frame-00001.jpg")).unwrap();
     assert_eq!(&first[..2], &[0xFF, 0xD8], "a JPEG");
     assert!(std::fs::metadata(rec.join(format!("frame-{frames:05}.jpg"))).is_ok());
+}
+
+/// The pictures of a recording into `dir` while `during` runs.
+fn recorded(a: &Agent, dir: &std::path::Path, during: &[&[&str]]) -> Vec<Vec<u8>> {
+    a.ok(&["screencast", "start", dir.to_str().unwrap(), "--size", "320x240"]);
+    during.iter().for_each(|args| drop(a.ok(args)));
+    let frames = a.ok(&["screencast", "stop"])["frames"].as_u64().unwrap();
+    (1..=frames).map(|n| std::fs::read(dir.join(format!("frame-{n:05}.jpg"))).unwrap()).collect()
+}
+
+/// A page that each key gives another colour.
+const A_KEY_PAINTS: &str = "data:text/html,<body><script>n = 0; onkeydown = () => \
+    document.body.style.background = `hsl(${n += 40},70%,60%)`</script>";
+
+/// A recording has what the last command did, also when it stops, or goes on
+/// in another tab, right after that command. And it begins with what the tab
+/// showed before the first one.
+#[test]
+fn a_screencast_has_what_the_first_command_found_and_the_last_one_did() {
+    let Some((engine, bin)) = engines().into_iter().find(|(e, _)| *e == "chrome") else { return };
+    let a = Agent::new("lastframe", engine, bin);
+    let dir = tempfile::tempdir().unwrap();
+    let record = |name: &str, during: &[&[&str]]| recorded(&a, &dir.path().join(name), during);
+    a.ok(&["goto", A_KEY_PAINTS]);
+    let mut shown = record("still", &[]);
+    assert_eq!(shown.len(), 1, "a still page is one picture");
+    for round in 0..6 {
+        let tab: &[&[&str]] = &[&["press", "a"], &["tab-new", "data:text/html,<p>other"]];
+        let moves = round % 2 == 1;
+        let got = record(&format!("rec{round}"), if moves { tab } else { &tab[..1] });
+        if moves {
+            a.ok(&["tab-close"]);
+        }
+        let after = record(&format!("still{round}"), &[]);
+        assert_eq!(after.len(), 1, "round {round}: a still page is one picture");
+        assert_ne!(after, shown, "round {round}: the key changed the page");
+        assert_eq!(got[0], shown[0], "round {round}: what the page showed before");
+        let did = if moves { got.contains(&after[0]) } else { got.last() == after.last() };
+        assert!(did, "round {round}: what the key did isn't in the {} pictures", got.len());
+        shown = after;
+    }
+}
+
+/// So has the recording of a tab that can't be seen, or no longer: another is
+/// in front of it, as in a person's browser, or its window is minimized. It is
+/// drawn for the recording only.
+#[test]
+fn a_screencast_has_what_a_hidden_tab_does() {
+    let Some((engine, bin)) = engines().into_iter().find(|(e, _)| *e == "chrome") else { return };
+    if navigera::browser::resolve_executable_for(None, true).is_some_and(|exe| exe.contains("headless-shell")) {
+        return; // It shows every tab.
+    }
+    let a = Agent::new("hiddencast", engine, bin);
+    let dir = tempfile::tempdir().unwrap();
+    let raw = |method: &str, params: Value| a.ok(&["cdp", method, &params.to_string(), "--browser"])["result"].clone();
+    let hidden_by = |how: &str, method: &str, params: Value| {
+        let params = params.to_string();
+        let hide = ["cdp", method, &params, "--browser"];
+        // The first and the last picture, of as many states of the page.
+        let record = |name: &str, states: usize, during: &[&[&str]]| {
+            let got = recorded(&a, &dir.path().join(how).join(name), during);
+            assert!(got.len() >= states, "{how}, {name}: {states} states, {} pictures", got.len());
+            (got[0].clone(), got[got.len() - 1].clone())
+        };
+        let seen = "new Promise(r => { setTimeout(() => r('no'), 3000); \
+            requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => r('yes'), 200))) })";
+        let before = record("before", 1, &[]);
+        let meanwhile = record("meanwhile", 3, &[&hide, &["press", "a"], &["eval", seen], &["press", "a"]]);
+        a.ok(&["wait", "--js", "document.hidden"]);
+        let between = record("between", 1, &[]);
+        let all_along = record("all along", 3, &[&["press", "a"], &["eval", seen], &["press", "a"]]);
+        let after = record("after", 1, &[]);
+        a.ok(&["wait", "--js", "document.hidden"]);
+        assert!(meanwhile.0 == before.1 && meanwhile.1 == between.0, "{how}, meanwhile: from the first to the last");
+        assert!(all_along.0 == between.1 && all_along.1 == after.0, "{how}, all along: from the first to the last");
+    };
+    a.ok(&["goto", A_KEY_PAINTS]);
+    let own = a.ok(&["cdp", "Target.getTargetInfo"])["result"]["targetInfo"].clone();
+    let behind = json!({ "url": "about:blank", "background": true, "browserContextId": own["browserContextId"] });
+    let other = raw("Target.createTarget", behind)["targetId"].clone();
+    hidden_by("behind another tab", "Target.activateTarget", json!({ "targetId": other }));
+    if cfg!(target_os = "linux") {
+        raw("Target.activateTarget", json!({ "targetId": own["targetId"] }));
+        a.ok(&["wait", "--js", "!document.hidden"]);
+        let window = raw("Browser.getWindowForTarget", json!({ "targetId": own["targetId"] }))["windowId"].clone();
+        let bounds = json!({ "windowId": window, "bounds": { "windowState": "minimized" } });
+        hidden_by("in a minimized window", "Browser.setWindowBounds", bounds);
+    }
 }
 
 /// `clock`: a page's dates and timers at the test's command, in later

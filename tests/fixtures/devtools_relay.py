@@ -10,6 +10,8 @@ message, and on request makes one of these happen:
 /refused says how many it has refused
 /lag     what Chrome says of the answers to a page's requests comes 60 ms
          late, as it can on a slow machine
+/far<dir> the browser is on another machine from now on: each path it is given
+         or tells of is one on that machine's disk, which is <dir> here
 """
 
 import json
@@ -21,7 +23,8 @@ import time
 
 BROWSER = int(sys.argv[1])
 ANSWERS = tuple(b'{"method":"Network.%s' % name for name in (b"response", b"data", b"loading"))
-state = {"armed": 0, "refused": 0, "lag": 0}
+state = {"armed": 0, "refused": 0, "lag": 0, "far": ""}
+PATHS = (b"DOM.setFileInputFiles", b"Browser.setDownloadBehavior")
 
 
 def take(sock, n):
@@ -46,12 +49,40 @@ def frame(sock):
     return raw + mask + data, mask, data
 
 
+def masked(mask, data):
+    """The payload with its mask put on, or taken off."""
+    key = (mask * (len(data) // 4 + 1))[: len(data)]
+    return (int.from_bytes(data, "big") ^ int.from_bytes(key, "big")).to_bytes(len(data), "big")
+
+
+def framed(data, mask=b""):
+    """One frame that holds `data`."""
+    size, bit = len(data), 128 if mask else 0
+    length = bytes([bit | size]) if size < 126 else bytes([bit | 126]) + size.to_bytes(2, "big")
+    return b"\x81" + length + mask + (masked(mask, data) if mask else data)
+
+
+def on_its_disk(raw, mask, data):
+    """The client's message, with the paths in it on the far machine's disk."""
+    if not state["far"] or len(data) > 60_000:
+        return raw
+    text = masked(mask, data)
+    if not any(name in text for name in PATHS):
+        return raw
+    ask = json.loads(text)
+    params = ask["params"]
+    if "files" in params:
+        params["files"] = [state["far"] + path for path in params["files"]]
+    if "downloadPath" in params:
+        params["downloadPath"] = state["far"] + params["downloadPath"]
+    return framed(json.dumps(ask).encode(), mask)
+
+
 def refusal(mask, data):
     """The browser's answer in its place, for a read that is refused."""
     if not state["armed"] or len(data) > 1_000_000:
         return None
-    key = (mask * (len(data) // 4 + 1))[: len(data)]
-    text = (int.from_bytes(data, "big") ^ int.from_bytes(key, "big")).to_bytes(len(data), "big")
+    text = masked(mask, data)
     if b"[location.href, document.title" not in text:
         return None
     ask = json.loads(text)
@@ -62,7 +93,7 @@ def refusal(mask, data):
     state["refused"] += 1
     error = {"code": -32000, "message": "Cannot find default execution context"}
     answer = json.dumps({"id": ask["id"], "sessionId": ask["sessionId"], "error": error}).encode()
-    return b"\x81\x7e" + len(answer).to_bytes(2, "big") + answer
+    return framed(answer)
 
 
 def serve(client):
@@ -74,6 +105,8 @@ def serve(client):
             state["armed"] += 1
         if head.startswith(b"GET /lag "):
             state["lag"] = 0.06
+        if head.startswith(b"GET /far"):
+            state["far"] = head.split()[1].decode()[len("/far"):]
         said = str(state["refused"]).encode()
         client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(said), said))
         return client.close()
@@ -93,6 +126,8 @@ def serve(client):
     def back():
         while True:
             raw, _, data = frame(browser)
+            if state["far"] and b'"filePath":"' in data:
+                raw = framed(data.replace(b'"filePath":"' + state["far"].encode(), b'"filePath":"'))
             if state["lag"] and data.startswith(ANSWERS):
                 late.put((time.monotonic() + state["lag"], raw))
             else:
@@ -110,7 +145,7 @@ def serve(client):
         raw, mask, data = frame(client)
         refused = refusal(mask, data)
         if refused is None:
-            browser.sendall(raw)
+            browser.sendall(on_its_disk(raw, mask, data))
         else:
             send(refused)
 

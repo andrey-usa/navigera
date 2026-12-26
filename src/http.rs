@@ -207,10 +207,10 @@ fn proxy_for(url: &Url) -> Option<ureq::Proxy> {
 }
 
 /// A file's media type by its extension, for a multipart upload with no
-/// `;type=`.
-fn media_type(path: &str) -> &'static str {
+/// `;type=` and a file made in the page.
+pub fn media_type(path: &str) -> Option<&'static str> {
     let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    match ext.as_str() {
+    Some(match ext.as_str() {
         "txt" => "text/plain",
         "html" | "htm" => "text/html",
         "css" => "text/css",
@@ -219,19 +219,33 @@ fn media_type(path: &str) -> &'static str {
         "json" => "application/json",
         "xml" => "application/xml",
         "pdf" => "application/pdf",
+        "md" => "text/markdown",
+        "rtf" => "application/rtf",
+        "ics" => "text/calendar",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "zip" => "application/zip",
         "gz" => "application/gzip",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "heic" => "image/heic",
         "svg" => "image/svg+xml",
         "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
         "webm" => "video/webm",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
-        _ => "application/octet-stream",
-    }
+        _ => return None,
+    })
 }
 
 /// A quoted `Content-Disposition` parameter, as browsers escape one.
@@ -267,7 +281,7 @@ fn multipart(parts: &[(String, String)], boundary_seed: u64) -> Result<(Vec<u8>,
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default()
                 });
-                let kind = kind.unwrap_or_else(|| media_type(&path).to_string());
+                let kind = kind.unwrap_or_else(|| media_type(&path).unwrap_or("application/octet-stream").to_string());
                 fields.push((name.clone(), Some((file, kind)), data));
             }
             None => fields.push((name.clone(), None, value.clone().into_bytes())),

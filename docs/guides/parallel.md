@@ -74,6 +74,6 @@ Sharing is right for most work. `start --own-browser` is for the exceptions:
 - you want to measure one session's memory;
 - a crash in one must not touch the rest.
 
-Sessions with other Chrome flags, with `--natural` or with a visible window get another browser on their own.
+Sessions with other Chrome flags, with `--natural` or with a visible window get another browser on their own. So do sessions that you start with another proxy, time zone or language in the environment.
 
 Next: [sign in once](sign-in.md), and give every agent the same sign-in.

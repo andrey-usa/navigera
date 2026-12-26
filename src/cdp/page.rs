@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use super::ax;
 use super::client::{CdpClient, RawResult};
 use super::domax;
-use super::events::Shared;
+use super::events::{Shared, Waited};
 use super::fxhash::{FxMap, FxSet};
 use super::logs::Report;
 use super::snap::{Child, Dirt, NewLayout, NewNode, Op, Snap, SnapDoc, CAPTURE_STYLES, STYLES};
@@ -36,6 +36,21 @@ pub fn presses() -> u64 {
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Chrome draws a tab for as long as its focus is emulated, hidden or not.
+const DRAW: &str = "Emulation.setFocusEmulationEnabled";
+
+/// A tab that is drawn, until this is dropped: see [`Page::draw`].
+pub struct Drawn {
+    client: CdpClient,
+    session_id: String,
+}
+
+impl Drop for Drawn {
+    fn drop(&mut self) {
+        self.client.post_harmless(DRAW, json!({ "enabled": false }), Some(&self.session_id));
+    }
+}
+
 /// How long, after a navigation commits, ops wait for its DOMContentLoaded
 /// before working on the partly parsed document.
 const POST_COMMIT_WAIT: Duration = Duration::from_secs(5);
@@ -43,11 +58,30 @@ const POST_COMMIT_WAIT: Duration = Duration::from_secs(5);
 /// How often a load wait also looks at the page itself (see `wait_load`).
 const LOAD_LOOK: Duration = Duration::from_secs(2);
 
+/// The status of a proxy that wants a login: no page's own.
+pub(crate) const PROXY_ASKS: u16 = 407;
+
+/// How long the watcher may take over the events that are in already.
+const EVENTS_BY: Duration = Duration::from_millis(250);
+
 /// Which document a load wait is for: the one with this loader id (`""`:
 /// any), or any but this one (a reload).
 enum Loader<'a> {
     Is(&'a str),
     Not(&'a str),
+}
+
+/// The answer was a 204 or a download, so the tab stays on the page it had.
+const NO_PAGE: &str =
+    "the site answered without a page (`network` lists the answer), so the tab still shows the one before";
+
+/// Why a wait for a page's load ended without it.
+enum NotLoaded {
+    /// The site sent nothing in all that time.
+    NoAnswer,
+    TimedOut,
+    /// It is not coming: the tab is gone, or the page is.
+    Never(anyhow::Error),
 }
 
 /// Default auto-wait for an element when the op carries no `timeout_ms`:
@@ -2558,7 +2592,16 @@ const ABANDON_AFTER_COMMIT: Duration = Duration::from_secs(1);
 /// seconds instead of each waiting the full timeout again (three in a row
 /// made one click take 105 s on a loaded macOS runner). The first command
 /// that is answered lifts it.
-const STALLED_WAIT: Duration = Duration::from_secs(3);
+pub(crate) const STALLED_WAIT: Duration = Duration::from_secs(3);
+
+/// Chrome holds back what a page is asked while the next one is awaited. A
+/// click's own quick looks at the page it left end after this long then: the
+/// site is slow, and the wait for the new page is another step's.
+const HELD_BACK: Duration = Duration::from_secs(1);
+
+/// What a command fails with that would be held back so, after a whole wait
+/// for the next page was in vain.
+pub(crate) const NOT_ANSWERED: &str = "the site this tab goes to has not answered";
 
 /// How long a click that changed nothing yet is watched before `click`
 /// says so (`no_effect`). Effects of a click almost always show within a
@@ -2984,7 +3027,12 @@ const FILL_EL: &str = concat!(
         return secret;
     }
     if (el.tagName === 'SELECT') throw new Error('fill: this is a <select>; use `select --value`');
-    if (!('value' in el)) throw new Error('fill: element is not an input, textarea or contenteditable (' + el.tagName.toLowerCase() + ')');
+    if (el.tagName === 'INPUT' && /^(checkbox|radio)$/.test(el.type)) throw new Error('fill: this is a ' + el.type + '; use `check` or `uncheck`');
+    // A button has a value too, which nobody sees. A custom element's own
+    // `value` is its text.
+    const holds = el.tagName === 'INPUT' ? !/^(button|submit|reset|image)$/.test(el.type)
+        : el.tagName === 'TEXTAREA' || (el.tagName.includes('-') && 'value' in el);
+    if (!holds) throw new Error('fill: element is not an input, textarea or contenteditable (' + el.tagName.toLowerCase() + ')');
     // The setter of the element's own window: an element in a frame is
     // not an instance of this window's classes.
     const view = el.ownerDocument.defaultView || window;
@@ -3228,8 +3276,6 @@ fn at_offset(mut p: Value, at: Option<[f64; 2]>) -> Value {
     p["y"] = json!(y - h / 2.0 + oy);
     p
 }
-
-const IDENTITY: &str = "function (el) { return el; }";
 
 /// Auto-wait: resolve the first match for `sel`, polling every 50 ms for up
 /// to `ms` (SPAs render after load; an agent shouldn't have to poll). The
@@ -4239,6 +4285,122 @@ fn finder_expr(target: &Target, wait_ms: u128, what: &str) -> String {
     finder_expr_in(target, wait_ms, what, TextMode::Best)
 }
 
+/// How much a browser that can't read this machine's disk is sent for one
+/// upload, and how much of it in one message.
+const SEND_FILES_MAX: u64 = 50_000_000;
+const SEND_FILES_PART: usize = 512 * 1024;
+
+const UPLOAD_GONE: &str = "upload: the element is gone from the page; run `ax` for fresh refs";
+
+/// The field of an `upload`, if it takes what it is given: `count` files, or
+/// a folder of that name.
+const UPLOAD_FIELD: &str = r#"function (el, count, folder) {
+    const no = (why) => { throw new Error('upload: ' + why); };
+    if (el.localName !== 'input' || el.type !== 'file')
+        no('the element is not an <input type=file> (it is <' + el.localName + '>); if it only opens the file picker, name the field behind it: --selector "input[type=file]" --file <path>');
+    if (el.hasAttribute('webkitdirectory')) {
+        if (!folder || count > 1) no('the file input takes one folder (`webkitdirectory`)');
+    } else if (folder) no('the file input takes files, and ' + folder + ' is a folder');
+    else if (count > 1 && !el.hasAttribute('multiple')) no('the file input takes one file (no `multiple`), got ' + count);
+    return el;
+}"#;
+
+/// Whether an input's files are the ones known here (`[size, time of change]`
+/// each) and can be read, and the type the browser gives each.
+const UPLOAD_SEEN: &str = r#"async function (known) {
+    const files = [...this.files];
+    const same = await Promise.all(files.map((f, i) => {
+        const [size, time] = known[i] || [];
+        if (f.size !== size || Math.abs(f.lastModified - time) > 1) return false;
+        return (size ? f.slice(0, 1) : f).arrayBuffer().then(() => true, () => false);
+    }));
+    return { read: files.length === known.length && same.every(Boolean), types: files.map((f) => f.type) };
+}"#;
+
+/// One more part of file `i`, kept as a blob: the browser holds it, not the
+/// page's memory.
+const UPLOAD_PART: &str = r#"function (i, part) {
+    const text = atob(part), bytes = new Uint8Array(text.length);
+    for (let k = 0; k < text.length; k++) bytes[k] = text.charCodeAt(k);
+    (this[i] ||= []).push(new Blob([bytes]));
+}"#;
+
+/// Make the files of their parts and give them to the field, as the file
+/// picker does: `input`, then `change`. Answers how many bytes it holds.
+const UPLOAD_GIVE: &str = r#"function (parts, files) {
+    if (!this.isConnected) throw new Error('upload: the field left the page while the files were being sent; run `ax` and try again');
+    const w = this.ownerDocument.defaultView, list = new w.DataTransfer();
+    files.forEach((f, i) => list.items.add(new w.File(parts[i] || [], f.name, { type: f.type, lastModified: f.time })));
+    this.files = list.files;
+    const size = [...this.files].reduce((sum, f) => sum + f.size, 0);
+    this.dispatchEvent(new w.Event('input', { bubbles: true, composed: true }));
+    this.dispatchEvent(new w.Event('change', { bubbles: true }));
+    return size;
+}"#;
+
+/// Bytes `at` to `ends` of an input's file, as base64; none when the browser
+/// can't read it.
+const BRING_PART: &str = r#"async function (at, ends) {
+    const reader = new FileReader(), file = this.files[0];
+    const url = await new Promise((done) => {
+        if (!file) return done('');
+        reader.onloadend = () => done(reader.result || '');
+        reader.readAsDataURL(file.slice(at, ends));
+    });
+    return url.slice(url.indexOf(',') + 1);
+}"#;
+
+/// A file on this machine that an `upload` hands over.
+#[derive(Clone)]
+struct Handed {
+    /// Where it is, and its name (a link's own, not that of the file it
+    /// leads to).
+    path: String,
+    name: String,
+    size: u64,
+    /// When it was last changed, in ms since 1970.
+    time: i64,
+    folder: bool,
+}
+
+impl Handed {
+    fn of(file: &str) -> Result<Self> {
+        let at = |e: std::io::Error| anyhow::anyhow!("upload: {file}: {e}");
+        let given = std::path::Path::new(file);
+        let path = match (given.parent(), given.file_name()) {
+            (Some(folder), Some(name)) if given.is_symlink() => {
+                let folder = if folder.as_os_str().is_empty() { std::path::Path::new(".") } else { folder };
+                std::fs::canonicalize(folder).map_err(at)?.join(name)
+            }
+            _ => std::fs::canonicalize(given).map_err(at)?,
+        };
+        let about = std::fs::metadata(&path).map_err(at)?;
+        let time = match about.modified().map_err(at)?.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => after.as_millis() as i64,
+            Err(before) => -(before.duration().as_millis() as i64),
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        Ok(Self { path: path.display().to_string(), name, size: about.len(), time, folder: about.is_dir() })
+    }
+
+    /// A file in this folder or below it, if one is soon found.
+    fn file_in(&self) -> Option<Self> {
+        let mut folders = vec![std::path::PathBuf::from(&self.path)];
+        for _ in 0..100 {
+            for entry in std::fs::read_dir(folders.pop()?).ok()?.flatten() {
+                let kind = entry.file_type().ok()?;
+                if kind.is_file() {
+                    return Self::of(&entry.path().display().to_string()).ok();
+                }
+                if kind.is_dir() {
+                    folders.push(entry.path());
+                }
+            }
+        }
+        None
+    }
+}
+
 /// The document a `--frame` chain (`#outer >> #inner`, each an iframe or
 /// frame by CSS in the document before) leads to, or null while it isn't
 /// there. A frame of another origin can't be entered from here: that is an
@@ -4320,7 +4482,7 @@ fn http_origin(url: &str) -> Option<String> {
 /// the page, with the code kept at the end for searching. `engine` names
 /// the browser that refused, where that is the meaning (Lightpanda answers
 /// with Chromium's codes too).
-fn net_error(code: &str, engine: &str) -> String {
+pub(crate) fn net_error(code: &str, engine: &str) -> String {
     let name = code.strip_prefix("net::").unwrap_or(code);
     let named: String;
     let meaning = match name {
@@ -4337,6 +4499,8 @@ fn net_error(code: &str, engine: &str) -> String {
             &named
         }
         "ERR_INVALID_AUTH_CREDENTIALS" => "the site asks for a name and password",
+        "ERR_PROXY_CONNECTION_FAILED" => "the proxy that leads out of here can't be reached",
+        "ERR_TUNNEL_CONNECTION_FAILED" => "the proxy that leads out of here did not let it through to that site",
         "ERR_HTTP_RESPONSE_CODE_FAILURE" => {
             named = format!(
                 "the server answered with an error status and no page; the tab now shows {engine}'s error page"
@@ -4541,6 +4705,9 @@ pub struct Page {
     pointer: Arc<std::sync::Mutex<Pointer>>,
     /// Set while the tab's last command timed out (see [`STALLED_WAIT`]).
     stalled: Arc<std::sync::atomic::AtomicBool>,
+    /// The navigation, by its generation, that a whole wait was in vain for
+    /// (see [`NOT_ANSWERED`]).
+    in_vain: Arc<std::sync::atomic::AtomicU64>,
     /// What each ref a snapshot printed was (see [`Page::refind`]).
     seen_refs: Arc<std::sync::Mutex<std::collections::HashMap<u64, SeenRef>>>,
     /// The change journal the last tree read armed (see [`JOURNAL_ARM`]):
@@ -4850,6 +5017,7 @@ impl Page {
             worlds: Default::default(),
             pointer: Default::default(),
             stalled: Default::default(),
+            in_vain: Default::default(),
             global: Default::default(),
             gel: Default::default(),
             document: Default::default(),
@@ -5033,6 +5201,37 @@ impl Page {
         .ok()
         .and_then(|r| r.pointer("/result/value").and_then(Value::as_bool))
         .unwrap_or(false)
+    }
+
+    /// Wait until the browser shows what the page has drawn, or for a
+    /// second at most. Two animation frames only say that the page has drawn
+    /// it: on a busy machine the picture comes later (with six browsers at
+    /// once, 5 of 90 recordings on Chrome 157 ended one change short). A
+    /// capture is answered from a picture that has all of it.
+    pub fn wait_shown(&self) {
+        // Chrome emulates for a capture under a device override, and no
+        // other may be asked for before that one is answered (see
+        // [`Self::screenshot_clip`]): not on a page that is too busy.
+        let emulated = self.metrics.load(std::sync::atomic::Ordering::Relaxed);
+        if !emulated || self.wait_frame(Duration::from_millis(250)) {
+            let _ = self.screenshot_as(Duration::from_secs(1), false, Some(1));
+        }
+    }
+
+    /// The browser counts the tab as hidden, and draws nothing of it: one
+    /// behind another, one in a minimized window, and on a Mac with several
+    /// windows the one in front, for a while after another was closed.
+    pub fn is_hidden(&self) -> bool {
+        self.evaluate("document.visibilityState", Duration::from_millis(250)).is_ok_and(|state| state == "hidden")
+    }
+
+    /// Have the tab drawn, hidden or not. Its page is told that it is
+    /// visible.
+    pub fn draw(&self) -> Drawn {
+        let drawn = Drawn { client: self.client.clone(), session_id: self.session_id.clone() };
+        let on = json!({ "enabled": true });
+        let _ = self.block_on(self.client.send_harmless(DRAW, on, Some(&self.session_id), CMD_TIMEOUT));
+        drawn
     }
 
     /// One turn of the page's event loop: a zero-delay timer queued now,
@@ -5345,10 +5544,27 @@ impl Page {
         .unwrap_or(false)
     }
 
-    /// The requests a read has given up on, each said once (see
-    /// [`Shared::given_up`]).
-    pub fn given_up(&self, placeholder: bool) -> Vec<(String, Duration)> {
-        self.shared.given_up(&self.session_id, placeholder, true)
+    /// The requests a read has given up on (see [`Shared::given_up`]).
+    pub fn given_up(&self, placeholder: bool, waited: Waited) -> Vec<(String, Duration)> {
+        self.shared.given_up(&self.session_id, placeholder, waited, true)
+    }
+
+    /// Wait for what the page draws of an answer that came when the wait was
+    /// over (after `since`), or that no wait counts: the rest of it, for a
+    /// second at most, and a moment to draw it. Returns how long that took,
+    /// zero when there was none.
+    pub fn late_answer(&self, since: Option<Instant>) -> Duration {
+        let started = Instant::now();
+        let mut waited = false;
+        loop {
+            let (coming, ended) = self.shared.late_answer(&self.session_id, since);
+            let left = ended.map_or(Duration::ZERO, |ended| PLACEHOLDER_DRAW.saturating_sub(ended.elapsed()));
+            if (!coming && left.is_zero()) || started.elapsed() >= Duration::from_secs(1) {
+                return if waited { started.elapsed() } else { Duration::ZERO };
+            }
+            waited = true;
+            std::thread::sleep(if coming { Duration::from_millis(5) } else { left });
+        }
     }
 
     /// For a page that shows now what it was loading: the browser's word that
@@ -5356,7 +5572,9 @@ impl Page {
     /// 100 ms.
     pub fn wait_answered(&self) {
         let until = Instant::now() + Duration::from_millis(100);
-        while Instant::now() < until && !self.shared.given_up(&self.session_id, false, false).is_empty() {
+        while Instant::now() < until
+            && !self.shared.given_up(&self.session_id, false, Waited::default(), false).is_empty()
+        {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -5645,10 +5863,20 @@ impl Page {
         self.shared.mark_network_synced(&self.session_id);
     }
 
-    fn send(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+    pub(crate) fn send(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        self.send_as(method, params, timeout, false)
+    }
+
+    /// A quick look at the page (see [`HELD_BACK`]).
+    fn glance(&self, params: Value, timeout: Duration) -> Result<Value> {
+        self.send_as("Runtime.evaluate", params, timeout, true)
+    }
+
+    fn send_as(&self, method: &str, params: Value, timeout: Duration, glance: bool) -> Result<Value> {
         use std::sync::atomic::Ordering;
+        self.can_ask(method)?;
         let timeout = if self.stalled.load(Ordering::SeqCst) { timeout.min(STALLED_WAIT) } else { timeout };
-        let res = self.send_once(method, params, timeout);
+        let res = self.send_once(method, params, timeout, glance);
         match &res {
             Ok(_) => {
                 self.stalled.store(false, Ordering::SeqCst);
@@ -5660,10 +5888,38 @@ impl Page {
         res
     }
 
+    /// Whether the browser asks the page nothing while the next one's site
+    /// has not answered, as Chrome does. The other engines may answer.
+    pub fn holds_back(&self) -> bool {
+        !self.shared.is_single_target() && !matches!(self.shared.engine_name(), "Moli" | "Obscura")
+    }
+
+    /// An error if the browser would hold `method` back until the site of the
+    /// next page answers, and a whole wait for that was in vain: said at
+    /// once, and the page that comes in the end doesn't get a script meant
+    /// for this one.
+    fn can_ask(&self, method: &str) -> Result<()> {
+        let asks_the_page = matches!(method, "Runtime.evaluate" | "Runtime.callFunctionOn" | "Memory.getDOMCounters")
+            || method.starts_with("Accessibility.")
+            || method.starts_with("DOM");
+        if asks_the_page && self.holds_back() && self.waited_in_vain() {
+            bail!("{NOT_ANSWERED}");
+        }
+        Ok(())
+    }
+
+    /// The tab still waits for the site of its next page, and a wait for that
+    /// ended at its limit.
+    pub fn waited_in_vain(&self) -> bool {
+        let nav = self.shared.nav_state(&self.session_id);
+        nav.awaited_since().is_some() && nav.generation == self.in_vain.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// [`Page::send`] for a large result read straight into the caller's
     /// types (see [`CdpClient::send_raw`]).
     fn send_raw(&self, method: &str, params: Value, timeout: Duration) -> Result<RawResult> {
         use std::sync::atomic::Ordering;
+        self.can_ask(method)?;
         let timeout = if self.stalled.load(Ordering::SeqCst) { timeout.min(STALLED_WAIT) } else { timeout };
         let res = self.block_on(self.client.send_raw(method, params, Some(&self.session_id), timeout));
         match &res {
@@ -5684,8 +5940,11 @@ impl Page {
         self.metrics.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn send_once(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+    fn send_once(&self, method: &str, params: Value, timeout: Duration, glance: bool) -> Result<Value> {
         if !matches!(method, "Runtime.evaluate" | "Runtime.callFunctionOn") {
+            if method.starts_with("Input.") {
+                self.shared.action_acts(&self.session_id);
+            }
             return self.block_on(self.client.send(method, params, Some(&self.session_id), timeout));
         }
         // A script still running in a document a navigation replaced is
@@ -5703,6 +5962,9 @@ impl Page {
                     r = &mut call => return r,
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {
                         let nav = self.shared.nav_state(&self.session_id);
+                        if glance && nav.awaited_since().is_some_and(|t| t.elapsed() >= HELD_BACK) {
+                            bail!("Inspected target navigated or closed: {NOT_ANSWERED}");
+                        }
                         if nav.generation > generation
                             && nav.committed_at.is_some_and(|t| t.elapsed() >= ABANDON_AFTER_COMMIT)
                         {
@@ -5809,7 +6071,8 @@ impl Page {
             read => return read,
         };
         let refused = self.is_loading() && asked.elapsed() < Duration::from_secs(2);
-        if super::client::session_gone(&e) || !(navigated_away(&e) || refused) {
+        let in_vain = format!("{e:#}").contains(NOT_ANSWERED);
+        if in_vain || super::client::session_gone(&e) || !(navigated_away(&e) || refused) {
             return Err(e);
         }
         self.flush_events(Duration::from_millis(100));
@@ -6207,19 +6470,16 @@ impl Page {
         self.block_on(async {
             let mut events = self.client.subscribe();
             let res = self.send_page_op("Page.navigate", json!({ "url": url }), timeout).await;
-            // Unanswered (a server that accepts and never responds): cancel
-            // that navigation, or the tab answers nothing while it is pending
-            // and every op after (the failure's screenshot, `url`, `ax`)
-            // waits its whole timeout too. Stalled if even that goes
-            // unanswered (see STALLED_WAIT).
             if res.as_ref().is_err_and(|e| format!("{e:#}").contains(super::client::NO_ANSWER)) {
-                let stop = self.client.send("Page.stopLoading", json!({}), Some(&self.session_id), STALLED_WAIT).await;
-                if stop.is_err() {
-                    self.stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(e) = self.no_answer(timeout).await {
+                    return Err(e);
                 }
             }
             let res = res?;
             if let Some(error) = res.get("errorText").and_then(Value::as_str) {
+                if let Some(loader) = res.get("loaderId").and_then(Value::as_str) {
+                    self.shared.nav_told(&self.session_id, loader);
+                }
                 bail!("{}", net_error(error, self.shared.engine_name()));
             }
             if wait == "commit" {
@@ -6239,45 +6499,33 @@ impl Page {
             } else {
                 "Page.loadEventFired"
             };
-            // Count load events only after OUR navigation committed (its
-            // frameNavigated carries the loaderId Page.navigate returned), so
-            // a late load event from the previous document can't end the wait.
-            let mut committed = false;
-            let pred = |method: &str, params: &Value| {
-                if method == "Page.frameNavigated" {
-                    let frame = params.get("frame").unwrap_or(&Value::Null);
-                    let main = frame.get("parentId").is_none();
-                    let ours = loader.is_empty()
-                        || frame.get("loaderId").and_then(Value::as_str) == Some(loader.as_str());
-                    if main && ours {
-                        committed = true;
-                    }
-                }
-                committed && method == want
-            };
-            self.wait_load(&mut events, timeout, pred, Loader::Is(&loader), want)
-            .await
-            .map_err(|e| {
-                or_gone(e, || anyhow::anyhow!(
+            self.wait_load(&mut events, timeout, Loader::Is(&loader), want).await.map_err(|e| match e {
+                NotLoaded::Never(e) => e,
+                NotLoaded::NoAnswer | NotLoaded::TimedOut => anyhow::anyhow!(
                     "timed out after {} ms waiting for {} of {url} (a slow subresource? try `goto --wait domcontentloaded`)",
                     timeout.as_millis(),
                     if wait == "domcontentloaded" { "DOMContentLoaded" } else { "load" }
-                ))
-            })?;
-            Ok(())
+                ),
+            })
         })
     }
 
-    /// Wait for an event of THIS tab's session satisfying `pred(method, params)`.
-    async fn wait_event(
-        &self,
-        events: &mut tokio::sync::broadcast::Receiver<Value>,
-        timeout: Duration,
-        mut pred: impl FnMut(&str, &Value) -> bool,
-    ) -> Result<()> {
-        tokio::time::timeout(timeout, self.next_event(events, &mut pred))
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out after {} ms", timeout.as_millis()))?
+    /// The site gave no answer (a server that accepts and never responds):
+    /// cancel what was asked of it, or the tab answers nothing while that is
+    /// pending and every op after (the failure's screenshot, `url`, `ax`)
+    /// waits its whole timeout too. The error to give; None if even this
+    /// goes unanswered: it is the browser that hangs (see STALLED_WAIT).
+    async fn no_answer(&self, waited: Duration) -> Option<anyhow::Error> {
+        let session = Some(self.session_id.as_str());
+        if self.client.send("Page.stopLoading", json!({}), session, STALLED_WAIT).await.is_err() {
+            self.stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+            return None;
+        }
+        Some(anyhow::anyhow!(
+            "no answer from the site within {} ms: the server may be stuck, or busy with another connection \
+             (--timeout-ms waits longer)",
+            waited.as_millis()
+        ))
     }
 
     /// The next event of this tab's session that `pred` accepts.
@@ -6309,61 +6557,105 @@ impl Page {
         }
     }
 
-    /// [`Page::wait_event`] for a load, and every 2 s a look at the page
-    /// itself: its main frame shows the document `loader` (any but `not`)
-    /// and has reached `want`. An event lost on the way (a lagging event
-    /// stream on a slow machine) then costs 2 s, not the whole timeout.
+    /// Wait until the document `loader` has reached `want` (its load, or
+    /// `DOMContentLoaded`), by `events`, which must be from before it was
+    /// asked for: a fast local page is there before the command that asked
+    /// is answered.
+    ///
+    /// Every 2 s, also a look at the page itself: an event lost on the way
+    /// (a lagging event stream on a slow machine) then costs 2 s, not the
+    /// whole timeout.
     async fn wait_load(
         &self,
         events: &mut tokio::sync::broadcast::Receiver<Value>,
         timeout: Duration,
-        mut pred: impl FnMut(&str, &Value) -> bool,
         loader: Loader<'_>,
         want: &str,
-    ) -> Result<()> {
+    ) -> Result<(), NotLoaded> {
         let end = Instant::now() + timeout;
+        // The main frame shows the document: a late load event of the one
+        // before it can't end the wait.
+        let (mut started, mut answered, mut shown) = (false, false, false);
+        let main = Some(self.target_id.as_str());
         loop {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                bail!("timed out after {} ms", timeout.as_millis());
+                return Err(if shown || answered { NotLoaded::TimedOut } else { NotLoaded::NoAnswer });
             }
-            if let Ok(done) = tokio::time::timeout(left.min(LOAD_LOOK), self.next_event(events, &mut pred)).await {
-                return done;
+            let (mut reached, mut asked, mut stopped) = (false, false, false);
+            let mut over = |method: &str, params: &Value| {
+                let text = |path: &str| params.pointer(path).and_then(Value::as_str);
+                match (method, &loader) {
+                    ("Page.frameNavigated", loader) if text("/frame/parentId").is_none() => {
+                        shown |=
+                            !matches!(loader, Loader::Is(id) if !id.is_empty() && text("/frame/loaderId") != Some(id));
+                    }
+                    ("Network.responseReceived", loader) if params["type"] == "Document" => {
+                        answered = true;
+                        // Chrome's headless shell shows what the proxy says as
+                        // if it were the page; a Chrome with windows fails.
+                        asked = matches!(loader, Loader::Is(id) if text("/loaderId") == Some(id))
+                            && params["response"]["status"] == PROXY_ASKS;
+                    }
+                    ("Page.frameStartedLoading", _) => started |= text("/frameId") == main,
+                    ("Page.frameStoppedLoading", _) => stopped = (shown || started) && text("/frameId") == main,
+                    _ => reached = shown && method == want,
+                }
+                reached || asked || stopped
+            };
+            match tokio::time::timeout(left.min(LOAD_LOOK), self.next_event(events, &mut over)).await {
+                Ok(Err(e)) => return Err(NotLoaded::Never(e)),
+                Ok(Ok(())) if reached => return Ok(()),
+                Ok(Ok(())) if asked => {
+                    let error = net_error("net::ERR_INVALID_AUTH_CREDENTIALS", self.shared.engine_name());
+                    return Err(NotLoaded::Never(anyhow::anyhow!(error)));
+                }
+                // The frame stopped loading before that: the page broke off,
+                // or it called `window.stop()` and is as it wants to be.
+                Ok(Ok(())) if shown => {
+                    self.shared.catch_up(&self.client, EVENTS_BY).await;
+                    if let Some(missing) = self.shared.nav_state(&self.session_id).missing {
+                        return Err(NotLoaded::Never(anyhow::anyhow!(missing.why(self.shared.engine_name()))));
+                    }
+                }
+                // Or no page came.
+                Ok(Ok(())) if matches!(loader, Loader::Not(old) if self.stays(old).await) => {
+                    return Err(NotLoaded::Never(anyhow::anyhow!(NO_PAGE)));
+                }
+                _ => {}
             }
-            if self.load_reached(&loader, want).await {
+            let left = end.saturating_duration_since(Instant::now());
+            if self.load_reached(&loader, want, left.clamp(EVENTS_BY, LOAD_LOOK)).await {
                 eprintln!("[page] {want} seen on the page itself, not by its event");
                 return Ok(());
             }
         }
     }
 
+    /// The tab shows the document `old`, and no other is on its way: Chrome
+    /// holds the question back while one is. A stop event alone may be that
+    /// of the old document, whose last picture came.
+    async fn stays(&self, old: &str) -> bool {
+        !old.is_empty() && self.main_loader(LOAD_LOOK).await.as_deref() == Some(old)
+    }
+
     /// The loader id of the main frame's document.
-    async fn main_loader(&self) -> Option<String> {
+    async fn main_loader(&self, max: Duration) -> Option<String> {
         let session = Some(self.session_id.as_str());
-        let tree = self.client.send("Page.getFrameTree", json!({}), session, LOAD_LOOK).await.ok()?;
+        let tree = self.client.send("Page.getFrameTree", json!({}), session, max).await.ok()?;
         tree.pointer("/frameTree/frame/loaderId").and_then(Value::as_str).map(str::to_string)
     }
 
     /// The main frame's document and how far it has loaded.
-    async fn main_document(&self) -> Option<(String, String)> {
-        let session = Some(self.session_id.as_str());
-        let loader = self.main_loader().await?;
-        let state = self
-            .client
-            .send(
-                "Runtime.evaluate",
-                json!({ "expression": "document.readyState", "returnByValue": true }),
-                session,
-                LOAD_LOOK,
-            )
-            .await
-            .ok()?;
-        let state = state.pointer("/result/value").and_then(Value::as_str)?.to_string();
-        Some((loader, state))
+    async fn main_document(&self, max: Duration) -> Option<(String, String)> {
+        let loader = self.main_loader(max).await?;
+        let state = json!({ "expression": "document.readyState", "returnByValue": true });
+        let state = self.client.send("Runtime.evaluate", state, Some(&self.session_id), max).await.ok()?;
+        Some((loader, state.pointer("/result/value").and_then(Value::as_str)?.to_string()))
     }
 
-    async fn load_reached(&self, loader: &Loader<'_>, want: &str) -> bool {
-        let Some((now, state)) = self.main_document().await else { return false };
+    async fn load_reached(&self, loader: &Loader<'_>, want: &str, max: Duration) -> bool {
+        let Some((now, state)) = self.main_document(max).await else { return false };
         let ours = match loader {
             Loader::Is(id) => id.is_empty() || now == *id,
             Loader::Not(old) => now != *old,
@@ -6389,18 +6681,40 @@ impl Page {
         };
         let id = entry.get("id").cloned().unwrap_or(Value::Null);
         self.block_on(async {
+            let before = self.main_loader(LOAD_LOOK).await.unwrap_or_default();
             let mut events = self.client.subscribe();
             self.client
                 .send("Page.navigateToHistoryEntry", json!({ "entryId": id }), Some(&self.session_id), timeout)
                 .await?;
             // Committed (cross-document, back/forward cache) or a
             // same-document history step: either way the URL has changed.
-            self.wait_event(&mut events, timeout, |method, params| match method {
-                "Page.frameNavigated" => params.get("frame").is_some_and(|f| f.get("parentId").is_none()),
-                "Page.navigatedWithinDocument" => true,
-                _ => false,
-            })
-            .await
+            let (mut started, moved) = (false, std::cell::Cell::new(false));
+            let main = self.target_id.as_str();
+            let mut over = |method: &str, params: &Value| match method {
+                "Page.frameNavigated" | "Page.navigatedWithinDocument" => {
+                    moved.set(params.pointer("/frame/parentId").is_none());
+                    moved.get()
+                }
+                "Page.frameStartedLoading" => {
+                    started |= params["frameId"] == main;
+                    false
+                }
+                _ => started && method == "Page.frameStoppedLoading" && params["frameId"] == main,
+            };
+            let end = Instant::now() + timeout;
+            loop {
+                let left = end.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(left, self.next_event(&mut events, &mut over)).await {
+                    Ok(Err(e)) => return Err(e),
+                    Ok(Ok(())) if moved.get() => return Ok(()),
+                    Ok(Ok(())) if self.stays(&before).await => bail!(NO_PAGE),
+                    Ok(Ok(())) => {}
+                    Err(_) => {
+                        let slow = || anyhow::anyhow!("timed out after {} ms", timeout.as_millis());
+                        return Err(self.no_answer(timeout).await.unwrap_or_else(slow));
+                    }
+                }
+            }
         })?;
         self.settle(timeout)
     }
@@ -6408,19 +6722,19 @@ impl Page {
     pub fn reload(&self, timeout: Duration) -> Result<()> {
         self.block_on(async {
             // The document before, so a look at the page can tell the new one.
-            let before = self.main_loader().await.unwrap_or_default();
+            let before = self.main_loader(LOAD_LOOK).await.unwrap_or_default();
             let mut events = self.client.subscribe();
             self.send_page_op("Page.reload", json!({}), timeout).await?;
-            let mut committed = false;
-            let pred = |method: &str, params: &Value| {
-                if method == "Page.frameNavigated" && params.get("frame").is_some_and(|f| f.get("parentId").is_none()) {
-                    committed = true;
-                }
-                committed && method == "Page.loadEventFired"
+            let slow = || {
+                let ms = timeout.as_millis();
+                anyhow::anyhow!("timed out after {ms} ms waiting for the page to load again (a slow subresource?)")
             };
-            self.wait_load(&mut events, timeout, pred, Loader::Not(&before), "Page.loadEventFired")
-                .await
-                .map_err(|e| or_gone(e, || anyhow::anyhow!("timed out waiting for reload")))
+            match self.wait_load(&mut events, timeout, Loader::Not(&before), "Page.loadEventFired").await {
+                Ok(()) => Ok(()),
+                Err(NotLoaded::Never(e)) => Err(e),
+                Err(NotLoaded::NoAnswer) => Err(self.no_answer(timeout).await.unwrap_or_else(slow)),
+                Err(NotLoaded::TimedOut) => Err(slow()),
+            }
         })
     }
 
@@ -6448,6 +6762,7 @@ impl Page {
         let timeout =
             if self.stalled.load(std::sync::atomic::Ordering::SeqCst) { timeout.min(STALLED_WAIT) } else { timeout };
         let end = Instant::now() + timeout;
+        self.in_vain.store(0, std::sync::atomic::Ordering::SeqCst);
         loop {
             let state = self.shared.nav_state(&self.session_id);
             // A request that never starts loading (cancelled, 204, download)
@@ -6464,6 +6779,7 @@ impl Page {
                 return Ok(());
             }
             if Instant::now() >= end {
+                self.in_vain.store(state.generation, std::sync::atomic::Ordering::SeqCst);
                 bail!("timed out after {} ms waiting for a navigation to finish", timeout.as_millis());
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -6543,20 +6859,37 @@ impl Page {
         }
     }
 
-    /// True while a navigation is requested or the document is still being
-    /// parsed (before DOMContentLoaded).
-    /// One round trip that runs nothing, on Lightpanda only. That engine
-    /// reports a navigation a script scheduled -- `location.href = ...` in a
-    /// click handler -- when it handles the next CDP message, so the events
-    /// trail the click's own reply, and a settle that looked right then found
-    /// nothing to wait for: the op returned the old page with `loading: true`.
-    /// This is that next message. Chrome reports them before the reply.
+    /// One turn of the engine's loop, on Lightpanda only. That engine starts
+    /// a navigation a script scheduled -- `location.href = ...` in a click
+    /// handler -- at the beginning of its next turn, so its events trail the
+    /// click's own reply, and a settle that looked right then found nothing to
+    /// wait for: the op returned the old page with `loading: true`.
+    /// The answer comes from a timer, because timers run only after that
+    /// start. A plain message can be answered in the same turn as the click
+    /// (a busy machine: 1 in 5 clicks). Chrome reports them before the reply.
     pub fn flush_events(&self, timeout: Duration) {
         if self.shared.is_single_target() {
-            let _ = self.send("Runtime.evaluate", json!({ "expression": "0", "returnByValue": true }), timeout);
+            // The engine's own timer, also where the page has put another in
+            // its place.
+            let turn =
+                "new Promise((r) => { (window.Window?.prototype?.setTimeout || setTimeout).call(window, r, 0); })";
+            let params = json!({ "expression": turn, "awaitPromise": true, "returnByValue": true });
+            let _ = self.send("Runtime.evaluate", params, timeout);
         }
     }
 
+    /// One turn of the page's loop, 100 ms at most: what it was about to
+    /// report is in the log then. After keys were typed Chrome holds back a
+    /// page's other work for some ms, and with it an error of the next
+    /// click's handler.
+    pub fn one_turn(&self) {
+        let turn = "new Promise((r) => { const c = new MessageChannel(); c.port1.onmessage = () => r(); c.port2.postMessage(0); })";
+        let params = json!({ "expression": turn, "awaitPromise": true, "returnByValue": true });
+        let _ = self.send("Runtime.evaluate", params, Duration::from_millis(100));
+    }
+
+    /// True while a navigation is requested or the document is still being
+    /// parsed (before DOMContentLoaded).
     pub fn is_loading(&self) -> bool {
         let state = self.shared.nav_state(&self.session_id);
         state.requested_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) || (state.loading && !state.dom_ready)
@@ -7485,14 +7818,13 @@ impl Page {
     /// Did the click on a link or a submit button plan a navigation (see
     /// `armNav` in CLICK_PREP)? Stops watching.
     fn nav_planned(&self, timeout: Duration) -> NavVerdict {
-        let read = self.send("Runtime.evaluate", json!({ "expression": NAV_READ, "returnByValue": true }), timeout);
+        let read = self.glance(json!({ "expression": NAV_READ, "returnByValue": true }), timeout);
         NavVerdict::from_page(read.ok().as_ref().and_then(|r| r.pointer("/result/value")))
     }
 
     /// Stop watching a click's effects (see [`Page::click_effect`]).
     fn drop_effects(&self, timeout: Duration) {
-        let _ = self.send(
-            "Runtime.evaluate",
+        let _ = self.glance(
             json!({
                 "expression": "window.__nvFx && window.__nvFx.check(true), window.__nvPath && window.__nvPath.end(), 0",
                 "returnByValue": true,
@@ -7558,34 +7890,28 @@ impl Page {
                 "[window.__nvSeen, window.__nvMissed, window.__nvOff && window.__nvOff(), {listened}{also}{tail_part}]"
             );
             let before = [self.client.commands_sent(), self.client.events_sent()];
-            let seen = self
-                .send(
-                    "Runtime.evaluate",
-                    json!({ "expression": expression, "includeCommandLineAPI": api, "returnByValue": true }),
-                    timeout,
-                )
-                .ok()
-                .map(|r| {
-                    let v = r.pointer("/result/value");
-                    if let Some(read) = v.and_then(|v| v.get(5)).filter(|t| tail.is_some() && t.is_array()) {
-                        let quiet = v.and_then(|v| v.get(6)).and_then(Value::as_bool) == Some(true);
-                        *self.tail_read.lock().unwrap() = Some((before, read.clone(), quiet));
+            let look = json!({ "expression": expression, "includeCommandLineAPI": api, "returnByValue": true });
+            let seen = self.glance(look, timeout).ok().map(|r| {
+                let v = r.pointer("/result/value");
+                if let Some(read) = v.and_then(|v| v.get(5)).filter(|t| tail.is_some() && t.is_array()) {
+                    let quiet = v.and_then(|v| v.get(6)).and_then(Value::as_bool) == Some(true);
+                    *self.tail_read.lock().unwrap() = Some((before, read.clone(), quiet));
+                }
+                if first {
+                    heard = v.and_then(|v| v.get(3)).and_then(Value::as_u64);
+                }
+                if let Some(read) = v.and_then(|v| v.get(4)).and_then(Value::as_array).filter(|_| more) {
+                    if nav {
+                        nav_read = Some(NavVerdict::from_page(read.first()));
                     }
-                    if first {
-                        heard = v.and_then(|v| v.get(3)).and_then(Value::as_u64);
+                    if effect {
+                        first_effect = read.get(1).cloned();
                     }
-                    if let Some(read) = v.and_then(|v| v.get(4)).and_then(Value::as_array).filter(|_| more) {
-                        if nav {
-                            nav_read = Some(NavVerdict::from_page(read.first()));
-                        }
-                        if effect {
-                            first_effect = read.get(1).cloned();
-                        }
-                    }
-                    missed = v.and_then(|v| v.get(1)).and_then(Value::as_str).map(str::to_string);
-                    off = v.and_then(|v| v.get(2)).and_then(Value::as_str).map(str::to_string);
-                    v.and_then(|v| v.get(0)).and_then(Value::as_u64)
-                });
+                }
+                missed = v.and_then(|v| v.get(1)).and_then(Value::as_str).map(str::to_string);
+                off = v.and_then(|v| v.get(2)).and_then(Value::as_str).map(str::to_string);
+                v.and_then(|v| v.get(0)).and_then(Value::as_u64)
+            });
             first = false;
             more = false;
             match seen {
@@ -7742,6 +8068,7 @@ impl Page {
             // dispatch before the press goes out: one wait for the three.
             let session = Some(self.session_id.as_str());
             let send = |params: Value| self.client.send("Input.dispatchMouseEvent", params, session, timeout);
+            self.shared.action_acts(&self.session_id);
             let (moved, pressed, released) = self.block_on(async {
                 tokio::join!(
                     send(event("mouseMoved", "none", 0)),
@@ -8552,42 +8879,225 @@ impl Page {
         Ok(secret)
     }
 
-    /// Set the files of an `<input type=file>`.
+    /// Set the files of an `<input type=file>`. The browser takes them from
+    /// this machine's disk by their path. One that can't read them there (in
+    /// the cloud, in a container, in a package that keeps to a folder of its
+    /// own) is sent what is in them.
     pub fn upload(&self, target: &Target, files: &[String], wait: Duration, timeout: Duration) -> Result<()> {
-        let files: Vec<String> = files
-            .iter()
-            .map(|f| {
-                std::fs::canonicalize(f)
-                    .map(|p| p.display().to_string())
-                    .map_err(|e| anyhow::anyhow!("upload: {f}: {e}"))
-            })
-            .collect::<Result<_>>()?;
-        let mut params = json!({ "files": files });
-        match target {
-            Target::Ref(node) => params["backendNodeId"] = json!(node),
+        let files: Vec<Handed> = files.iter().map(|f| Handed::of(f)).collect::<Result<_>>()?;
+        let result = self.hand_over(target, &files, wait, timeout);
+        for group in ["nv-upload", "nv-ref"] {
+            self.post("Runtime.releaseObjectGroup", json!({ "objectGroup": group }));
+        }
+        result
+    }
+
+    fn hand_over(&self, target: &Target, files: &[Handed], wait: Duration, timeout: Duration) -> Result<()> {
+        // The field, if it takes these files, as a remote object.
+        let folder = files.iter().find(|f| f.folder).map(|f| f.name.as_str());
+        let asked = [json!(files.len()), json!(folder)];
+        let field = match target {
+            Target::Ref(node) => {
+                let look = format!("function (...asked) {{ return ({UPLOAD_FIELD})(this, ...asked); }}");
+                self.call_on_ref(*node, &look, &asked, false, timeout)?.1.context(UPLOAD_GONE)?
+            }
             _ => {
-                // Find the element (auto-wait), keep it as a remote object.
                 let finder = finder_expr(target, wait_budget_ms(wait, timeout), "upload");
-                let res = self.send(
-                    "Runtime.evaluate",
-                    json!({ "expression": format!("(async () => {{ const el = await {finder}; return ({IDENTITY})(el); }})()"),
-                            "awaitPromise": true, "objectGroup": "nv-upload" }),
+                let [count, folder] = &asked;
+                self.kept(
+                    &format!("(async () => ({UPLOAD_FIELD})(await {finder}, {count}, {folder}))()"),
+                    None,
                     timeout,
-                )?;
-                if let Some(details) = res.get("exceptionDetails") {
-                    bail!("{}", exception_message(details));
-                }
-                let object =
-                    res.get("result").and_then(|r| r.get("objectId")).and_then(Value::as_str).ok_or_else(|| {
-                        anyhow::anyhow!("upload: the element is gone from the page; run `ax` for fresh refs")
-                    })?;
-                params["objectId"] = json!(object);
+                )?
+            }
+        };
+        let (read, types) = self.reads_files(files, timeout)?;
+        if !read {
+            return self.send_files(&field, files, &types);
+        }
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        self.send("DOM.setFileInputFiles", json!({ "files": paths, "objectId": field }), timeout)
+            .map_err(|e| anyhow::anyhow!("upload: {e:#}"))?;
+        Ok(())
+    }
+
+    /// Whether the browser reads these files where they are, and the type it
+    /// gives each, if it gives any. Asked on a file input that isn't in the
+    /// page, so the page hears nothing of it. For a path that isn't there,
+    /// Chrome makes a `File` too, of size 0 and with the time of now, and
+    /// the other engines refuse the command. Not every engine makes one of a
+    /// folder, so a file in it stands for it.
+    fn reads_files(&self, files: &[Handed], timeout: Duration) -> Result<(bool, Vec<String>)> {
+        let asked: Vec<Handed> =
+            files.iter().filter_map(|f| if f.folder { f.file_in() } else { Some(f.clone()) }).collect();
+        if asked.is_empty() {
+            return Ok((true, Vec::new()));
+        }
+        let paths: Vec<&str> = asked.iter().map(|f| f.path.as_str()).collect();
+        let input = match self.files_there(&paths, timeout).map_err(|e| format!("{e:#}")) {
+            Ok(input) => input,
+            // -32601: the browser has no such command, for no file.
+            Err(e) if e.contains("the browser refused DOM.setFileInputFiles") && !e.contains("-32601") => {
+                return Ok((false, Vec::new()));
+            }
+            Err(e) => bail!("upload: {e}"),
+        };
+        let known: Vec<Value> = asked.iter().map(|f| json!([f.size, f.time])).collect();
+        let seen = self.call_on(&input, UPLOAD_SEEN, json!([{ "value": known }]), timeout)?;
+        let types = seen["types"].as_array().into_iter().flatten();
+        Ok((seen["read"] == true, types.map(|t| t.as_str().unwrap_or_default().to_string()).collect()))
+    }
+
+    /// Give the field files made in the page of what is in ours: for a
+    /// browser that can't read them on this machine's disk.
+    fn send_files(&self, field: &str, files: &[Handed], types: &[String]) -> Result<()> {
+        if let Some(folder) = files.iter().find(|f| f.folder) {
+            bail!(
+                "upload: the browser can't read this machine's disk, and a folder can't be sent to it: {}",
+                folder.name
+            );
+        }
+        let size: u64 = files.iter().map(|f| f.size).sum();
+        if size > SEND_FILES_MAX {
+            let what = match files {
+                [one] => format!("{} ({} MB) is", one.name, size.div_ceil(1_000_000)),
+                _ => format!("these {} files ({} MB) are", files.len(), size.div_ceil(1_000_000)),
+            };
+            bail!(
+                "upload: the browser can't read this machine's disk, and {what} too much to send to it: \
+                 {} MB at most",
+                SEND_FILES_MAX / 1_000_000
+            );
+        }
+        // The parts wait in an array that only this call knows of.
+        let object = self.send(
+            "Runtime.callFunctionOn",
+            json!({ "objectId": field, "functionDeclaration": "function () { return []; }", "objectGroup": "nv-upload" }),
+            CMD_TIMEOUT,
+        )?;
+        let parts = object.pointer("/result/objectId").and_then(Value::as_str).unwrap_or_default().to_string();
+        for (i, f) in files.iter().enumerate() {
+            use base64::Engine as _;
+            use std::io::Read as _;
+            let at = |e: std::io::Error| anyhow::anyhow!("upload: {}: {e}", f.path);
+            let mut file = std::fs::File::open(&f.path).map_err(at)?;
+            let mut left = f.size;
+            while left > 0 {
+                // A file that has shrunk ends too early: that is an error.
+                let mut part = vec![0; left.min(SEND_FILES_PART as u64) as usize];
+                file.read_exact(&mut part).map_err(at)?;
+                left -= part.len() as u64;
+                let part = base64::engine::general_purpose::STANDARD.encode(&part);
+                self.call_on(&parts, UPLOAD_PART, json!([{ "value": i }, { "value": part }]), CMD_TIMEOUT)?;
             }
         }
-        let result = self.send("DOM.setFileInputFiles", params, timeout);
-        let _ = self.send("Runtime.releaseObjectGroup", json!({ "objectGroup": "nv-upload" }), timeout);
-        result.map_err(|e| anyhow::anyhow!("upload: {e:#} (is it an <input type=file>?)"))?;
+        let kind = |i: usize| match types.get(i) {
+            Some(told) if types.len() == files.len() => told,
+            _ => crate::http::media_type(&files[i].name).unwrap_or_default(),
+        };
+        let about: Vec<Value> =
+            files.iter().enumerate().map(|(i, f)| json!({ "name": f.name, "type": kind(i), "time": f.time })).collect();
+        let given =
+            self.call_on(field, UPLOAD_GIVE, json!([{ "objectId": parts }, { "value": about }]), CMD_TIMEOUT)?;
+        if given.as_u64() != Some(size) {
+            bail!("upload: the page didn't take the files (its field holds {given} bytes of {size})");
+        }
         Ok(())
+    }
+
+    /// A file input with files of the browser's own disk, as a remote object
+    /// of the group `nv-upload`. It is in no page, and in a world of
+    /// navigera's own where there is one, so the page can't look into them.
+    fn files_there(&self, paths: &[&str], timeout: Duration) -> Result<String> {
+        let world = self.send(
+            "Page.createIsolatedWorld",
+            json!({ "frameId": self.target_id, "worldName": "navigera" }),
+            timeout,
+        );
+        let world = world.ok().and_then(|w| w["executionContextId"].as_i64());
+        let input = self.kept(
+            "(() => { const i = document.createElementNS('http://www.w3.org/1999/xhtml', 'input'); \
+             i.type = 'file'; i.multiple = true; return i; })()",
+            world,
+            timeout,
+        )?;
+        self.send("DOM.setFileInputFiles", json!({ "files": paths, "objectId": input }), timeout)?;
+        Ok(input)
+    }
+
+    /// Whether the browser sees what is in `folder` on this machine.
+    pub fn sees_folder(&self, folder: &std::path::Path) -> Result<bool> {
+        let file = folder.join(format!(".navigera-{}", std::process::id()));
+        std::fs::write(&file, "?")?;
+        let sees = Handed::of(&file.display().to_string()).and_then(|f| self.reads_files(&[f], CMD_TIMEOUT));
+        let _ = std::fs::remove_file(&file);
+        self.post("Runtime.releaseObjectGroup", json!({ "objectGroup": "nv-upload" }));
+        Ok(sees?.0)
+    }
+
+    /// Copy a file of `size` bytes from the browser's disk, where it is
+    /// `there`, to `to` on this one.
+    pub fn bring_file(&self, there: &str, size: u64, to: &std::path::Path) -> Result<()> {
+        if size > SEND_FILES_MAX {
+            bail!(
+                "{} MB is too much to bring here ({} MB at most)",
+                size.div_ceil(1_000_000),
+                SEND_FILES_MAX / 1_000_000
+            );
+        }
+        let copy = || -> Result<()> {
+            use base64::Engine as _;
+            use std::io::Write as _;
+            let input = self.files_there(&[there], CMD_TIMEOUT)?;
+            let mut file = std::fs::File::create(to)?;
+            let mut at = 0;
+            while at < size {
+                let ends = (at + SEND_FILES_PART as u64).min(size);
+                let part =
+                    self.call_on(&input, BRING_PART, json!([{ "value": at }, { "value": ends }]), CMD_TIMEOUT)?;
+                let part = base64::engine::general_purpose::STANDARD.decode(part.as_str().unwrap_or_default())?;
+                if part.len() as u64 != ends - at {
+                    bail!("the browser can't read it");
+                }
+                file.write_all(&part)?;
+                at = ends;
+            }
+            Ok(())
+        };
+        let copied = copy();
+        self.post("Runtime.releaseObjectGroup", json!({ "objectGroup": "nv-upload" }));
+        if copied.is_err() {
+            let _ = std::fs::remove_file(to);
+        }
+        copied
+    }
+
+    /// Evaluate `expression` (in `world`, or the page's own) and keep what
+    /// it gives there, as a remote object of the group `nv-upload`.
+    fn kept(&self, expression: &str, world: Option<i64>, timeout: Duration) -> Result<String> {
+        let mut params = json!({ "expression": expression, "awaitPromise": true, "objectGroup": "nv-upload" });
+        if let Some(world) = world {
+            params["contextId"] = json!(world);
+        }
+        let res = self.send("Runtime.evaluate", params, timeout)?;
+        if let Some(details) = res.get("exceptionDetails") {
+            bail!("{}", exception_message(details));
+        }
+        let object = res.pointer("/result/objectId").and_then(Value::as_str);
+        object.map(str::to_string).ok_or_else(|| anyhow::anyhow!(UPLOAD_GONE))
+    }
+
+    /// Call `function` on a kept object; `args` as the protocol has them.
+    fn call_on(&self, object: &str, function: &str, args: Value, timeout: Duration) -> Result<Value> {
+        let res = self.send(
+            "Runtime.callFunctionOn",
+            json!({ "objectId": object, "functionDeclaration": function, "arguments": args, "returnByValue": true, "awaitPromise": true }),
+            timeout,
+        )?;
+        if let Some(details) = res.get("exceptionDetails") {
+            bail!("{}", exception_message(details));
+        }
+        Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
     }
 
     /// First matching element's textContent, if present.
@@ -10673,7 +11183,7 @@ impl Page {
         let started = std::time::Instant::now();
         if let Ok(Value::Array(found)) = self.evaluate_raw(&format!("({SHADOW_AX})({scope}, {frames})"), timeout) {
             let shadow = ax::render_shadow(&found);
-            if !shadow.is_empty() {
+            if !shadow.is_empty() && !ax::lists_all(&text, &found) {
                 if !text.ends_with('\n') {
                     text.push('\n');
                 }

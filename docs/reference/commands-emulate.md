@@ -29,7 +29,7 @@ $ navigera -s shop set device off
 | `set cpu 4` | A processor four times slower. `mid-tier` is 4, `low-end` is 6 |
 | `set offline on` | No network |
 | `set geo <lat> <lon>` | This place. `--accuracy <m>` sets how exact it is |
-| `set locale de-DE` | This language and number format |
+| `set locale de-DE` | This language and number format, also in what the page asks the server for |
 | `set timezone Europe/Berlin` | This time zone |
 | `set permissions grant camera` | A permission, with no question asked: `grant`, `deny` or `reset`. For geolocation, notifications, camera, microphone, clipboard and a few more |
 | `set headers 'Name: value'` | An extra header on every request |

@@ -15,7 +15,7 @@ navigera -s work start && navigera -s work goto https://shop.test/orders && navi
 ```
 
 `command not found`: stop and ask the user to install navigera from the
-project's install instructions (https://andrey-usa.github.io/navigera/),
+project's install instructions (https://navigera.dev/),
 then continue. This skill downloads nothing itself.
 
 `ax` prints the page as a tree. Act on the numbers in `[ref=N]`:
