@@ -6,11 +6,11 @@
 //! (`http://user:password@host:port`, percent-encoded) are sent as Basic
 //! auth and never shown: messages name the proxy by host and port.
 //!
-//! And whether Chrome itself goes through a proxy here ([`of_browser`]).
+//! And how Chrome itself gets out here ([`of_browser`]).
 
 use anyhow::{anyhow, bail, Result};
 
-use crate::domains::DomainPolicy;
+use crate::domains::{of_this_computer, DomainPolicy};
 
 /// The proxy curl would use for `host` over https (`secure`) or http, by
 /// the variable that set it: `(variable, url)`.
@@ -66,45 +66,190 @@ fn in_range(ip: std::net::IpAddr, net: std::net::IpAddr, bits: u32) -> bool {
     }
 }
 
-/// What sends a Chrome launched with `flags` through a proxy to the sites on
-/// `list`, if anything does: a flag, the environment (on Linux, as
-/// Chromium's `proxy_config_service_linux.cc` reads it) or the system's
-/// settings. A browser context closed to a list ([`crate::domains`]) goes
-/// straight to the listed names; where the network is only reached through a
-/// proxy that would cut it off, so there the list is held at the requests.
+/// How a Chrome gets to the sites on a list.
+#[derive(Debug, PartialEq)]
+pub enum Way {
+    /// Straight to them.
+    Straight,
+    /// Through proxies that navigera can speak to as well.
+    Through(Proxies),
+    /// Through one that it can't, or that only Chrome finds: where it is set.
+    Unknown(String),
+}
+
+/// How a Chrome launched with `flags` gets to the sites on `list`, or to any
+/// where there is none: what a flag says, or the environment (on Linux, as Chromium's
+/// `proxy_config_service_linux.cc` reads it), or the system's settings. A
+/// browser context closed to the list ([`crate::domains`]) goes straight to
+/// them, or through navigera ([`crate::relay`]) to the proxy; where that
+/// can't be done, the list is held at the requests.
 ///
 /// Not seen: a proxy the network announces (WPAD), and one an administrator
 /// sets by Chrome policy. `--proxy-server` in `NAVIGERA_EXTRA_FLAGS` names
 /// either, and a failed `goto` says so.
-pub fn of_browser(flags: &[String], list: &DomainPolicy) -> Option<String> {
-    let given = |name: &&str| {
-        flags.iter().any(|f| f.strip_prefix(*name).is_some_and(|rest| rest.is_empty() || rest.starts_with('=')))
+pub fn of_browser(flags: &[String], list: Option<&DomainPolicy>) -> Way {
+    let given = |name: &str| {
+        let values = flags.iter().rev().filter_map(|f| f.strip_prefix(name));
+        values.filter(|rest| rest.is_empty() || rest.starts_with('=')).map(|rest| rest.trim_start_matches('=')).next()
     };
-    if given(&"--no-proxy-server") {
-        return None;
+    let set = |flag: &str| Way::Unknown(format!("the browser has {flag}"));
+    if given("--no-proxy-server").is_some() {
+        return Way::Straight;
     }
-    if let Some(flag) = ["--proxy-server", "--proxy-pac-url", "--proxy-auto-detect"].iter().find(|f| given(f)) {
-        return Some(format!("the browser has {flag}"));
+    if let Some(flag) = ["--proxy-pac-url", "--proxy-auto-detect"].iter().find(|f| given(f).is_some()) {
+        return set(flag);
     }
-    if list.never_proxied("") {
-        return None;
+    let proxies = if let Some(url) = given("--proxy-server") {
+        // Its own list of names to go around it, in Chrome's own terms.
+        if given("--proxy-bypass-list").is_some() {
+            return set("--proxy-bypass-list");
+        }
+        let Read::Http(proxy) = Proxy::of_browser(url, "--proxy-server") else { return set("--proxy-server") };
+        Proxies { http: Some(proxy.clone()), secure: Some(proxy), skip: String::new() }
+    } else {
+        match system_proxy() {
+            Way::Through(proxies) => proxies,
+            Way::Unknown(why) if !list.is_some_and(|l| l.all_go_around(of_this_computer)) => {
+                return Way::Unknown(why);
+            }
+            _ => return Way::Straight,
+        }
+    };
+    if list.is_some_and(|l| l.all_go_around(|name| proxies.go_around(name))) {
+        return Way::Straight;
     }
-    system_proxy(list)
+    Way::Through(proxies)
 }
 
-/// The environment's proxy, or the desktop's.
-#[cfg(all(unix, not(target_os = "macos")))]
-fn system_proxy(list: &DomainPolicy) -> Option<String> {
-    let set = |name: &str| {
-        [name.to_string(), name.to_ascii_uppercase()]
-            .into_iter()
-            .find(|n| std::env::var(n).is_ok_and(|v| !v.trim().is_empty()))
+/// The proxies of a Chrome launched with `flags`, if the address of one has
+/// a login in it. Chrome leaves that out and asks its user, so that no page
+/// opens where there is none.
+pub fn with_a_login(flags: &[String]) -> Option<Proxies> {
+    let variable = |(name, value): (std::ffi::OsString, std::ffi::OsString)| {
+        name.to_string_lossy().to_ascii_lowercase().ends_with("_proxy") && value.to_string_lossy().contains('@')
     };
-    let named = ["all_proxy", "https_proxy", "http_proxy", "auto_proxy", "socks_server"].iter().find_map(|n| set(n));
-    let skip = set("no_proxy").and_then(|n| std::env::var(n).ok()).unwrap_or_default();
+    // Seldom: only then is the system asked, which takes a program of its own.
+    if !flags.iter().any(|f| f.starts_with("--proxy-server=") && f.contains('@')) && !std::env::vars_os().any(variable)
+    {
+        return None;
+    }
+    match of_browser(flags, None) {
+        Way::Through(proxies) if proxies.have_a_login() => Some(proxies),
+        _ => None,
+    }
+}
+
+/// `flag` as Chrome gets it: it takes no login in `--proxy-server`, and
+/// others on this computer can read its command line.
+pub fn without_login(flag: String) -> String {
+    const NAME: &str = "--proxy-server";
+    match flag.strip_prefix(NAME).and_then(|f| f.strip_prefix('=')).map(|url| Proxy::of_browser(url, NAME)) {
+        Some(Read::Http(proxy)) if proxy.auth.is_some() => format!("{NAME}=http://{}:{}", proxy.host, proxy.port),
+        _ => flag,
+    }
+}
+
+/// The proxies Chrome goes through, by what it opens.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Proxies {
+    /// Addresses with `http://`.
+    http: Option<Proxy>,
+    /// Those with `https://`, and WebSockets.
+    secure: Option<Proxy>,
+    /// `no_proxy`: the names that go around them.
+    skip: String,
+}
+
+impl Proxies {
+    /// Whether a name goes around every proxy: this computer's own, which
+    /// Chrome never sends to one, and those `no_proxy` exempts.
+    pub fn go_around(&self, name: &str) -> bool {
+        of_this_computer(name) || no_proxy(&self.skip, name)
+    }
+
+    /// The one on the way to a site, if any: `tunnel` for https and for
+    /// WebSockets of either kind. Chrome sends those through https's proxy,
+    /// and where there is none a WebSocket through http's.
+    pub fn to(&self, host: &str, port: u16, tunnel: bool) -> Option<&Proxy> {
+        if self.go_around(host) {
+            return None;
+        }
+        if tunnel {
+            return self.secure.as_ref().or(self.http.as_ref().filter(|_| port != 443));
+        }
+        self.http.as_ref()
+    }
+
+    /// Whether the address of one has a login in it.
+    pub fn have_a_login(&self) -> bool {
+        [&self.http, &self.secure].into_iter().flatten().any(|proxy| proxy.auth.is_some())
+    }
+}
+
+/// What a proxy's address says to Chrome.
+#[derive(Debug, PartialEq)]
+enum Read {
+    /// An HTTP proxy.
+    Http(Proxy),
+    /// A proxy of another kind (SOCKS, or one reached over TLS), or several.
+    Other,
+    /// Nothing: Chrome leaves such an address out.
+    Nothing,
+}
+
+/// The environment's proxies, or that the desktop names one.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn system_proxy() -> Way {
     match desktop_proxy() {
-        Some(on) => on.then(|| "the desktop's settings name a proxy".to_string()),
-        None => named.filter(|_| !list.never_proxied(&skip)).map(|name| format!("${name} names a proxy")),
+        Some(true) => Way::Unknown("the desktop's settings name a proxy".to_string()),
+        Some(false) => Way::Straight,
+        None => environment(&|name| std::env::var(name).ok()),
+    }
+}
+
+/// The environment as Chrome reads it: `auto_proxy`, then `all_proxy`, then
+/// one for each kind of address, then `socks_server`; each name in lower
+/// case first, then in capitals.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn environment(var: &dyn Fn(&str) -> Option<String>) -> Way {
+    const NAMES: [[&str; 2]; 5] = [
+        ["auto_proxy", "AUTO_PROXY"],
+        ["all_proxy", "ALL_PROXY"],
+        ["https_proxy", "HTTPS_PROXY"],
+        ["http_proxy", "HTTP_PROXY"],
+        ["socks_server", "SOCKS_SERVER"],
+    ];
+    let set = |[lower, upper]: [&'static str; 2]| {
+        [lower, upper].into_iter().find_map(|n| Some((n, var(n)?.trim().to_string())).filter(|(_, v)| !v.is_empty()))
+    };
+    let [auto, all, secure, http, socks] = NAMES.map(set);
+    let unknown = |name: &str| Way::Unknown(format!("${name} names a proxy"));
+    if let Some((name, _)) = auto {
+        return unknown(name);
+    }
+    let skip = set(["no_proxy", "NO_PROXY"]).map(|(_, list)| list).unwrap_or_default();
+    if let Some((name, url)) = all {
+        match Proxy::of_browser(&url, name) {
+            Read::Http(proxy) => {
+                return Way::Through(Proxies { http: Some(proxy.clone()), secure: Some(proxy), skip });
+            }
+            Read::Other => return unknown(name),
+            Read::Nothing => {}
+        }
+    }
+    let mut proxies = Proxies { http: None, secure: None, skip };
+    for (given, to) in [(secure, &mut proxies.secure), (http, &mut proxies.http)] {
+        let Some((name, url)) = given else { continue };
+        match Proxy::of_browser(&url, name) {
+            Read::Http(proxy) => *to = Some(proxy),
+            Read::Other => return unknown(name),
+            Read::Nothing => {}
+        }
+    }
+    match socks {
+        _ if proxies.http.is_some() || proxies.secure.is_some() => Way::Through(proxies),
+        Some((name, _)) => unknown(name),
+        None => Way::Straight,
     }
 }
 
@@ -135,9 +280,12 @@ fn kde_proxy(settings: &str) -> Option<bool> {
 }
 
 #[cfg(target_os = "macos")]
-fn system_proxy(_list: &DomainPolicy) -> Option<String> {
-    let out = std::process::Command::new("/usr/sbin/scutil").arg("--proxy").output().ok()?;
-    scutil_proxy(&String::from_utf8_lossy(&out.stdout)).then(|| "the system's settings name a proxy".to_string())
+fn system_proxy() -> Way {
+    let asked = std::process::Command::new("/usr/sbin/scutil").arg("--proxy").output();
+    match asked.is_ok_and(|out| scutil_proxy(&String::from_utf8_lossy(&out.stdout))) {
+        true => Way::Unknown("the system's settings name a proxy".to_string()),
+        false => Way::Straight,
+    }
 }
 
 /// Whether `scutil --proxy` lists a proxy that is on.
@@ -155,7 +303,7 @@ fn scutil_proxy(settings: &str) -> bool {
 /// settings automatically" alone doesn't count: Windows has it on for
 /// everyone, and most networks announce nothing.
 #[cfg(windows)]
-fn system_proxy(_list: &DomainPolicy) -> Option<String> {
+fn system_proxy() -> Way {
     use std::ffi::c_void;
     #[repr(C)]
     struct Settings {
@@ -179,7 +327,7 @@ fn system_proxy(_list: &DomainPolicy) -> Option<String> {
     // not used after.
     let named = unsafe {
         if WinHttpGetIEProxyConfigForCurrentUser(&mut settings) == 0 {
-            return None;
+            return Way::Straight;
         }
         let named = !settings.auto_config_url.is_null() || !settings.proxy.is_null();
         for text in [settings.auto_config_url, settings.proxy, settings.bypass] {
@@ -189,12 +337,15 @@ fn system_proxy(_list: &DomainPolicy) -> Option<String> {
         }
         named
     };
-    named.then(|| "the system's settings name a proxy".to_string())
+    match named {
+        true => Way::Unknown("the system's settings name a proxy".to_string()),
+        false => Way::Straight,
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
-fn system_proxy(_list: &DomainPolicy) -> Option<String> {
-    None
+fn system_proxy() -> Way {
+    Way::Straight
 }
 
 /// An HTTP proxy that tunnels with CONNECT.
@@ -205,7 +356,7 @@ pub struct Proxy {
     pub port: u16,
     /// `user:password`, decoded, then base64 for `Proxy-Authorization`.
     auth: Option<String>,
-    /// The variable it came from, for messages.
+    /// The variable or the flag it came from, for messages.
     from: &'static str,
 }
 
@@ -220,9 +371,30 @@ impl Proxy {
         }
     }
 
+    /// The same address as Chrome reads it in its flag and in the
+    /// environment.
+    fn of_browser(url: &str, from: &'static str) -> Read {
+        let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+        // `http=a;https=b`: one for each kind of address; `a,b`: one to go on
+        // with when the other fails. A login may have these characters.
+        let one_each = ["http=", "https=", "ftp=", "socks="].iter().any(|kind| url.starts_with(kind));
+        if one_each || rest.rsplit('@').next().is_some_and(|place| place.contains([';', '=', ','])) {
+            return Read::Other;
+        }
+        match scheme.to_ascii_lowercase().as_str() {
+            "http" => Proxy::read(url, from, 80).map_or(Read::Nothing, Read::Http),
+            "https" | "quic" | "socks" | "socks4" | "socks5" => Read::Other,
+            _ => Read::Nothing,
+        }
+    }
+
     /// `http://[user:password@]host[:port][/]` or `host[:port]`; curl's
     /// default port, 1080.
     pub fn parse(url: &str, from: &'static str) -> Result<Proxy> {
+        Proxy::read(url, from, 1080)
+    }
+
+    fn read(url: &str, from: &'static str, default_port: u16) -> Result<Proxy> {
         let rest = match url.split_once("://") {
             Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => rest,
             Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => bail!(
@@ -252,7 +424,7 @@ impl Proxy {
         }
         let port = match port {
             Some(p) => p.parse::<u16>().map_err(|_| anyhow!("${from}: the proxy's port is not a number"))?,
-            None => 1080,
+            None => default_port,
         };
         let auth = userinfo.map(|u| {
             use base64::Engine as _;
@@ -266,17 +438,26 @@ impl Proxy {
     /// How messages name it: `host:port (from $HTTPS_PROXY)`, never its
     /// credentials.
     pub fn shown(&self) -> String {
-        format!("{}:{} (from ${})", self.host, self.port, self.from)
+        let sign = if self.from.starts_with('-') { "" } else { "$" };
+        format!("{}:{} (from {sign}{})", self.host, self.port, self.from)
+    }
+
+    /// The login in its address, as `Proxy-Authorization: Basic` takes it.
+    pub fn login(&self) -> Option<&str> {
+        self.auth.as_deref()
+    }
+
+    /// A TCP connection to it.
+    pub async fn connect(&self) -> std::io::Result<tokio::net::TcpStream> {
+        let host = self.host.trim_start_matches('[').trim_end_matches(']');
+        tokio::net::TcpStream::connect((host, self.port)).await
     }
 
     /// A TCP connection through the proxy to `authority` (`host:port`), the
     /// proxy's answer read and checked, ready for TLS.
     pub async fn tunnel(&self, authority: &str) -> Result<tokio::net::TcpStream> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let host = self.host.trim_start_matches('[').trim_end_matches(']');
-        let mut stream = tokio::net::TcpStream::connect((host, self.port))
-            .await
-            .map_err(|e| anyhow!("the proxy {}: {e}", self.shown()))?;
+        let mut stream = self.connect().await.map_err(|e| anyhow!("the proxy {}: {e}", self.shown()))?;
         let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
         if let Some(auth) = &self.auth {
             request.push_str(&format!("Proxy-Authorization: Basic {auth}\r\n"));
@@ -300,17 +481,24 @@ impl Proxy {
         let head = String::from_utf8_lossy(&head);
         let status_line = head.lines().next().unwrap_or("").trim();
         let code = status_line.split_whitespace().nth(1).and_then(|c| c.parse::<u16>().ok()).unwrap_or(0);
-        match code {
-            200..=299 => Ok(stream),
-            407 if self.auth.is_some() => bail!(
-                "the proxy {} turned down the credentials in its URL ({status_line})",
-                self.shown()
+        if !(200..300).contains(&code) {
+            bail!("{}", self.no_tunnel(authority, status_line));
+        }
+        Ok(stream)
+    }
+
+    /// Why it opened no tunnel, by the first line of its answer.
+    pub fn no_tunnel(&self, authority: &str, answer: &str) -> String {
+        let (proxy, asks) = (self.shown(), answer.split_whitespace().nth(1) == Some("407"));
+        match answer {
+            "" => format!("the proxy {proxy} closed the connection before answering CONNECT {authority}"),
+            _ if asks && self.auth.is_some() => {
+                format!("the proxy {proxy} turned down the credentials in its URL ({answer})")
+            }
+            _ if asks => format!(
+                "the proxy {proxy} wants credentials ({answer}): put them in its URL, http://user:password@host:port (percent-encode an @ or : in them)"
             ),
-            407 => bail!(
-                "the proxy {} wants credentials ({status_line}): put them in its URL, http://user:password@host:port (percent-encode an @ or : in them)",
-                self.shown()
-            ),
-            _ => bail!("the proxy {} refused the tunnel to {authority}: {status_line}", self.shown()),
+            _ => format!("the proxy {proxy} refused the tunnel to {authority}: {answer}"),
         }
     }
 }
@@ -353,20 +541,37 @@ mod tests {
 
     #[test]
     fn the_browsers_proxy_is_seen_where_it_is_set() {
-        let flags = |f: &str| f.split_whitespace().map(str::to_string).collect::<Vec<_>>();
-        let own = DomainPolicy::parse("localhost,*.localhost,127.0.0.1,::1", false).unwrap();
-        // A proxy the user named is used for their own names too.
-        for f in ["--proxy-server=h:3128", "--proxy-pac-url=http://h/p.pac", "--proxy-auto-detect"] {
-            let name = f.split('=').next().unwrap();
-            assert_eq!(of_browser(&flags(f), &own), Some(format!("the browser has {name}")), "{f}");
+        let way = |flags: &str, list: &str| {
+            let flags: Vec<String> = flags.split_whitespace().map(str::to_string).collect();
+            of_browser(&flags, Some(&DomainPolicy::parse(list, false).unwrap()))
+        };
+        let (own, list) = ("localhost,*.localhost,127.0.0.1,::1", "localhost,api.example.com,*.corp.test");
+        for flag in ["--proxy-pac-url=http://h/p.pac", "--proxy-auto-detect"] {
+            let why = format!("the browser has {}", flag.split('=').next().unwrap());
+            assert_eq!(way(flag, own), Way::Unknown(why), "{flag}");
         }
-        assert_eq!(of_browser(&flags("--proxy-server=h:3128 --no-proxy-server"), &own), None);
-        assert_eq!(of_browser(&flags("--proxy-serverless"), &own), None);
+        let Way::Through(proxies) = way("--proxy-server=x:1 --proxy-server=h:3128", list) else { panic!() };
+        let shown = |p: Option<&Proxy>| p.map(Proxy::shown);
+        assert_eq!(shown(proxies.to("api.example.com", 443, true)).as_deref(), Some("h:3128 (from --proxy-server)"));
+        assert_eq!(shown(proxies.to("localhost", 443, true)), None);
+        // This computer's own names go around it, unless a flag says otherwise.
+        assert_eq!(way("--proxy-server=h:3128", own), Way::Straight);
+        let around = "--proxy-server=h:3128 --proxy-bypass-list=<-loopback>";
+        assert_eq!(way(around, own), Way::Unknown("the browser has --proxy-bypass-list".into()));
+        for other in ["socks5://h:1080", "https://h:443", "http=h:1;https=h:2", "h:1,h:2"] {
+            let said = way(&format!("--proxy-server={other}"), list);
+            assert_eq!(said, Way::Unknown("the browser has --proxy-server".into()), "{other}");
+        }
+        assert_eq!(way("--proxy-server=h:3128 --no-proxy-server", list), Way::Straight);
         // Nothing sends this computer's own names to the system's proxy.
-        assert_eq!(of_browser(&[], &own), None);
-        let list = DomainPolicy::parse("localhost,api.example.com,*.corp.test", false).unwrap();
-        assert!(!list.never_proxied("") && !list.never_proxied("example.com"));
-        assert!(list.never_proxied("example.com,.corp.test") && list.never_proxied("*"));
+        assert_eq!(way("--proxy-serverless", own), Way::Straight);
+
+        let list = DomainPolicy::parse(list, false).unwrap();
+        let around = |skip: &str| {
+            let proxies = Proxies { http: None, secure: None, skip: skip.into() };
+            list.all_go_around(|name| proxies.go_around(name))
+        };
+        assert!(!around("") && !around("example.com") && around("example.com,.corp.test") && around("*"));
 
         assert_eq!(kde_proxy("[Proxy Settings]\nProxyType=1\n"), Some(true));
         assert_eq!(kde_proxy("[Proxy Settings]\nProxyType=0\n"), Some(false));
@@ -376,6 +581,61 @@ mod tests {
         assert!(!scutil_proxy(off));
         assert!(scutil_proxy(&off.replace("HTTPEnable : 0", "HTTPEnable : 1\n  HTTPPort : 8888")));
         assert!(scutil_proxy("  ProxyAutoConfigEnable : 1"));
+    }
+
+    /// Chrome's own order and reading: `proxy_config_service_linux.cc`.
+    #[test]
+    fn the_environment_is_read_as_chrome_reads_it() {
+        let way = |set: &[(&str, &str)]| {
+            environment(&|name| set.iter().find(|(n, _)| *n == name).map(|(_, value)| value.to_string()))
+        };
+        // The proxy for http, for https, and for a WebSocket on port 80.
+        let to = |set: &[(&str, &str)], host: &str| match way(set) {
+            Way::Through(p) => [(80, false), (443, true), (80, true)].map(|(port, tunnel)| {
+                p.to(host, port, tunnel).map_or("-".into(), |p| format!("{}:{}", p.host, p.port))
+            }),
+            other => panic!("{set:?}: {other:?}"),
+        };
+        let (one, two) = (("https_proxy", "http://ann:pw@a:1"), ("HTTP_PROXY", "b"));
+        assert_eq!(to(&[one, two], "x.test"), ["b:80", "a:1", "a:1"]);
+        assert_eq!(to(&[one], "x.test"), ["-", "a:1", "a:1"], "http goes straight, as in Chrome");
+        assert_eq!(to(&[two], "x.test"), ["b:80", "-", "b:80"]);
+        assert_eq!(to(&[one, two, ("all_proxy", "[::1]")], "x.test"), ["[::1]:80"; 3]);
+        assert_eq!(to(&[one, ("https_proxy", ""), ("HTTPS_PROXY", "c:3")], "x.test"), ["-", "a:1", "a:1"]);
+        assert_eq!(to(&[one, two, ("no_proxy", ".corp.test, y.test")], "api.corp.test"), ["-"; 3]);
+        assert_eq!(to(&[one, two, ("no_proxy", ".corp.test, y.test")], "x.test"), ["b:80", "a:1", "a:1"]);
+        // A scheme that Chrome doesn't know is as good as none.
+        assert_eq!(to(&[one, ("ALL_PROXY", "socks5h://s:1080")], "x.test"), ["-", "a:1", "a:1"]);
+        // Characters that name several proxies in the flag, in a login.
+        let Way::Through(p) = way(&[("https_proxy", "http://ann:a=b;c,d@e:1")]) else { panic!() };
+        assert_eq!((p.secure.as_ref().unwrap().host.as_str(), p.have_a_login()), ("e", true));
+        for (name, value) in [
+            ("auto_proxy", "http://h/p.pac"),
+            ("all_proxy", "socks5://s:1080"),
+            ("HTTPS_PROXY", "https://h:443"),
+            ("http_proxy", "socks4://h"),
+            ("socks_server", "s:1080"),
+        ] {
+            assert_eq!(way(&[(name, value)]), Way::Unknown(format!("${name} names a proxy")), "{value}");
+        }
+        assert_eq!(way(&[("no_proxy", "x.test"), ("https_proxy", " ")]), Way::Straight);
+        assert_eq!(way(&[("all_proxy", "http://")]), Way::Straight);
+    }
+
+    #[test]
+    fn chromes_command_line_has_no_login() {
+        for (flag, given) in [
+            ("--proxy-server=http://ann:pw@h:3128", "--proxy-server=http://h:3128"),
+            ("--proxy-server=ann:pw@[::1]:3128/", "--proxy-server=http://[::1]:3128"),
+            ("--proxy-server=http://h:3128", "--proxy-server=http://h:3128"),
+            ("--proxy-server=socks5://h:1", "--proxy-server=socks5://h:1"),
+            ("--user-agent=a@b", "--user-agent=a@b"),
+        ] {
+            assert_eq!(without_login(flag.to_string()), given);
+        }
+        let flags = |f: &str| [f.to_string()];
+        assert!(with_a_login(&flags("--proxy-server=http://ann:pw@h:3128")).is_some());
+        assert!(with_a_login(&flags("--proxy-server=socks5://ann:pw@h:3128")).is_none());
     }
 
     #[test]

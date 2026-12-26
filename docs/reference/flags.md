@@ -63,6 +63,8 @@ An option on the command line wins over its variable. There is no config file.
 | `NAVIGERA_PROFILE_DIR` | Where temporary profiles go |
 | `NAVIGERA_SHARED_GRACE_S` | How long the shared browser stays after its last session (30 seconds) |
 
+On Linux, Chrome goes out through the proxy that `https_proxy` and `http_proxy` name, and straight to the sites in `no_proxy`. If the proxy wants a login, put the name and password in its address: `https_proxy=http://ada:secret@proxy.example.com:3128`. On macOS and Windows, Chrome uses the proxy you set in the system.
+
 ## MCP
 
 | Variable | What it does |

@@ -4456,6 +4456,8 @@ fn net_error(code: &str, engine: &str) -> String {
             &named
         }
         "ERR_INVALID_AUTH_CREDENTIALS" => "the site asks for a name and password",
+        "ERR_PROXY_CONNECTION_FAILED" => "the proxy that leads out of here can't be reached",
+        "ERR_TUNNEL_CONNECTION_FAILED" => "the proxy that leads out of here did not let it through to that site",
         "ERR_HTTP_RESPONSE_CODE_FAILURE" => {
             named = format!(
                 "the server answered with an error status and no page; the tab now shows {engine}'s error page"

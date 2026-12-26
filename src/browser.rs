@@ -16,6 +16,8 @@ use crate::cdp::{
     SIDE_EFFECTS_RUN,
 };
 use crate::domains::{DomainPolicy, Hold};
+use crate::proxy::Way;
+use crate::relay::Relay;
 use crate::signin::{Asks, Login};
 
 /// Tokio runtime for the CDP engine: 2 workers is plenty for a sequential
@@ -958,7 +960,7 @@ fn launch_chrome(
             &LaunchOptions {
                 exe: exe.clone(),
                 headless,
-                chrome_flags: flags,
+                chrome_flags: flags.into_iter().map(crate::proxy::without_login).collect(),
                 debugging_port: None,
                 pipe: transport == "pipe",
                 pipe_codec,
@@ -1026,12 +1028,29 @@ pub fn launch_host(
     Ok((runtime, browser))
 }
 
-/// How a strict list is held to in a Chrome of navigera's own.
-fn hold(list: &DomainPolicy, headless: bool) -> Hold {
-    match crate::proxy::of_browser(&launch_flags(headless, true), list) {
-        None => Hold::Network,
-        Some(why) => Hold::Requests(why),
-    }
+/// How a strict list is held to in a Chrome of navigera's own, and the way
+/// out through navigera ([`crate::relay`]) for a session that needs one.
+fn hold(
+    list: Option<&DomainPolicy>,
+    runtime: &tokio::runtime::Handle,
+) -> Result<(Hold, Option<std::sync::Arc<Relay>>)> {
+    let flags = chrome_flags();
+    let (proxies, hold) = match list {
+        None => (crate::proxy::with_a_login(&flags), Hold::Network),
+        Some(_) => match crate::proxy::of_browser(&flags, list) {
+            Way::Straight => (None, Hold::Network),
+            Way::Through(proxies) => (Some(proxies), Hold::Network),
+            Way::Unknown(why) => (None, Hold::Requests(why)),
+        },
+    };
+    let relay = proxies.map(|proxies| Relay::open(runtime, list, proxies)).transpose()?;
+    Ok((hold, relay.map(std::sync::Arc::new)))
+}
+
+/// The network settings that a session's browser context is made with, if
+/// it needs any: closed to `list`, or a way out of its own.
+fn context_params(list: Option<&DomainPolicy>, relay: Option<&Relay>) -> Option<serde_json::Value> {
+    relay.map(Relay::context_params).or_else(|| list.map(DomainPolicy::closed_context))
 }
 
 /// How it is held to in any other browser, whose network settings are not
@@ -1219,6 +1238,8 @@ pub struct BrowserSession {
     /// one: its contexts are closed to the list, or only its requests are
     /// checked.
     hold: Hold,
+    /// The way out through navigera, where the session needs one.
+    relay: Option<std::sync::Arc<Relay>>,
     /// False for a session `fork` made: closing it closes its context, not
     /// the browser.
     owner: bool,
@@ -1289,19 +1310,17 @@ impl BrowserSession {
             launch_chrome(&handle, headless, only.is_some(), executable, &transport, pipe_codec())?
         };
         crate::timing::record("browser_up", launch_started);
-        let hold = match only {
-            Some(list) if server.is_none() => hold(list, headless),
-            _ => hold_requests("this engine"),
+        let (hold, relay) = match server {
+            None => hold(only, &handle)?,
+            Some(_) => (hold_requests("this engine"), None),
         };
         let page_started = std::time::Instant::now();
         let (context, page) = if lightpanda {
             (None, browser.new_page_lightpanda(Some("about:blank"))?)
         } else {
             let first = || -> Result<(Option<String>, Page)> {
-                let context = match only.filter(|_| hold == Hold::Network) {
-                    Some(list) => Some(browser.create_context(Some(list))?),
-                    None => None,
-                };
+                let params = context_params(only.filter(|_| hold == Hold::Network), relay.as_deref());
+                let context = params.map(|params| browser.create_context(params)).transpose()?;
                 let page = browser.new_page_with(Some("about:blank"), false, context.as_deref())?;
                 Ok((context, page))
             };
@@ -1331,6 +1350,7 @@ impl BrowserSession {
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             context,
             hold,
+            relay,
             owner: true,
             shared: false,
             attached: false,
@@ -1412,9 +1432,10 @@ impl BrowserSession {
         // Other sessions' tabs are in this browser too: popups and closed
         // tabs count only when they are this session's (as for a fork).
         browser.shared().forked.store(true, std::sync::atomic::Ordering::Relaxed);
-        let hold = only.map_or(Hold::Network, |list| hold(list, headless));
+        let (hold, relay) = hold(only, &handle)?;
+        let params = context_params(only.filter(|_| hold == Hold::Network), relay.as_deref());
         let context = browser
-            .create_context(only.filter(|_| hold == Hold::Network))
+            .create_context(params.unwrap_or_else(|| serde_json::json!({})))
             .context("a browser context on the shared browser")?;
         if let Ok(dir) = download_dir() {
             let _ = browser.enable_downloads_in(Some(&dir), Some(&context));
@@ -1436,6 +1457,7 @@ impl BrowserSession {
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             context: Some(context),
             hold,
+            relay,
             owner: false,
             shared: true,
             attached: false,
@@ -1632,6 +1654,7 @@ impl BrowserSession {
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             context: None,
             hold: hold_requests(if profile_dir.is_some() { "a profile's browser" } else { "your own browser" }),
+            relay: None,
             owner: true,
             shared: false,
             attached: true,
@@ -1759,6 +1782,7 @@ impl BrowserSession {
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             context: None,
             hold: hold_requests("an Electron app"),
+            relay: None,
             owner: true,
             shared: false,
             attached: false,
@@ -2047,6 +2071,10 @@ impl BrowserSession {
         self.browser.caught_up();
         let timeout = self.timeout(None);
         let only = self.closed_to().filter(|_| !all);
+        let relay = match all && self.hold == Hold::Network {
+            true => hold(None, self.browser.handle())?.1,
+            false => self.relay.clone(),
+        };
         // In a browser navigera started, the old tabs and their context go
         // before the new ones start, as a test runner ends one test's
         // context before the next test's. The other way round, both tabs'
@@ -2065,7 +2093,8 @@ impl BrowserSession {
                 let _ = self.browser.dispose_context(old);
             }
         }
-        let made = self.browser.create_context(only.as_ref()).and_then(|context| {
+        let params = context_params(only.as_ref(), relay.as_deref()).unwrap_or_else(|| serde_json::json!({}));
+        let made = self.browser.create_context(params).and_then(|context| {
             if all {
                 self.downloads_dir = None;
             }
@@ -2120,6 +2149,7 @@ impl BrowserSession {
         if all {
             self.passkeys = Default::default();
         }
+        self.relay = relay;
         self.passkeys.ids.clear();
         self.apply_passkeys(&page, &[]);
         if !close_first {
@@ -2167,7 +2197,8 @@ impl BrowserSession {
             bail!("the lightpanda engine has one context per process: start another session instead");
         }
         self.browser.shared().forked.store(true, std::sync::atomic::Ordering::Relaxed);
-        let context = self.browser.create_context(self.closed_to().as_ref())?;
+        let params = context_params(self.closed_to().as_ref(), self.relay.as_deref());
+        let context = self.browser.create_context(params.unwrap_or_else(|| serde_json::json!({})))?;
         let dir = if self.attached && self.profile_dir.is_none() { None } else { download_dir().ok() };
         let _ = self.browser.enable_downloads_in(dir.as_deref(), Some(&context));
         let page = self.browser.new_page_with(Some("about:blank"), false, Some(&context))?;
@@ -2204,6 +2235,7 @@ impl BrowserSession {
             published: Default::default(),
             context: Some(context),
             hold: self.hold.clone(),
+            relay: self.relay.clone(),
             owner: false,
             shared: self.shared,
             _runtime: std::sync::Arc::clone(&self._runtime),
@@ -4466,6 +4498,15 @@ impl BrowserSession {
         logins.get(&self.scope()).is_some_and(|s| s.refused(shared.asks(), page))
     }
 
+    /// What to do when the proxy on the way out wants a login.
+    fn proxy_asks(&self) -> String {
+        let how = match self.attached {
+            true => "`set credentials <user> <password>`, then `goto` the page again",
+            false => "put them in its address, http://user:password@host:port, and start the session again",
+        };
+        format!("the proxy asks for a name and password: {how}")
+    }
+
     /// Current page URL.
     pub fn url(&self) -> String {
         self.active_tab().url(self.timeout(None)).unwrap_or_default()
@@ -4511,6 +4552,9 @@ impl BrowserSession {
                     let documents =
                         || self.requests(false).into_iter().filter(|r| r.n > requests_before && r.kind == "Document");
                     let status = || documents().filter_map(|r| r.status).next_back();
+                    // Where a redirect led, perhaps.
+                    let at = || documents().next_back().map_or_else(|| url.to_string(), |r| r.url);
+                    let unproxied = || self.relay.as_ref()?.failed_since(nav_started, &at());
                     if msg.contains("ERR_HTTP_RESPONSE_CODE_FAILURE") {
                         if let Some(code) = status() {
                             bail!(
@@ -4541,8 +4585,11 @@ impl BrowserSession {
                         }
                     }
                     if msg.contains("ERR_INVALID_AUTH_CREDENTIALS") {
-                        // Where a redirect led, perhaps.
-                        let at = documents().next_back().map_or_else(|| url.to_string(), |r| r.url);
+                        if status() == Some(407) {
+                            let why = unproxied().unwrap_or_else(|| self.proxy_asks());
+                            bail!("{why} (net::ERR_INVALID_AUTH_CREDENTIALS)");
+                        }
+                        let at = at();
                         if self.login_refused(&at) {
                             bail!("the site refused the name and password given (net::ERR_INVALID_AUTH_CREDENTIALS)");
                         }
@@ -4573,7 +4620,13 @@ impl BrowserSession {
                         std::thread::sleep(Duration::from_millis(500 * attempt as u64));
                         continue;
                     }
-                    if let Some(hint) = self.allow_policy().and_then(|list| list.hint(url, &msg)) {
+                    if let Some(why) = unproxied() {
+                        match msg.rfind("(net::") {
+                            Some(code) => bail!("{why} {}", &msg[code..]),
+                            None => bail!("{msg}; {why}"),
+                        }
+                    }
+                    if let Some(hint) = self.allow_policy().and_then(|l| l.hint(url, &msg, self.relay.is_some())) {
                         bail!("{msg}; {hint}");
                     }
                     return Err(e);

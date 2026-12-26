@@ -8,6 +8,7 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 - A key in the path of a cloud browser's address, as in `wss://browser.example.com/KEY/session`, was printed by `start`, `status` and errors, and kept in the session's files. It no longer is. Neither is a key in an address with a slip in it, such as a missing `wss://`.
 - A hostile browser that you attached to could name a download so that another file of yours was moved into your download folder. No such name leads out of the folder now.
+- `--allow-domains` covers everything a page sends behind a proxy too, as in most sandboxes for agents. Until now it covered only the pages and what they load there. On Linux navigera finds the proxy by itself, elsewhere [you name it](https://navigera.dev/guides/allow-domains.html#behind-a-proxy).
 
 ### Added
 
@@ -17,6 +18,7 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ### Fixed
 
+- Behind a proxy that wants a login, no page opened, and the error said that the site asked for it. navigera now gives the proxy the name and password in its address, as in `https_proxy=http://ada:secret@proxy.example.com:3128`. When a proxy wants a login or refuses a site, the error says so.
 - One request that took over 3 seconds made navigera ignore its address for the rest of the session. A site that gets all its data from one address, as with GraphQL, was then read before the data came, and nothing said so. Slow data is waited for each time now.
 - A click or `ax` could show a page without its data and not say so: when the data came just as the wait ended, when one slow request followed another, and on the second read. The output now names the request that is still open each time.
 - Only the first save to an address was waited for when the server answers saves with no content. Every `PUT`, `PATCH` and `DELETE` is now, and every `POST` that a click sends to the page's own site.

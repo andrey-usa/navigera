@@ -29,15 +29,27 @@ To set it for every session, use `NAVIGERA_ALLOW_DOMAINS`. The [MCP server](../a
 ## What you may notice
 
 - Video and voice calls (WebRTC) seldom connect. Chrome can't hold their usual route to a list, so navigera turns that route off.
-- In the page's console, a refused WebSocket reads `net::ERR_PROXY_CONNECTION_FAILED`.
+- In the page's console, a refused WebSocket reads `net::ERR_PROXY_CONNECTION_FAILED`, or `net::ERR_TUNNEL_CONNECTION_FAILED` behind a proxy.
 - Sessions with a list share a browser of their own, next to the one your other sessions share.
+
+## Behind a proxy
+
+Many sandboxes and company networks let you out through a proxy only. On Linux, navigera finds it where Chrome does: in `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy`, in small letters or capitals. The list covers everything there too, because only its sites get through to the proxy.
+
+If your proxy is set another way, name it when you start:
+
+```sh
+NAVIGERA_EXTRA_FLAGS=--proxy-server=proxy.example.com:3128 navigera start --allow-domains shop.example
+```
+
+It has to be an HTTP proxy. If it wants a login, put the name and password in its address, as in `http://ada:secret@proxy.example.com:3128`. With a SOCKS proxy or a PAC script, or one that you set in macOS, Windows or your desktop and don't name here, the list covers less.
 
 ## Where it covers less
 
 | Browser | What the list covers |
 |---|---|
 | A Chrome that navigera starts | Everything a page sends |
-| The same, on a network that needs a proxy | The pages, and what they load |
+| The same, with [a proxy that navigera can't go through](#behind-a-proxy) | The pages, and what they load |
 | [Your own browser](your-browser.md), a profile, an Electron app | The pages, and what they load |
 | [Lightpanda](../concepts/lightpanda.md#with-an-allowlist), [Moli](../concepts/obscura-moli.md#moli) | The pages, and most of what they load |
 | Firefox, Safari, Obscura | They take no list yet: `start` stops with an error |

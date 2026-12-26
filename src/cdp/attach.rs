@@ -419,7 +419,7 @@ fn start_profile_browser(
     if let Ok(extra) = std::env::var("NAVIGERA_EXTRA_FLAGS") {
         more.extend(extra.split_whitespace().map(str::to_string));
     }
-    cmd.args(crate::browser::merge_feature_flags(more));
+    cmd.args(crate::browser::merge_feature_flags(more).into_iter().map(crate::proxy::without_login));
     let log = dir.join("navigera-browser.log");
     let stderr = std::fs::File::create(&log).map(Stdio::from).unwrap_or_else(|_| Stdio::null());
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr);
