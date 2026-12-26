@@ -83,7 +83,7 @@ pub struct Frame {
 /// frames.
 struct Tab {
     session_id: String,
-    /// Its first frame is there, or none will come.
+    /// Its first frame is there.
     first: Option<oneshot::Receiver<()>>,
     /// Chrome says it can be seen: one behind another draws nothing.
     visible: Arc<AtomicBool>,
@@ -268,7 +268,7 @@ fn is_frame_name(name: &str) -> bool {
 /// The task that writes one tab's frames: each one becomes the next file,
 /// and is acknowledged. Chrome drops what the page draws while too many wait
 /// for that, so nothing here waits for an answer. `is_in` says that the first
-/// frame is there, or that none will come.
+/// frame is there.
 #[allow(clippy::too_many_arguments)]
 async fn write_frames(
     client: CdpClient,
@@ -284,19 +284,18 @@ async fn write_frames(
     let mut is_in = Some(is_in);
     while let Some(event) = rx.recv().await {
         let p = &event["params"];
-        // `Page.screencastVisibilityChanged`, which each start sends too.
+        // `Page.screencastVisibilityChanged`, which each start sends too. A
+        // tab that can't be seen has a frame to send all the same, its last
+        // one, right after; so has one that is still coming to the front.
         if let Some(seen) = p["visible"].as_bool() {
             visible.store(seen, Ordering::Relaxed);
-            if seen {
-                continue;
-            }
-        } else {
-            if let Err(e) = save_frame(p, &dir, started, &frames) {
-                error.lock().unwrap().get_or_insert(format!("{e:#}"));
-            }
-            if let Some(ack) = p.get("sessionId").and_then(Value::as_i64) {
-                client.post_harmless("Page.screencastFrameAck", json!({ "sessionId": ack }), Some(&session_id));
-            }
+            continue;
+        }
+        if let Err(e) = save_frame(p, &dir, started, &frames) {
+            error.lock().unwrap().get_or_insert(format!("{e:#}"));
+        }
+        if let Some(ack) = p.get("sessionId").and_then(Value::as_i64) {
+            client.post_harmless("Page.screencastFrameAck", json!({ "sessionId": ack }), Some(&session_id));
         }
         if let Some(is_in) = is_in.take() {
             let _ = is_in.send(());

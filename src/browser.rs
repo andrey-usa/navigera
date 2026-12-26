@@ -3652,6 +3652,8 @@ impl BrowserSession {
             bail!("screencast: already recording into {}; `screencast stop` first", r.dir().display());
         }
         let page = self.active_tab();
+        // It begins with what the command before it did.
+        page.wait_shown();
         let r = crate::screencast::Recording::start(page.runtime(), page.client(), page.session_id(), dir, opts)?;
         *slot = Some(r);
         Ok(serde_json::json!({ "screencast": dir.display().to_string(), "recording": self.url() }))
@@ -3663,7 +3665,7 @@ impl BrowserSession {
         let mut slot = self.screencast.lock().unwrap_or_else(|e| e.into_inner());
         let Some(r) = slot.as_mut() else { return };
         let Some(page) = self.pages.iter().find(|p| r.sees() == Some(p.session_id())) else { return };
-        page.wait_frame(Duration::from_millis(250));
+        page.wait_shown();
         r.look();
     }
 

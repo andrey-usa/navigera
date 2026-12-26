@@ -1794,8 +1794,8 @@ fn a_screencast_has_what_the_first_command_found_and_the_last_one_did() {
             a.ok(&["tab-close"]);
         }
         let after = record(&format!("still{round}"), &[]);
-        assert_eq!(after.len(), 1);
-        assert_ne!(after, shown, "the key changed the page");
+        assert_eq!(after.len(), 1, "round {round}: a still page is one picture");
+        assert_ne!(after, shown, "round {round}: the key changed the page");
         assert_eq!(got[0], shown[0], "round {round}: what the page showed before");
         let did = if moves { got.contains(&after[0]) } else { got.last() == after.last() };
         assert!(did, "round {round}: what the key did isn't in the {} pictures", got.len());

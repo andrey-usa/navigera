@@ -5188,6 +5188,21 @@ impl Page {
         .unwrap_or(false)
     }
 
+    /// Wait until the browser shows what the page has drawn, or for a
+    /// second at most. Two animation frames only say that the page has drawn
+    /// it: on a busy machine the picture comes later (with six browsers at
+    /// once, 5 of 90 recordings on Chrome 157 ended one change short). A
+    /// capture is answered from a picture that has all of it.
+    pub fn wait_shown(&self) {
+        // Chrome emulates for a capture under a device override, and no
+        // other may be asked for before that one is answered (see
+        // [`Self::screenshot_clip`]): not on a page that is too busy.
+        let emulated = self.metrics.load(std::sync::atomic::Ordering::Relaxed);
+        if !emulated || self.wait_frame(Duration::from_millis(250)) {
+            let _ = self.screenshot_as(Duration::from_secs(1), false, Some(1));
+        }
+    }
+
     /// One turn of the page's event loop: a zero-delay timer queued now,
     /// awaited. By its answer the handlers an action ran, their microtasks
     /// (framework re-renders) and the zero-delay timers they queued have

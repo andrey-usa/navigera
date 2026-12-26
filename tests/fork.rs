@@ -188,8 +188,10 @@ fn each_session_records_its_own_tab() {
         ends.push((picture(1), picture(frames)));
     }
     // The first tab went from colour 0 to 4, the second from 1 to 3.
-    let all = [&ends[0].0, &ends[1].0, &ends[1].1, &ends[0].1];
-    assert!(all.windows(2).all(|two| two[0] != two[1]), "four colours");
+    let all = [("0 begins", &ends[0].0), ("1 begins", &ends[1].0), ("1 ends", &ends[1].1), ("0 ends", &ends[0].1)];
+    for two in all.windows(2) {
+        assert!(two[0].1 != two[1].1, "{} and {} with the same picture", two[0].0, two[1].0);
+    }
     owner.session().close();
 }
 
