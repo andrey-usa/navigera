@@ -9,7 +9,7 @@ if every field matches the published key.
 Arms, both navigera 0.22.0 driving Chrome headless shell:
 
 - `ax`: one reader call per page with the default `ax` snapshot.
-- `screenshot`: viewport frames, up to 4 per page; the reader may
+- `screenshot`: viewport frames, up to 6 per page; the reader may
   request a scroll-down frame instead of answering.
 
 Reader model: DeepSeek-V4.1-Flash-1214 via DeepInfra, serialized

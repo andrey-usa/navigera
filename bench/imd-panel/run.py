@@ -23,7 +23,7 @@ API = "https://api.deepinfra.com/v1/openai/chat/completions"
 KEY = os.environ["DEEPINFRA_API_KEY"]
 REPS = int(os.environ.get("REPS", "2"))
 MAX_SPEND = float(os.environ.get("MAX_SPEND", "0.25"))
-MAX_FRAMES = int(os.environ.get("MAX_FRAMES", "4"))
+MAX_FRAMES = int(os.environ.get("MAX_FRAMES", "6"))
 PRICE_IN, PRICE_OUT, PRICE_CACHED = 0.098, 0.294, 0.0029  # USD per 1M, DeepInfra list 2026-12-25
 
 spent = 0.0

@@ -25,7 +25,7 @@ on:
         default: "0.25"
       max_frames:
         description: "max screenshot frames per page (model mode)"
-        default: "4"
+        default: "6"
 
 permissions:
   contents: read
@@ -39,7 +39,7 @@ jobs:
       DEEPINFRA_API_KEY: ${{ secrets.DEEPINFRA_API_KEY }}
       REPS: ${{ inputs.reps || '2' }}
       MAX_SPEND: ${{ inputs.max_spend || '0.25' }}
-      MAX_FRAMES: ${{ inputs.max_frames || '4' }}
+      MAX_FRAMES: ${{ inputs.max_frames || '6' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
