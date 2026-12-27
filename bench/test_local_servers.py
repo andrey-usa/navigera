@@ -21,6 +21,7 @@ SCRIPTS = (
     'bench/ide-eval/mock_llm.py',
     'bench/site/server.py',
     'tests/fixtures/local_server.py',
+    'tests/fixtures/signin_site.py',
 )
 
 
@@ -35,10 +36,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class LocalServers(unittest.TestCase):
-    def test_http_servers_skip_reverse_lookup(self):
+    def test_http_servers_skip_reverse_lookup_and_let_128_connections_wait(self):
         for index, script in enumerate(SCRIPTS):
-            with self.subTest(script=script):
-                path = ROOT / script
+            path = ROOT / script
+            # A script imports its neighbours by name, as when it is run.
+            neighbours = patch.object(sys, 'path', [str(path.parent), *sys.path])
+            with self.subTest(script=script), neighbours:
                 spec = importlib.util.spec_from_file_location(f'local_server_{index}', path)
                 module = importlib.util.module_from_spec(spec)
                 sys.modules[spec.name] = module
@@ -50,7 +53,8 @@ class LocalServers(unittest.TestCase):
                     and node.func.id in ('HTTPServer', 'ThreadingHTTPServer')
                     for node in ast.walk(tree)
                 ))
-                server_class = getattr(module, 'Server', module.ThreadingHTTPServer)
+                server_class = module.Server
+                self.assertGreaterEqual(server_class.request_queue_size, 128)
                 with patch.object(socket, 'getfqdn', side_effect=AssertionError('reverse lookup')):
                     with server_class(('127.0.0.1', 0), Handler) as server:
                         self.assertEqual(server.server_name, '127.0.0.1')

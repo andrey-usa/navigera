@@ -329,15 +329,37 @@ jobs:
                   process.exit(1);
                 }'
           done
-          # Platform packages first: the main package depends on them.
-          for dir in $(ls -d pkg/npm/*/ | grep -v '/navigera/$') pkg/npm/navigera/; do
-            name=$(node -p "require('./$dir/package.json').name")
+          publish() {
+            name=$(node -p "require('./$1/package.json').name")
             if npm view "$name@$VERSION" version >/dev/null 2>&1; then
               echo "::notice title=npm::$name $VERSION is already published"
             else
-              (cd "$dir" && npm publish --provenance --access public)
+              (cd "$1" && npm publish --provenance --access public)
             fi
+          }
+          # Whether an install finds the version: asked as an install asks.
+          served() {
+            curl -sf --max-time 10 -H 'Accept: application/vnd.npm.install-v1+json' \
+              "https://registry.npmjs.org/${1/\//%2f}" |
+              node -e 'const d = JSON.parse(require("fs").readFileSync(0));
+                       process.exit(d.versions[process.env.VERSION] ? 0 : 1)' 2>/dev/null
+          }
+          # Platform packages first: the main package depends on them. npm
+          # serves a package minutes after it took it, not in the order they
+          # came, and navigera installed before its platform's package has no
+          # binary: it goes out once npm serves them all.
+          platforms=$(ls -d pkg/npm/*/ | grep -v '/navigera/$')
+          for dir in $platforms; do publish "$dir"; done
+          for dir in $platforms; do
+            name=$(node -p "require('./$dir/package.json').name")
+            for attempt in $(seq 1 90); do
+              if served "$name"; then continue 2; fi
+              sleep 10
+            done
+            echo "::error title=npm::npm does not serve $name $VERSION after 15 minutes, so navigera itself is not published. Run this job again later"
+            exit 1
           done
+          publish pkg/npm/navigera/
 
   # The official MCP Registry (registry.modelcontextprotocol.io), which MCP
   # clients and directories list servers from. After npm: the registry checks

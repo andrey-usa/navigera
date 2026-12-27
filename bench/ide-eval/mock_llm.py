@@ -26,6 +26,10 @@ ANNOTATION_HINTS = (b"readOnlyHint", b"destructiveHint", b"idempotentHint", b"op
 
 
 class Server(ThreadingHTTPServer):
+    # Connections that wait to be accepted: 5 unless said. A browser can open more
+    # at once: Linux then makes one wait a second, and Windows refuses it.
+    request_queue_size = 128
+
     # The local address is enough; reverse DNS can stall macOS runners.
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)

@@ -282,8 +282,9 @@ fn show_and_hide_keep_the_list() {
             ok(&s.name, &["goto", &format!("{}/whoami", site.url)]);
             ok(&s.name, &["eval", away.script()]);
             assert_eq!(away.arrivals(), Vec::<&str>::new(), "after {to} (own browser: {own})");
-            ok(&s.name, &["eval", listed.script()]);
-            listed.arrivals_with(&["websocket", "webrtc turn", "shared worker"]);
+            listed.arrivals_with(&["websocket", "webrtc turn", "shared worker"], |script| {
+                ok(&s.name, &["eval", script]);
+            });
         }
     }
 }

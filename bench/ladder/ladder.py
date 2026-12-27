@@ -1844,6 +1844,9 @@ def main() -> int:
     # so a page's request could wait behind an idle socket until Chrome
     # dropped it.
     socketserver.ThreadingTCPServer.daemon_threads = True
+    # Connections that wait to be accepted: 5 unless said, and a page with more
+    # parts than that would wait a second (on Windows: be refused).
+    socketserver.ThreadingTCPServer.request_queue_size = 128
     server = socketserver.ThreadingTCPServer(
         ("127.0.0.1", 0),
         lambda *a, **k: QuietHandler(*a, directory=str(FIXTURES), **k),
