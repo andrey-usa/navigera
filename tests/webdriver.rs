@@ -393,7 +393,8 @@ fn scenario(args: &[&str], engine: &str) {
     ];
     // Printing is the browser's own: Firefox and Chrome have it, Safari's
     // driver does not.
-    let pdf = std::env::temp_dir().join(format!("nv-wd-{}-{}.pdf", std::process::id(), args.len()));
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("page.pdf");
     let mut script = script;
     // `eval`'s forms, as on Chrome: an arrow function is called; statements
     // with `await` and `return` run as a function's body.
@@ -427,7 +428,6 @@ fn scenario(args: &[&str], engine: &str) {
             .unwrap_or_else(|e| panic!("{engine}: no PDF ({e}): {:?}", a.iter().find(|x| x["id"] == 21)));
         assert!(bytes.starts_with(b"%PDF-") && bytes.len() > 500, "{engine}: {} bytes", bytes.len());
         assert_eq!(ok(&a, 21)["bytes"], bytes.len(), "{engine}");
-        let _ = std::fs::remove_file(&pdf);
     }
     assert_eq!(ok(&a, 1)["title"], "Fixture");
     assert_eq!(ok(&a, 22), 42, "{engine}: an arrow function is called");
@@ -587,9 +587,8 @@ fn hash_links(args: &[&str], engine: &str) {
 /// `bidi`: the engine speaks WebDriver BiDi (it has preload scripts).
 fn more_ops(args: &[&str], engine: &str, bidi: bool) {
     let site = serve();
-    let dir = std::env::temp_dir().join(format!("nv-wd-up-{}-{}-{bidi}", std::process::id(), args.len()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (a_txt, b_txt) = (dir.join("a.txt"), dir.join("b.txt"));
+    let dir = tempfile::tempdir().unwrap();
+    let (a_txt, b_txt) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
     std::fs::write(&a_txt, "alpha").unwrap();
     std::fs::write(&b_txt, "be").unwrap();
     let (fa, fb) = (a_txt.display().to_string(), b_txt.display().to_string());
@@ -645,7 +644,6 @@ fn more_ops(args: &[&str], engine: &str, bidi: bool) {
         json!({ "id": 30, "op": "quit" }),
     ];
     let a = session(args, &script);
-    let _ = std::fs::remove_dir_all(&dir);
     let failed = |id: u64| {
         let x = a.iter().find(|x| x["id"] == id).unwrap();
         assert_eq!(x["ok"], false, "{engine}: step {id} should fail: {x}");
@@ -1480,13 +1478,38 @@ fn safari_over_safaridriver_reads_acts_and_navigates() {
     lone_surrogates(&["--engine", "safari"], "safari");
 }
 
+/// A chromedriver of the test's own, ended with it.
+struct Driver {
+    child: std::process::Child,
+    url: String,
+    caps: String,
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            // SAFETY: kill(2) on the process group the driver was started in.
+            unsafe {
+                kill(-(self.child.id() as i32), 9);
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// chromedriver on a free port, for the `--webdriver` scenarios.
-fn chromedriver() -> Option<(std::process::Child, String, Value)> {
+fn chromedriver() -> Option<Driver> {
     let Some(exe) = found("CHROMEDRIVER") else {
         assert!(
             !required("NAVIGERA_REQUIRE_CHROMEDRIVER"),
             "NAVIGERA_REQUIRE_CHROMEDRIVER is set but no chromedriver was found"
         );
+        eprintln!("skipped: no chromedriver");
         return None;
     };
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -1495,62 +1518,55 @@ fn chromedriver() -> Option<(std::process::Child, String, Value)> {
     // Its own process group: a wrapper script's chromedriver goes with it.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut opts = json!({ "args": ["--headless=new", "--no-sandbox", "--disable-gpu"] });
+    if let Ok(bin) = std::env::var("CHROME_BIN") {
+        opts["binary"] = json!(bin);
+    }
+    let caps = json!({ "browserName": "chrome", "goog:chromeOptions": opts }).to_string();
     let child = cmd.spawn().expect("chromedriver starts");
+    let driver = Driver { child, url: format!("http://127.0.0.1:{port}"), caps };
     let started = Instant::now();
     while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
         assert!(started.elapsed() < Duration::from_secs(20), "chromedriver did not listen");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let mut opts = json!({ "args": ["--headless=new", "--no-sandbox", "--disable-gpu"] });
-    if let Ok(bin) = std::env::var("CHROME_BIN") {
-        opts["binary"] = json!(bin);
-    }
-    Some((child, format!("http://127.0.0.1:{port}"), json!({ "browserName": "chrome", "goog:chromeOptions": opts })))
+    Some(driver)
 }
 
 #[test]
-fn a_webdriver_server_is_driven_over_classic_webdriver_and_over_bidi() {
-    let Some((mut driver, url, caps)) = chromedriver() else {
-        eprintln!("skipped: no chromedriver");
-        return;
-    };
-    let caps = caps.to_string();
-    scenario(&["--webdriver", &url, "--capabilities", &caps], "webdriver");
-    scenario(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver");
-    refs(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic");
-    refs(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi");
-    more_ops(&["--webdriver", &url, "--capabilities", &caps], "webdriver", false);
-    more_ops(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver", true);
-    nav_clicks(&["--webdriver", &url, "--capabilities", &caps], "webdriver");
-    nav_clicks(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver");
-    hash_links(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic");
-    hash_links(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi");
-    lone_surrogates(&["--webdriver", &url, "--capabilities", &caps], "webdriver");
-    lone_surrogates(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver");
-    walk_matches_its_reference(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic");
-    walk_matches_its_reference(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi");
-    reads_again(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic");
-    reads_again(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi");
-    login_in_an_address(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic");
-    login_in_an_address(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi");
-    network_ops(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi", false);
-    screencast_ops(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi", None);
-    screencast_ops(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic", Some("add --bidi"));
-    viewport_back(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic");
-    viewport_back_per_window(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic");
-    viewport_back(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi");
-    error_pages(&["--webdriver", &url, "--capabilities", &caps], "webdriver classic", true, false);
-    error_pages(&["--webdriver", &url, "--bidi", "--capabilities", &caps], "webdriver bidi", true, true);
-    #[cfg(unix)]
-    {
-        extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        // SAFETY: kill(2) on the process group the driver was started in.
-        unsafe {
-            kill(-(driver.id() as i32), 9);
-        }
-    }
-    let _ = driver.kill();
-    let _ = driver.wait();
+fn a_webdriver_server_is_driven_over_classic_webdriver() {
+    let Some(driver) = chromedriver() else { return };
+    let args = ["--webdriver", &driver.url, "--capabilities", &driver.caps];
+    scenario(&args, "webdriver");
+    refs(&args, "webdriver classic");
+    more_ops(&args, "webdriver", false);
+    nav_clicks(&args, "webdriver");
+    hash_links(&args, "webdriver classic");
+    lone_surrogates(&args, "webdriver");
+    walk_matches_its_reference(&args, "webdriver classic");
+    reads_again(&args, "webdriver classic");
+    login_in_an_address(&args, "webdriver classic");
+    screencast_ops(&args, "webdriver classic", Some("add --bidi"));
+    viewport_back(&args, "webdriver classic");
+    viewport_back_per_window(&args, "webdriver classic");
+    error_pages(&args, "webdriver classic", true, false);
+}
+
+#[test]
+fn a_webdriver_server_is_driven_over_bidi() {
+    let Some(driver) = chromedriver() else { return };
+    let args = ["--webdriver", &driver.url, "--bidi", "--capabilities", &driver.caps];
+    scenario(&args, "webdriver");
+    refs(&args, "webdriver bidi");
+    more_ops(&args, "webdriver", true);
+    nav_clicks(&args, "webdriver");
+    hash_links(&args, "webdriver bidi");
+    lone_surrogates(&args, "webdriver");
+    walk_matches_its_reference(&args, "webdriver bidi");
+    reads_again(&args, "webdriver bidi");
+    login_in_an_address(&args, "webdriver bidi");
+    network_ops(&args, "webdriver bidi", false);
+    screencast_ops(&args, "webdriver bidi", None);
+    viewport_back(&args, "webdriver bidi");
+    error_pages(&args, "webdriver bidi", true, true);
 }
