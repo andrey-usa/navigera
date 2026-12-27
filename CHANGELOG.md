@@ -4,6 +4,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+### Fixed
+
+- Over chromedriver with WebDriver BiDi, `network` could leave out the page that a redirect led to, and show the redirect itself with that page's status. On Chrome 159 and later the driver often reports nothing at all about such a request. navigera takes it from Chrome's own event now. That costs a page about 0.1 ms a request, from the session's first `network` on. The browser keeps no body of such a request. `network <n>` says so at once, where it used to wait 30 seconds first.
+
 ## [0.23.1] - 2026-12-27
 
 The first click after you typed waits for what it does.

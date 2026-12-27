@@ -43,6 +43,15 @@ const COMMIT_EVENTS: &[&str] = &["browsingContext.navigationCommitted"];
 const NETWORK_EVENTS: &[&str] =
     &["network.beforeRequestSent", "network.responseStarted", "network.responseCompleted", "network.fetchError"];
 
+/// Chrome's own word of a request's last response, which chromedriver passes
+/// on beside BiDi's events, under the id BiDi names the request by. Its
+/// mapper can give the hop a redirect leads to no event at all: the browser
+/// process's event the mapper holds that hop for was taken for the hop before.
+const RAW_RESPONSE: &str = "goog:cdp.Network.responseReceived";
+
+/// Most such responses kept until BiDi has reported what they follow.
+const RAW_HELD_MAX: usize = 64;
+
 /// The largest response or request body the browser keeps for
 /// `network <n>` (the log keeps 16 KiB of a request's).
 const BODY_MAX: u64 = 10 << 20;
@@ -125,7 +134,8 @@ fn now_s() -> f64 {
 struct Hop {
     r: crate::cdp::logs::Request,
     /// Its place in the request's redirect chain (`redirectCount`), which
-    /// with the request's id names it.
+    /// with the request's id names it; [`LAST`] for one BiDi has not
+    /// reported ([`log_raw_response`]).
     count: u64,
     /// The status it takes once a later hop shows that it redirected,
     /// where its response's status and reason phrase disagree: the
@@ -133,6 +143,10 @@ struct Hop {
     /// status it came with under a phrase of no redirect (a 302 "OK").
     phrase: Option<u64>,
 }
+
+/// The place of a hop known only from Chrome's own event: the last of its
+/// request's, whatever its number.
+const LAST: u64 = u64::MAX;
 
 /// A request listed (numbered after `cleared`), sent within the last 2 s,
 /// with no status and no error yet.
@@ -310,6 +324,9 @@ pub struct Bidi {
     /// `network` waited for in vain ([`Self::await_reports`]).
     log_since: Option<Instant>,
     late_note: Option<String>,
+    /// Chrome's own word of responses BiDi has not caught up with yet
+    /// ([`log_raw_response`]), oldest first.
+    raw_held: VecDeque<crate::cdp::logs::Request>,
     /// When the browser last answered a command.
     answered: Instant,
     last_request: u64,
@@ -436,17 +453,12 @@ fn log_request(log: &mut VecDeque<Hop>, last: &mut u64, method: &str, params: &V
                     h.r.status = Some(status);
                 }
             }
-            *last += 1;
             let method = request["method"].as_str().unwrap_or("GET");
             // A browser sends no body with a GET or a HEAD; chromium-bidi
             // gives the GET after a 303 the size of the POST before it.
             let size = if matches!(method, "GET" | "HEAD") { 0 } else { request["bodySize"].as_u64().unwrap_or(0) };
             let started = at.unwrap_or(0.0);
-            if log.len() >= REQUESTS_MAX {
-                log.pop_front();
-            }
             let r = crate::cdp::logs::Request {
-                n: *last,
                 id: id.to_string(),
                 method: method.to_string(),
                 url: crate::cdp::logs::kept_url(request["url"].as_str().unwrap_or("")),
@@ -457,8 +469,11 @@ fn log_request(log: &mut VecDeque<Hop>, last: &mut u64, method: &str, params: &V
                 wall: started,
                 ..Default::default()
             };
-            log.push_back(Hop { r, count, phrase: None });
-            log.len() - 1
+            let hop = Hop { r, count, phrase: None };
+            match log.iter().rposition(|h| h.r.id == id && h.count == LAST) {
+                Some(i) => reported_after_all(log, last, i, hop),
+                None => push_hop(log, last, hop),
+            }
         }
     };
     match method {
@@ -503,6 +518,95 @@ fn log_request(log: &mut VecDeque<Hop>, last: &mut u64, method: &str, params: &V
         }
         _ => {}
     }
+}
+
+/// `hop` as the log's newest entry, the oldest dropped when it is full;
+/// where it is.
+fn push_hop(log: &mut VecDeque<Hop>, last: &mut u64, mut hop: Hop) -> usize {
+    *last += 1;
+    hop.r.n = *last;
+    if log.len() >= REQUESTS_MAX {
+        log.pop_front();
+    }
+    log.push_back(hop);
+    log.len() - 1
+}
+
+/// BiDi's own report of a `hop` whose request has its last one from
+/// Chrome's event, at `i`: the same hop, which takes that entry with the
+/// answer it has, or one before it, which goes in front. Where it is.
+fn reported_after_all(log: &mut VecDeque<Hop>, last: &mut u64, i: usize, mut hop: Hop) -> usize {
+    hop.r.n = log[i].r.n;
+    let mut had = std::mem::replace(&mut log[i], hop);
+    let r = &mut log[i].r;
+    if without_hash(&had.r.url) == without_hash(&r.url) {
+        r.status = had.r.status;
+        r.mime = std::mem::take(&mut had.r.mime);
+        r.response_headers = had.r.response_headers.take();
+        r.from_cache = had.r.from_cache;
+        return i;
+    }
+    let full = log.len() >= REQUESTS_MAX;
+    push_hop(log, last, had);
+    i.saturating_sub(usize::from(full))
+}
+
+fn without_hash(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
+/// Chrome's own event of a request's last response into the log, where BiDi
+/// left it out: the hop a redirect led to, after the one that redirected.
+/// Whether it is settled: BiDi has reported it, or it is listed now. Not
+/// yet while the hop before it has no answer in the log.
+fn log_raw_response(log: &mut VecDeque<Hop>, last: &mut u64, raw: &crate::cdp::logs::Request) -> bool {
+    let Some(h) = log.iter().rev().find(|h| h.r.id == raw.id) else { return false };
+    let Some(shown) = h.r.status else { return false };
+    let redirect = |s: u64| matches!(s, 301 | 302 | 303 | 307 | 308);
+    // A page may redirect to its own address (to set a cookie).
+    let same = without_hash(&h.r.url) == without_hash(&raw.url);
+    if same && !(redirect(shown) && !raw.status.is_some_and(redirect)) {
+        return true;
+    }
+    let status = h.phrase.unwrap_or(shown);
+    // The method and body as Fetch has them after a redirect.
+    let get = match status {
+        303 => h.r.method != "HEAD",
+        301 | 302 => h.r.method == "POST",
+        _ => false,
+    };
+    let began = h.r.ended.unwrap_or(h.r.started);
+    let r = crate::cdp::logs::Request {
+        method: if get { "GET".into() } else { h.r.method.clone() },
+        kind: h.r.kind.clone(),
+        has_post_data: h.r.has_post_data && !get,
+        started: began,
+        wall: began,
+        ..raw.clone()
+    };
+    for h in log.iter_mut().filter(|h| h.r.id == raw.id) {
+        h.r.ended.get_or_insert(began);
+        if let Some(status) = h.phrase.take() {
+            h.r.status = Some(status);
+        }
+    }
+    push_hop(log, last, Hop { r, count: LAST, phrase: None });
+    true
+}
+
+/// What the log keeps of Chrome's `Network.responseReceived`.
+fn raw_response(params: &Value) -> Option<crate::cdp::logs::Request> {
+    let response = &params["response"];
+    Some(crate::cdp::logs::Request {
+        id: params["requestId"].as_str()?.to_string(),
+        url: crate::cdp::logs::kept_url(response["url"].as_str()?),
+        status: Some(response["status"].as_u64()?),
+        mime: response["mimeType"].as_str().unwrap_or("").to_string(),
+        request_headers: crate::cdp::logs::kept_headers(response.get("requestHeaders")),
+        response_headers: crate::cdp::logs::kept_headers(response.get("headers")),
+        from_cache: response["fromDiskCache"] == true,
+        ..Default::default()
+    })
 }
 
 /// `scheme://host[:port]` of an http(s) URL, without its user info; None
@@ -1010,6 +1114,7 @@ impl Bidi {
             log_note: false,
             log_since: None,
             late_note: None,
+            raw_held: VecDeque::new(),
             answered: Instant::now(),
             last_request: 0,
             cleared: 0,
@@ -1081,6 +1186,10 @@ impl Bidi {
         }
         if self.send("session.subscribe", subscribe, timeout).is_err() {
             return;
+        }
+        // Chrome's alone; one that refuses it lists what BiDi reports.
+        if self.browser["name"] != "firefox" {
+            let _ = self.send("session.subscribe", json!({ "events": [RAW_RESPONSE] }), timeout);
         }
         self.requests = Some(VecDeque::new());
         self.log_since = Some(Instant::now());
@@ -1393,11 +1502,27 @@ impl Bidi {
                 if self.heard(params["context"].as_str()) {
                     if let Some(log) = &mut self.requests {
                         log_request(log, &mut self.last_request, m, params);
+                        let id = params["request"]["request"].as_str();
+                        if let Some(i) = self.raw_held.iter().position(|r| Some(r.id.as_str()) == id) {
+                            if log_raw_response(log, &mut self.last_request, &self.raw_held[i]) {
+                                self.raw_held.remove(i);
+                            }
+                        }
                     }
                 }
                 if m == "network.beforeRequestSent" && params["isBlocked"] == true {
                     let (method, p) = self.route_answer(params);
                     let _ = self.write(method, p);
+                }
+            }
+            RAW_RESPONSE => {
+                if let (Some(log), Some(raw)) = (&mut self.requests, raw_response(&params["params"])) {
+                    if !log_raw_response(log, &mut self.last_request, &raw) {
+                        if self.raw_held.len() >= RAW_HELD_MAX {
+                            self.raw_held.pop_front();
+                        }
+                        self.raw_held.push_back(raw);
+                    }
                 }
             }
             "browsingContext.downloadWillBegin" if self.heard(params["context"].as_str()) => {
@@ -2177,6 +2302,13 @@ impl Wire for Bidi {
         if self.collector.is_none() {
             bail!("this browser keeps no response bodies for WebDriver BiDi (network.addDataCollector)")
         }
+        // A hop chromedriver never reported has never ended for it: asked
+        // for its body, it would not answer.
+        if self.requests.iter().flatten().any(|h| h.r.id == request && h.count == LAST) {
+            bail!(
+                "the browser kept no body of it: it lost track of this request at its redirect. Make the request again"
+            )
+        }
         // No collector named: any of the session's, one per tab in the
         // user's browser ([`Self::adopt`]).
         let p = json!({ "dataType": "response", "request": request });
@@ -2696,6 +2828,7 @@ mod tests {
             asked
         });
         let mut b = Bidi::connect(&format!("ws://{addr}/"), Duration::from_secs(5)).unwrap();
+        b.browser["name"] = json!("firefox");
         b.start(Duration::from_secs(5)).unwrap();
         let at_start = b.send("session.status", json!({}), Duration::from_secs(5)).map(|_| ());
         assert!(at_start.is_ok() && b.requests.is_none() && b.collector.is_none());
@@ -2711,6 +2844,7 @@ mod tests {
         let network: Vec<_> = asked[status..].iter().filter(|m| m.contains("network.")).collect();
         assert_eq!(network.len(), 2, "{asked:?}");
         assert!(network[0].contains("network.beforeRequestSent") && network[1] == "network.addDataCollector");
+        assert!(!asked.iter().any(|m| m.contains(RAW_RESPONSE)), "Chrome's event is not Firefox's: {asked:?}");
     }
 
     /// chromedriver 159 reports a request some ms after the page has its
@@ -2774,6 +2908,58 @@ mod tests {
             drop(b);
             browser.join().unwrap();
         }
+    }
+
+    /// A session on chromedriver lists the hop its BiDi never reports, does
+    /// not wait for it, and does not ask for a body that would never come.
+    #[test]
+    fn a_session_lists_the_hop_chromedriver_never_reports() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let browser = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let mut asked = Vec::new();
+            while let Ok(Message::Text(text)) = ws.read() {
+                let v: Value = serde_json::from_str(text.as_str()).unwrap();
+                asked.push(format!("{} {}", v["method"].as_str().unwrap(), v["params"]));
+                let ms = now_s() * 1000.0;
+                let request = json!({ "request": "7", "url": "http://a/to", "method": "GET", "headers": [] });
+                let response = json!({ "status": 302, "statusText": "Found", "headers": [] });
+                let events = [
+                    json!({ "method": RAW_RESPONSE, "params": { "session": "s", "params": {
+                        "requestId": "7", "response": { "url": "http://a/next", "status": 200 } } } }),
+                    json!({ "method": "network.beforeRequestSent", "params": {
+                        "context": "tab", "redirectCount": 0, "timestamp": ms, "request": request } }),
+                    json!({ "method": "network.responseCompleted", "params": { "context": "tab",
+                        "redirectCount": 0, "timestamp": ms, "request": request, "response": response } }),
+                ];
+                if v["method"] == "session.status" {
+                    for mut event in events {
+                        event["type"] = json!("event");
+                        ws.send(Message::text(event.to_string())).unwrap();
+                    }
+                }
+                let result =
+                    if v["method"] == "network.addDataCollector" { json!({ "collector": "c1" }) } else { json!({}) };
+                ws.send(Message::text(json!({ "type": "success", "id": v["id"], "result": result }).to_string()))
+                    .unwrap();
+            }
+            asked
+        });
+        let mut b = Bidi::connect(&format!("ws://{addr}/"), Duration::from_secs(5)).unwrap();
+        b.browser["name"] = json!("chrome");
+        b.requests(false).unwrap();
+        b.send("session.status", json!({}), Duration::from_secs(5)).unwrap();
+        let list: Vec<_> = b.requests(false).unwrap().into_iter().map(|r| (r.url, r.status)).collect();
+        assert_eq!(list, [("http://a/to".to_string(), Some(302)), ("http://a/next".to_string(), Some(200))]);
+        assert!(b.raw_held.is_empty());
+        assert!(format!("{:#}", b.response_body("7").unwrap_err()).contains("again"));
+        b.closed = true;
+        drop(b);
+        let asked = browser.join().unwrap();
+        assert_eq!(asked.iter().filter(|a| a.contains(RAW_RESPONSE)).count(), 1, "{asked:?}");
+        assert!(!asked.iter().any(|a| a.starts_with("network.getData")), "{asked:?}");
     }
 
     /// A request's body is asked of the browser (a BiDi event carries only
@@ -3307,6 +3493,101 @@ mod network_tests {
         let got: Vec<_> = log.iter().map(|h| (h.r.n, h.count, h.r.url.as_str(), h.r.status)).collect();
         assert_eq!(got, [(1, 0, "http://a/to", Some(302)), (2, 1, "http://a/next.html", Some(200))]);
         assert!(log[0].r.ended.is_some() && log[1].r.ended.is_none());
+    }
+
+    /// Chrome's own event of a request's last response.
+    fn raw(id: &str, url: &str, status: u64) -> crate::cdp::logs::Request {
+        let p = json!({ "requestId": id, "type": "Fetch", "response": { "url": url, "status": status,
+                        "mimeType": "text/html", "headers": { "X-A": "1" } } });
+        super::raw_response(&p).unwrap()
+    }
+
+    type Row<'a> = (u64, &'a str, &'a str, Option<u64>);
+
+    fn rows(log: &VecDeque<super::Hop>) -> Vec<Row<'_>> {
+        log.iter().map(|h| (h.r.n, h.r.method.as_str(), h.r.url.as_str(), h.r.status)).collect()
+    }
+
+    /// The hop a redirect leads to, of which chromedriver sent nothing:
+    /// listed from Chrome's own event, once the hop before it is answered,
+    /// and that one gets the status it redirected with.
+    #[test]
+    fn the_hop_bidi_never_reports_is_listed_from_chromes_own_event() {
+        let (mut log, mut last) = (VecDeque::new(), 0);
+        let next = raw("7", "http://a/next", 200);
+        assert!(!super::log_raw_response(&mut log, &mut last, &next), "nothing of the request yet: held");
+        log_request(&mut log, &mut last, "network.beforeRequestSent", &sent("7", "http://a/to", 1000.0, 0));
+        assert!(!super::log_raw_response(&mut log, &mut last, &next), "no answer yet: held");
+        let mut mixed = done("7", 200, 1010.0);
+        mixed["response"]["statusText"] = json!("Found");
+        log_request(&mut log, &mut last, "network.responseCompleted", &mixed);
+        assert!(super::log_raw_response(&mut log, &mut last, &next));
+        assert!(super::log_raw_response(&mut log, &mut last, &next), "once");
+        assert_eq!(rows(&log), [(1, "POST", "http://a/to", Some(302)), (2, "GET", "http://a/next", Some(200))]);
+        let r = &log[1].r;
+        assert_eq!((r.kind.as_str(), r.mime.as_str(), r.has_post_data), ("Fetch", "text/html", false));
+        assert_eq!((r.response_headers.clone(), r.started, r.ended), (json!({ "X-A": "1" }), 1.01, None));
+        assert!(!super::fresh_pending(&log, 0, 1.0));
+        // Reported by BiDi: nothing to add, on a redirect to itself either
+        // until its first hop alone is known.
+        for (id, url, status, held) in [("8", "http://a/x", 404, true), ("9", "http://a/self", 200, false)] {
+            log_request(&mut log, &mut last, "network.beforeRequestSent", &sent(id, url, 2000.0, 0));
+            let first = if held { status } else { 307 };
+            log_request(&mut log, &mut last, "network.responseStarted", &done(id, first, 2000.0));
+            assert!(super::log_raw_response(&mut log, &mut last, &raw(id, url, status)));
+        }
+        assert_eq!(
+            rows(&log)[2..],
+            [
+                (3, "POST", "http://a/x", Some(404)),
+                (4, "POST", "http://a/self", Some(307)),
+                (5, "POST", "http://a/self", Some(200))
+            ]
+        );
+    }
+
+    /// BiDi's report of a hop that was listed from Chrome's event: the one
+    /// entry, with what only BiDi says. A hop before it goes in front.
+    #[test]
+    fn a_hop_bidi_reports_after_chromes_event_is_one_entry_in_its_place() {
+        let (mut log, mut last) = (VecDeque::new(), 0);
+        log_request(&mut log, &mut last, "network.beforeRequestSent", &sent("7", "http://a/to", 1000.0, 0));
+        log_request(&mut log, &mut last, "network.responseCompleted", &done("7", 307, 1010.0));
+        assert!(super::log_raw_response(&mut log, &mut last, &raw("7", "http://a/next", 200)));
+        log_request(&mut log, &mut last, "network.beforeRequestSent", &sent("7", "http://a/two", 1011.0, 1));
+        log_request(&mut log, &mut last, "network.responseCompleted", &hop(done("7", 307, 1012.0), 1));
+        log_request(&mut log, &mut last, "network.beforeRequestSent", &sent("7", "http://a/next#top", 1013.0, 2));
+        assert_eq!(
+            rows(&log),
+            [
+                (1, "POST", "http://a/to", Some(307)),
+                (2, "POST", "http://a/two", Some(307)),
+                (3, "POST", "http://a/next#top", Some(200))
+            ]
+        );
+        let r = &log[2].r;
+        assert_eq!(
+            (r.request_headers.clone(), r.mime.as_str(), r.started),
+            (json!({ "a": "1\n2" }), "text/html", 1.013)
+        );
+        log_request(&mut log, &mut last, "network.responseCompleted", &hop(done("7", 200, 1020.0), 2));
+        assert_eq!((log.len(), log[2].r.size, log[2].r.ended), (3, Some(120), Some(1.02)));
+        // In a full log each new entry drops the oldest.
+        let (mut log, mut last) = (VecDeque::new(), 0);
+        for i in 0..REQUESTS_MAX - 1 {
+            log_request(&mut log, &mut last, "network.beforeRequestSent", &sent(&format!("o{i}"), "http://a/", 0.0, 0));
+        }
+        log_request(&mut log, &mut last, "network.beforeRequestSent", &sent("7", "http://a/to", 1000.0, 0));
+        log_request(&mut log, &mut last, "network.responseStarted", &done("7", 302, 1000.0));
+        assert!(super::log_raw_response(&mut log, &mut last, &raw("7", "http://a/next", 200)));
+        log_request(&mut log, &mut last, "network.responseStarted", &{
+            let mut two = hop(done("7", 302, 1001.0), 1);
+            two["request"] = sent("7", "http://a/two", 1001.0, 1)["request"].clone();
+            two
+        });
+        let tail: Vec<_> = log.iter().rev().take(3).map(|h| (h.r.url.as_str(), h.r.status)).collect();
+        assert_eq!((log.len(), log[0].r.n), (REQUESTS_MAX, 3));
+        assert_eq!(tail, [("http://a/next", Some(200)), ("http://a/two", Some(302)), ("http://a/to", Some(302))]);
     }
 
     /// chromedriver's mapper can give a hop that redirected the status of
