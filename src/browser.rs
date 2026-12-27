@@ -2750,16 +2750,18 @@ impl BrowserSession {
         !self.browser.product().is_ok_and(|product| product.starts_with("Headless"))
     }
 
-    /// The active tab's console log, oldest first (`clear` empties it).
-    pub fn console(&self, clear: bool) -> Vec<cdp::logs::ConsoleEntry> {
-        self.active_tab().one_turn();
+    /// The active tab's console log, oldest first (`clear` empties it), and
+    /// whether it is complete: false when the page was too busy to say. The
+    /// errors in it are told with it, so no later note announces them.
+    pub fn console(&self, clear: bool) -> (Vec<cdp::logs::ConsoleEntry>, bool) {
+        let complete = self.active_tab().one_turn();
         self.browser.caught_up();
         let mut logs = self.browser.shared().logs.lock().unwrap();
-        match logs.tabs.get_mut(self.active_tab().session_id()) {
-            Some(tab) if clear => std::mem::take(&mut tab.console).into(),
-            Some(tab) => tab.console.iter().cloned().collect(),
-            None => Vec::new(),
-        }
+        let Some(tab) = logs.tabs.get_mut(self.active_tab().session_id()) else { return (Vec::new(), complete) };
+        tab.unreported_exceptions.clear();
+        let entries =
+            if clear { std::mem::take(&mut tab.console).into() } else { tab.console.iter().cloned().collect() };
+        (entries, complete)
     }
 
     /// The active tab's network requests, oldest first (`clear` empties the log).

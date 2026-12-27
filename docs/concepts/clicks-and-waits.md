@@ -78,6 +78,7 @@ It never repeats a click that the page may have heard, so an order isn't placed 
 | `synthetic_click` | The mouse couldn't reach the element, so navigera sent the click directly |
 | `note: … dialog … was accepted` | The page asked something with an `alert` or `confirm`. [`dialog`](../reference/commands-sessions.md#dialog) sets the answer |
 | `note: the page threw …` | The page's own code failed during your step. `errors` lists the messages |
+| `note: the page is too busy to answer …` | `errors` or `console` waited a second and the page's code was still running. Run it again in a moment |
 | `note: still open after 3.0 s: GET /orders …` | This request hadn't finished when the page was read. If something is missing, read again |
 
 ## Wait for something yourself
