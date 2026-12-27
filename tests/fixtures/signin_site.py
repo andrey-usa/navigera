@@ -20,8 +20,10 @@ import hashlib
 import json
 import re
 import sys
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from urllib.parse import unquote, urlparse
+
+import local_server
 
 USERS = {"ada": "l@ve:1/2", "bob": "pw-of-bob"}
 LOG = []
@@ -92,7 +94,7 @@ fetch("{"/digest" if digest else ""}/api").then((r) => r.json()).then((r) => api
 </script>""")
 
 
-class Server(ThreadingHTTPServer):
+class Server(local_server.Server):
     daemon_threads = True
 
     def handle_error(self, request, client_address):
