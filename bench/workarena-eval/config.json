@@ -1,1 +1,1 @@
-{"concurrency": 1, "count": 2, "episode_timeout_s": 900, "max_turns": 15, "mode": "smoke", "nonce": 3, "per_episode_cost_cap_usd": 0.5, "reps": 1, "seed_base": 42, "spend_cap_usd": 1.0, "start": 0}
+{"concurrency": 2, "episode_timeout_s": 900, "ids": ["workarena.servicenow.create-incident", "workarena.servicenow.knowledge-base-search"], "max_turns": 15, "mode": "run", "nonce": 4, "per_episode_cost_cap_usd": 0.5, "reps": 1, "seed_base": 42, "spend_cap_usd": 1.0, "start": 0}
