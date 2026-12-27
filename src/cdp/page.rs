@@ -2606,6 +2606,46 @@ const HELD_BACK: Duration = Duration::from_secs(1);
 /// for the next page was in vain.
 pub(crate) const NOT_ANSWERED: &str = "the site this tab goes to has not answered";
 
+/// Whether the page itself answers `method`, not the browser: a page that
+/// can't answer keeps such a command waiting.
+fn asks_the_page(method: &str) -> bool {
+    matches!(
+        method,
+        "Runtime.evaluate"
+            | "Runtime.callFunctionOn"
+            | "Memory.getDOMCounters"
+            | "Page.getFrameTree"
+            | "Page.getLayoutMetrics"
+            | "Page.createIsolatedWorld"
+    ) || method.starts_with("Accessibility.")
+        || method.starts_with("CSS.")
+        || method.starts_with("DOM")
+}
+
+/// The browser says what it knows itself (see [`Page::shown`]) within a
+/// millisecond or so, unless it hangs too.
+const KNOWN_BY: Duration = Duration::from_secs(1);
+
+/// How long [`Page::aside`] waits.
+const ASIDE: Duration = Duration::from_secs(1);
+
+thread_local! {
+    /// When the op under way has to be over, whatever its own limits are
+    /// (see [`crate::protocol::Driver::run_op_until`]). An op runs on the
+    /// thread that called it. So this holds for every tab it asks, one that
+    /// opens meanwhile too, and for no other session of the same browser.
+    pub(crate) static UNTIL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// When the op under way began, for one with a limit of its own.
+    pub(crate) static BEGAN: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// `limit`, or what the op under way has left if that is less.
+pub(crate) fn within(limit: Duration) -> Duration {
+    // Not zero, which some calls take for no limit.
+    let left = |until: Instant| until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+    UNTIL.get().map_or(limit, |until| limit.min(left(until)))
+}
+
 /// How long a click that changed nothing yet is watched before `click`
 /// says so (`no_effect`). Effects of a click almost always show within a
 /// frame or two.
@@ -5878,17 +5918,42 @@ impl Page {
     fn send_as(&self, method: &str, params: Value, timeout: Duration, glance: bool) -> Result<Value> {
         use std::sync::atomic::Ordering;
         self.can_ask(method)?;
-        let timeout = if self.stalled.load(Ordering::SeqCst) { timeout.min(STALLED_WAIT) } else { timeout };
+        let timeout = self.at_most(timeout);
         let res = self.send_once(method, params, timeout, glance);
         match &res {
             Ok(_) => {
                 self.stalled.store(false, Ordering::SeqCst);
                 self.note_metrics(method);
             }
-            Err(e) if format!("{e:#}").contains(super::client::NO_ANSWER) => self.stalled.store(true, Ordering::SeqCst),
-            Err(_) => {}
+            Err(e) => self.note_stall(method, timeout, e),
         }
         res
+    }
+
+    /// `method`, asked with `timeout`, failed with `e`: the tab stalled, if
+    /// there was no answer in its whole time (see [`STALLED_WAIT`]). Not when
+    /// the browser held it back for the next page: that site is slow, not the
+    /// tab. Nor when the op was all but over, with no time for an answer.
+    fn note_stall(&self, method: &str, timeout: Duration, e: &anyhow::Error) {
+        let unanswered = format!("{e:#}").contains(super::client::NO_ANSWER);
+        let op_over = within(Duration::MAX) <= Duration::from_millis(1);
+        let cut = op_over && timeout < Duration::from_secs(1);
+        if unanswered && !cut && !(asks_the_page(method) && self.held()) {
+            self.stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The page left the last command to it unanswered, and not because the
+    /// next page is awaited: most often a script of its own keeps it busy.
+    pub fn hangs(&self) -> bool {
+        self.stalled.load(std::sync::atomic::Ordering::SeqCst) && !self.held()
+    }
+
+    /// `timeout`, or less where the tab's last command went unanswered (see
+    /// [`STALLED_WAIT`]) or the op under way has less left.
+    fn at_most(&self, timeout: Duration) -> Duration {
+        let stalled = self.stalled.load(std::sync::atomic::Ordering::SeqCst);
+        within(if stalled { timeout.min(STALLED_WAIT) } else { timeout })
     }
 
     /// Whether the browser asks the page nothing while the next one's site
@@ -5902,13 +5967,39 @@ impl Page {
     /// once, and the page that comes in the end doesn't get a script meant
     /// for this one.
     fn can_ask(&self, method: &str) -> Result<()> {
-        let asks_the_page = matches!(method, "Runtime.evaluate" | "Runtime.callFunctionOn" | "Memory.getDOMCounters")
-            || method.starts_with("Accessibility.")
-            || method.starts_with("DOM");
-        if asks_the_page && self.holds_back() && self.waited_in_vain() {
+        if asks_the_page(method) && self.holds_back() && self.waited_in_vain() {
             bail!("{NOT_ANSWERED}");
         }
         Ok(())
+    }
+
+    /// The next page is awaited: what the one before it is asked now, the
+    /// browser holds back until the site has answered.
+    fn held(&self) -> bool {
+        self.holds_back() && self.shared.nav_state(&self.session_id).awaited_since().is_some()
+    }
+
+    /// What `expression` gives, for a note of navigera's own that nobody
+    /// waits for: None where the page doesn't say it at once.
+    pub fn aside(&self, expression: &str) -> Option<Value> {
+        if self.held() || self.hangs() {
+            return None;
+        }
+        let params = json!({ "expression": call_if_function(expression), "returnByValue": true });
+        let said = self.client.send("Runtime.evaluate", params, Some(&self.session_id), ASIDE);
+        self.block_on(said).ok()?.pointer("/result/value").cloned()
+    }
+
+    /// The address and the title of the document the tab shows, as the
+    /// browser has them in the tab's history. It answers that itself, also
+    /// while the page can't.
+    pub fn shown(&self) -> Option<(String, String)> {
+        let history = self.client.send("Page.getNavigationHistory", json!({}), Some(&self.session_id), KNOWN_BY);
+        let history = self.block_on(history).ok()?;
+        let at = history["currentIndex"].as_u64().and_then(|at| usize::try_from(at).ok())?;
+        let entry = history["entries"].get(at)?;
+        let text = |key: &str| entry[key].as_str().unwrap_or_default().to_string();
+        Some((text("url"), text("title")))
     }
 
     /// The tab still waits for the site of its next page, and a wait for that
@@ -5923,12 +6014,11 @@ impl Page {
     fn send_raw(&self, method: &str, params: Value, timeout: Duration) -> Result<RawResult> {
         use std::sync::atomic::Ordering;
         self.can_ask(method)?;
-        let timeout = if self.stalled.load(Ordering::SeqCst) { timeout.min(STALLED_WAIT) } else { timeout };
+        let timeout = self.at_most(timeout);
         let res = self.block_on(self.client.send_raw(method, params, Some(&self.session_id), timeout));
         match &res {
             Ok(_) => self.stalled.store(false, Ordering::SeqCst),
-            Err(e) if format!("{e:#}").contains(super::client::NO_ANSWER) => self.stalled.store(true, Ordering::SeqCst),
-            Err(_) => {}
+            Err(e) => self.note_stall(method, timeout, e),
         }
         res
     }
@@ -6365,6 +6455,10 @@ impl Page {
     /// what is written after it shares its round trip. The browser runs a
     /// session's commands in the order they were written.
     fn start(&self, method: &str, params: Value, timeout: Duration) -> Started {
+        if let Err(e) = self.can_ask(method) {
+            return Box::pin(std::future::ready(Err(e)));
+        }
+        let timeout = self.at_most(timeout);
         let (client, session, method) = (self.client.clone(), self.session_id.clone(), method.to_string());
         let mut sent: Started = Box::pin(async move { client.send(&method, params, Some(&session), timeout).await });
         // Polled once: that writes it.
@@ -6762,8 +6856,7 @@ impl Page {
     /// `timeout`) until its new document is parsed. No-op otherwise.
     pub fn settle(&self, timeout: Duration) -> Result<()> {
         // A stalled tab's load (see STALLED_WAIT) isn't waited for in full.
-        let timeout =
-            if self.stalled.load(std::sync::atomic::Ordering::SeqCst) { timeout.min(STALLED_WAIT) } else { timeout };
+        let timeout = self.at_most(timeout);
         let end = Instant::now() + timeout;
         self.in_vain.store(0, std::sync::atomic::Ordering::SeqCst);
         loop {
@@ -6902,9 +6995,14 @@ impl Page {
         state.requested_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) || (state.loading && !state.dom_ready)
     }
 
+    /// The title of the page; while the next one is awaited, as the browser
+    /// has it.
     pub fn title(&self, timeout: Duration) -> Result<String> {
-        let value = self.evaluate_raw("document.title", timeout)?;
-        Ok(value.as_str().unwrap_or_default().to_string())
+        match self.evaluate_raw("document.title", timeout) {
+            Ok(value) => Ok(value.as_str().unwrap_or_default().to_string()),
+            Err(e) if self.held() => self.shown().map(|(_, title)| title).ok_or(e),
+            Err(e) => Err(e),
+        }
     }
 
     /// The locators that find `target`'s element again (see LOCATE_EL).
@@ -6960,9 +7058,18 @@ impl Page {
         (!chain.is_empty()).then(|| chain.join(" >> "))
     }
 
+    /// The address of the page; while the page can't answer, as the browser
+    /// has it.
     pub fn url(&self, timeout: Duration) -> Result<String> {
-        let value = self.evaluate_raw("location.href", timeout)?;
-        Ok(crate::signin::bare(value.as_str().unwrap_or_default()).into_owned())
+        let known = || self.shown().map(|(url, _)| url);
+        let url = match self.held().then(known).flatten() {
+            Some(url) => url,
+            None => match self.evaluate_raw("location.href", timeout) {
+                Ok(value) => value.as_str().unwrap_or_default().to_string(),
+                Err(e) => known().ok_or(e)?,
+            },
+        };
+        Ok(crate::signin::bare(&url).into_owned())
     }
 
     /// Run `function (el, ...args)` on the element `target` names, waiting
@@ -9294,6 +9401,12 @@ impl Page {
             clip["scale"] = json!(1);
             params["clip"] = clip;
         }
+        // The tab's last command went unanswered: it is asked something small
+        // first. A page that answers again has the whole time for its
+        // capture; one that still hangs is said to in a few seconds.
+        if self.hangs() {
+            self.send("Runtime.evaluate", json!({ "expression": "1", "returnByValue": true }), timeout)?;
+        }
         // A capture asked for while the page is replacing its document (a click
         // that confirm()s, posts and reloads) can be lost: Chrome never answers it,
         // and the next capture works at once. So with no answer after 400 ms
@@ -9339,7 +9452,11 @@ impl Page {
                 },
                 r = &mut second => r,
             }
-        })?;
+        });
+        if let Err(e) = &res {
+            self.note_stall("Page.captureScreenshot", timeout, e);
+        }
+        let res = res?;
         let data =
             res.get("data").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("captureScreenshot: no data"))?;
         base64::engine::general_purpose::STANDARD.decode(data).context("screenshot base64 decode")

@@ -5699,7 +5699,7 @@ impl Driver {
         // never-reached). An op that mutated through an earlier call and
         // only saw a later call fail never-reached is NOT run again.
         let unproven = self.session.effects_uncertain();
-        let mut result = self.run_op_inner(command);
+        let mut result = self.run_op_in_time(command);
         // The op never reached the browser (its host found the writer to
         // the browser already gone and said so): it positively did not
         // run, so relaunch and run it - that is not a replay. Any other
@@ -5716,7 +5716,7 @@ impl Driver {
             match self.recover() {
                 Ok(r) => {
                     recovered = Some(r);
-                    result = self.run_op_inner(command);
+                    result = self.run_op_in_time(command);
                 }
                 Err(e) => result = Err(e),
             }
@@ -5748,6 +5748,25 @@ impl Driver {
             }
             _ => {}
         }
+        result
+    }
+
+    /// [`Self::run_op_inner`]. A command that only reads and has a limit of
+    /// its own is over [`OVERRUN`] after it, whatever hangs. An action isn't
+    /// cut off so: whether it was done would be unknown.
+    fn run_op_in_time(&mut self, command: &Command) -> anyhow::Result<Outcome> {
+        let only_reads = !command.steers() && !matches!(command, Command::Cdp { .. } | Command::Http { .. });
+        let own = op_timeout_ms(command).filter(|_| only_reads);
+        let own = own.and_then(|ms| Duration::try_from_secs_f64(ms / 1000.0).ok());
+        let Some(ends) = own.and_then(|own| Instant::now().checked_add(own.saturating_add(OVERRUN))) else {
+            return self.run_op_inner(command);
+        };
+        let before = self.session.until();
+        self.session.set_until(Some(before.map_or(ends, |until| until.min(ends))));
+        crate::cdp::BEGAN.set(Some(Instant::now()));
+        let result = self.run_op_inner(command);
+        crate::cdp::BEGAN.set(None);
+        self.session.set_until(before);
         result
     }
 
@@ -6253,7 +6272,10 @@ impl Driver {
                 | Command::A11y { .. }
                 | Command::Pdf { .. }
         );
-        if reads_page {
+        // The browser knows the address and the title itself. Once a command
+        // has waited for the next page in vain, they are told at once.
+        let known = matches!(command, Command::Url {} | Command::Title {}) && self.session.waited_in_vain().is_some();
+        if reads_page && !known {
             self.session.settle_before(op_timeout_ms(command));
         }
         let mut read_of = self.session.page_identity();
@@ -6379,7 +6401,8 @@ impl Driver {
         if snapshot && !command.no_wait() {
             for _ in 0..READS_OVER {
                 let left = until.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() || !self.session.left(&read_of) || !self.session.settle_within(left) {
+                let in_vain = self.session.waited_in_vain().is_some();
+                if left.is_zero() || in_vain || !self.session.left(&read_of) || !self.session.settle_within(left) {
                     break;
                 }
                 self.session.first_drawn(FIRST_DRAWN);
@@ -6436,7 +6459,7 @@ impl Driver {
         if let (Ok(r), Some(mut e)) = (&result, entry) {
             // The state the op already read names the page: no second round
             // trip for the same URL (a `click` or `fill` result carries it).
-            e["url"] = r.get("url").cloned().unwrap_or_else(|| json!(self.session.url()));
+            let url = r.get("url").cloned();
             // A click that changed nothing (the next one is usually the
             // same click again, once the page is ready for it).
             if r.get("no_effect").is_some() {
@@ -6454,14 +6477,15 @@ impl Driver {
             // announces (what a test would check next). A state read posted
             // for it brings that, and the URL, once it is in.
             let posted = self.posted.get_mut().iter_mut().rev().find(|p| p.current && p.entry.is_none());
-            match (self.said.borrow_mut().take().flatten(), posted) {
-                (Some(page), _) => e["page"] = page,
-                (None, Some(p)) => p.entry = Some(self.history_taken),
-                (None, None) => {
-                    if let Ok(page) = self.session.evaluate_with_timeout::<Value>(PAGE_SAYS, Some(1000.0)) {
-                        e["page"] = page;
-                    }
-                }
+            let said = self.said.borrow_mut().take().flatten();
+            let ask = if said.is_none() && posted.is_none() { PAGE_SAYS } else { "null" };
+            let noted = (url.is_none() || ask == PAGE_SAYS).then(|| self.session.noted(ask));
+            let (at, says) = noted.unwrap_or_default();
+            e["url"] = url.unwrap_or_else(|| json!(at));
+            if let Some(page) = said.or(says) {
+                e["page"] = page;
+            } else if let Some(p) = posted {
+                p.entry = Some(self.history_taken);
             }
             if self.history.len() >= HISTORY_MAX {
                 self.history.remove(0);
@@ -6549,8 +6573,18 @@ impl Driver {
             notes.extend(note);
         }
         notes.extend(self.missing_note());
-        if result.get("loading").is_some() {
+        // Read from the page before the one that is awaited.
+        if reads_page || result.get("loading").is_some() {
             notes.extend(self.session.waited_in_vain());
+        }
+        // The address without the page's own word for it.
+        if result.get("url").is_some() {
+            notes.extend(self.session.hangs().map(|why| {
+                format!(
+                    "{why} (`cdp Runtime.terminateExecution` ends that script). The address and the title are what \
+                     the browser has"
+                )
+            }));
         }
         // Last: what this snapshot itself waited for, if anything. It goes
         // after the tree notes so their order does not change.
@@ -7011,14 +7045,15 @@ impl Driver {
                 if checks.is_empty() {
                     return Ok(json!({ "waited_ms": ms.unwrap_or(0.0) }));
                 }
+                let what = what.join(" and ");
                 if let Some(chain) = frame {
                     if url.is_some() || js.is_some() {
                         anyhow::bail!(
                             "wait --frame scopes --selector, --text and --gone; --url and --js are the page's"
                         );
                     }
-                    let waited =
-                        s.wait_until_in_frame(chain, &checks.join(" && "), &what.join(" and "), *timeout_ms)?;
+                    s.wait_was_in_vain(&what, Some(chain), *timeout_ms)?;
+                    let waited = s.wait_until_in_frame(chain, &checks.join(" && "), &what, *timeout_ms)?;
                     let mut state = self.state_json();
                     state["waited_ms"] = json!(waited);
                     return Ok(state);
@@ -7026,8 +7061,8 @@ impl Driver {
                 // One --text or --selector wait also looks in cross-origin
                 // frames (text shown by a payment or sign-in frame).
                 let in_frames = checks.len() == 1 && (text.is_some() || selector.is_some());
-                let waited =
-                    s.wait_until_or_in_frames(&checks.join(" && "), in_frames, &what.join(" and "), *timeout_ms)?;
+                s.wait_was_in_vain(&what, None, *timeout_ms)?;
+                let waited = s.wait_until_or_in_frames(&checks.join(" && "), in_frames, &what, *timeout_ms)?;
                 let mut state = self.state_json();
                 state["waited_ms"] = json!(waited);
                 Ok(state)
@@ -8152,6 +8187,10 @@ fn op_name(command: &Command) -> String {
         _ => serde_json::to_value(command).unwrap_or_default()["op"].as_str().unwrap_or_default().to_string(),
     }
 }
+
+/// How long after its own limit a command that reads the page may still wait
+/// for the page's answer: a busy page answers late, one that hangs never.
+const OVERRUN: Duration = Duration::from_secs(5);
 
 /// The op's own `timeout_ms`, if it carries one.
 fn op_timeout_ms(command: &Command) -> Option<f64> {

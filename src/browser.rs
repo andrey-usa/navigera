@@ -363,15 +363,28 @@ const WATCH: Duration = Duration::from_millis(300);
 /// one poll, laid out again before each (see `Page::fresh_layout`).
 const WATCH_KEPT_LAYOUT: Duration = Duration::from_millis(100);
 
+/// How long a `wait` that gave up has waited: its own limit, of which the
+/// next page's site may have taken a part before `wait`, the look at the
+/// page. Less only where its caller's time was over before.
+fn waited(limit_ms: Option<f64>, wait: Duration) -> Duration {
+    let limit = limit_ms.map(|ms| Duration::from_secs_f64(ms / 1000.0));
+    let began = crate::cdp::BEGAN.get().map(|began| began.elapsed());
+    limit.zip(began).map_or(wait, |(limit, took)| limit.min(took).max(wait))
+}
+
 /// What a `wait` that gave up says: what never came or, for the end of
 /// something (`--gone`), what is still there.
-fn gave_up(what: &str, place: &str, wait: Duration) -> String {
+/// `why`: what kept the page from answering, if anything is known.
+fn gave_up(what: &str, place: &str, wait: Duration, why: Option<String>) -> String {
     let ms = wait.as_millis();
     let said = match what.strip_suffix(" gone") {
         Some(thing) if !what.contains(" and ") => format!("{thing}{place} still there after {ms} ms"),
         _ => format!("{what}{place} not seen within {ms} ms"),
     };
-    format!("wait: {said} (wait longer with --timeout-ms)")
+    match why {
+        Some(why) => format!("wait: {said}: {why}"),
+        None => format!("wait: {said} (wait longer with --timeout-ms)"),
+    }
 }
 
 /// `--natural`: the browser looks like the browser it is, not like an
@@ -1163,9 +1176,6 @@ pub struct BrowserSession {
     /// (`lightpanda`, `obscura`, `moli`).
     engine: &'static str,
     timeout_ms: f64,
-    /// When the op under way has to be over, whatever its own limits are
-    /// (see [`crate::protocol::Driver::run_op_until`]).
-    until: std::sync::Mutex<Option<std::time::Instant>>,
     /// (tab target, navigation generation) whose load we stopped waiting
     /// for after a full navigation timeout (a page that streams forever,
     /// a hung server). Later ops don't wait on it again.
@@ -1345,7 +1355,6 @@ impl BrowserSession {
             lightpanda,
             engine: server.map_or("chrome", CdpServer::name),
             timeout_ms: nav_timeout_ms,
-            until: std::sync::Mutex::new(None),
             abandoned: std::sync::Mutex::new(None),
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             context,
@@ -1452,7 +1461,6 @@ impl BrowserSession {
             lightpanda: false,
             engine: "chrome",
             timeout_ms: nav_timeout_ms,
-            until: std::sync::Mutex::new(None),
             abandoned: std::sync::Mutex::new(None),
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             context: Some(context),
@@ -1649,7 +1657,6 @@ impl BrowserSession {
             lightpanda: false,
             engine: "chrome",
             timeout_ms: nav_timeout_ms,
-            until: std::sync::Mutex::new(None),
             abandoned: std::sync::Mutex::new(None),
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             context: None,
@@ -1777,7 +1784,6 @@ impl BrowserSession {
             lightpanda: false,
             engine: "chrome",
             timeout_ms: nav_timeout_ms,
-            until: std::sync::Mutex::new(None),
             abandoned: std::sync::Mutex::new(None),
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             context: None,
@@ -1845,14 +1851,17 @@ impl BrowserSession {
 
     /// The op under way ends by then, None: when its own limits say.
     pub(crate) fn set_until(&self, until: Option<std::time::Instant>) {
-        *self.until.lock().unwrap() = until;
+        crate::cdp::UNTIL.set(until);
+    }
+
+    /// See [`Self::set_until`].
+    pub(crate) fn until(&self) -> Option<std::time::Instant> {
+        crate::cdp::UNTIL.get()
     }
 
     /// `limit`, or what the op under way has left if that is less.
     pub(crate) fn within(&self, limit: Duration) -> Duration {
-        let left = |until: std::time::Instant| until.saturating_duration_since(std::time::Instant::now());
-        // Not zero, which some calls take for no limit.
-        self.until.lock().unwrap().map_or(limit, |until| limit.min(left(until).max(Duration::from_millis(1))))
+        crate::cdp::within(limit)
     }
 
     /// (element auto-wait, CDP command timeout) for an element op: the op's
@@ -2210,7 +2219,6 @@ impl BrowserSession {
             lightpanda: false,
             engine: self.engine,
             timeout_ms: self.timeout_ms,
-            until: std::sync::Mutex::new(None),
             abandoned: std::sync::Mutex::new(None),
             network_quiet_ms: std::sync::Mutex::new(DEFAULT_NETWORK_QUIET_MS),
             attached: self.attached,
@@ -4435,8 +4443,15 @@ impl BrowserSession {
         &self,
         also: &str,
     ) -> (String, String, Option<serde_json::Value>, Option<crate::docstatus::Doc>) {
-        let v = self.active_tab().read_page(&cdp::page::tail_js(also), self.timeout(None)).unwrap_or_default();
-        Self::tail_parts(&v)
+        let tab = self.active_tab();
+        match tab.read_page(&cdp::page::tail_js(also), self.timeout(None)) {
+            Ok(v) => Self::tail_parts(&v),
+            // The page can't answer: what the browser itself knows.
+            Err(_) => {
+                let (url, title) = tab.shown().unwrap_or_default();
+                (crate::signin::bare(&url).into_owned(), title, None, None)
+            }
+        }
     }
 
     /// [`Self::url_title_and`], written without waiting for its answer
@@ -4670,6 +4685,30 @@ impl BrowserSession {
     /// Current page URL.
     pub fn url(&self) -> String {
         self.active_tab().url(self.timeout(None)).unwrap_or_default()
+    }
+
+    /// The address for a note of navigera's own, and what the page says to
+    /// `also` ([`cdp::Page::aside`]): neither is waited for on a page that
+    /// can't answer.
+    pub fn noted(&self, also: &str) -> (String, Option<serde_json::Value>) {
+        let tab = self.active_tab();
+        let read = tab
+            .aside(&format!("[location.href, (() => {{ try {{ return {also}; }} catch (e) {{ return null; }} }})()]"));
+        let part = |i: usize| read.as_ref().and_then(|v| v.get(i)).filter(|v| !v.is_null()).cloned();
+        let url = part(0).and_then(|url| url.as_str().map(str::to_string));
+        let url = url.or_else(|| tab.shown().map(|(url, _)| url)).unwrap_or_default();
+        (crate::signin::bare(&url).into_owned(), part(1))
+    }
+
+    /// The active tab's page doesn't answer: what to say then.
+    pub fn hangs(&self) -> Option<&'static str> {
+        self.active_tab().hangs().then_some("the page does not answer: a script of its own may keep it busy")
+    }
+
+    /// Why a `wait` on the active tab saw nothing, where that isn't the
+    /// page's doing: its site is silent, or it hangs.
+    fn unseen(&self) -> Option<String> {
+        self.waited_in_vain().or_else(|| self.hangs().map(str::to_string))
     }
 
     /// Navigate the active tab and wait for `load`.
@@ -5122,6 +5161,16 @@ impl BrowserSession {
         self.active_tab().upload(target, files, wait, timeout)
     }
 
+    /// A `wait` with a limit of its own that was over before the site of the
+    /// next page answered: there is no page to look at, and no time left.
+    pub(crate) fn wait_was_in_vain(&self, what: &str, chain: Option<&str>, timeout_ms: Option<f64>) -> Result<()> {
+        if let (Some(_), Some(why)) = (timeout_ms, self.waited_in_vain()) {
+            let place = chain.map(|chain| format!(" in frame {chain:?}")).unwrap_or_default();
+            bail!(gave_up(what, &place, waited(timeout_ms, Duration::ZERO), Some(why)));
+        }
+        Ok(())
+    }
+
     /// Wait until `js_predicate` (an expression returning a boolean) holds,
     /// or `timeout_ms` (default: the element wait) runs out. It is checked
     /// in the page on the frame after each change there, and at least every
@@ -5180,7 +5229,7 @@ impl BrowserSession {
                 return Ok((started.elapsed().as_secs_f64() * 1000.0).round());
             }
             if started.elapsed() >= wait {
-                bail!(gave_up(what, "", wait));
+                bail!(gave_up(what, "", waited(timeout_ms, wait), self.unseen()));
             }
         }
     }
@@ -5213,7 +5262,7 @@ impl BrowserSession {
                 Ok(false) => {}
             }
             if started.elapsed() >= wait {
-                bail!(gave_up(what, &format!(" in frame {chain:?}"), wait));
+                bail!(gave_up(what, &format!(" in frame {chain:?}"), waited(timeout_ms, wait), self.unseen()));
             }
         }
     }
