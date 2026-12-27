@@ -56,6 +56,11 @@ const RAW_HELD_MAX: usize = 64;
 /// `network <n>` (the log keeps 16 KiB of a request's).
 const BODY_MAX: u64 = 10 << 20;
 
+/// How long after its request a response that is still open is waited for,
+/// and what is said of one that takes longer.
+const ARRIVES_IN: Duration = Duration::from_secs(1);
+const UNREAD: &str = "the body has not arrived: the site is still sending it, or the page doesn't read it";
+
 /// A data collector's parameters: response bodies, and request bodies too
 /// when `requests`.
 fn collect_params(requests: bool) -> Value {
@@ -2312,7 +2317,20 @@ impl Wire for Bidi {
         // No collector named: any of the session's, one per tab in the
         // user's browser ([`Self::adopt`]).
         let p = json!({ "dataType": "response", "request": request });
-        let r = self.send("network.getData", p, Duration::from_secs(30))?;
+        // The browser answers once the body has arrived, and for one that a
+        // page leaves unread that may be never (Chrome's, sent `no-store`).
+        // What is due to arrive has a second from its request on, so that
+        // a HAR of many waits no longer than for one.
+        let open = self.requests.iter().flatten().rev().find(|h| h.r.id == request && h.r.ended.is_none());
+        let limit = match open.map(|h| ARRIVES_IN.as_secs_f64() - (now_s() - h.r.started)) {
+            Some(left) if left <= 0.0 => bail!(UNREAD),
+            Some(left) => Duration::from_secs_f64(left).min(ARRIVES_IN),
+            None => Duration::from_secs(30),
+        };
+        let r = match self.send("network.getData", p, limit) {
+            Err(_) if limit <= ARRIVES_IN && !self.closed => bail!(UNREAD),
+            r => r?,
+        };
         let bytes = &r["bytes"];
         let value = bytes["value"].as_str().unwrap_or_default().to_string();
         Ok((value, bytes["type"] == "base64"))

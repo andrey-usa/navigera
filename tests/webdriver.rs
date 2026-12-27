@@ -921,7 +921,7 @@ fn emulate_ops(args: &[&str], engine: &str) {
 /// `network`: the requests a page made, as on Chrome: a redirect is two
 /// entries, a 404 is failed, `clear` empties it, and a POST's body is kept
 /// (16 KiB of it, in bytes, what was cut said). `bodies`: the server keeps
-/// response bodies (chromedriver 147 over BiDi keeps none).
+/// response bodies the page doesn't read (chromedriver over BiDi has none).
 fn network_ops(args: &[&str], engine: &str, bodies: bool) {
     let site = serve();
     let dir = tempfile::tempdir().unwrap();
@@ -968,6 +968,10 @@ fn network_ops(args: &[&str], engine: &str, bodies: bool) {
     }
     assert_eq!(ok(&a, 8), &json!("(no requests)"), "{engine}");
     assert_eq!(ok(&a, 10), &json!(2), "{engine}");
+    // The page reads none of these bodies, and Chrome calls such a request
+    // unfinished for good: `network` waited 30 s for each.
+    let took = |id: u64| a.iter().find(|x| x["id"] == id).and_then(|x| x["elapsed_ms"].as_f64()).unwrap_or(f64::MAX);
+    assert!(took(6) < 5000.0 && took(11) < 5000.0, "{engine}: the HARs took {} and {} ms", took(6), took(11));
     let har: Value = serde_json::from_slice(&std::fs::read(&posts_har).unwrap()).unwrap();
     let posted = |which: &str| {
         let entries = har["log"]["entries"].as_array().unwrap();

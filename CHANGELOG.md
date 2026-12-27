@@ -4,6 +4,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+### Fixed
+
+- Over chromedriver with WebDriver BiDi, `network --har` and `network <n>` could wait 30 seconds for a body that never came, and a HAR waited that long for each. It happened with an answer sent as `Cache-Control: no-store` that the page doesn't read. navigera now gives a body one second from its request on. One that takes longer is left out of the HAR, and `network <n>` says why.
+
 ## [0.23.2] - 2026-12-27
 
 Over chromedriver, `network` lists the page that a redirect led to.
