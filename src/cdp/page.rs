@@ -847,6 +847,9 @@ const CLICK_PREP: &str = crate::page_js!(concat!(
                 // the document or an ancestor a frame later: not the click's.
                 const t = e.target;
                 if (e.type === 'scroll' && (t.nodeType === 9 || (t.contains && t.contains(el)))) return;
+                // The press takes the focus from the field typed into last,
+                // which says `change` then: that typing's, not the click's.
+                if (e.type === 'change' && t === focus && t !== ctl) return;
                 fx.e++;
             };
             const wins = w === top ? [top] : [top, w];
@@ -6878,14 +6881,18 @@ impl Page {
         }
     }
 
-    /// One turn of the page's loop, 100 ms at most: what it was about to
-    /// report is in the log then. After keys were typed Chrome holds back a
-    /// page's other work for some ms, and with it an error of the next
-    /// click's handler.
-    pub fn one_turn(&self) {
-        let turn = "new Promise((r) => { const c = new MessageChannel(); c.port1.onmessage = () => r(); c.port2.postMessage(0); })";
+    /// Wait for what the page was about to do, a second at most: an error it
+    /// throws there is in the log then. False when the page didn't answer.
+    /// After keys were typed Chrome holds back a page's other work for some
+    /// ms, timers for longest, so a message alone comes before an error of
+    /// the last click's own timer. Chrome slows the timers of a hidden tab,
+    /// and those of a page that fakes them may never come.
+    pub fn one_turn(&self) -> bool {
+        let turn = "new Promise((r) => { const c = new MessageChannel(); \
+            const real = !document.hidden && /\\[native code\\]/.test(Function.prototype.toString.call(setTimeout)); \
+            c.port1.onmessage = () => real ? setTimeout(r) : r(); c.port2.postMessage(0); })";
         let params = json!({ "expression": turn, "awaitPromise": true, "returnByValue": true });
-        let _ = self.send("Runtime.evaluate", params, Duration::from_millis(100));
+        self.send("Runtime.evaluate", params, Duration::from_secs(1)).is_ok()
     }
 
     /// True while a navigation is requested or the document is still being

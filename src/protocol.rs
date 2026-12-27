@@ -3578,6 +3578,8 @@ pub struct Driver {
     /// What the page did during a read of navigera's own (see
     /// [`Driver::read_for`]), for the answer of the command it was for.
     aside: Aside,
+    /// What `errors` or `console` may have missed, for its own answer.
+    log_note: Option<String>,
     /// The op running is a look of navigera's own, for an action's report:
     /// what it did not wait for is the report's to say, once, after its
     /// last look.
@@ -4659,6 +4661,7 @@ impl Driver {
                 defer: None,
                 owed: None,
                 aside: Aside::default(),
+                log_note: None,
                 inner_read: false,
                 said: Default::default(),
                 typed_secret: Default::default(),
@@ -4693,6 +4696,7 @@ impl Driver {
                 defer: None,
                 owed: None,
                 aside: Aside::default(),
+                log_note: None,
                 inner_read: false,
                 said: Default::default(),
                 typed_secret: Default::default(),
@@ -4735,6 +4739,7 @@ impl Driver {
             defer: None,
             owed: None,
             aside: Aside::default(),
+            log_note: None,
             inner_read: false,
             said: Default::default(),
             typed_secret: Default::default(),
@@ -4780,6 +4785,7 @@ impl Driver {
             defer: None,
             owed: None,
             aside: Aside::default(),
+            log_note: None,
             inner_read: false,
             said: Default::default(),
             typed_secret: Default::default(),
@@ -4838,6 +4844,7 @@ impl Driver {
             defer: None,
             owed: None,
             aside: Aside::default(),
+            log_note: None,
             inner_read: false,
             said: Default::default(),
             typed_secret: Default::default(),
@@ -4963,7 +4970,7 @@ impl Driver {
 
     /// Tab inventory for `tab-list` / `tab-new` results.
     /// `console` / `errors`: the active tab's log at `min` level or above.
-    fn console_result(&self, min: u8, limit: Option<usize>, clear: bool, format: Option<&str>) -> Value {
+    fn console_result(&mut self, min: u8, limit: Option<usize>, clear: bool, format: Option<&str>) -> Value {
         let rank = |level: &str| match level {
             "debug" => 0,
             "log" => 1,
@@ -4971,7 +4978,13 @@ impl Driver {
             "warn" => 3,
             _ => 4,
         };
-        let all = self.session.console(clear);
+        let (all, complete) = self.session.console(clear);
+        if !complete {
+            let again = if min >= 4 { "errors" } else { "console" };
+            self.log_note = Some(format!(
+                "the page is too busy to answer, so what it logged just now may be missing: run `{again}` again in a moment"
+            ));
+        }
         let mut picked: Vec<_> = all.into_iter().filter(|e| rank(&e.level) >= min).collect();
         let limit = limit.unwrap_or(200);
         if picked.len() > limit {
@@ -6474,6 +6487,7 @@ impl Driver {
         if result.is_ok() && !matches!(command, Command::Console { .. } | Command::Errors { .. }) {
             notes.extend(self.thrown_note());
         }
+        notes.extend(self.log_note.take());
         let opened = self.session.sync_tabs();
         if !opened.is_empty() {
             // The op opened a tab and the session switched to it: let its

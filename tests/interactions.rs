@@ -2273,6 +2273,31 @@ fn an_answer_without_the_clicks_data_names_the_request_still_open() {
     });
 }
 
+/// The first click after typing takes the focus from the field, which says
+/// `change` then. That isn't what the click did: its answer waits for the
+/// button's own effect, and says so when there is none.
+#[test]
+fn a_click_after_typing_waits_for_its_own_effect() {
+    if !chrome() {
+        return;
+    }
+    let s = Session::start("after-typing", &[]);
+    let save = "setTimeout(() => { document.querySelector('p').textContent = 'Saved ' + ++window.k }, 100)";
+    s.ok(&[
+        "goto",
+        &format!("data:text/html,<script>k=0</script><input aria-label=Name><button onclick=\"{save}\">Save</button><button>Dead</button><p>None</p>"),
+    ]);
+    s.ok(&["ax"]);
+    for n in 1..=3 {
+        s.ok(&["type", "a", "--label", "Name"]);
+        let said = s.compact(&["click", "--text", "Save"]);
+        assert!(said.contains(&format!("Saved {n}")), "{said}");
+    }
+    s.ok(&["type", "a", "--label", "Name"]);
+    let said = s.compact(&["click", "--text", "Dead"]);
+    assert!(said.contains("no_effect"), "{said}");
+}
+
 /// Chrome holds back a page's other work for some ms after keys were typed,
 /// an error of the next click's handler with it. `errors` has it all the
 /// same, where it said that there were none.
@@ -2290,6 +2315,29 @@ fn an_error_right_after_typing_is_in_errors() {
         let said = s.compact(&["batch", &steps.display().to_string()]);
         assert!(said.contains(&format!("[exception] Error: number {n}")), "{said}");
     }
+
+    // An error of a timer that the click set, on a page that is busy first.
+    // It is told once: no note of the next command announces it again.
+    let page = |busy_ms: u32| {
+        let late = format!("const t = performance.now() + {busy_ms}; while (performance.now() < t); {save}");
+        s.ok(&[
+            "goto",
+            &format!("data:text/html,<input><button onclick=\"setTimeout(() => {{ {late} }})\">Save</button>"),
+        ]);
+    };
+    for busy_ms in [0, 150] {
+        page(busy_ms);
+        for n in 1..=5 {
+            let said = s.compact(&["batch", &steps.display().to_string()]);
+            assert!(said.contains(&format!("[exception] Error: number {n}")), "busy for {busy_ms} ms: {said}");
+            assert!(!said.contains(&format!("threw Error: number {};", n - 1)), "told again: {said}");
+        }
+    }
+
+    // A page that is busy for longer: the answer says what may be missing.
+    page(2500);
+    let said = s.compact(&["batch", &steps.display().to_string()]);
+    assert!(said.contains("number 1") || said.contains("run `errors` again in a moment"), "{said}");
     let _ = std::fs::remove_file(&steps);
 }
 
