@@ -4,6 +4,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-27
+
+The first click after you typed waits for what it does.
+
 ### Fixed
 
 - The first click after you typed took the field's own `change` event for its effect and answered too early. A result that the page shows a moment later, such as "Saved" after a tenth of a second, was missing from the answer every time, and a button that does nothing got an `ok`. The click waits for its own effect now, as it does without typing.
@@ -766,6 +770,7 @@ The first public release.
 - `serve` takes commands from a program, and the skill explains navigera to an agent.
 - For Linux, macOS and Windows, from GitHub, npm, PyPI, crates.io, Homebrew and Scoop.
 
+[0.23.1]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.1
 [0.23.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.0
 [0.22.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.22.0
 [0.21.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.21.0
