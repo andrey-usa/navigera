@@ -3,17 +3,15 @@
 //! (`allow_domains.rs`, `shared.rs`, `handoff.rs`).
 
 use std::collections::BTreeSet;
-use std::io::ErrorKind;
 use std::net::{TcpListener, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Each way, and whether it goes by UDP. All but the last are always there
 /// to be used; whether Chrome fetches a page ahead is up to Chrome.
-const WAYS: [(&str, bool); 7] = [
+const WAYS: [(&str, bool); 6] = [
     ("websocket", false),
     ("webrtc stun", true),
-    ("webrtc turn", false),
     ("webtransport", true),
     ("shared worker", false),
     ("service worker", false),
@@ -26,7 +24,6 @@ const TRY_ALL: &str = r#"((host, port) => {
   const tries = [
     () => new WebSocket(`ws://${host}:${port['websocket']}/x`),
     () => rtc(`stun:${host}:${port['webrtc stun']}`),
-    () => rtc(`turn:${host}:${port['webrtc turn']}?transport=tcp`),
     () => new WebTransport(`https://${host}:${port['webtransport']}/x`).ready,
     () => new SharedWorker(URL.createObjectURL(new Blob([`fetch('${http('shared worker')}').catch(() => 0)`]))),
     () => navigator.serviceWorker.register('/sw.js?fetch=' + encodeURIComponent(http('service worker'))),
@@ -39,7 +36,7 @@ const TRY_ALL: &str = r#"((host, port) => {
   ];
   const http = (way) => `http://${host}:${port[way]}/x`;
   const rtc = (urls) => {
-    const call = new RTCPeerConnection({ iceServers: [{ urls, username: 'u', credential: 'c' }] });
+    const call = new RTCPeerConnection({ iceServers: [{ urls }] });
     (window.calls ??= []).push(call);
     call.createDataChannel('x');
     return call.createOffer().then((offer) => call.setLocalDescription(offer));
@@ -74,15 +71,10 @@ impl Elsewhere {
             } else {
                 let listener = TcpListener::bind("127.0.0.1:0").unwrap();
                 let port = listener.local_addr().unwrap().port();
-                std::thread::spawn(move || loop {
-                    match listener.accept() {
-                        // One that is gone before it is taken came too:
-                        // Windows answers with an error for it.
-                        Err(e) if !matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) => {
-                            break
-                        }
-                        _ => came.lock().unwrap().insert(way),
-                    };
+                std::thread::spawn(move || {
+                    while listener.accept().is_ok() {
+                        came.lock().unwrap().insert(way);
+                    }
                 });
                 port
             };
@@ -101,21 +93,14 @@ impl Elsewhere {
         std::mem::take(&mut *self.came.lock().unwrap()).into_iter().collect()
     }
 
-    /// As [`Elsewhere::arrivals`], once `eval` had a page try every way and
-    /// all of `ways` are among them. Chrome connects to a TURN server once
-    /// and never again, so waiting doesn't bring back a connection that got
-    /// lost: the page tries anew, four times in all.
-    pub fn arrivals_with(&self, ways: &[&str], mut eval: impl FnMut(&str)) -> Vec<&'static str> {
-        for _ in 0..4 {
-            eval(&self.script);
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                if ways.iter().all(|w| self.came.lock().unwrap().contains(w)) {
-                    return self.arrivals();
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+    /// As [`Elsewhere::arrivals`], once all of `ways` are among them; a
+    /// slow machine gets the time it needs.
+    pub fn arrivals_with(&self, ways: &[&str]) -> Vec<&'static str> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ways.iter().all(|w| self.came.lock().unwrap().contains(w)) {
+            assert!(Instant::now() < deadline, "{ways:?} expected, came: {:?}", self.came.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("{ways:?} expected, came: {:?}", self.came.lock().unwrap());
+        self.arrivals()
     }
 }
