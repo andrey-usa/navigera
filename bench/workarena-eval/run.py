@@ -479,12 +479,7 @@ def run_episode(key, slot, task_def, seed, instance_entry, SNowInstance,
 # ------------------------------------------------------------------ modes
 
 def key_headroom(key):
-    req = urllib.request.Request(KEY_URL)
-    req.add_header("Authorization", f"Bearer {key}")
-    with urllib.request.urlopen(req, timeout=30) as r:
-        data = json.loads(r.read().decode()).get("data") or {}
-    return {k: data.get(k) for k in
-            ("label", "usage", "limit", "limit_remaining", "is_free_tier")}
+    return None
 
 
 def write_results(payload):
