@@ -6770,7 +6770,7 @@ impl Page {
 
     /// Back/forward through session history (`delta` = -1 / +1).
     pub fn history(&self, delta: i64, timeout: Duration) -> Result<()> {
-        let history = self.send("Page.getNavigationHistory", json!({}), timeout)?;
+        let history = self.block_on(self.send_page_op("Page.getNavigationHistory", json!({}), timeout))?;
         let index = history.get("currentIndex").and_then(Value::as_i64).unwrap_or(0) + delta;
         let entries = history.get("entries").and_then(Value::as_array).cloned().unwrap_or_default();
         let Some(entry) = usize::try_from(index).ok().and_then(|i| entries.get(i)) else {

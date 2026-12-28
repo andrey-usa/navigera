@@ -6,6 +6,7 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ### Fixed
 
+- `back` and `forward` right after a page that failed to load ended with `Not attached to an active page`. They work now.
 - After a click on a link to a site that doesn't answer, a command with its own limit could take far longer than that. `get text --timeout-ms 300` took 70 seconds, and so did `is`, and `wait` took 35. They end at their limit now, and a `wait` says which site it waits for. `url` and `title` answer at once then, with the page that the tab still shows, where `url` took 35 seconds and gave an empty address.
 - The same with a page whose own script never ends. A command that reads the page ends 5 seconds after its own limit at the latest, not after the session's 35 seconds. `url` still gives the address, and a note says that the page doesn't answer and how to end the script. A `wait --ms` takes the time you gave it.
 - A `screenshot` taken while the tab waits for a site shows the page before it. The answer says so now.

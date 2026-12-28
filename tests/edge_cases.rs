@@ -338,7 +338,7 @@ fn a_page_that_never_came_is_told() {
     });
     let s = Session::start("gone");
     let at = |path: &str| format!("{}{path}", site.base);
-    let (one, two, away, new, go) = (at("/one"), at("/two"), at("/away"), at("/new"), at("/go"));
+    let (one, two, away, new, go, no) = (at("/one"), at("/two"), at("/away"), at("/new"), at("/go"), at("/no"));
     // Tabs that are on their page before the server goes.
     for _ in 0..3 {
         s.ok(&["goto", &one]);
@@ -353,6 +353,12 @@ fn a_page_that_never_came_is_told() {
         assert!(r["ok"] == false && said.contains(address.as_str()) && said.contains(refused), "{args:?}: {r}");
         let (r, _) = s.run(&["ax"]);
         assert!(r["ok"] == true && r.get("notes").is_none(), "{args:?}, said once: {r}");
+    }
+    // At once after it: the browser may still be putting up its error page.
+    for _ in 0..3 {
+        s.run(&["goto", &no]);
+        let (r, _) = s.run(&["forward"]);
+        assert!(r["error"].as_str().unwrap_or_default().contains("no next history entry"), "{r}");
     }
     s.ok(&["tab-close"]);
     for (text, address, why) in [("away", &away, refused), ("go", &go, refused), ("tab", &new, "`goto` it to see why")]
