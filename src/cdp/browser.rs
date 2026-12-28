@@ -652,9 +652,9 @@ impl Browser {
     }
 
     /// Nobody sees this browser's windows, so nobody can answer a login
-    /// window of its (see [`super::login_window`]).
-    pub fn nobody_there(&self) {
-        self.shared.login_windows.nobody_there();
+    /// window of its (see [`super::login_window`]). `mac`: it runs on macOS.
+    pub fn nobody_there(&self, mac: bool) {
+        self.shared.login_windows.nobody_there(mac);
         self.hold_new_tabs("");
     }
 

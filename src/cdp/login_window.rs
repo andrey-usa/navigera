@@ -19,7 +19,9 @@
 //! notices nothing: it is in front already. Input ends that sign: any that is
 //! sent to a page under a window gives it the focus back, though the page
 //! never gets it. From then on the release of no key is sent, which the page
-//! doesn't see either: under a window it does not come ([`unheard`]).
+//! doesn't see either: under a window it does not come ([`unheard`]). On
+//! macOS a page has the focus under a window too: there the key is the only
+//! sign, from the start.
 //!
 //! Chrome's headless shell has no such window: the page gets its 401 at once.
 //! There the answer tells what the page went without ([`went_without`]).
@@ -79,6 +81,8 @@ pub struct LoginWindows {
     /// Nobody can type into a window of this browser: it is Chrome without
     /// one to see.
     nobody: AtomicBool,
+    /// It runs on macOS, where a page keeps its focus under a window.
+    mac: AtomicBool,
     tabs: Mutex<HashMap<String, Tab>>,
     /// navigera's own tabs that ask, by session.
     helpers: Mutex<HashMap<String, Asking>>,
@@ -182,8 +186,10 @@ enum Heard {
 }
 
 impl LoginWindows {
-    /// This browser is Chrome, and no person sees its windows.
-    pub fn nobody_there(&self) {
+    /// This browser is Chrome, and no person sees its windows. `mac`: it runs
+    /// on macOS.
+    pub fn nobody_there(&self, mac: bool) {
+        self.mac.store(mac, Ordering::Relaxed);
         self.nobody.store(true, Ordering::Relaxed);
     }
 
@@ -268,12 +274,14 @@ impl LoginWindows {
         true
     }
 
-    /// Whether input was sent to the page that may not have come: a page
-    /// under a window has the focus too from then on. Input from before a
-    /// request counts as well: Chrome tells of a request some milliseconds
-    /// late, and its window can be open by then.
+    /// Whether a page with an unanswered request would have the focus under a
+    /// window too: on macOS, and everywhere once input was sent to it that may
+    /// not have come. Input from before the request counts as well: Chrome
+    /// tells of a request some milliseconds late, and its window can be open
+    /// by then.
     fn focus_says_nothing(&self, session: &str) -> bool {
-        self.tabs.lock().unwrap().get(session).is_some_and(|tab| tab.input.is_some() && !tab.open.is_empty())
+        let mac = self.mac.load(Ordering::Relaxed);
+        self.tabs.lock().unwrap().get(session).is_some_and(|tab| (mac || tab.input.is_some()) && !tab.open.is_empty())
     }
 
     /// A key sent after `at` came, so no window is over the page.
@@ -525,7 +533,7 @@ async fn is_over(client: &CdpClient, shared: &Shared, session: &str, lost: bool)
 /// nothing, by a key.
 async fn under(client: &CdpClient, shared: &Shared, session: &str) -> bool {
     let windows = &shared.login_windows;
-    if covered(client, shared, session).await {
+    if !windows.mac.load(Ordering::Relaxed) && covered(client, shared, session).await {
         return true;
     }
     if !windows.focus_says_nothing(session) {

@@ -1319,7 +1319,7 @@ impl BrowserSession {
         } else {
             let launched = launch_chrome(&handle, headless, only.is_some(), executable, &transport, pipe_codec())?;
             if headless {
-                launched.0.nobody_there();
+                launched.0.nobody_there(cfg!(target_os = "macos"));
             }
             launched
         };
@@ -1446,7 +1446,7 @@ impl BrowserSession {
         // tabs count only when they are this session's (as for a fork).
         browser.shared().forked.store(true, std::sync::atomic::Ordering::Relaxed);
         if headless {
-            browser.nobody_there();
+            browser.nobody_there(cfg!(target_os = "macos"));
         }
         let (hold, relay) = hold(only, &handle)?;
         let params = context_params(only.filter(|_| hold == Hold::Network), relay.as_deref());
@@ -1592,7 +1592,7 @@ impl BrowserSession {
         let agent = browser.user_agent().unwrap_or_default();
         let electron = matches!(target, AttachTarget::Running(_)) && adopt.is_none() && agent.contains("Electron/");
         if agent.contains("HeadlessChrome") || matches!(target, AttachTarget::Profile { headless: true, .. }) {
-            browser.nobody_there();
+            browser.nobody_there(agent.contains("Macintosh"));
         }
         let (pages, active, handed) = if electron {
             let _ = browser.shared().engine.set("Electron");

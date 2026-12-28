@@ -686,6 +686,35 @@ fn the_page_after_one_that_asks_loads_once() {
     }
 }
 
+/// Slow answers in several tabs of one browser, of which one is in front: none
+/// is taken for a window, and each tab gets its clicks and keys.
+#[test]
+fn slow_pages_side_by_side() {
+    let Some(site) = Site::start().filter(|_| chrome()) else { return };
+    let sessions: Vec<_> = (0..4).map(|_| Session::start(&[])).collect();
+    std::thread::scope(|scope| {
+        for (n, s) in sessions.iter().enumerate() {
+            let body = format!("{BUTTON}<input id=i><script>{}</script>", asks("/slow"));
+            let url = format!("{}{}", site.named(n), page(&body));
+            scope.spawn(move || {
+                s.ok(&["goto", &url, "--wait", "commit"]);
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                for _ in 0..3 {
+                    let started = std::time::Instant::now();
+                    let clicked = s.ok(&["click", "#b"]);
+                    s.ok(&["type", "ab", "--selector", "#i"]);
+                    let took = started.elapsed();
+                    assert!(clicked.get("synthetic_click").is_none() && took.as_secs() < 3, "{n}: {took:?} {clicked}");
+                }
+                s.ok(&["wait", "--text", "status 200"]);
+                assert_eq!(s.ok(&["eval", "b.textContent + i.value"]), "3ababab", "{n}");
+            });
+        }
+    });
+    let seen = site.seen();
+    assert!(seen.iter().all(|line| !line.contains(" HEAD ")), "{seen:?}");
+}
+
 /// A site that never asks: no command more for a page that gets its answers,
 /// and none of its slow ones is taken for a window.
 #[test]
