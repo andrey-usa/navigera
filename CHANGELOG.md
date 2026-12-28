@@ -4,6 +4,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+## [0.23.3] - 2026-12-28
+
+A page opens when a part of it is behind a login, and a command ends at its own limit when a site or a page doesn't answer.
+
 ### Fixed
 
 - A page got stuck when a part of it was behind a name and a password: a picture, a frame, a script or a `fetch`, often from another site. Chrome opened a window for the login, which nobody sees in a headless browser. `goto` failed after 35 seconds, and no click or key reached the page. The page goes on without that part now, after about half a second, and a note names the request and the command that gives the login. The same when a proxy asks. Chrome's headless shell opens no such window, but said nothing of the missing part. The note comes there too.
@@ -791,6 +795,7 @@ The first public release.
 - `serve` takes commands from a program, and the skill explains navigera to an agent.
 - For Linux, macOS and Windows, from GitHub, npm, PyPI, crates.io, Homebrew and Scoop.
 
+[0.23.3]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.3
 [0.23.2]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.2
 [0.23.1]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.1
 [0.23.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.0
