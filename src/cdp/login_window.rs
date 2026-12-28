@@ -201,6 +201,14 @@ impl LoginWindows {
         self.helpers.lock().unwrap().contains_key(session)
     }
 
+    #[cfg(test)]
+    pub(super) fn helper_for_test(&self, session: &str, target: &str) -> impl Sized {
+        let (tell, heard) = mpsc::unbounded_channel();
+        let asking = Asking { target: target.into(), html: String::new(), method: "HEAD", tell };
+        self.helpers.lock().unwrap().insert(session.into(), asking);
+        heard
+    }
+
     pub fn forget(&self, session: &str) {
         if let Some(watcher) = self.tabs.lock().unwrap().remove(session).and_then(|tab| tab.watcher) {
             watcher.notify_one();

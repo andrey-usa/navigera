@@ -1403,9 +1403,12 @@ impl Shared {
             return;
         }
         let Some(params) = self.fetch_params(scope) else { return };
+        // One lock at a time: an event of a helper's tab, on another thread,
+        // takes these two the other way round.
         let scopes = self.scopes.lock().unwrap();
-        for session in scopes.iter().filter(|(s, of)| *of == scope && !self.login_windows.is_helper(s)).map(|(s, _)| s)
-        {
+        let tabs: Vec<_> = scopes.iter().filter(|(_, of)| *of == scope).map(|(session, _)| session.clone()).collect();
+        drop(scopes);
+        for session in tabs.iter().filter(|session| !self.login_windows.is_helper(session)) {
             client.post_harmless("Fetch.enable", params.clone(), Some(session));
         }
     }
@@ -2956,6 +2959,39 @@ mod tests {
         assert!(!left(NavState { requested_at: ago(2100), ..here.clone() }));
         assert!(left(NavState { loading: true, ..here.clone() }));
         assert!(!left(NavState { loading: true, committed_at: ago(10), ..here.clone() }));
+    }
+
+    /// A site is noted as one that asks while an event of the helper's tab is
+    /// answered on the other thread: neither waits for the other for good.
+    #[tokio::test]
+    async fn a_site_that_asks_is_noted_while_a_helper_asks() {
+        let (ours, _browser) = tokio::io::duplex(1 << 26);
+        let (r, w) = tokio::io::split(ours);
+        let client = CdpClient::connect_framed(r, w, super::super::client::Codec::Json);
+        let shared = Arc::new(Shared::default());
+        (0..50).for_each(|n| shared.register(&format!("s{n}"), &format!("t{n}"), "mine"));
+        shared.register("h", "tab-h", "mine");
+        let _heard = shared.login_windows.helper_for_test("h", "tab-h");
+        let (done, both) = std::sync::mpsc::channel();
+        for asks in [true, false] {
+            let (client, shared, done) = (client.clone(), Arc::clone(&shared), done.clone());
+            std::thread::spawn(move || {
+                for n in 0..3000 {
+                    if asks {
+                        shared.site_asks(&client, "mine", &format!("http://{n}.test"));
+                        shared.logins.lock().unwrap().clear();
+                    } else {
+                        let params =
+                            json!({ "requestId": "r", "frameId": "f", "request": { "url": "http://a.test/" } });
+                        login_window::helper_event(&client, &shared, "Fetch.requestPaused", &params, "h");
+                    }
+                }
+                done.send(()).unwrap();
+            });
+        }
+        for _ in 0..2 {
+            both.recv_timeout(Duration::from_secs(20)).expect("each waits for a lock that the other holds");
+        }
     }
 
     /// The page's site asked for a login: it is left once Chrome's error
