@@ -20,6 +20,13 @@ fn chrome() -> bool {
     found
 }
 
+/// Chrome's headless shell opens no window for a login: a page gets its 401
+/// at once.
+fn shell() -> bool {
+    let exe = navigera::browser::resolve_executable_for(None, true).unwrap_or_default();
+    exe.contains("headless-shell") || exe.contains("headless_shell")
+}
+
 struct Site {
     child: Child,
     port: String,
@@ -51,6 +58,11 @@ impl Site {
     /// The same server under its other name: another site.
     fn other(&self, path: &str) -> String {
         format!("http://localhost:{}{path}", self.port)
+    }
+
+    /// One more of its names, and another site each.
+    fn named(&self, n: usize) -> String {
+        format!("http://s{n}.localhost:{}", self.port)
     }
 
     /// Who came as whom since the last look.
@@ -475,4 +487,219 @@ fn with_allow_domains() {
     assert!(refused.contains("--allow-domains") && !refused.contains(PASSWORD[1]), "{refused}");
     assert_eq!(s.open(&site.at("bob:pw-of-bob@", "/")), BOB);
     assert!(!site.seen_until("127.0.0.1 /api bob").iter().any(|s| s.starts_with("localhost")));
+}
+
+/// A page for everyone, with this body.
+fn page(body: &str) -> String {
+    let hex = |b: u8| if b.is_ascii_alphanumeric() { char::from(b).to_string() } else { format!("%{b:02X}") };
+    format!("/open?{}", body.bytes().map(hex).collect::<String>())
+}
+
+/// Text for a request of a script's to `path`: its status, once it has one.
+fn asks(path: &str) -> String {
+    format!("fetch('{path}').then((r) => o.textContent = 'status ' + r.status)")
+}
+
+const BUTTON: &str = "<p id=o>asking</p><button id=b onclick=\"b.textContent = +b.textContent + 1\">0</button>";
+
+/// A command that has 35 seconds, and needs far less.
+fn soon<T>(what: &str, run: impl FnOnce() -> T) -> T {
+    let started = std::time::Instant::now();
+    let said = run();
+    let took = started.elapsed();
+    assert!(took.as_secs() < 15, "{what} took {took:?}");
+    said
+}
+
+/// Nobody sees the window in which Chrome wants a login for a part of a
+/// page. The part gets its 401, the page goes on and takes clicks, and a
+/// note says what is missing.
+#[test]
+fn a_part_of_a_page_that_asks() {
+    let Some(site) = Site::start().filter(|_| chrome()) else { return };
+    let s = Session::start(&[]);
+    let pictures: String = (0..20).map(|n| format!("<img src=/{n}.png>")).collect();
+    let script = |method: &str| BUTTON.to_string() + &format!("<script>{}</script>", asks(method));
+    let parts = [
+        ("GET", "/two", format!("{BUTTON}<iframe src=/two></iframe>"), ""),
+        ("GET", "/x.png", format!("{BUTTON}<img src=/x.png>"), ""),
+        ("GET", "/0.png", BUTTON.to_string() + &pictures, ""),
+        ("GET", "/x.js", format!("{BUTTON}<script src=/x.js></script>"), ""),
+        ("GET", "/api", script("/api"), "status 401"),
+        ("GET", "/digest/api", script("/digest/api"), "status 401"),
+        ("POST", "/api", script("/api', { method: 'POST' }, '"), "status 401"),
+        ("GET", "/late/400/api", script("/late/400/api"), "status 401"),
+    ];
+    for (n, (method, path, body, says)) in parts.iter().enumerate() {
+        let origin = site.named(n);
+        let (_, went) = soon(path, || s.run(&["goto", &format!("{origin}{}", page(body))]));
+        assert!(went["error"].is_null(), "{path}: {went}");
+        let (_, waited) = soon(path, || s.run(&["wait", "--text", says]));
+        let notes = format!("{} {}", went["notes"], waited["notes"]);
+        let note = format!(
+            ": the site asks for a name and password: \
+             `set credentials <user> <password> {origin}`, then `goto` the page again"
+        );
+        assert_eq!(notes.matches("asks for a name and password").count(), 1, "{path}: {notes}");
+        // Of many pictures any may be the first that is answered.
+        let what = format!("{method} {origin}{path}");
+        let what = if *path == "/0.png" { ".png" } else { &what };
+        assert!(notes.contains(&format!("{what}{note}")), "{path}: {notes}");
+        let clicked = s.ok(&["click", "#b"]);
+        assert!(clicked.get("synthetic_click").is_none(), "{path}: {clicked}");
+        assert_eq!(s.ok(&["get", "text", "#b"]), "1", "{path}");
+        // From now on it says so at once: no window, and no second request.
+        site.seen();
+        soon(path, || s.ok(&["reload"]));
+        soon(path, || s.ok(&["wait", "--text", says]));
+        let seen = site.seen();
+        assert!(seen.iter().all(|line| !line.contains(" HEAD ")), "{path}: {seen:?}");
+    }
+    // The first of them again, with the login its note asks for.
+    s.ok(&["set", "credentials", "ada", PASSWORD[0], &site.named(0)]);
+    s.ok(&["goto", &format!("{}{}", site.named(0), page(&parts[0].2))]);
+    s.ok(&["wait", "--text", "Hello ada"]);
+}
+
+/// The window opens at any moment, also while keys or clicks are on their
+/// way: none of them is lost, and none comes twice.
+#[test]
+fn input_while_a_site_asks() {
+    let Some(site) = Site::start().filter(|_| chrome()) else { return };
+    let s = Session::start(&[]);
+    let text = "a word that is longer than the time a site takes to ask for a login, by far";
+    // What is typed asks.
+    let body = format!("<p id=o>idle</p><input id=i autofocus onkeydown=\"if (!i.value) {}\">", asks("/api"));
+    s.ok(&["goto", &format!("{}{}", site.named(0), page(&body))]);
+    soon("type", || s.ok(&["type", text, "--selector", "#i"]));
+    soon("wait", || s.ok(&["wait", "--text", "status 401"]));
+    assert_eq!(s.ok(&["get", "value", "#i"]), text);
+    // The page asked before.
+    for n in 1..13 {
+        let body = format!("{BUTTON}<input id=i><script>{}</script>", asks(&format!("/late/{}/api", 25 * n)));
+        s.ok(&["goto", &format!("{}{}", site.named(n), page(&body)), "--wait", "commit"]);
+        for _ in 0..3 {
+            let clicked = soon("click", || s.ok(&["click", "#b"]));
+            assert!(clicked.get("synthetic_click").is_none(), "{n}: {clicked}");
+            soon("type", || s.ok(&["type", "ab", "--selector", "#i"]));
+            soon("press", || s.ok(&["press", "c"]));
+        }
+        soon("wait", || s.ok(&["wait", "--text", "status 401"]));
+        let got = s.ok(&["eval", "b.textContent + i.value"]);
+        assert_eq!(got, "3abcabcabc", "the site asked after {} ms", 25 * n);
+    }
+}
+
+/// The window opens after the first half of an input, and takes the other:
+/// the press of a key, but not its release. The page gets the rest of a key
+/// and goes on, whatever the input was.
+#[test]
+fn a_site_that_asks_halfway_through_an_input() {
+    let Some(site) = Site::start().filter(|_| chrome()) else { return };
+    let s = Session::start(&[]);
+    // It asks, and is busy until the window is open.
+    let asks =
+        "if (!window.asked) { asked = 1; const t = performance.now(); FETCH; while (performance.now() - t < 300); }"
+            .replace("FETCH", &asks("/api"));
+    let inputs: [(&str, &[&str], &str); 6] = [
+        ("keydown", &["press", "x"], "x keydown keyup"),
+        ("keydown", &["type", "ab"], "ab keydown keyup keydown keyup"),
+        ("mousedown", &["click", "#i"], ""),
+        ("mousedown", &["dblclick", "#i"], ""),
+        ("mousedown", &["drag", "#i", "#o"], ""),
+        ("wheel", &["mouse", "wheel", "0", "50"], ""),
+    ];
+    for (n, (on, input, got)) in inputs.iter().enumerate() {
+        let body = format!(
+            "<p id=o>asking</p><input id=i autofocus on{on}=\"{asks}\">\
+             <script>L = []; for (const t of ['keydown', 'keyup']) i.addEventListener(t, () => L.push(t))</script>"
+        );
+        s.ok(&["goto", &format!("{}{}", site.named(n), page(&body))]);
+        s.ok(&["hover", "#i"]);
+        soon(input[0], || s.ok(input));
+        soon("wait", || s.ok(&["wait", "--text", "status 401"]));
+        if !got.is_empty() {
+            assert_eq!(s.ok(&["eval", "[i.value, ...L].join(' ')"]), *got, "{input:?}");
+        }
+    }
+}
+
+/// A site can ask with another question each time. Chrome's window for one
+/// stays then: the page can't go on, and that is said, with what to do.
+#[test]
+fn a_question_that_is_never_the_same() {
+    let Some(site) = Site::start().filter(|_| chrome()) else { return };
+    let s = Session::start(&[]);
+    let (frame, script) = ("/digest/new/frame", "/digest/new/api");
+    let url = site.named(0) + &page(&format!("{BUTTON}<iframe src={frame}></iframe>"));
+    if shell() {
+        let (ok, went) = soon("goto", || s.run(&["goto", &url]));
+        let note = format!("GET {}{frame}: the site asks for a name and password: `set", site.named(0));
+        assert!(ok && went["notes"].to_string().contains(&note), "{went}");
+        return;
+    }
+    let error = soon("goto", || s.fails(&["goto", &url]));
+    let what = format!("GET {}{frame}: the site asks for a name and password, and the browser waits", site.named(0));
+    assert!(error.contains(&what) && error.contains("or `goto` it again without a login"), "{error}");
+    soon("goto", || s.ok(&["goto", &url]));
+    s.ok(&["click", "#b"]);
+    assert_eq!(s.ok(&["get", "text", "#b"]), "1");
+    // A script's request: the click that is lost says why.
+    s.ok(&["goto", &format!("{}{}", site.named(1), page(&format!("{BUTTON}<script>{}</script>", asks(script))))]);
+    let why = soon("click", || s.ok(&["click", "#b"]))["synthetic_click"].to_string();
+    assert!(why.contains(&format!("a name and password for GET {}{script}", site.named(1))), "{why}");
+}
+
+/// A tab that a page opens asks before navigera is on it.
+#[test]
+fn a_new_tab_that_asks() {
+    let Some(site) = Site::start().filter(|_| chrome()) else { return };
+    let s = Session::start(&[]);
+    let opened = page(&format!("{BUTTON}<iframe src=/two></iframe>"));
+    s.ok(&["goto", &site.at("", &page(&format!("<a href=\"{opened}\" target=_blank>New</a>")))]);
+    s.ok(&["click", "--text", "New"]);
+    let clicked = soon("click", || s.ok(&["click", "#b"]));
+    assert!(clicked.get("synthetic_click").is_none(), "{clicked}");
+    assert_eq!(s.ok(&["get", "text", "#b"]), "1");
+    soon("wait", || s.ok(&["wait", "--load", "networkidle"]));
+}
+
+/// Chrome loads the next page twice when the tab leaves a site as that
+/// asks. One that is good for one visit would be used up.
+#[test]
+fn the_page_after_one_that_asks_loads_once() {
+    let Some(site) = Site::start().filter(|_| chrome()) else { return };
+    let s = Session::start(&[]);
+    for n in 0..6 {
+        let next = site.at("", &page(&format!("next {n}")));
+        let asks = site.named(n) + "/two";
+        s.ok(&["goto", &next]);
+        let (_, r) = s.run(&["goto", &asks]);
+        assert!(r.to_string().contains("asks for a name and password"), "{r}");
+        site.seen();
+        // The browser may still have the page for `back`.
+        let (go, least) = if n % 2 == 0 { (vec!["goto", &next], 1) } else { (vec!["back"], 0) };
+        s.ok(&go);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let seen = site.seen();
+        assert!((least..=1).contains(&seen.len()), "{go:?}: {seen:?}");
+    }
+}
+
+/// A site that never asks: no command more for a page that gets its answers,
+/// and none of its slow ones is taken for a window.
+#[test]
+fn a_page_that_never_asks() {
+    let Some(site) = Site::start().filter(|_| chrome()) else { return };
+    let s = Session::traced();
+    s.ok(&["goto", &site.at("", &page(&format!("{BUTTON}<iframe src='{}'></iframe>", page("in it"))))]);
+    s.ok(&["click", "#b"]);
+    assert!(!s.sent().contains("bringToFront"), "{}", s.sent());
+    s.ok(&["goto", &site.at("", &page(&format!("{BUTTON}<input id=i><script>{}</script>", asks("/slow"))))]);
+    s.ok(&["click", "#b"]);
+    s.ok(&["type", "abc", "--selector", "#i"]);
+    s.ok(&["wait", "--text", "status 200"]);
+    assert_eq!(s.ok(&["eval", "b.textContent + i.value"]), "1abc");
+    let seen = site.seen();
+    assert_eq!(seen, ["127.0.0.1 /open none", "127.0.0.1 /open none", "127.0.0.1 /open none", "127.0.0.1 /slow none"]);
 }

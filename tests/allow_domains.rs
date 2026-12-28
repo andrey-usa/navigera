@@ -487,6 +487,15 @@ fn a_proxy_gets_the_login_in_its_address() {
             let r = behind(&address, &session, &["goto", page]);
             assert!(r["error"].as_str().unwrap_or_default().contains(says), "{login:?} {page}: {r}");
         }
+        // A part of a page: the page goes on without it.
+        if login.is_empty() {
+            let around = format!("data:text/html,<button onclick='this.textContent=1'>Go</button><iframe src={page}>");
+            let r = behind(&address, &session, &["goto", &around, "--timeout-ms", "15000"]);
+            let note = r["notes"][0].as_str().unwrap_or_default();
+            assert!(note.starts_with(&format!("GET {page}: {says}")), "{r}");
+            let r = behind(&address, &session, &["click", "--text", "Go"]);
+            assert!(r["ok"] == true && r["result"].get("synthetic_click").is_none(), "{r}");
+        }
         behind(&address, &session, &["quit"]);
     }
 }

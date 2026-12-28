@@ -43,7 +43,8 @@ error: click text "Buy now": no element with text "Buy now" within 500 ms (run `
 | `the site answered without a page …` | The answer was a download, or empty, so the tab stays on its page. `network` lists the answer |
 | `net::ERR_NAME_NOT_RESOLVED` | The name is wrong, or there's no network |
 | `net::ERR_CERT_AUTHORITY_INVALID` | The browser doesn't trust the site's certificate, for example a self-signed one. For your own test server, start the session with `NAVIGERA_EXTRA_FLAGS=--ignore-certificate-errors` |
-| `the site asks for a name and password` | It's behind basic auth. Give it a login: `set credentials <user> <password> <site>` |
+| `the site asks for a name and password` | It's behind basic auth. Give it a login: `set credentials <user> <password> <site>`. In a note, only the request that it names went without |
+| `… asks for a name and password, and the browser waits for a person …` | This server never asks the same way twice, so Chrome couldn't be told to go on without a login. Give it one, or `goto` the page again: it opens without that part |
 | `the site refused the name and password given` | Check both. In an address, write `/` as `%2F`, `?` as `%3F` and `#` as `%23` |
 | `refused by --allow-domains …` | The site isn't on [the session's list](../guides/allow-domains.md) |
 | `net::ERR_TUNNEL_CONNECTION_FAILED`, `the proxy … refused the tunnel to …` | Your network's proxy doesn't let you through to that site |

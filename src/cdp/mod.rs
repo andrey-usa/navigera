@@ -24,6 +24,7 @@ pub mod downloads;
 mod events;
 mod fxhash;
 pub mod import;
+mod login_window;
 pub mod logs;
 pub mod newtab;
 pub(crate) mod page;

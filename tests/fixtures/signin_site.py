@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A site that asks for a name and a password (HTTP authentication) before it
 shows a page. Its users are `ada` and `bob`; what is under /digest asks for
-Digest, the rest for Basic.
+Digest, the rest for Basic. Under /digest/new no two questions are the same.
 
 /               who is signed in, and what its script hears from /api;
                 a link to /two that opens a new tab
@@ -10,7 +10,10 @@ Digest, the rest for Basic.
 /empty          the question, and nothing to show to who can't answer
 /to?<url>       a redirect
 /open?<html>    a page for everyone, with that body
+/slow           a page for everyone, 1.5 s later
+/late/<ms>/…    asks after so many milliseconds
 /log            who came as whom, `<host> <path> <user>` each, then forgotten
+                (with `HEAD` or `POST` before the path)
 
 One port, two sites: 127.0.0.1 and localhost.
 """
@@ -20,6 +23,7 @@ import hashlib
 import json
 import re
 import sys
+import time
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import unquote, urlparse
 
@@ -49,7 +53,8 @@ class Handler(BaseHTTPRequestHandler):
         for name, value in headers:
             self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def user(self):
         """`ada`, `ada (digest)`, `wrong`, or `none`."""
@@ -74,12 +79,21 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/favicon.ico":
             return self.send(404)
         user = self.user()
-        LOG.append(f"{self.headers['Host'].split(':')[0]} {u.path} {user}")
+        method = "" if self.command == "GET" else f"{self.command} "
+        LOG.append(f"{self.headers['Host'].split(':')[0]} {method}{u.path} {user}")
         if u.path == "/open":
             return self.send(200, f"<title>Open</title>{unquote(u.query)}")
+        if u.path == "/slow":
+            time.sleep(1.5)
+            return self.send(200, "slow")
+        if late := re.match(r"/late/(\d+)/", u.path):
+            time.sleep(int(late[1]) / 1000)
         digest = u.path.startswith("/digest")
         if user in ("none", "wrong") or digest != user.endswith("(digest)"):
-            ask = 'Digest realm="digest", qop="auth", nonce="7f3a", algorithm=MD5' if digest else 'Basic realm="staging"'
+            nonce = f"{time.time_ns():x}" if u.path.startswith("/digest/new") else "7f3a"
+            ask = 'Basic realm="staging"'
+            if digest:
+                ask = f'Digest realm="digest", qop="auth", nonce="{nonce}", algorithm=MD5'
             page = "" if u.path == "/empty" else "<title>401</title><h1>Sign in first</h1>"
             return self.send(401, page, headers=[("WWW-Authenticate", ask)])
         if u.path == "/to":
@@ -92,6 +106,13 @@ class Handler(BaseHTTPRequestHandler):
 fetch("{"/digest" if digest else ""}/api").then((r) => r.json()).then((r) => api.textContent = "the page is " + r.user)
   .catch((e) => api.textContent = String(e));
 </script>""")
+
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.do_GET()
 
 
 class Server(local_server.Server):

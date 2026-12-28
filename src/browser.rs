@@ -1317,7 +1317,11 @@ impl BrowserSession {
             crate::timing::log(&format!("[browser] engine={} launched {} via {bin}", server.name(), browser.ws_url()));
             (browser, bin)
         } else {
-            launch_chrome(&handle, headless, only.is_some(), executable, &transport, pipe_codec())?
+            let launched = launch_chrome(&handle, headless, only.is_some(), executable, &transport, pipe_codec())?;
+            if headless {
+                launched.0.nobody_there();
+            }
+            launched
         };
         crate::timing::record("browser_up", launch_started);
         let (hold, relay) = match server {
@@ -1441,6 +1445,9 @@ impl BrowserSession {
         // Other sessions' tabs are in this browser too: popups and closed
         // tabs count only when they are this session's (as for a fork).
         browser.shared().forked.store(true, std::sync::atomic::Ordering::Relaxed);
+        if headless {
+            browser.nobody_there();
+        }
         let (hold, relay) = hold(only, &handle)?;
         let params = context_params(only.filter(|_| hold == Hold::Network), relay.as_deref());
         let context = browser
@@ -1582,9 +1589,11 @@ impl BrowserSession {
         // An Electron app started with a DevTools port: it has no browser
         // tabs to open, its windows are the tabs (those it opens later too),
         // and the session goes on in the one it shows.
-        let electron = matches!(target, AttachTarget::Running(_))
-            && adopt.is_none()
-            && browser.user_agent().is_ok_and(|agent| agent.contains("Electron/"));
+        let agent = browser.user_agent().unwrap_or_default();
+        let electron = matches!(target, AttachTarget::Running(_)) && adopt.is_none() && agent.contains("Electron/");
+        if agent.contains("HeadlessChrome") || matches!(target, AttachTarget::Profile { headless: true, .. }) {
+            browser.nobody_there();
+        }
         let (pages, active, handed) = if electron {
             let _ = browser.shared().engine.set("Electron");
             browser.shared().adopt_windows.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2552,6 +2561,13 @@ impl BrowserSession {
     pub fn sync_tabs(&mut self) -> Vec<usize> {
         self.browser.caught_up();
         let shared = std::sync::Arc::clone(self.browser.shared());
+        // Its open tabs hold that site already: this is for the next ones.
+        let asked = shared.logins.lock().unwrap().get_mut(&self.scope()).is_some_and(|logins| logins.asked_anew());
+        if asked {
+            if let Err(e) = self.sync_fetch() {
+                eprintln!("[browser] a site that asks for a login: {e:#}");
+            }
+        }
         let mut adopted = Vec::new();
         let choose = self.is_electron() && !self.steered.load(std::sync::atomic::Ordering::Relaxed);
         let mut candidates = Vec::new();
@@ -3934,39 +3950,11 @@ impl BrowserSession {
         Ok(())
     }
 
-    /// Fetch interception on every tab, for exactly the URLs a rule or a
-    /// login names (all of them for a login that is for any site): other
-    /// requests never wait on navigera.
+    /// Fetch interception on every tab ([`cdp::Shared::fetch_params`]).
     fn sync_fetch(&mut self) -> Result<()> {
-        let shared = self.browser.shared();
-        let scope = self.scope();
-        let logins = shared.logins.lock().unwrap().get(&scope).map(|s| s.patterns()).unwrap_or_default();
-        // An allowlist pauses every request at the request stage, whatever
-        // the routes say: removing all routes must not disable it.
-        let allowlisted = shared.allow.lock().unwrap().contains_key(&scope);
-        // Modify rules pause at the response stage; the rest at the request
-        // stage.
-        let patterns: Vec<serde_json::Value> = {
-            let routes = shared.routes.lock().unwrap();
-            let rules = routes.get(&scope).into_iter().flatten();
-            let mut at_request: Vec<&str> =
-                rules.clone().filter(|r| !r.action.at_response()).map(|r| r.pattern.as_str()).collect();
-            at_request.extend(logins.iter().map(String::as_str));
-            if allowlisted || logins.iter().any(|p| p == "*") {
-                at_request = vec!["*"];
-            }
-            let mut patterns: Vec<_> = at_request.iter().map(|p| serde_json::json!({ "urlPattern": p })).collect();
-            patterns.extend(
-                rules
-                    .filter(|r| r.action.at_response())
-                    .map(|r| serde_json::json!({ "urlPattern": r.pattern, "requestStage": "Response" })),
-            );
-            patterns
-        };
-        if patterns.is_empty() {
+        let Some(enable) = self.browser.shared().fetch_params(&self.scope()) else {
             return self.set_override("fetch", vec![], vec![("Fetch.disable", serde_json::json!({}))]);
-        }
-        let enable = serde_json::json!({ "patterns": patterns, "handleAuthRequests": !logins.is_empty() });
+        };
         self.set_override("fetch", vec![("Fetch.enable", enable)], vec![])
     }
 
@@ -4647,6 +4635,21 @@ impl BrowserSession {
     /// its way that nobody waited for in full is no news.
     pub fn waited_in_vain(&self) -> Option<String> {
         self.active_tab().waited_in_vain().then(|| self.unanswered()).flatten()
+    }
+
+    /// The sites that asked a page of this session for a login it doesn't
+    /// have, each once: what to say of them.
+    pub fn login_notes(&self) -> Vec<String> {
+        let mut logins = self.browser.shared().logins.lock().unwrap();
+        let untold = logins.get_mut(&self.scope()).map(|logins| logins.untold()).unwrap_or_default();
+        drop(logins);
+        untold
+            .iter()
+            .map(|new| match new.site.as_str() {
+                "" => format!("{}: {}", new.what, self.proxy_asks("", std::time::Instant::now())),
+                _ => crate::docstatus::login_note(new),
+            })
+            .collect()
     }
 
     /// The document the active tab shows did not come, or came in part: its

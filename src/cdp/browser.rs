@@ -643,12 +643,23 @@ impl Browser {
     /// tabs since the first time there is something to give; not one that
     /// navigera did not start, and not an app, whose windows are its own.
     pub fn new_tabs_get(&self, scope: &str, tab: NewTab) {
-        use std::sync::atomic::Ordering::Relaxed;
         if tab.is_empty() {
             self.shared.new_tabs.lock().unwrap().remove(scope);
         } else {
             self.shared.new_tabs.lock().unwrap().insert(scope.to_string(), Arc::new(tab));
         }
+        self.hold_new_tabs(scope);
+    }
+
+    /// Nobody sees this browser's windows, so nobody can answer a login
+    /// window of its (see [`super::login_window`]).
+    pub fn nobody_there(&self) {
+        self.shared.login_windows.nobody_there();
+        self.hold_new_tabs("");
+    }
+
+    fn hold_new_tabs(&self, scope: &str) {
+        use std::sync::atomic::Ordering::Relaxed;
         let app = self.shared.adopt_windows.load(Relaxed);
         let ours = self.on_host || (self.child.lock().unwrap().is_some() && !app && !self.shared.is_single_target());
         if !ours || !self.shared.gives(scope) || self.shared.holding.swap(true, Relaxed) {
@@ -745,7 +756,20 @@ impl Browser {
                 .ok()
                 .and_then(|i| i.pointer("/targetInfo/url").and_then(Value::as_str).map(str::to_string))
                 .unwrap_or_default();
-            let tree = self.client.send("Page.getFrameTree", json!({}), Some(&session_id), CMD_TIMEOUT);
+            let tree = async {
+                let tree = self.client.send("Page.getFrameTree", json!({}), Some(&session_id), CMD_TIMEOUT);
+                // A held tab whose first page is on its way answers once that
+                // is there. Its events have said all there is to know.
+                let awaited = async {
+                    while new || self.shared.nav_state(&session_id).awaited_since().is_none() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::select! {
+                    tree = tree => tree.unwrap_or_default(),
+                    _ = awaited => Value::Null,
+                }
+            };
             let (tree, doc) = tokio::join!(tree, async {
                 // The events of one that was held say the rest. A script
                 // run in its blank document would be the init scripts'
@@ -757,7 +781,6 @@ impl Browser {
                 let read = self.client.send("Runtime.evaluate", read, Some(&session_id), CMD_TIMEOUT).await;
                 read.ok().and_then(|r| r.pointer("/result/value").cloned()).unwrap_or_default()
             });
-            let tree = tree.unwrap_or_default();
             let frame = |key: &str| tree.pointer("/frameTree/frame").and_then(|f| f[key].as_str());
             let ready = doc.get(0).and_then(Value::as_str).unwrap_or("complete");
             let href = if new { doc.get(1).and_then(Value::as_str) } else { frame("url") };
@@ -1030,6 +1053,7 @@ impl Browser {
     /// `tab-select` failed with it. A few seconds, then on without it: the
     /// tab is the one the session acts on either way.
     pub fn activate_target(&self, target_id: &str) -> Result<()> {
+        self.shared.login_windows.to_front(target_id);
         self.block_on(async {
             match self
                 .client

@@ -28,6 +28,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::client::CdpClient;
+use super::login_window::{self, LoginWindows};
 use super::newtab::{Dressed, NewTab};
 use crate::signin::{self, Asks, Carry, SignIn};
 
@@ -182,6 +183,14 @@ impl NavState {
             self.missing = Some(Missing { url: None, error: Some(error.to_string()) });
         }
         self.failed = Some((id, error.to_string()));
+    }
+
+    /// The site asked for a login that nobody gave, and the browser's error
+    /// page for that is not all here yet.
+    pub fn asks_still(&self) -> bool {
+        let failed = self.failed.as_ref().map(|(_, error)| error);
+        let shown = self.missing.as_ref().and_then(|missing| missing.error.as_ref());
+        self.loading && [failed, shown].into_iter().flatten().any(|error| error == "net::ERR_INVALID_AUTH_CREDENTIALS")
     }
 
     /// Since when the next document is awaited: its load has started, and
@@ -763,6 +772,8 @@ pub struct Shared {
     pub denied: Mutex<Vec<(Scope, String, u64, std::time::Instant)>>,
     /// Per scope, what a site that asks for a name and password gets.
     pub logins: Mutex<HashMap<Scope, SignIn>>,
+    /// Chrome's own windows for that, where nobody can type into them.
+    pub login_windows: LoginWindows,
     /// Several sessions share this browser (`BrowserSession::fork`): each
     /// takes only the tabs its own tabs opened or closed.
     pub forked: std::sync::atomic::AtomicBool,
@@ -1354,6 +1365,58 @@ impl Shared {
         self.scopes.lock().unwrap().get(session_id).cloned().unwrap_or_default()
     }
 
+    /// What `Fetch.enable` takes for the tabs of `scope`: a pause for exactly
+    /// the addresses that a rule, a login or a site that asked for one names
+    /// (all of them for a login that is for any site). Other requests never
+    /// wait on navigera. None: nothing is to pause.
+    pub fn fetch_params(&self, scope: &str) -> Option<Value> {
+        let logins = self.logins.lock().unwrap().get(scope).map(|s| s.patterns()).unwrap_or_default();
+        // An allowlist pauses every request at the request stage, whatever
+        // the routes say: removing all routes must not disable it.
+        let allowlisted = self.allow.lock().unwrap().contains_key(scope);
+        // Modify rules pause at the response stage; the rest at the request
+        // stage.
+        let routes = self.routes.lock().unwrap();
+        let rules = routes.get(scope).into_iter().flatten();
+        let mut at_request: Vec<&str> =
+            rules.clone().filter(|r| !r.action.at_response()).map(|r| r.pattern.as_str()).collect();
+        at_request.extend(logins.iter().map(String::as_str));
+        if allowlisted || logins.iter().any(|p| p == "*") {
+            at_request = vec!["*"];
+        }
+        let mut patterns: Vec<_> = at_request.iter().map(|p| json!({ "urlPattern": p })).collect();
+        patterns.extend(
+            rules
+                .filter(|r| r.action.at_response())
+                .map(|r| json!({ "urlPattern": r.pattern, "requestStage": "Response" })),
+        );
+        // A request that pauses anyway can be asked about at no cost.
+        let asks = !logins.is_empty() || self.login_windows.is_nobody_there();
+        (!patterns.is_empty()).then(|| json!({ "patterns": patterns, "handleAuthRequests": asks }))
+    }
+
+    /// A site asks for a login that the session `scope` doesn't have, and
+    /// nobody can type one: from now on its requests pause, in the tabs that
+    /// are open too (see [`SignIn::asks`]).
+    pub fn site_asks(&self, client: &CdpClient, scope: &str, site: &str) {
+        if !self.logins.lock().unwrap().entry(scope.to_string()).or_default().asks(site) {
+            return;
+        }
+        let Some(params) = self.fetch_params(scope) else { return };
+        let scopes = self.scopes.lock().unwrap();
+        for session in scopes.iter().filter(|(s, of)| *of == scope && !self.login_windows.is_helper(s)).map(|(s, _)| s)
+        {
+            client.post_harmless("Fetch.enable", params.clone(), Some(session));
+        }
+    }
+
+    /// The session `scope` is to hear of a request that `site` asked about
+    /// ([`signin::Unanswered`]).
+    pub fn tell_login(&self, scope: &str, site: &str, what: String, stuck: bool) {
+        let new = signin::Unanswered { site: site.to_string(), what, stuck };
+        self.logins.lock().unwrap().entry(scope.to_string()).or_default().tell(new);
+    }
+
     /// How dialogs in `scope` are answered.
     pub fn policy_for(&self, scope: &str) -> DialogPolicy {
         self.policy.lock().unwrap().get(scope).cloned().unwrap_or_default()
@@ -1602,9 +1665,11 @@ impl Shared {
         }
     }
 
-    /// Whether the session `scope` has anything for a new tab.
+    /// Whether the session `scope` has anything for a new tab. Where nobody
+    /// can answer a login window, that is an eye on its first requests too.
     pub fn gives(&self, scope: &str) -> bool {
-        self.new_tabs.lock().unwrap().contains_key(scope)
+        self.login_windows.is_nobody_there()
+            || self.new_tabs.lock().unwrap().contains_key(scope)
             || self.stored.lock().unwrap().get(scope).is_some_and(|sites| sites.iter().any(|site| !site.back))
     }
 
@@ -1629,6 +1694,7 @@ impl Shared {
     }
 
     pub fn unregister(&self, session_id: &str) {
+        self.login_windows.forget(session_id);
         self.first_windows.lock().unwrap().remove(session_id);
         self.sessions.lock().unwrap().remove(session_id);
         self.scopes.lock().unwrap().remove(session_id);
@@ -2478,6 +2544,10 @@ pub(super) fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) 
     };
     let params = event.get("params").cloned().unwrap_or(Value::Null);
     let session = event.get("sessionId").and_then(Value::as_str).unwrap_or("");
+    if login_window::helper_event(client, shared, method, &params, session) {
+        return;
+    }
+    login_window::note(client, shared, method, &params, session);
     if shared.is_single_target() {
         if let Some(target) = note_popup(shared, method, &params, session) {
             let client = client.clone();
@@ -2718,10 +2788,24 @@ pub(super) fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) 
             let site = (text("/authChallenge/source") != "Proxy").then_some(site.as_str());
             let request = shared.asks().request(&id, url);
             let scope = shared.scope_of(session);
-            let response = match shared.logins.lock().unwrap().get_mut(&scope) {
+            let mut response = match shared.logins.lock().unwrap().get_mut(&scope) {
                 Some(logins) => logins.answer(site, request, url),
                 None => json!({ "response": "Default" }),
             };
+            // Nobody would see the browser's own window: the page gets its
+            // 401. A page that is the tab's own says so itself.
+            if let Some(site) = site.filter(|_| shared.login_windows.is_nobody_there()) {
+                if response["response"] == "Default" {
+                    let main = shared.sessions.lock().unwrap().get(session).is_some_and(|t| t == text("/frameId"));
+                    let part = !(main && text("/resourceType") == "Document");
+                    if part {
+                        let what = format!("{} {}", text("/request/method"), signin::bare(url));
+                        shared.tell_login(&scope, site, what, false);
+                    }
+                    shared.site_asks(client, &scope, site);
+                    response = json!({ "response": "CancelAuth" });
+                }
+            }
             let client = client.clone();
             let session = session.to_string();
             tokio::spawn(async move {
@@ -2795,6 +2879,7 @@ pub(super) fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) 
             }
         }
         "Page.frameStartedLoading"
+        | "Page.frameStartedNavigating"
         | "Page.frameStoppedLoading"
         | "Page.domContentEventFired"
         | "Page.frameRequestedNavigation"
@@ -2829,13 +2914,21 @@ pub(super) fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) 
                 return;
             }
             let mut nav = shared.nav.lock().unwrap();
+            let nav = nav.entry(session.to_string()).or_default();
+            // Of the first page of a tab that a link opened and the browser
+            // held, Chrome says this alone, and not that it loads.
+            let method = match method {
+                "Page.frameStartedNavigating" if nav.generation > 0 => return,
+                "Page.frameStartedNavigating" => "Page.frameStartedLoading",
+                other => other,
+            };
             if method == "Page.frameStartedLoading" {
                 // The old document's requests die with it.
                 if let Some(net) = shared.net.lock().unwrap().get_mut(session) {
                     net.new_document();
                 }
             }
-            nav.entry(session.to_string()).or_default().saw(method, &params);
+            nav.saw(method, &params);
         }
         _ => {}
     }
@@ -2863,6 +2956,26 @@ mod tests {
         assert!(!left(NavState { requested_at: ago(2100), ..here.clone() }));
         assert!(left(NavState { loading: true, ..here.clone() }));
         assert!(!left(NavState { loading: true, committed_at: ago(10), ..here.clone() }));
+    }
+
+    /// The page's site asked for a login: it is left once Chrome's error
+    /// page is in, and not for any other error.
+    #[test]
+    fn a_page_that_asks_is_left_when_its_error_page_is_in() {
+        for (error, asks) in [("net::ERR_INVALID_AUTH_CREDENTIALS", true), ("net::ERR_CONNECTION_RESET", false)] {
+            let mut nav = NavState::default();
+            nav.saw("Page.frameStartedLoading", &Value::Null);
+            assert!(!nav.asks_still());
+            nav.document_failed(&json!({ "requestId": "A", "type": "Document", "errorText": error }));
+            assert_eq!(nav.asks_still(), asks, "{error}");
+            nav.saw(
+                "Page.frameNavigated",
+                &json!({ "frame": { "loaderId": "A", "unreachableUrl": "http://a.test/" } }),
+            );
+            assert_eq!(nav.asks_still(), asks, "{error}");
+            nav.saw("Page.frameStoppedLoading", &Value::Null);
+            assert!(!nav.asks_still(), "{error}");
+        }
     }
 
     /// What a tab knows of the page it shows and of the one it goes to: a

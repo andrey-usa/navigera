@@ -354,19 +354,18 @@ fn a_page_that_never_came_is_told() {
         let (r, _) = s.run(&["ax"]);
         assert!(r["ok"] == true && r.get("notes").is_none(), "{args:?}, said once: {r}");
     }
+    s.ok(&["tab-close"]);
     // At once after it: the browser may still be putting up its error page.
     for _ in 0..3 {
         s.run(&["goto", &no]);
         let (r, _) = s.run(&["forward"]);
         assert!(r["error"].as_str().unwrap_or_default().contains("no next history entry"), "{r}");
     }
-    s.ok(&["tab-close"]);
-    for (text, address, why) in [("away", &away, refused), ("go", &go, refused), ("tab", &new, "`goto` it to see why")]
-    {
+    for (text, address) in [("away", &away), ("go", &go), ("tab", &new)] {
         s.ok(&["tab-close"]);
         let (r, _) = s.run(&["click", "--text", text]);
         let said = r["notes"].to_string();
-        assert!(r["ok"] == true && said.contains(address.as_str()) && said.contains(why), "{text}: {r}");
+        assert!(r["ok"] == true && said.contains(address.as_str()) && said.contains(refused), "{text}: {r}");
         let (r, _) = s.run(&["url"]);
         assert!(r["ok"] == true && r.get("notes").is_none(), "{text}, said once: {r}");
     }
@@ -436,6 +435,46 @@ fn a_site_that_stops_answering_is_named_and_leaves_the_tab_usable() {
     assert!(said.contains(&waits_for) && !said.contains("the browser did not answer"), "{r}");
     assert!(took < Duration::from_secs(5), "ax took {took:?}");
     s.ok(&["goto", &at("/other")]);
+}
+
+/// The same in a tab that the click opens: it is there, and costs no more
+/// than the click's own limit. One that the page writes itself loads
+/// nothing, so nothing is waited for: that took five seconds.
+#[test]
+fn a_new_tab_costs_a_click_no_more_than_its_page_takes() {
+    if !chrome_available() {
+        return;
+    }
+    let site = Fickle::start(|path, _| match path {
+        "/silent" => Does::Silence,
+        "/slow" => Does::Late("<!doctype html><title>slow</title><h1>It came</h1>".into()),
+        _ => a_page(
+            "Shop",
+            "<a href=/silent target=_blank>link</a> <a href=/slow target=_blank>slow</a> \
+             <button onclick=\"window.open('/silent')\">script</button> \
+             <button onclick=\"window.open('about:blank').document.write('<h1>Written</h1>')\">written</button>",
+        ),
+    });
+    let s = Session::start("tabs");
+    let silent = format!("{}/silent has not answered in the ", site.base);
+    s.ok(&["goto", &format!("{}/", site.base)]);
+    for text in ["link", "script"] {
+        let (r, took) = s.run(&["click", "--text", text, "--timeout-ms", "1500"]);
+        assert!(r["new_tabs"] == json!([1]) && r["notes"].to_string().contains(&silent), "{text}: {r}");
+        assert!(took < Duration::from_secs(8), "{text} took {took:?}");
+        let (r, took) = s.run(&["url"]);
+        assert!(r["result"]["tab"] == 1 && r["notes"].to_string().contains(&silent), "{text}: {r}");
+        assert!(took < Duration::from_secs(2), "{text}: url took {took:?}");
+        s.ok(&["tab-close"]);
+    }
+    for (text, shows, limit) in [("written", "Written", 3), ("slow", "It came", 8)] {
+        let (r, took) = s.run(&["click", "--text", text]);
+        assert_eq!(r["new_tabs"], json!([1]), "{text}: {r}");
+        assert!(took < Duration::from_secs(limit), "{text} took {took:?}");
+        let ax = s.ok(&["ax"]).to_string();
+        assert!(ax.contains(shows), "{text}: {ax}");
+        s.ok(&["tab-close"]);
+    }
 }
 
 /// While the tab is on its way to a silent site, Chrome answers nothing about

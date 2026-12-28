@@ -5458,6 +5458,7 @@ impl Driver {
             aside.dialogs.extend(self.session.take_dialogs());
             aside.notes.extend(self.thrown_note());
             aside.notes.extend(self.missing_note());
+            aside.notes.extend(self.session.login_notes());
         }
         aside
     }
@@ -6573,6 +6574,9 @@ impl Driver {
             notes.extend(note);
         }
         notes.extend(self.missing_note());
+        if !self.inner_read {
+            notes.extend(self.session.login_notes());
+        }
         // Read from the page before the one that is awaited.
         if reads_page || result.get("loading").is_some() {
             notes.extend(self.session.waited_in_vain());
@@ -6816,7 +6820,9 @@ impl Driver {
                     && point.get("shadow_page").and_then(Value::as_bool) != Some(true)
                 {
                     // The agent should know the click was not a real one.
-                    state["synthetic_click"] = json!(if point.get("dropped").and_then(Value::as_bool) == Some(true) {
+                    state["synthetic_click"] = json!(if let Some(why) = point["login_window"].as_str() {
+                        format!("{why}; the click went to the element without the mouse")
+                    } else if point.get("dropped").and_then(Value::as_bool) == Some(true) {
                         "the browser did not deliver the mouse events (twice); the click went to the element without the mouse"
                             .to_string()
                     } else if point.get("covered").and_then(Value::as_bool) == Some(true) {

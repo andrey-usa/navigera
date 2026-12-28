@@ -114,10 +114,16 @@ struct Tries {
     moved: u8,
 }
 
+/// What an event of a click's release adds to `__nvSeen`; one of its press
+/// adds 1.
+const RELEASED: u64 = 10;
+
 /// What the page saw of a click's press (see [`Page::press_arrived`]).
 struct Arrival {
     /// Some of the press's events reached the page.
     arrived: bool,
+    /// And none of its release's.
+    half: bool,
     /// What listens for the click, when asked for.
     heard: Option<u64>,
     /// What the press landed on instead of the element, which moved as it
@@ -436,6 +442,39 @@ macro_rules! focused_js {
             el = d.activeElement;
         } else return el || undefined;
     }
+})"#
+    };
+}
+
+/// `(el) => el`: counts the presses and the releases of keys that reach the
+/// window of `el`, which has the focus, until the next such count or for ten
+/// seconds: `__nvKeys()` on the top window (see [`Page::keys_lost`]). Not the
+/// key that only looks for a login window. `__nvKeys.all(n)`: true once `n`
+/// of both have come.
+macro_rules! count_keys_js {
+    () => {
+        r#"((el) => {
+    try {
+        if (window.__nvKeys) window.__nvKeys(true);
+        if (el === null) return el;
+        const w = (el ? el.ownerDocument : document).defaultView;
+        const n = { keydown: 0, keyup: 0 };
+        let all = null;
+        const key = (e) => { if (e.key !== 'Unidentified') n[e.type]++; if (all) all(); };
+        key.__nv = true;
+        const keys = (end) => {
+            if (end) { for (const t in n) w.removeEventListener(t, key, true); if (window.__nvKeys === keys) delete window.__nvKeys; }
+            return [n.keydown, n.keyup];
+        };
+        keys.all = (sent) => new Promise((yes) => {
+            all = () => { if (n.keydown >= sent && n.keyup >= sent) { all = null; yes(true); } };
+            all();
+        });
+        for (const t in n) w.addEventListener(t, key, true);
+        Object.defineProperty(window, '__nvKeys', { value: keys, configurable: true, enumerable: false });
+        setTimeout(keys, 10000, true);
+    } catch (_) {}
+    return el;
 })"#
     };
 }
@@ -1145,8 +1184,8 @@ const CLICK_PREP: &str = crate::page_js!(concat!(
                 guards.push(['pointerdown', onDown]);
                 w.addEventListener('pointerdown', onDown, true);
                 w.top.__nvGuard = unguard;
-                for (const t of ['pointerdown', 'mousedown', 'mouseup', 'click'])
-                    w.addEventListener(t, ours(() => { w.top.__nvSeen++; }), { capture: true, once: true });
+                for (const [t, n] of [['pointerdown', 1], ['mousedown', 1], ['pointerup', 10], ['mouseup', 10], ['click', 10]])
+                    w.addEventListener(t, ours(() => { w.top.__nvSeen += n; }), { capture: true, once: true });
                 // Where the press's click event goes. A page that replaces
                 // the element on mousedown, or moves it on pointerdown (a
                 // banner put in above it), has the click sent to what the
@@ -2589,6 +2628,10 @@ const JOURNAL_CHECK: &str = crate::page_js!(
 /// long after the new document commits to answer (see `Page::send`).
 const ABANDON_AFTER_COMMIT: Duration = Duration::from_secs(1);
 
+/// How long after the last key's answer the page's word that all of them came
+/// may take. It is there by then, unless one was lost: the page is asked.
+const ALL_CAME: Duration = Duration::from_millis(5);
+
 /// How long a command waits on a tab whose last command went unanswered
 /// for its whole timeout (a script holding the page's thread, a hung
 /// renderer): the rest of the op, its clean-up and the next op fail in
@@ -3196,8 +3239,10 @@ pub const FOCUS_EL: &str = concat!(
     el.focus();
     const a = el.getRootNode().activeElement || el.ownerDocument.activeElement;
     const f = "#,
+    count_keys_js!(),
+    "(",
     focused_js!(),
-    r#"(el.ownerDocument.activeElement);
+    r#"(el.ownerDocument.activeElement));
     return { took: a === el || el.contains(a), secret: f === null ? f : "#,
     secret_js!(),
     r#"(f) };
@@ -3207,6 +3252,17 @@ pub const FOCUS_EL: &str = concat!(
 /// Whether what is typed now is a secret (`null`: see [`FOCUS_EL`]).
 const TYPES_SECRET: &str =
     concat!("((f) => f === null ? f : ", secret_js!(), "(f))(", focused_js!(), "(document.activeElement))");
+
+/// The same, and count the keys from now on.
+const TYPES_SECRET_COUNTED: &str = concat!(
+    "((f) => f === null ? f : ",
+    secret_js!(),
+    "(f))(",
+    count_keys_js!(),
+    "(",
+    focused_js!(),
+    "(document.activeElement)))"
+);
 
 /// How long `scroll --to bottom` at the end already waits for more to load.
 const LAZY_GROW: Duration = Duration::from_millis(2000);
@@ -5762,6 +5818,7 @@ impl Page {
     /// An action is about to run here (see [`Shared::mark_action`]).
     pub fn mark_action(&self) {
         self.arm_answered();
+        self.login_window_gone();
         let generation = self.nav_generation();
         self.shared.mark_action(&self.session_id, generation);
         // Baseline the DOM-change count and start counting short timers
@@ -5803,6 +5860,13 @@ impl Page {
         );
         *self.posted_arm.lock().unwrap() = Some((posted, rearm));
         self.armed_generation.store(generation + 1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Input is next, and Chrome's window for a login takes all of it: wait
+    /// until none is over the page (see [`super::login_window`]). True when
+    /// there was one. Asks the page only while a request is unanswered.
+    fn login_window_gone(&self) -> bool {
+        self.block_on(super::login_window::gone(&self.client, &self.shared, &self.session_id))
     }
 
     /// The answer to the arm [`Page::mark_action_posted`] wrote, if one is
@@ -5907,6 +5971,9 @@ impl Page {
     }
 
     pub(crate) fn send(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        if method.starts_with("Input.") {
+            self.shared.login_windows.input(&self.session_id);
+        }
         self.send_as(method, params, timeout, false)
     }
 
@@ -6565,6 +6632,7 @@ impl Page {
     /// loads before the response returns isn't missed.
     pub fn navigate(&self, url: &str, wait: &str, timeout: Duration) -> Result<()> {
         self.block_on(async {
+            self.asked_in().await;
             let mut events = self.client.subscribe();
             let res = self.send_page_op("Page.navigate", json!({ "url": url }), timeout).await;
             if res.as_ref().is_err_and(|e| format!("{e:#}").contains(super::client::NO_ANSWER)) {
@@ -6605,6 +6673,17 @@ impl Page {
                 ),
             })
         })
+    }
+
+    /// Before the tab goes on from a page whose site asks for a login:
+    /// Chrome's error page has to be in, which takes a moment longer than
+    /// the error. Its window for the login opens with it. Closed by another
+    /// page before that, it loads that page a second time.
+    async fn asked_in(&self) {
+        let end = Instant::now() + Duration::from_secs(2);
+        while self.shared.nav_state(&self.session_id).asks_still() && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// The site gave no answer (a server that accepts and never responds):
@@ -6726,6 +6805,9 @@ impl Page {
                 eprintln!("[page] {want} seen on the page itself, not by its event");
                 return Ok(());
             }
+            if let Some(what) = self.shared.login_windows.stuck(&self.session_id).filter(|_| shown) {
+                return Err(NotLoaded::Never(anyhow::anyhow!(crate::docstatus::login_stuck(&what))));
+            }
         }
     }
 
@@ -6770,7 +6852,10 @@ impl Page {
 
     /// Back/forward through session history (`delta` = -1 / +1).
     pub fn history(&self, delta: i64, timeout: Duration) -> Result<()> {
-        let history = self.block_on(self.send_page_op("Page.getNavigationHistory", json!({}), timeout))?;
+        let history = self.block_on(async {
+            self.asked_in().await;
+            self.send_page_op("Page.getNavigationHistory", json!({}), timeout).await
+        })?;
         let index = history.get("currentIndex").and_then(Value::as_i64).unwrap_or(0) + delta;
         let entries = history.get("entries").and_then(Value::as_array).cloned().unwrap_or_default();
         let Some(entry) = usize::try_from(index).ok().and_then(|i| entries.get(i)) else {
@@ -7532,6 +7617,7 @@ impl Page {
         // Everything up to here ran in the page after the action's settle
         // arm (see `mark_action_posted`); the press must not overtake it.
         self.arm_answered();
+        self.login_window_gone();
         let mut point = prepared?;
         // An engine that keeps its first layout (Moli) shows no box for an
         // element a script added while the click waited for it: once more
@@ -7652,6 +7738,7 @@ impl Page {
         }
         let before = (self.shared.activity(&self.session_id), self.shared.logs.lock().unwrap().requests_started());
         let pressed_at = Instant::now();
+        let busy = self.shared.login_windows.busy(&self.session_id);
         match self.mouse_click(&point, &opts.button, timeout) {
             Ok(true) => {}
             other => {
@@ -7675,10 +7762,10 @@ impl Page {
         // a listener the page adds after it isn't. A handler the click
         // itself added is, which only ever stops another click.
         let check = point.get("check").and_then(Value::as_bool) == Some(true) && !click_check_off(); // diagnostic knob
-        let Arrival { arrived, heard, missed, mut off, nav: nav_read, effect: first_effect } = if check {
+        let Arrival { arrived, half, heard, missed, mut off, nav: mut nav_read, effect: mut first_effect } = if check {
             self.press_arrived(young, nav, armed, timeout)
         } else {
-            Arrival { arrived: true, heard: None, missed: None, off: None, nav: None, effect: None }
+            Arrival { arrived: true, half: false, heard: None, missed: None, off: None, nav: None, effect: None }
         };
         if let Some(instead) = missed {
             // The element moved as it was pressed: the press reached
@@ -7709,8 +7796,10 @@ impl Page {
             // Chrome acked the mouse events without delivering them: no
             // pointerdown/mousedown/mouseup/click reached the page. Seen in
             // CI right after a tab switch, when the tab has no hit-test data
-            // yet and the browser finds no target for the event. Nothing
-            // happened on the page, so sending it again can't double-click.
+            // yet and the browser finds no target for the event, and when a
+            // window for a login opens at that moment. Nothing happened on
+            // the page, so sending it again can't double-click.
+            self.block_on(super::login_window::undelivered(&self.shared, &self.session_id));
             self.wait_frame(Duration::from_millis(500));
             self.mouse_click(&point, &opts.button, timeout)?;
             let resent = self.press_arrived(false, false, false, timeout);
@@ -7725,10 +7814,22 @@ impl Page {
                 }
                 let mut res = dom(self)?;
                 res["dropped"] = json!(true);
+                res["login_window"] = json!(self.shared.login_windows.over(&self.session_id));
                 return Ok(res);
             }
             point["redelivered"] = json!(true);
         }
+        if check && !half {
+            self.shared.login_windows.input_came(&self.session_id);
+        }
+        if half && self.block_on(super::login_window::undelivered(&self.shared, &self.session_id)) {
+            // A window for a login opened between the press and its release,
+            // and took that. By another one the page has its click.
+            self.mouse_release(&point, &opts.button, timeout)?;
+            let whole = self.press_arrived(false, nav, armed, timeout);
+            (off, nav_read, first_effect) = (whole.off, whole.nav, whole.effect);
+        }
+        drop(busy);
         if let Some(on) = off {
             // The page has already reacted to this press: not pressed again.
             point["click_off"] = json!(on);
@@ -7969,6 +8070,7 @@ impl Page {
     /// click ([`PATH_LISTENERS`]). Then what the press landed on instead
     /// of the element when it moved before the press (`__nvMissed`), and
     /// where its click event went when not to the element (`__nvOff`).
+    /// The release counts [`RELEASED`] or more.
     fn press_arrived(&self, listeners: bool, nav: bool, effect: bool, timeout: Duration) -> Arrival {
         let deadline = std::time::Instant::now() + Duration::from_millis(300);
         let mut heard = None;
@@ -7984,7 +8086,7 @@ impl Page {
         loop {
             let also = if more {
                 format!(
-                    ", (window.__nvSeen !== 0 && !window.__nvMissed) ? [{}, {}] : null",
+                    ", (window.__nvSeen >= {RELEASED} && !window.__nvMissed) ? [{}, {}] : null",
                     if nav { NAV_READ } else { "0" },
                     if effect { "(window.__nvFx ? window.__nvFx.check(false) : null)" } else { "0" },
                 )
@@ -8030,8 +8132,13 @@ impl Page {
             more = false;
             match seen {
                 Some(Some(0)) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-                Some(Some(0)) => return Arrival { arrived: false, heard, missed, off, nav: None, effect: None },
-                _ => return Arrival { arrived: true, heard, missed, off, nav: nav_read, effect: first_effect },
+                Some(Some(0)) => {
+                    return Arrival { arrived: false, half: false, heard, missed, off, nav: None, effect: None }
+                }
+                _ => {
+                    let half = seen.flatten().is_some_and(|seen| seen < RELEASED) && missed.is_none();
+                    return Arrival { arrived: true, half, heard, missed, off, nav: nav_read, effect: first_effect };
+                }
             }
         }
     }
@@ -8153,6 +8260,15 @@ impl Page {
         Some((x, y))
     }
 
+    /// The release of a press at `point`, once more.
+    fn mouse_release(&self, point: &Value, button: &str, timeout: Duration) -> Result<()> {
+        let button = if matches!(button, "right" | "middle") { button } else { "left" };
+        let (x, y) = (&point["x"], &point["y"]);
+        let release =
+            json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "buttons": 0, "clickCount": 1 });
+        self.send("Input.dispatchMouseEvent", release, timeout).map(drop)
+    }
+
     /// Dispatch a real mouse click at `point.{x,y}`. Ok(false) when the
     /// engine has no Input domain (the very first event fails), so the
     /// caller can fall back to DOM events without ever clicking twice; a
@@ -8164,6 +8280,7 @@ impl Page {
             return Ok(true);
         };
         self.moved_to(x, y);
+        self.shared.login_windows.input(&self.session_id);
         let (button, held) = match button {
             "right" => ("right", 2),
             "middle" => ("middle", 4),
@@ -8715,7 +8832,7 @@ impl Page {
                 let v = self.on_element(target, what, FOCUS_EL, &[], wait, timeout)?;
                 (v["took"] == true, v["secret"].as_bool())
             }
-            None => match self.evaluate_raw(TYPES_SECRET, timeout) {
+            None => match self.evaluate_raw(TYPES_SECRET_COUNTED, timeout) {
                 Err(e) if !navigated_away(&e) => return Err(e),
                 v => (true, v.ok().and_then(|v| v.as_bool())),
             },
@@ -8929,13 +9046,13 @@ impl Page {
             down["text"] = json!(t);
             down["unmodifiedText"] = json!(t);
         }
-        let sent = self.send("Input.dispatchKeyEvent", down, timeout).and_then(|_| {
-            self.send(
-                "Input.dispatchKeyEvent",
-                json!({ "type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers }),
-                timeout,
-            )
-        });
+        let up =
+            json!({ "type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers });
+        let counted = types || self.shared.login_windows.may_open(&self.session_id);
+        if counted && !types {
+            let _ = self.evaluate_raw(TYPES_SECRET_COUNTED, timeout);
+        }
+        let sent = self.send_keys(&[(down, up)], counted, timeout);
         // The form's watch: what the page did with the submit (and stop
         // watching, the key sent or not).
         let verdict = form.then(|| self.nav_planned(timeout));
@@ -8966,31 +9083,84 @@ impl Page {
         if !took {
             bail!("the element did not take focus (disabled, hidden, or not focusable); nothing was typed");
         }
-        let mut moved = false;
-        for c in text.chars() {
-            // Enter may bring the next field (the password after the name).
-            if std::mem::take(&mut moved) && !secret {
-                secret = self.focus_to_type(None, "type", wait, timeout)?.1;
-            }
-            if c == '\n' {
-                self.press(None, "Enter", wait, timeout)?;
-                moved = true;
-                continue;
-            }
+        let keys = |c: char| {
             let s = c.to_string();
             let (key, code, vk, _) = key_info(&s).unwrap_or((s.clone(), String::new(), 0, None));
-            self.send(
-                "Input.dispatchKeyEvent",
-                json!({ "type": "keyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk, "text": s, "unmodifiedText": s }),
-                timeout,
-            )?;
-            self.send(
-                "Input.dispatchKeyEvent",
-                json!({ "type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk }),
-                timeout,
-            )?;
+            let key = |kind: &str| json!({ "type": kind, "key": key, "code": code, "windowsVirtualKeyCode": vk });
+            let (mut down, up) = (key("keyDown"), key("keyUp"));
+            (down["text"], down["unmodifiedText"]) = (json!(s), json!(s));
+            (down, up)
+        };
+        for (n, line) in text.split('\n').enumerate() {
+            if n > 0 {
+                self.press(None, "Enter", wait, timeout)?;
+                // Enter may bring the next field (the password after the name).
+                if !line.is_empty() {
+                    secret |= self.focus_to_type(None, "type", wait, timeout)?.1;
+                }
+            }
+            self.send_keys(&line.chars().map(keys).collect::<Vec<_>>(), true, timeout)?;
         }
         Ok(secret)
+    }
+
+    /// Keys, one after the other: each its press and its release. `counted`:
+    /// the page counts them (see [`Page::keys_lost`]).
+    fn send_keys(&self, keys: &[(Value, Value)], counted: bool, timeout: Duration) -> Result<()> {
+        let _busy = self.shared.login_windows.busy(&self.session_id);
+        // `pressed`: the page has the press of the first of them already.
+        let (mut from, mut pressed) = (0, false);
+        let counted = counted && self.shared.login_windows.is_nobody_there();
+        let all = format!("window.__nvKeys ? window.__nvKeys.all({}) : null", keys.len());
+        let all = json!({ "expression": all, "awaitPromise": true, "returnByValue": true });
+        while from < keys.len() {
+            let mut came = None;
+            for (n, (down, up)) in keys.iter().enumerate().skip(from) {
+                if !(pressed && n == from) {
+                    self.send("Input.dispatchKeyEvent", down.clone(), timeout)?;
+                }
+                // Asked before the last one goes out: the page's word is here
+                // with that one's answer, and costs no round trip.
+                if counted && n + 1 == keys.len() {
+                    came = Some(self.client.post_kept("Runtime.evaluate", all.clone(), Some(&self.session_id)));
+                }
+                self.send("Input.dispatchKeyEvent", up.clone(), timeout)?;
+            }
+            let Some(came) = came else { break };
+            let came = self.block_on(came.answer(ALL_CAME));
+            if came.is_ok_and(|r| r.pointer("/result/value") == Some(&json!(true))) {
+                self.shared.login_windows.input_came(&self.session_id);
+                break;
+            }
+            match self.keys_lost(keys.len(), timeout)? {
+                Some((down, up)) if up >= from && (up..=up + 1).contains(&down) => (from, pressed) = (up, down > up),
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// A window for a login that opens while keys are sent takes the rest of
+    /// them. How many presses and releases of these `sent` had come before one
+    /// that is closed by now; None when nothing was lost by one. The page is
+    /// asked even while no request seems to be open: Chrome tells of one that
+    /// the last key made by the time the answer is here.
+    fn keys_lost(&self, sent: usize, timeout: Duration) -> Result<Option<(usize, usize)>> {
+        let windows = &self.shared.login_windows;
+        let came = self.evaluate_raw("window.__nvKeys ? window.__nvKeys(false) : null", timeout).ok();
+        let count = |at: usize| came.as_ref()?.get(at)?.as_u64().map(|n| n as usize);
+        let (Some(down), Some(up)) = (count(0), count(1)) else { return Ok(None) };
+        if down >= sent && up >= sent {
+            windows.input_came(&self.session_id);
+            return Ok(None);
+        }
+        if self.block_on(super::login_window::undelivered(&self.shared, &self.session_id)) {
+            return Ok(Some((down, up)));
+        }
+        match windows.over(&self.session_id) {
+            Some(why) if down < sent => bail!("{why}: {down} of {sent} keys reached it"),
+            _ => Ok(None),
+        }
     }
 
     /// Set the files of an `<input type=file>`. The browser takes them from

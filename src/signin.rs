@@ -97,6 +97,26 @@ pub struct SignIn {
     noted: HashMap<String, Noted>,
     /// The address of the request refused last.
     refused: Option<String>,
+    /// Sites that asked, in a browser where nobody can answer.
+    asked: Vec<String>,
+    /// One of them is new to the session's tabs.
+    asked_anew: bool,
+    /// What the page went without, one of a kind for each site: the last
+    /// ones no answer has told of yet.
+    unanswered: Vec<Unanswered>,
+    told: usize,
+}
+
+/// A request whose site asked while there was no login for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unanswered {
+    /// The site; "" when the proxy asked.
+    pub site: String,
+    /// `GET https://…`
+    pub what: String,
+    /// It waits for good: the browser can't be brought to give the page its
+    /// 401.
+    pub stuck: bool,
 }
 
 #[derive(PartialEq)]
@@ -133,7 +153,10 @@ impl SignIn {
     pub fn stop(&mut self, asks: Asks) -> bool {
         let given = std::mem::take(&mut self.given);
         let keeps = asks == Asks::Once && !given.is_empty();
-        *self = SignIn { given: if keeps { given } else { HashMap::new() }, ..Default::default() };
+        // A site that asked will ask again.
+        let (asked, asked_anew) = (std::mem::take(&mut self.asked), self.asked_anew);
+        let given = if keeps { given } else { HashMap::new() };
+        *self = SignIn { given, asked, asked_anew, ..Default::default() };
         keeps
     }
 
@@ -148,7 +171,42 @@ impl SignIn {
         if self.any.is_some() {
             return vec!["*".into()];
         }
-        self.sites.keys().map(|site| format!("{site}/*")).collect()
+        let asked = self.asked.iter().filter(|site| !self.sites.contains_key(*site));
+        self.sites.keys().chain(asked).map(|site| format!("{site}/*")).collect()
+    }
+
+    /// `site` asks, there is no login for it, and nobody to type one: its
+    /// requests are to pause from now on, so that the page can have its 401
+    /// at once. True when that is news.
+    pub fn asks(&mut self, site: &str) -> bool {
+        let news = self.login(site).is_none() && !self.asked.iter().any(|asked| asked == site);
+        if news {
+            self.asked.push(site.to_string());
+            self.asked_anew = true;
+        }
+        news
+    }
+
+    /// Whether a site has asked since the last call.
+    pub fn asked_anew(&mut self) -> bool {
+        std::mem::take(&mut self.asked_anew)
+    }
+
+    /// What the page goes without, to be told once.
+    pub fn tell(&mut self, new: Unanswered) {
+        if self.unanswered.iter().all(|old| old.site != new.site || old.stuck != new.stuck) {
+            self.unanswered.push(new);
+        }
+    }
+
+    /// What there is to tell since the last call, of sites that have no
+    /// login still.
+    pub fn untold(&mut self) -> Vec<Unanswered> {
+        let new = &self.unanswered[std::mem::replace(&mut self.told, self.unanswered.len())..];
+        let stuck = |site: &str| new.iter().any(|new| new.stuck && new.site == site);
+        let without = |site: &str| site.is_empty() || self.login(site).is_none();
+        let tells = |one: &&Unanswered| without(&one.site) && (one.stuck || !stuck(&one.site));
+        new.iter().filter(tells).cloned().collect()
     }
 
     fn login(&self, site: &str) -> Option<&Login> {
@@ -201,7 +259,8 @@ impl SignIn {
 
     /// The answer to a site's question, as `Fetch.continueWithAuth` takes
     /// it. `site` is None for a proxy, `request` what tells this request
-    /// from others, `url` its address.
+    /// from others, `url` its address. `Default`, the browser's own answer
+    /// (Chrome's is a window for a person), where there is no login.
     pub fn answer(&mut self, site: Option<&str>, request: &str, url: &str) -> Value {
         let login = site.map_or(self.any.as_ref(), |site| self.login(site));
         let Some(login) = login.cloned() else { return json!({ "response": "Default" }) };

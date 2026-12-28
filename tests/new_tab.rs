@@ -366,17 +366,18 @@ fn a_tab_that_opens_while_a_setting_changes_gets_the_new_ones() {
     assert_eq!(s.ok(&["eval", "[window.mine, window.late]"]), json!([1, 1]));
 }
 
-/// The browser holds new tabs once there is something to give them, not in a
-/// session that sets nothing.
+/// A browser that nobody sees holds new tabs from the start: a login window
+/// may open over one with its first requests. It is asked for that once,
+/// whatever the session sets later.
 #[test]
-fn nothing_is_held_without_a_setting() {
+fn new_tabs_are_held_from_the_start() {
     let Some(site) = chrome().then(Site::start).flatten() else { return };
     for start in [&[][..], &["--own-browser"]] {
         let s = Session::with(start, true);
         s.ok(&["goto", &site.base]);
         s.ok(&["click", "--text", "link"]);
         s.ok(&["reset"]);
-        assert_eq!(s.holds(), 0, "{start:?}");
+        assert_eq!(s.holds(), 1, "{start:?}");
         s.ok(&["set", "headers", "X-Mine: 1"]);
         s.ok(&["set", "ua", "Mine/1.0"]);
         assert_eq!(s.holds(), 1, "{start:?}");
