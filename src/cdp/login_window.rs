@@ -577,7 +577,8 @@ async fn unheard(client: &CdpClient, shared: &Shared, session: &str) -> Option<b
 }
 
 /// Wait for that key in the frame that has the focus. `__nvHeard()`: whether
-/// it came, and no longer. Null where it can't be known.
+/// it came, and no longer. Null where it can't be known. A page may keep every
+/// key from who listens after it: the browser counts it all the same.
 const LISTEN: &str = r#"(() => {
     if (document.visibilityState !== 'visible') return null;
     let w = window, came = false;
@@ -591,10 +592,12 @@ const LISTEN: &str = r#"(() => {
         came = true;
     };
     key.__nv = true;
+    const count = () => { try { return w.performance.eventCounts.get('keyup'); } catch (_) { return 0; } };
+    const before = count();
     const heard = () => {
         w.removeEventListener('keyup', key, true);
         if (window.__nvHeard === heard) delete window.__nvHeard;
-        return came;
+        return came || count() > before;
     };
     w.addEventListener('keyup', key, true);
     Object.defineProperty(window, '__nvHeard', { value: heard, configurable: true, enumerable: false });

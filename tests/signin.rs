@@ -715,6 +715,26 @@ fn slow_pages_side_by_side() {
     assert!(seen.iter().all(|line| !line.contains(" HEAD ")), "{seen:?}");
 }
 
+/// A page that lets nobody after it hear of keys, with a request open: that
+/// it says nothing of them is no window, and they are typed once.
+#[test]
+fn a_page_that_keeps_its_keys_to_itself() {
+    let Some(site) = Site::start().filter(|_| chrome()) else { return };
+    let s = Session::start(&[]);
+    for (n, keeps) in ["['keydown']", "['keyup']", "['keydown', 'keyup']"].iter().enumerate() {
+        let hears = format!("for (const t of {keeps}) addEventListener(t, (e) => e.stopImmediatePropagation(), true)");
+        let body = format!("{BUTTON}<input id=i><script>{hears}; {}</script>", asks("/late/30000/api"));
+        s.ok(&["goto", &format!("{}{}", site.named(n), page(&body)), "--wait", "commit"]);
+        let started = std::time::Instant::now();
+        s.ok(&["type", "ab", "--selector", "#i"]);
+        s.ok(&["press", "c"]);
+        s.ok(&["click", "#b"]);
+        let took = started.elapsed();
+        assert!(took.as_secs() < 3, "{keeps}: {took:?}");
+        assert_eq!(s.ok(&["eval", "b.textContent + i.value"]), "1abc", "{keeps}");
+    }
+}
+
 /// A site that never asks: no command more for a page that gets its answers,
 /// and none of its slow ones is taken for a window.
 #[test]

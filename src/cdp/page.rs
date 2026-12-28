@@ -450,7 +450,8 @@ macro_rules! focused_js {
 /// window of `el`, which has the focus, until the next such count or for ten
 /// seconds: `__nvKeys()` on the top window (see [`Page::keys_lost`]). Not the
 /// key that only looks for a login window. `__nvKeys.all(n)`: true once `n`
-/// of both have come.
+/// of both have come. Where the page keeps presses from who listens after it,
+/// `__nvKeys()` is what the browser counted, that key with it.
 macro_rules! count_keys_js {
     () => {
         r#"((el) => {
@@ -459,12 +460,15 @@ macro_rules! count_keys_js {
         if (el === null) return el;
         const w = (el ? el.ownerDocument : document).defaultView;
         const n = { keydown: 0, keyup: 0 };
+        const counted = () => { try { return Object.keys(n).map((t) => w.performance.eventCounts.get(t)); } catch (_) { return []; } };
+        const before = counted();
         let all = null;
         const key = (e) => { if (e.key !== 'Unidentified') n[e.type]++; if (all) all(); };
         key.__nv = true;
         const keys = (end) => {
             if (end) { for (const t in n) w.removeEventListener(t, key, true); if (window.__nvKeys === keys) delete window.__nvKeys; }
-            return [n.keydown, n.keyup];
+            const [down, up] = counted().map((now, i) => now - before[i]);
+            return down > n.keydown ? [down, up] : [n.keydown, n.keyup];
         };
         keys.all = (sent) => new Promise((yes) => {
             all = () => { if (n.keydown >= sent && n.keyup >= sent) { all = null; yes(true); } };
