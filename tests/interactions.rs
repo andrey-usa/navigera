@@ -164,6 +164,29 @@ fn a_press_that_would_land_on_something_else_is_held_back_and_sent_again() {
     }
 }
 
+/// A page that lets nobody after it hear of the mouse (a focus trap, a
+/// drawing board): that it says nothing of the press is no lost press, and
+/// it gets one. Before, it got three when it stopped all five events.
+#[test]
+fn a_page_that_keeps_the_mouse_to_itself_gets_one_click() {
+    if !chrome() {
+        return;
+    }
+    let s = Session::start("mouse-kept", &[]);
+    let (press, release) = ("'pointerdown', 'mousedown'", "'pointerup', 'mouseup', 'click'");
+    for keeps in [press.to_string(), release.to_string(), format!("{press}, {release}")] {
+        let page = format!(
+            "<title>Kept</title><button id=go>Go</button><script>const got = {{}};\
+             for (const t of [{press}, {release}]) addEventListener(t, (e) => {{ got[t] = (got[t] || 0) + 1; \
+             if ([{keeps}].includes(t)) e.stopImmediatePropagation(); }}, true)</script>"
+        );
+        s.ok(&["goto", &format!("data:text/html,{page}")]);
+        let r = s.ok(&["click", "--selector", "#go"]);
+        assert!(r.get("synthetic_click").is_none(), "{keeps}: {r}");
+        assert_eq!(s.text(&["eval", "Object.values(got).join()"]), "1,1,1,1,1", "{keeps}");
+    }
+}
+
 /// A page that answers the press by moving the element (a banner put in
 /// above it on pointerdown) has the click event go to the parent the press
 /// and the release share; one that replaces it on mousedown gets that too,

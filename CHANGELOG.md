@@ -4,6 +4,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+### Fixed
+
+- A page that keeps all mouse events to itself, such as a drawing board or a focus trap, got three clicks for one `click`. It gets one now.
+
 ## [0.23.3] - 2026-12-28
 
 A page opens when a part of it is behind a login, and a command ends at its own limit when a site or a page doesn't answer.
