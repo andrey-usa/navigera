@@ -4,6 +4,22 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+## [0.23.3] - 2026-12-28
+
+A page opens when a part of it is behind a login, and a command ends at its own limit when a site or a page doesn't answer.
+
+### Fixed
+
+- A page got stuck when a part of it was behind a name and a password: a picture, a frame, a script or a `fetch`, often from another site. Chrome opened a window for the login, which nobody sees in a headless browser. `goto` failed after 35 seconds, and no click or key reached the page. The page goes on without that part now, after about half a second, and a note names the request and the command that gives the login. The same when a proxy asks. Chrome's headless shell opens no such window, but said nothing of the missing part. The note comes there too.
+- Some servers never ask the same way twice, as is usual with Digest logins. There Chrome keeps its window the first time. `goto` says so after two seconds, and works when you run it again.
+- After a page whose site asked for a login, Chrome could load the next page twice. A link that is good for one visit was used up by then. The next page is asked for once now.
+- A click that opened a new tab could take five seconds when the page wrote that tab's content itself (`window.open()` and `document.write`). It takes no longer than any other click now. A new tab whose server doesn't answer was lost after 30 seconds, and nothing said so. It is there now, the answer names the site, and the click's `--timeout-ms` counts. When a new tab doesn't open, the note gives the reason.
+- `back` and `forward` right after a page that failed to load ended with `Not attached to an active page`. They work now.
+- After a click on a link to a site that doesn't answer, a command with its own limit could take far longer than that. `get text --timeout-ms 300` took 70 seconds, and so did `is`, and `wait` took 35. They end at their limit now, and a `wait` says which site it waits for. `url` and `title` answer at once then, with the page that the tab still shows, where `url` took 35 seconds and gave an empty address.
+- The same with a page whose own script never ends. A command that reads the page ends 5 seconds after its own limit at the latest, not after the session's 35 seconds. `url` still gives the address, and a note says that the page doesn't answer and how to end the script. A `wait --ms` takes the time you gave it.
+- A `screenshot` taken while the tab waits for a site shows the page before it. The answer says so now.
+- Over chromedriver with WebDriver BiDi, `network --har` and `network <n>` could wait 30 seconds for a body that never came, and a HAR waited that long for each. It happened with an answer sent as `Cache-Control: no-store` that the page doesn't read. navigera now gives a body one second from its request on. One that takes longer is left out of the HAR, and `network <n>` says why.
+
 ## [0.23.2] - 2026-12-27
 
 Over chromedriver, `network` lists the page that a redirect led to.
@@ -779,6 +795,7 @@ The first public release.
 - `serve` takes commands from a program, and the skill explains navigera to an agent.
 - For Linux, macOS and Windows, from GitHub, npm, PyPI, crates.io, Homebrew and Scoop.
 
+[0.23.3]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.3
 [0.23.2]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.2
 [0.23.1]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.1
 [0.23.0]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.0

@@ -76,7 +76,7 @@ jobs:
           NAVIGERA_REQUIRE_FIREFOX: "1"
           NAVIGERA_REQUIRE_CHROMEDRIVER: "1"
           RUST_BACKTRACE: "1"
-        run: cargo test --locked --test webdriver -- --nocapture --test-threads 1
+        run: cargo test --locked --test webdriver -- --nocapture
       - name: Unit tests of the engines
         run: cargo test --locked --lib "wd::"
 

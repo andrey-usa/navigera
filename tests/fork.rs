@@ -160,6 +160,34 @@ fn routes_and_dialog_answers_are_each_sessions_own() {
     owner.session().close();
 }
 
+/// The limit of one session's command is no other session's: neither one
+/// given from outside, nor one of the command's own.
+#[test]
+fn a_limit_is_only_the_sessions_whose_command_it_is() {
+    let Some((_site, url)) = site() else { return };
+    let owner = Driver::launch(&SessionConfig::default()).expect("launch");
+    let (mut a, mut b) = (owner.fork().expect("fork"), owner.fork().expect("fork"));
+    for d in [&mut a, &mut b] {
+        op(d, &["goto", &format!("{url}/effects")]);
+    }
+    std::thread::scope(|s| {
+        let limited = s.spawn(|| {
+            let words = ["navigera", "eval", "new Promise(() => {})"].map(String::from);
+            let command = parse_args(words).unwrap().command.expect("a command");
+            let limit = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            a.run_op_until(&command, Some(limit)).map(|o| o.result)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Longer than the other one's limit, and begun before it is over.
+        let slow = "new Promise((r) => setTimeout(() => r(7), 2000))";
+        assert_eq!(op(&mut b, &["eval", slow]), 7);
+        assert!(limited.join().unwrap().is_err());
+    });
+    b.session().close();
+    a.session().close();
+    owner.session().close();
+}
+
 /// Two sessions of one browser record at the same time: each has its own
 /// tab's pictures, from the first to the last.
 #[test]

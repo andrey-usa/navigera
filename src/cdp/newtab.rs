@@ -3,12 +3,16 @@
 //!
 //! A session's settings are per tab, and such a tab is on its way before
 //! navigera has heard of it: its first page went out without the headers,
-//! the user agent, the `route` rules. So from the first setting on, the
-//! browser holds each new tab (`Target.setAutoAttach` with
-//! `waitForDebuggerOnStart`); the watcher sends it the settings and, last,
-//! the word to go on. All at once: a tab that a link opens answers nothing
-//! before it goes on, but the browser keeps the order, so what was sent
-//! first counts for the first request.
+//! the user agent, the `route` rules. So the browser holds each new tab
+//! (`Target.setAutoAttach` with `waitForDebuggerOnStart`); the watcher sends
+//! it the settings and, last, the word to go on. All at once: a tab that a
+//! link opens answers nothing before it goes on, but the browser keeps the
+//! order, so what was sent first counts for the first request.
+//!
+//! In a browser with a window for a person that begins with the first
+//! setting. In one without, it begins at once: which requests the tab's
+//! first page has open is what tells of a login window over it (see
+//! [`super::login_window`]).
 //!
 //! The hold is the whole browser's. In a browser that sessions share, the
 //! host asks for it, and hands a held tab only to the session it belongs to
@@ -217,6 +221,24 @@ mod tests {
             assert_eq!(sent(&mut browser).await, let_go);
             assert!(!shared.sessions.lock().unwrap().contains_key(session));
         }
+    }
+
+    /// Chrome doesn't say that the first page of a tab from a link loads,
+    /// only that it is asked for. Elsewhere that says nothing new.
+    #[tokio::test]
+    async fn the_first_page_of_a_held_tab_loads_once_it_is_asked_for() {
+        let (client, shared, _browser) = pair();
+        on_event(&client, &shared, &held("n1", "tab-a"));
+        let said = |method: &str, params: Value| {
+            on_event(&client, &shared, &json!({ "method": method, "params": params, "sessionId": "n1" }));
+            shared.nav_state("n1").awaited_since().is_some()
+        };
+        let page = json!({ "frameId": "tab-n1", "loaderId": "l", "url": "http://a/" });
+        assert!(said("Page.frameStartedNavigating", page.clone()));
+        let there = json!({ "frame": { "id": "tab-n1", "loaderId": "l", "url": "http://a/" } });
+        assert!(!said("Page.frameNavigated", there));
+        assert!(!said("Page.frameStoppedLoading", json!({ "frameId": "tab-n1" })));
+        assert!(!said("Page.frameStartedNavigating", page) && !shared.nav_state("n1").loading);
     }
 
     /// As the hold begins, the browser attaches to the tabs that are there

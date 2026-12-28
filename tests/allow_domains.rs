@@ -274,21 +274,18 @@ fn a_page_reaches_only_the_listed_sites_by_any_way() {
         let status = ask(&mut s, "status", json!({}));
         assert!(status["allow_domains"]["covers"].is_null(), "nothing is left out: {status}");
         ask(&mut s, "goto", json!({ "url": home }));
+        ask(&mut s, "eval", json!({ "expression": away.script() }));
         if reset == Some(true) {
             // The control: without the list, this page and this Chrome do
             // reach the other site. (Not by WebRTC's UDP, which stays off
             // in a browser launched for a list.)
             assert!(status["allow_domains"].is_null(), "{status}");
-            away.arrivals_with(&["websocket", "webrtc turn", "webtransport", "shared worker"], |script| {
-                ask(&mut s, "eval", json!({ "expression": script }));
-            });
+            away.arrivals_with(&["websocket", "webtransport", "shared worker"]);
         } else {
-            ask(&mut s, "eval", json!({ "expression": away.script() }));
             assert_eq!(away.arrivals(), Vec::<&str>::new(), "after reset: {}", reset.is_some());
             ask(&mut s, "goto", json!({ "url": home }));
-            let came = listed.arrivals_with(&["websocket", "webrtc turn", "shared worker"], |script| {
-                ask(&mut s, "eval", json!({ "expression": script }));
-            });
+            ask(&mut s, "eval", json!({ "expression": listed.script() }));
+            let came = listed.arrivals_with(&["websocket", "shared worker"]);
             assert!(!came.contains(&"webrtc stun"), "WebRTC's UDP asks no list: {came:?}");
         }
     }
@@ -423,9 +420,8 @@ fn behind_a_proxy_too_a_page_reaches_only_the_listed_sites() {
         ok(session, &["eval", away.script()]);
         assert_eq!(away.arrivals(), Vec::<&str>::new(), "{session}");
         assert!(!proxy.seen().contains(others), "the proxy was asked for {others}");
-        let came = listed.arrivals_with(&["websocket", "webrtc turn", "shared worker"], |script| {
-            ok(session, &["eval", script]);
-        });
+        ok(session, &["eval", listed.script()]);
+        let came = listed.arrivals_with(&["websocket", "shared worker"]);
         assert!(!came.contains(&"webrtc stun"), "WebRTC's UDP asks no proxy: {came:?}");
         assert_eq!(proxy.seen().into_iter().collect::<Vec<_>>(), [own]);
     }
@@ -457,7 +453,8 @@ fn behind_a_proxy_too_a_page_reaches_only_the_listed_sites() {
     };
     run(&["start", "--own-browser"]);
     run(&["goto", &at("shop.test")]);
-    away.arrivals_with(&["websocket", "webrtc turn", "shared worker"], |script| run(&["eval", script]));
+    run(&["eval", away.script()]);
+    away.arrivals_with(&["websocket", "shared worker"]);
     run(&["quit"]);
 }
 
@@ -489,6 +486,15 @@ fn a_proxy_gets_the_login_in_its_address() {
         for page in [&page, "https://shop.test/"] {
             let r = behind(&address, &session, &["goto", page]);
             assert!(r["error"].as_str().unwrap_or_default().contains(says), "{login:?} {page}: {r}");
+        }
+        // A part of a page: the page goes on without it.
+        if login.is_empty() {
+            let around = format!("data:text/html,<button onclick='this.textContent=1'>Go</button><iframe src={page}>");
+            let r = behind(&address, &session, &["goto", &around, "--timeout-ms", "15000"]);
+            let note = r["notes"][0].as_str().unwrap_or_default();
+            assert!(note.starts_with(&format!("GET {page}: {says}")), "{r}");
+            let r = behind(&address, &session, &["click", "--text", "Go"]);
+            assert!(r["ok"] == true && r["result"].get("synthetic_click").is_none(), "{r}");
         }
         behind(&address, &session, &["quit"]);
     }

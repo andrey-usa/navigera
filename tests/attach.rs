@@ -563,7 +563,8 @@ fn a_tab_closed_while_an_op_waits_on_it_ends_the_op() {
     let close_soon = |target: String| {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(800));
-            devtools_get(port, &format!("/json/close/{target}"));
+            devtools_get(port, &format!("/json/close/{target}"))
+                .expect("the browser took the request to close the tab");
         })
     };
 

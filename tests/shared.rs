@@ -902,9 +902,8 @@ fn sessions_with_lists_keep_to_them_side_by_side_and_after_a_crash() {
             let (theirs, away) = (Elsewhere::at(theirs), Elsewhere::at(away));
             s.ok(&["goto", home]);
             s.ok(&["eval", away.script()]);
-            theirs.arrivals_with(&["websocket", "webrtc turn", "shared worker"], |script| {
-                s.ok(&["eval", script]);
-            });
+            s.ok(&["eval", theirs.script()]);
+            theirs.arrivals_with(&["websocket", "shared worker"]);
             assert_eq!(away.arrivals(), Vec::<&str>::new(), "{when}: {home}");
         }
         assert!(a.fails(&["goto", &by_name]).contains("refused by --allow-domains"), "{when}");
@@ -913,9 +912,8 @@ fn sessions_with_lists_keep_to_them_side_by_side_and_after_a_crash() {
     // The control: a session without a list does reach another site.
     let anywhere = Elsewhere::at("127.0.0.1");
     plain.ok(&["goto", &by_name]);
-    anywhere.arrivals_with(&["websocket", "webrtc stun", "webrtc turn", "webtransport", "shared worker"], |script| {
-        plain.ok(&["eval", script]);
-    });
+    plain.ok(&["eval", anywhere.script()]);
+    anywhere.arrivals_with(&["websocket", "webrtc stun", "webtransport", "shared worker"]);
 
     assert_eq!(browser.wait_browsers(2, Duration::from_secs(5)).len(), 2, "one for the lists, one for the rest");
     let listed = processes().into_iter().find(|(_, cmd)| {

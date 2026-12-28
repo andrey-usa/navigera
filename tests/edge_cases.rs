@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 fn tool_exe() -> String {
     env!("CARGO_BIN_EXE_navigera").to_string()
@@ -184,6 +184,8 @@ enum Does {
     Fails(&'static str),
     /// The request is taken and never answered.
     Silence,
+    /// This page, four seconds later.
+    Late(String),
 }
 
 /// A server on a port of its own that may answer another way each time:
@@ -222,8 +224,17 @@ impl Fickle {
                 let before = asked.entry(path.to_string()).or_default();
                 let top =
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\n";
+                let page = |body: String| format!("{top}Content-Length: {}\r\n\r\n{body}", body.len());
                 let answer = match does(path, *before) {
-                    Does::Page(body) => format!("{top}Content-Length: {}\r\n\r\n{body}", body.len()),
+                    Does::Page(body) => page(body),
+                    Does::Late(body) => {
+                        let late = page(body);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_secs(4));
+                            let _ = c.write_all(late.as_bytes());
+                        });
+                        continue;
+                    }
                     Does::Half(body) => format!("{top}Content-Length: {}\r\n\r\n{body}", body.len() + 400),
                     Does::Nothing => "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
                     Does::Fails(status) => {
@@ -327,7 +338,7 @@ fn a_page_that_never_came_is_told() {
     });
     let s = Session::start("gone");
     let at = |path: &str| format!("{}{path}", site.base);
-    let (one, two, away, new, go) = (at("/one"), at("/two"), at("/away"), at("/new"), at("/go"));
+    let (one, two, away, new, go, no) = (at("/one"), at("/two"), at("/away"), at("/new"), at("/go"), at("/no"));
     // Tabs that are on their page before the server goes.
     for _ in 0..3 {
         s.ok(&["goto", &one]);
@@ -344,12 +355,17 @@ fn a_page_that_never_came_is_told() {
         assert!(r["ok"] == true && r.get("notes").is_none(), "{args:?}, said once: {r}");
     }
     s.ok(&["tab-close"]);
-    for (text, address, why) in [("away", &away, refused), ("go", &go, refused), ("tab", &new, "`goto` it to see why")]
-    {
+    // At once after it: the browser may still be putting up its error page.
+    for _ in 0..3 {
+        s.run(&["goto", &no]);
+        let (r, _) = s.run(&["forward"]);
+        assert!(r["error"].as_str().unwrap_or_default().contains("no next history entry"), "{r}");
+    }
+    for (text, address) in [("away", &away), ("go", &go), ("tab", &new)] {
         s.ok(&["tab-close"]);
         let (r, _) = s.run(&["click", "--text", text]);
         let said = r["notes"].to_string();
-        assert!(r["ok"] == true && said.contains(address.as_str()) && said.contains(why), "{text}: {r}");
+        assert!(r["ok"] == true && said.contains(address.as_str()) && said.contains(refused), "{text}: {r}");
         let (r, _) = s.run(&["url"]);
         assert!(r["ok"] == true && r.get("notes").is_none(), "{text}, said once: {r}");
     }
@@ -419,6 +435,141 @@ fn a_site_that_stops_answering_is_named_and_leaves_the_tab_usable() {
     assert!(said.contains(&waits_for) && !said.contains("the browser did not answer"), "{r}");
     assert!(took < Duration::from_secs(5), "ax took {took:?}");
     s.ok(&["goto", &at("/other")]);
+}
+
+/// The same in a tab that the click opens: it is there, and costs no more
+/// than the click's own limit. One that the page writes itself loads
+/// nothing, so nothing is waited for: that took five seconds.
+#[test]
+fn a_new_tab_costs_a_click_no_more_than_its_page_takes() {
+    if !chrome_available() {
+        return;
+    }
+    let site = Fickle::start(|path, _| match path {
+        "/silent" => Does::Silence,
+        "/slow" => Does::Late("<!doctype html><title>slow</title><h1>It came</h1>".into()),
+        _ => a_page(
+            "Shop",
+            "<a href=/silent target=_blank>link</a> <a href=/slow target=_blank>slow</a> \
+             <button onclick=\"window.open('/silent')\">script</button> \
+             <button onclick=\"window.open('about:blank').document.write('<h1>Written</h1>')\">written</button>",
+        ),
+    });
+    let s = Session::start("tabs");
+    let silent = format!("{}/silent has not answered in the ", site.base);
+    s.ok(&["goto", &format!("{}/", site.base)]);
+    for text in ["link", "script"] {
+        let (r, took) = s.run(&["click", "--text", text, "--timeout-ms", "1500"]);
+        assert!(r["new_tabs"] == json!([1]) && r["notes"].to_string().contains(&silent), "{text}: {r}");
+        assert!(took < Duration::from_secs(8), "{text} took {took:?}");
+        let (r, took) = s.run(&["url"]);
+        assert!(r["result"]["tab"] == 1 && r["notes"].to_string().contains(&silent), "{text}: {r}");
+        assert!(took < Duration::from_secs(2), "{text}: url took {took:?}");
+        s.ok(&["tab-close"]);
+    }
+    for (text, shows, limit) in [("written", "Written", 3), ("slow", "It came", 8)] {
+        let (r, took) = s.run(&["click", "--text", text]);
+        assert_eq!(r["new_tabs"], json!([1]), "{text}: {r}");
+        assert!(took < Duration::from_secs(limit), "{text} took {took:?}");
+        let ax = s.ok(&["ax"]).to_string();
+        assert!(ax.contains(shows), "{text}: {ax}");
+        s.ok(&["tab-close"]);
+    }
+}
+
+/// While the tab is on its way to a silent site, Chrome answers nothing about
+/// the page before it. A command with a limit of its own took the session's
+/// 35 seconds then, some of them twice, and `url` gave an empty address after
+/// them. A site that is only slow is waited for.
+#[test]
+fn a_silent_site_costs_a_command_no_more_than_its_own_limit() {
+    if !chrome_available() {
+        return;
+    }
+    let site = Fickle::start(|path, _| match path {
+        "/silent" => Does::Silence,
+        "/slow" => Does::Late("<!doctype html><title>slow</title><h1>It came</h1>".into()),
+        _ => a_page("Shop", "<a href=/silent>silent</a> <a href=/slow>slow</a> <input>"),
+    });
+    let s = Session::start("awaited");
+    let (home, silent) = (format!("{}/", site.base), format!("{}/silent has not answered in the ", site.base));
+    s.ok(&["goto", &home]);
+    let (r, _) = s.run(&["click", "--text", "silent", "--timeout-ms", "500"]);
+    let here = |r: &Value| {
+        let (now, notes) = (&r["result"], r["notes"].to_string());
+        now["url"] == json!(home) && now["title"] == "Shop" && now["loading"] == true && notes.contains(&silent)
+    };
+    assert!(here(&r), "{r}");
+    for _ in 0..2 {
+        let (r, took) = s.run(&["url"]);
+        assert!(here(&r), "{r}");
+        assert!(took < Duration::from_secs(2), "url took {took:?}");
+    }
+    let (r, took) = s.run(&["title"]);
+    assert!(r["result"] == "Shop" && r["notes"].to_string().contains(&silent), "{r}");
+    assert!(took < Duration::from_secs(2), "title took {took:?}");
+    for args in [
+        &["wait", "--text", "never"][..],
+        &["get", "text", "--selector", "h1"],
+        &["is", "visible", "--selector", "h1"],
+        &["click", "--selector", "h1"],
+        &["fill", "--selector", "input", "--value", "a"],
+        &["ax"],
+    ] {
+        let (r, took) = s.run(&[args, &["--timeout-ms", "300"]].concat());
+        assert!(r["error"].as_str().unwrap_or_default().contains(&silent), "{args:?}: {r}");
+        assert!(took < Duration::from_secs(4), "{args:?} took {took:?}");
+    }
+    // Its limit once, not once for the site and once more for the text.
+    let (r, _) = s.run(&["wait", "--text", "never", "--timeout-ms", "6000"]);
+    assert!(r["error"].as_str().unwrap_or_default().contains("not seen within 6000 ms: http"), "{r}");
+    assert!(r["elapsed_ms"].as_f64().unwrap() < 8000.0, "{r}");
+    // A picture of the page before, and it says so.
+    let shot = std::env::temp_dir().join(format!("{}-awaited.png", s.name));
+    let (r, took) = s.run(&["screenshot", shot.to_str().unwrap(), "--timeout-ms", "1000"]);
+    let _ = std::fs::remove_file(&shot);
+    assert!(r["ok"] == true && r["notes"].to_string().contains(&silent), "{r}");
+    assert!(took < Duration::from_secs(5), "screenshot took {took:?}");
+
+    // A slow one: a command waits for it as long as it may.
+    s.ok(&["goto", &home]);
+    s.ok(&["click", "--text", "slow", "--timeout-ms", "500"]);
+    assert_eq!(s.ok(&["get", "text", "--selector", "h1", "--timeout-ms", "20000"]), "It came");
+    // Nor does a command that the site held back count against the tab.
+    s.ok(&["goto", &home]);
+    let (r, _) = s.run(&["eval", "() => { location = '/slow'; return new Promise(() => {}) }", "--timeout-ms", "300"]);
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(s.ok(&["get", "text", "--selector", "h1"]), "It came");
+}
+
+/// A page whose script never ends answers nothing. What reads it ends a few
+/// seconds after its own limit, not after the session's 35, and says whose
+/// doing it is; the address comes from the browser.
+#[test]
+fn a_page_stuck_in_its_own_script_is_not_waited_for_past_the_limit() {
+    if !chrome_available() {
+        return;
+    }
+    let site = Fickle::start(|_, _| a_page("Shop", ""));
+    let s = Session::start("stuck");
+    let home = format!("{}/", site.base);
+    s.ok(&["goto", &home]);
+    s.ok(&["eval", "setTimeout(() => { for (;;); }, 300)"]);
+    let (r, took) = s.run(&["wait", "--ms", "500"]);
+    assert!(r["ok"] == true && took < Duration::from_secs(6), "{took:?}: {r}");
+    // Several questions to the page, one limit for all of them.
+    let (r, _) = s.run(&["wait", "--text", "never", "--timeout-ms", "300"]);
+    assert!(r["error"].as_str().unwrap_or_default().ends_with("a script of its own may keep it busy"), "{r}");
+    assert!(r["elapsed_ms"].as_f64().unwrap() < 7000.0, "{r}");
+    let (r, took) = s.run(&["url"]);
+    assert!(r["result"]["url"] == json!(home) && r["result"]["title"] == "Shop", "{r}");
+    assert!(r["notes"].to_string().contains("cdp Runtime.terminateExecution"), "{r}");
+    assert!(took < Duration::from_secs(9), "url took {took:?}");
+    // What the note says to do.
+    s.ok(&["cdp", "Runtime.terminateExecution"]);
+    assert_eq!(s.ok(&["get", "text", "--selector", "h1"]), "Shop");
+    let (r, _) = s.run(&["url"]);
+    assert!(r["result"]["url"] == json!(home) && r.get("notes").is_none(), "{r}");
 }
 
 /// `reload` and `back` onto an answer without a page (a 204): the tab stays

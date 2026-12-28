@@ -56,6 +56,8 @@ $ navigera -s shop goto localhost:3000/staff
 
 Only that site gets the login. A site it sends you on to doesn't, and neither does one whose pictures or scripts the page loads. To sign out, run `set credentials off`, then `reset`.
 
+Sometimes only a part of a page is behind a login: a picture, a frame or the data that a script asks for. The page opens without it, and a note names the request and the site to set the login for. `goto` the page again after that.
+
 An address with the login in it works too: `goto https://ada:secret@staging.example.com`. navigera never prints that password back.
 
 ## Let a person sign in

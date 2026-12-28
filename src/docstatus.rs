@@ -82,6 +82,34 @@ pub fn login_hint(site: &str) -> String {
     format!("`set credentials <user> <password> {site}`, then `goto` the page again")
 }
 
+/// A part of the page asked for a login that nobody gave.
+pub fn login_note(new: &crate::signin::Unanswered) -> String {
+    let crate::signin::Unanswered { site, what, stuck } = new;
+    if *stuck {
+        return login_stuck(what);
+    }
+    format!("{what}: the site asks for a name and password: {}", login_hint(site))
+}
+
+/// The same, where the browser can't be brought to give the page its 401:
+/// `what` is the request.
+pub fn login_stuck(what: &str) -> String {
+    let site = crate::signin::site(what.split_once(' ').map_or(what, |(_, url)| url));
+    format!(
+        "{what}: the site asks for a name and password, and the browser waits for a person to type them. Until \
+         the page loads again that request stays open and the page gets no clicks or keys: {}, or `goto` it again \
+         without a login",
+        login_hint(&site)
+    )
+}
+
+/// Why a page gets no input: the browser waits for a login, for the request
+/// `what` where that is known.
+pub fn login_window(what: Option<&str>) -> String {
+    let what = what.unwrap_or("a request that a worker of the page sent");
+    format!("the browser waits for a person to type a name and password for {what}, so the page gets no clicks or keys")
+}
+
 /// [`report`] for a page that [`asks_for_login`].
 pub fn login_report(site: &str, refused: bool) -> (Value, String) {
     let what = if refused {
