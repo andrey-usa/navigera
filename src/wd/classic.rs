@@ -708,16 +708,17 @@ const SIZES: &str = "return [window.innerWidth, window.innerHeight, window.outer
 
 /// The page's size once it is `want`, or has stayed as it is for `settled`.
 /// The page hears of a new size a moment after the window has it (seen on
-/// macOS: 800x800 for 800x600), so one that is wrong is read again.
+/// macOS: 800x800 for 800x600), so one that is wrong is read again. `settled`
+/// is so many looks in a row, not a time: a machine that stands still between
+/// two of them has not seen the page stay as it is.
 fn page_size(want: (i64, i64), settled: Duration, mut look: impl FnMut() -> Result<(i64, i64)>) -> Result<(i64, i64)> {
-    let mut page = look()?;
-    let mut since = Instant::now();
-    while page != want && since.elapsed() < settled {
-        std::thread::sleep(settled / 20);
+    const LOOKS: u32 = 20;
+    let (mut page, mut same) = (look()?, 0);
+    while page != want && same < LOOKS {
+        std::thread::sleep(settled / LOOKS);
         let now = look()?;
-        if now != page {
-            (page, since) = (now, Instant::now());
-        }
+        same = if now == page { same + 1 } else { 0 };
+        page = now;
     }
     Ok(page)
 }
@@ -1129,6 +1130,14 @@ mod tests {
             let page = size_window((800, 600), (0, 139), Duration::from_millis(400), |to| w.ask(to)).unwrap();
             assert_eq!((page, w.size, w.sized), ((800, 600), (800, 739), 1), "{late} looks late");
         }
+        // Nor when the machine stands still between two looks.
+        let mut w = Window::new((1200, 939), (0, 139), 8);
+        let slow = |to| {
+            std::thread::sleep(Duration::from_millis(10));
+            w.ask(to)
+        };
+        let page = size_window((800, 600), (0, 139), Duration::from_millis(40), slow).unwrap();
+        assert_eq!((page, w.size, w.sized), ((800, 600), (800, 739), 1), "slow looks");
     }
 
     #[test]
