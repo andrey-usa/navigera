@@ -4,6 +4,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+### Fixed
+
+- `vitals` right after `goto` could say `"fcp": null, "lcp": null`, because a page is loaded a moment before the browser has painted it. It waits for the first paint now, up to a second.
+
 ## [0.23.4] - 2026-12-29
 
 One `click` is one click, also on a page that keeps the mouse to itself.

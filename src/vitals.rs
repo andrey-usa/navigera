@@ -9,6 +9,8 @@
 //! page's interactions were all quicker, it is reported as under 104 ms
 //! (`inp: null`, `inp_under_ms: 104`) rather than guessed.
 
+use std::time::Duration;
+
 use serde_json::{json, Value};
 
 /// Google's thresholds (good up to the first, poor from the second).
@@ -22,6 +24,15 @@ const THRESHOLDS: &[(&str, f64, f64)] = &[
 
 /// The browser buffers event timings of this many ms or more.
 pub const INP_BUFFERED_MS: f64 = 104.0;
+
+/// How long a page that has painted nothing yet is waited for. A page is
+/// loaded a frame or two before the browser has its first paint (13 ms at the
+/// median, 42 ms on a busy machine), so `vitals` right after `goto` came too
+/// early for `fcp` and `lcp`. A page that stays empty costs this much.
+pub const PAINT_WAIT: Duration = Duration::from_secs(1);
+
+/// Between two looks at a page that is about to paint: one frame.
+pub const PAINT_LOOK: Duration = Duration::from_millis(16);
 
 /// Reads the vitals in one evaluation; [`finish`] rates them.
 pub const JS: &str = crate::page_js!(
@@ -69,6 +80,11 @@ pub const JS: &str = crate::page_js!(
   const lcp = lcps[lcps.length - 1];
   out.lcp = lcp ? ms(lcp.startTime) : null;
   if (lcp) out.lcp_element = sel(lcp.element) || lcp.url || null;
+  // The first paint is still to come, or came just now and its largest
+  // element is not in the list yet. A tab in the background never paints.
+  const has = (type) => (PerformanceObserver.supportedEntryTypes || []).includes(type);
+  out.painting = document.visibilityState === 'visible' && has('paint') &&
+    (fcp ? !lcp && has('largest-contentful-paint') && performance.now() - fcp.startTime < 100 : true);
   out.load = nav && nav.loadEventEnd > 0 ? ms(nav.loadEventEnd) : null;
   // CLS: the largest session window (gaps under 1 s, at most 5 s long) of
   // shifts that no input caused.
@@ -120,9 +136,18 @@ pub const JS: &str = crate::page_js!(
 })()"#
 );
 
+/// Whether the page is about to paint: worth another look (see
+/// [`PAINT_WAIT`]).
+pub fn painting(v: &Value) -> bool {
+    v["painting"] == true
+}
+
 /// Adds what the page can't say: how each number rates, and that an INP
 /// the browser didn't keep is under its buffering threshold.
 pub fn finish(mut v: Value) -> Value {
+    if let Some(v) = v.as_object_mut() {
+        v.remove("painting");
+    }
     let interactions = v["interactions"].as_u64().unwrap_or(0);
     if v["inp"].is_null() && interactions > 0 {
         v["inp_under_ms"] = json!(INP_BUFFERED_MS);
