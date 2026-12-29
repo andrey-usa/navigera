@@ -11,6 +11,7 @@ One `click` is one click, also on a page that keeps the mouse to itself.
 ### Fixed
 
 - A page that keeps all mouse events to itself, such as a drawing board or a focus trap, got three clicks for one `click`. It gets one now.
+- On a busy machine, the first command after `start` could be told that another command was running on the session, when none was.
 
 ## [0.23.3] - 2026-12-28
 
