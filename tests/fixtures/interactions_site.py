@@ -323,7 +323,7 @@ const show = (n) => { document.getElementById('out').textContent = 'row ' + n + 
 const slow = (ms) => fetch('/slow-echo?ms=' + ms);
 const ask = (ms) => fetch('/ask', { method: 'POST', body: String(ms) });
 const box = '/mailbox?box=' + Math.random();
-let n = 0, shown = 0, stream;
+let n = 0, shown = 0, stream, rest = Promise.resolve();
 const poll = () => fetch(box).then(() => { if (shown < n) show(shown = n); poll(); });
 const open = () => {
   stream = new AbortController();
@@ -333,6 +333,12 @@ if (app === 'ask') ask(3300); else if (app === 'poll') poll(); else if (app === 
 const click = {
   ask: (k) => ask(1200).then(() => show(k)),
   search: (k) => slow(3600).then(() => show(k)),
+  // Drawn as the answer begins. It ends with the next click, which asks again
+  // right then.
+  begun: (k) => {
+    if (k > 1) navigator.sendBeacon(box + (k - 1));
+    rest.then(() => slow('3600&until=' + encodeURIComponent(box + k))).then((r) => { rest = r.text(); show(k); });
+  },
   chain: (k) => slow(1500).then(() => ask(2500)).then(() => show(k)),
   save: (k) => fetch('/slow-echo?ms=600', { method: 'PUT', body: 'x' }).then(() => show(k)),
   post: (k) => fetch('/save', { method: 'POST', body: '600' }).then(() => show(k)),
@@ -1327,10 +1333,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def mailbox(self):
+    def mailbox(self, path=None):
         # What the page's long poll waits for: a message to the same address.
         with BUMPS_LOCK:
-            return MAILBOXES.setdefault(self.path, threading.Event())
+            return MAILBOXES.setdefault(path or self.path, threading.Event())
 
     def do_PUT(self):
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
@@ -1416,13 +1422,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send("wireGo();", "text/javascript")
         if u.path.startswith("/slow-echo"):
             time.sleep(int(q.get("ms", ["100"])[0]) / 1000)
-            if "gap" not in q:
+            if "gap" not in q and "until" not in q:
                 return self.send("ok", "text/plain")
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", "2")
             self.end_headers()
-            time.sleep(int(q["gap"][0]) / 1000)
+            if "until" in q:
+                self.mailbox(q["until"][0]).wait(20)
+            else:
+                time.sleep(int(q["gap"][0]) / 1000)
             self.wfile.write(b"ok")
             return
         if u.path == "/file.csv":

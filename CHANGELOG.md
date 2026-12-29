@@ -9,6 +9,7 @@ What changed in each release of navigera, newest first. A speed links to the ben
 - `vitals` right after `goto` could say `"fcp": null, "lcp": null`, because a page is loaded a moment before the browser has painted it. It waits for the first paint now, up to a second.
 - When a page stops coming halfway, Chrome sometimes shows nothing of it, though the message promised a part. The message now says "a part of it at most".
 - Over classic WebDriver, `set viewport` could fail on macOS with "the browser's window gave a viewport of 800x800, not 800x600", because it measured the page while the window was still changing. It waits for the window now, and sizes it once, not twice. `set viewport off` waits for the page too, so the next command finds it at its own size.
+- On a page whose answers take three seconds or longer, a click right after the last answer could say neither what it changed nor that a request was still open. From the third such click on, no command there said so. Each click and each read has the data now, or names the request.
 
 ## [0.23.4] - 2026-12-29
 
