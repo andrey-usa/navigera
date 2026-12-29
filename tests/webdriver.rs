@@ -1516,25 +1516,45 @@ fn chromedriver() -> Option<Driver> {
         eprintln!("skipped: no chromedriver");
         return None;
     };
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let mut cmd = Command::new(exe);
-    cmd.arg(format!("--port={port}")).arg("--disable-build-check").stdout(Stdio::null()).stderr(Stdio::null());
-    // Its own process group: a wrapper script's chromedriver goes with it.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut opts = json!({ "args": ["--headless=new", "--no-sandbox", "--disable-gpu"] });
     if let Ok(bin) = std::env::var("CHROME_BIN") {
         opts["binary"] = json!(bin);
     }
     let caps = json!({ "browserName": "chrome", "goog:chromeOptions": opts }).to_string();
-    let child = cmd.spawn().expect("chromedriver starts");
-    let driver = Driver { child, url: format!("http://127.0.0.1:{port}"), caps };
     let started = Instant::now();
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(started.elapsed() < Duration::from_secs(20), "chromedriver did not listen");
-        std::thread::sleep(Duration::from_millis(50));
+    loop {
+        // Another process can take the port before chromedriver does: it
+        // ends then, and gets another.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut cmd = Command::new(&exe);
+        cmd.arg(format!("--port={port}")).arg("--disable-build-check").stdout(Stdio::null()).stderr(Stdio::null());
+        // Its own process group: a wrapper script's chromedriver goes with it.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let child = cmd.spawn().expect("chromedriver starts");
+        let mut driver = Driver { child, url: format!("http://127.0.0.1:{port}"), caps: caps.clone() };
+        while driver.child.try_wait().unwrap().is_none() {
+            if says_ready(port) {
+                return Some(driver);
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "chromedriver did not listen");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "chromedriver ended as it started");
     }
-    Some(driver)
+}
+
+/// A driver answers on this port. That something takes the connection is not
+/// enough: a try at a port nobody listens on can be connected to itself.
+fn says_ready(port: u16) -> bool {
+    let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", port)) else { return false };
+    let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+    let ask = format!("GET /status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let mut said = String::new();
+    c.write_all(ask.as_bytes()).is_ok() && {
+        let _ = c.read_to_string(&mut said);
+        said.starts_with("HTTP/1.1 200")
+    }
 }
 
 #[test]
