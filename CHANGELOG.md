@@ -7,6 +7,7 @@ What changed in each release of navigera, newest first. A speed links to the ben
 ### Fixed
 
 - `vitals` right after `goto` could say `"fcp": null, "lcp": null`, because a page is loaded a moment before the browser has painted it. It waits for the first paint now, up to a second.
+- When a page stops coming halfway, Chrome sometimes shows nothing of it, though the message promised a part. The message now says "a part of it at most".
 
 ## [0.23.4] - 2026-12-29
 

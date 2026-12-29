@@ -39,7 +39,7 @@ error: click text "Buy now": no element with text "Buy now" within 500 ms (run `
 | `… has not answered in the … s since it was asked for` | A click sent the tab to a page whose server sends nothing yet. `wait --text` waits for that page, `goto` opens another |
 | `the page does not answer: a script of its own may keep it busy` | A script on the page takes long, or never ends. Wait for it, or end it with `cdp Runtime.terminateExecution` |
 | `… did not open, so the tab shows the browser's own error page: …` | The page that the tab went to never came. The reason stands behind it |
-| `the page stopped coming halfway …` | The server closed the connection too early. You can read the part that came, or `goto` the page again |
+| `the page stopped coming halfway …` | The server closed the connection too early. Read what the tab shows, or `goto` the page again. Chrome sometimes drops the end of what came, or all of it |
 | `the site answered without a page …` | The answer was a download, or empty, so the tab stays on its page. `network` lists the answer |
 | `net::ERR_NAME_NOT_RESOLVED` | The name is wrong, or there's no network |
 | `net::ERR_CERT_AUTHORITY_INVALID` | The browser doesn't trust the site's certificate, for example a self-signed one. For your own test server, start the session with `NAVIGERA_EXTRA_FLAGS=--ignore-certificate-errors` |

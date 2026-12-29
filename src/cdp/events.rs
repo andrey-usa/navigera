@@ -103,7 +103,7 @@ impl Missing {
             (Some(_), Some(error)) => super::net_error(error, engine),
             (Some(_), None) => "`goto` it to see why".into(),
             (None, error) => format!(
-                "the page stopped coming halfway, so the tab shows only a part of it: read that, or `goto` it again ({})",
+                "the page stopped coming halfway, so the tab shows a part of it at most: read that, or `goto` it again ({})",
                 error.unwrap_or("net::ERR_FAILED")
             ),
         }

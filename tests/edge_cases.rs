@@ -178,6 +178,10 @@ enum Does {
     Page(String),
     /// The page, but the connection ends before all of it came.
     Half(&'static str),
+    /// The same, once the page shows that half: it says so with a request
+    /// for [`SHOWN`]. When a load fails, Chrome drops what it has not parsed
+    /// by then, now and then all of it, and it never comes back.
+    HalfShown(&'static str),
     /// No page: a 204.
     Nothing,
     /// This status, and no page.
@@ -187,6 +191,9 @@ enum Does {
     /// This page, four seconds later.
     Late(String),
 }
+
+/// Where a [`Does::HalfShown`] page asks for its end.
+const SHOWN: &str = "/shown";
 
 /// A server on a port of its own that may answer another way each time:
 /// `does(path, how often that path was asked for before)`.
@@ -206,6 +213,7 @@ impl Fickle {
         let ends = over.clone();
         let thread = std::thread::spawn(move || {
             let (mut asked, mut held) = (std::collections::HashMap::<String, usize>::new(), Vec::new());
+            let mut halves: Vec<std::net::TcpStream> = Vec::new();
             for mut c in listener.incoming().flatten() {
                 if ends.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
@@ -225,6 +233,11 @@ impl Fickle {
                 let top =
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\n";
                 let page = |body: String| format!("{top}Content-Length: {}\r\n\r\n{body}", body.len());
+                let half = |body: &str| format!("{top}Content-Length: {}\r\n\r\n{body}", body.len() + 400);
+                if path == SHOWN {
+                    // Dropped, they are closed.
+                    halves.clear();
+                }
                 let answer = match does(path, *before) {
                     Does::Page(body) => page(body),
                     Does::Late(body) => {
@@ -235,7 +248,12 @@ impl Fickle {
                         });
                         continue;
                     }
-                    Does::Half(body) => format!("{top}Content-Length: {}\r\n\r\n{body}", body.len() + 400),
+                    Does::Half(body) => half(body),
+                    Does::HalfShown(body) => {
+                        let _ = c.write_all(half(body).as_bytes());
+                        halves.push(c);
+                        continue;
+                    }
                     Does::Nothing => "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string(),
                     Does::Fails(status) => {
                         format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -286,7 +304,11 @@ fn a_page_that_breaks_off_is_told_at_once() {
         return;
     }
     const HALF: &str = "<!doctype html><title>half</title><h1>Half of it</h1><p>the rest";
+    const READ: &str =
+        "<!doctype html><title>half</title><h1>Half of it</h1><p>the rest</p><script>fetch('/shown')</script>";
     let site = Fickle::start(|path, before| match path {
+        SHOWN => Does::Nothing,
+        "/read" => Does::HalfShown(READ),
         "/half" => Does::Half(HALF),
         // Whole the first time.
         "/once" if before == 0 => a_page("whole", "<a href=/half>on</a>"),
@@ -302,9 +324,12 @@ fn a_page_that_breaks_off_is_told_at_once() {
         assert!(said.contains("stopped coming halfway") && said.contains("net::ERR_"), "{args:?}: {r}");
         assert!(soon(took), "{args:?} took {took:?}");
     };
-    fails(&["goto", &at("/half")]);
+    fails(&["goto", &at("/read")]);
     let (r, _) = s.run(&["ax"]);
-    assert!(r["result"].as_str().unwrap().contains("Half of it") && r.get("notes").is_none(), "said once: {r}");
+    // A note on the page's own request may come, none on the page again.
+    let again = r["notes"].to_string().contains("halfway");
+    assert!(r["result"].as_str().unwrap().contains("Half of it") && !again, "said once: {r}");
+    fails(&["goto", &at("/half")]);
     fails(&["goto", &at("/half"), "--wait", "domcontentloaded"]);
 
     s.ok(&["goto", &at("/once")]);
@@ -590,6 +615,10 @@ fn a_reload_that_brings_no_page_says_so() {
         assert!(r["error"].as_str().unwrap_or_default().contains("answered without a page"), "{args}: {r}");
         assert!(soon(took), "{args} took {took:?}");
         assert_eq!(s.ok(&["url"])["title"], stays);
+        // A page that a request of its own got a `no-store` answer for is not
+        // kept in Chrome's back/forward cache. The one for its icon does it
+        // too, but may come too late: `back` showed the kept page then.
+        s.ok(&["eval", "fetch('/asked').then((r) => r.text()).then(() => 1)"]);
         s.ok(&["goto", &format!("{}/two", site.base)]);
     }
 }
