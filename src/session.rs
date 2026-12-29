@@ -357,6 +357,13 @@ pub fn serve_socket(config: &SessionConfig, name: &str) -> ExitCode {
     }
     let server = ServerInfo { pid: std::process::id(), started_at: now_s(), parent: config.parent_pid };
 
+    // When the last command was answered: a connection that only
+    // connected (`start` checking the socket is up) kept no one waiting,
+    // and neither does a client that has its answer and has yet to hang
+    // up (the next process can connect before this loop sees it gone).
+    // Taken before the first connection is: this thread can lose the CPU
+    // between the two, and the first command waited for none.
+    let mut free_since = Instant::now();
     // Connections are taken as they come and served one at a time; one
     // that came in while another was being served gets a note (two
     // callers on one session name drive one browser).
@@ -367,11 +374,6 @@ pub fn serve_socket(config: &SessionConfig, name: &str) -> ExitCode {
             return;
         }
     });
-    // When the last command was answered: a connection that only
-    // connected (`start` checking the socket is up) kept no one waiting,
-    // and neither does a client that has its answer and has yet to hang
-    // up (the next process can connect before this loop sees it gone).
-    let mut free_since = Instant::now();
     let mut callers = Callers::default();
     driver.serving();
     loop {

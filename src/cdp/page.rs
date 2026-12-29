@@ -1154,8 +1154,16 @@ const CLICK_PREP: &str = crate::page_js!(concat!(
             if (p) {
                 // Count the press reaching this document: Chrome can ack a
                 // dispatched mouse event it never delivered (see click()).
+                // The browser's own count goes with what is heard: a page
+                // can stop every event before anyone else hears of it.
                 const w = doc.defaultView;
-                w.top.__nvSeen = 0;
+                const press = [['pointerdown', 1], ['mousedown', 1], ['pointerup', 10], ['mouseup', 10], ['click', 10]];
+                const counted = () => {
+                    try { return press.reduce((sum, [t, n]) => sum + n * w.performance.eventCounts.get(t), 0); } catch (_) { return 0; }
+                };
+                const before = counted();
+                let came = 0;
+                Object.defineProperty(w.top, '__nvSeen', { get: () => Math.max(came, counted() - before || 0), configurable: true });
                 // The element can move between this hit test and the press
                 // (a page that shifts every frame): a press that lands on
                 // something else is kept from the page whole, down to its
@@ -1176,7 +1184,7 @@ const CLICK_PREP: &str = crate::page_js!(concat!(
                     const h = at(e.clientX, e.clientY);
                     if (h && (h === el || el.contains(h) || (h.shadowRoot && h.shadowRoot.contains(el)) || onLabel(h))) return;
                     if (e.composedPath && e.composedPath().includes(el)) return;
-                    w.top.__nvSeen++;
+                    came++;
                     w.top.__nvMissed = describe(h) || 'nothing';
                     for (const t of ['mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'contextmenu']) {
                         guards.push([t, swallow]);
@@ -1188,8 +1196,8 @@ const CLICK_PREP: &str = crate::page_js!(concat!(
                 guards.push(['pointerdown', onDown]);
                 w.addEventListener('pointerdown', onDown, true);
                 w.top.__nvGuard = unguard;
-                for (const [t, n] of [['pointerdown', 1], ['mousedown', 1], ['pointerup', 10], ['mouseup', 10], ['click', 10]])
-                    w.addEventListener(t, ours(() => { w.top.__nvSeen += n; }), { capture: true, once: true });
+                for (const [t, n] of press)
+                    w.addEventListener(t, ours(() => { came += n; }), { capture: true, once: true });
                 // Where the press's click event goes. A page that replaces
                 // the element on mousedown, or moves it on pointerdown (a
                 // banner put in above it), has the click sent to what the
