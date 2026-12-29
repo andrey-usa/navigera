@@ -1048,11 +1048,13 @@ fn download_ops(args: &[&str], engine: &str) {
     let site = serve();
     let dir = tempfile::tempdir().unwrap();
     let start = "(() => { const a = document.createElement('a'); a.href = '/report.csv'; document.body.append(a); a.click(); return 1; })()";
+    // Firefox says that a download is over once the system is done with the
+    // file too. The first one on a fresh Mac took longer than a `wait` does.
     let script: Vec<Value> = vec![
         json!({ "id": 1, "op": "goto", "url": format!("{site}/more.html") }),
         json!({ "id": 2, "op": "downloads" }),
         json!({ "id": 3, "op": "eval", "expression": start }),
-        json!({ "id": 4, "op": "wait", "download": "*.csv" }),
+        json!({ "id": 4, "op": "wait", "download": "*.csv", "timeout_ms": 30_000 }),
         json!({ "id": 5, "op": "downloads", "dir": dir.path().display().to_string() }),
         json!({ "id": 6, "op": "eval", "expression": start }),
         json!({ "id": 7, "op": "wait", "download": "" }),
