@@ -4,6 +4,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+## [0.23.4] - 2026-12-29
+
+One `click` is one click, also on a page that keeps the mouse to itself.
+
 ### Fixed
 
 - A page that keeps all mouse events to itself, such as a drawing board or a focus trap, got three clicks for one `click`. It gets one now.
@@ -799,6 +803,7 @@ The first public release.
 - `serve` takes commands from a program, and the skill explains navigera to an agent.
 - For Linux, macOS and Windows, from GitHub, npm, PyPI, crates.io, Homebrew and Scoop.
 
+[0.23.4]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.4
 [0.23.3]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.3
 [0.23.2]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.2
 [0.23.1]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.1
