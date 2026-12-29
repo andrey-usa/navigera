@@ -4,12 +4,16 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+## [0.23.5] - 2026-12-30
+
+After a slow answer, each click says what it changed or what is still open. `vitals` and `set viewport` wait for the page.
+
 ### Fixed
 
 - `vitals` right after `goto` could say `"fcp": null, "lcp": null`, because a page is loaded a moment before the browser has painted it. It waits for the first paint now, up to a second.
 - When a page stops coming halfway, Chrome sometimes shows nothing of it, though the message promised a part. The message now says "a part of it at most".
 - Over classic WebDriver, `set viewport` could fail on macOS with "the browser's window gave a viewport of 800x800, not 800x600", because it measured the page while the window was still changing. It waits for the window now, and sizes it once, not twice. `set viewport off` waits for the page too, so the next command finds it at its own size.
-- On a page whose answers take three seconds or longer, a click right after the last answer could say neither what it changed nor that a request was still open. From the third such click on, no command there said so. Each click and each read has the data now, or names the request.
+- On a page whose answers take three seconds or longer, a click right after the last answer could say neither what it changed nor that a request was still open. From the third such click on, no command there said so. Each click and each read has the data now, or names the request, if the page sends it right after the click.
 
 ## [0.23.4] - 2026-12-29
 
@@ -811,6 +815,7 @@ The first public release.
 - `serve` takes commands from a program, and the skill explains navigera to an agent.
 - For Linux, macOS and Windows, from GitHub, npm, PyPI, crates.io, Homebrew and Scoop.
 
+[0.23.5]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.5
 [0.23.4]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.4
 [0.23.3]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.3
 [0.23.2]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.2
