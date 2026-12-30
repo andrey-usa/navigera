@@ -617,13 +617,21 @@ pub struct Classic {
     accept_dialogs: bool,
     prompt_text: Option<String>,
     dialogs: Vec<Value>,
-    /// Each window `set viewport` or `set device` sized, in order, with the
-    /// size it had before (`None`: the server would not say), given back
-    /// at `off`. Per window: a server may open a tab as a window of its own.
-    own_size: Vec<(String, Option<(i64, i64)>)>,
+    /// Each window `set viewport` or `set device` sized, in order, given its
+    /// own size back at `off`. Per window: a server may open a tab as a
+    /// window of its own.
+    own_size: Vec<OwnSize>,
 }
 
 impl Classic {
+    /// The page's size and its window's, both as the page has them.
+    fn sizes(&mut self) -> Result<((i64, i64), (i64, i64))> {
+        let body = json!({ "script": SIZES, "args": [] });
+        let v = self.s.cmd("POST", "/execute/sync", Some(body), Duration::from_secs(10))?;
+        let side = |i: usize| v[i].as_i64().unwrap_or(0);
+        Ok(((side(0), side(1)), (side(2), side(3))))
+    }
+
     /// [`Wire::evaluate`] where the page may not parse a script itself: each
     /// form run in turn while the driver says it did not parse. (chromedriver
     /// words it "Unexpected token", the others "SyntaxError".)
@@ -673,6 +681,74 @@ impl Classic {
         let body = json!({ "script": script, "args": [self.accept_dialogs, self.prompt_text] });
         let _ = self.s.cmd("POST", "/execute/sync", Some(body), Duration::from_secs(10));
     }
+}
+
+/// The size a window had before it was sized for a viewport.
+#[derive(Clone)]
+struct OwnSize {
+    /// Its handle.
+    window: String,
+    /// `None`: the server would not say.
+    outer: Option<(i64, i64)>,
+    /// The size its page had.
+    page: (i64, i64),
+    /// What the browser's own bars take of the window, measured at that
+    /// size: below its least one Chrome tells the page of a wider window
+    /// than it has.
+    bars: (i64, i64),
+}
+
+/// How long the page's size must stay the same to count as the one that the
+/// window's new size gives. Only a size other than the one asked for is
+/// waited on.
+const SIZE_SETTLED: Duration = Duration::from_millis(400);
+
+/// The page's size and its window's, both as the page has them.
+const SIZES: &str = "return [window.innerWidth, window.innerHeight, window.outerWidth, window.outerHeight];";
+
+/// The page's size once it is `want`, or has stayed as it is for `settled`.
+/// The page hears of a new size a moment after the window has it (seen on
+/// macOS: 800x800 for 800x600), so one that is wrong is read again. `settled`
+/// is so many looks in a row, not a time: a machine that stands still between
+/// two of them has not seen the page stay as it is.
+fn page_size(want: (i64, i64), settled: Duration, mut look: impl FnMut() -> Result<(i64, i64)>) -> Result<(i64, i64)> {
+    const LOOKS: u32 = 20;
+    let (mut page, mut same) = (look()?, 0);
+    while page != want && same < LOOKS {
+        std::thread::sleep(settled / LOOKS);
+        let now = look()?;
+        same = if now == page { same + 1 } else { 0 };
+        page = now;
+    }
+    Ok(page)
+}
+
+/// Size a window so that its page has the size `want`; gives the page's size
+/// at the end. `ask` sizes the window, if it is given a size, and reads the
+/// page's.
+///
+/// The command sizes the window, and the page has that less the browser's
+/// own `bars`, so they are added. They come from one look at the page: the
+/// window's size from the driver and the page's from the page are of two
+/// moments, and a page that had not heard yet of a window given back its
+/// own size passed for one that has the size asked for.
+fn size_window(
+    want: (i64, i64),
+    bars: (i64, i64),
+    settled: Duration,
+    mut ask: impl FnMut(Option<(i64, i64)>) -> Result<(i64, i64)>,
+) -> Result<(i64, i64)> {
+    let mut to = (want.0 + bars.0, want.1 + bars.1);
+    let mut page = want;
+    for _ in 0..4 {
+        let mut size = Some(to);
+        page = page_size(want, settled, || ask(size.take()))?;
+        if page == want {
+            break;
+        }
+        to = (to.0 + want.0 - page.0, to.1 + want.1 - page.1);
+    }
+    Ok(page)
 }
 
 impl Wire for Classic {
@@ -779,7 +855,7 @@ impl Wire for Classic {
             // asked again.
             let here = self.window.clone();
             let result = (|| -> Result<()> {
-                while let Some((window, size)) = self.own_size.last().cloned() {
+                while let Some(OwnSize { window, outer, page, .. }) = self.own_size.last().cloned() {
                     if window != self.window {
                         let to = json!({ "handle": window });
                         if self.s.cmd("POST", "/window", Some(to), Duration::from_secs(10)).is_err() {
@@ -788,7 +864,7 @@ impl Wire for Classic {
                         }
                         self.window = window;
                     }
-                    match size {
+                    match outer {
                         Some((w, h)) => {
                             let rect = json!({ "width": w, "height": h });
                             self.s.cmd("POST", "/window/rect", Some(rect), Duration::from_secs(30))?;
@@ -797,6 +873,9 @@ impl Wire for Classic {
                             self.s.cmd("POST", "/window/maximize", Some(json!({})), Duration::from_secs(30))?;
                         }
                     }
+                    // The next command finds the page at its own size, too. A
+                    // page that can't say its size is no reason to fail.
+                    let _ = page_size(page, SIZE_SETTLED, || Ok(self.sizes()?.0));
                     self.own_size.pop();
                 }
                 Ok(())
@@ -808,30 +887,30 @@ impl Wire for Classic {
             }
             return result;
         };
-        if !self.own_size.iter().any(|(w, _)| *w == self.window) {
-            let rect = self.s.cmd("GET", "/window/rect", None, Duration::from_secs(10)).ok();
-            let wh = rect.and_then(|r| Some((r["width"].as_i64()?, r["height"].as_i64()?)));
-            self.own_size.push((self.window.clone(), wh));
-        }
-        // The command sizes the window; the viewport is that less the
-        // browser's own bars, so the difference is measured and added.
-        let inner = |s: &mut Session| -> Result<(i64, i64)> {
-            let body = json!({ "script": "return [window.innerWidth, window.innerHeight];", "args": [] });
-            let v = s.cmd("POST", "/execute/sync", Some(body), Duration::from_secs(10))?;
-            Ok((v[0].as_i64().unwrap_or(0), v[1].as_i64().unwrap_or(0)))
-        };
-        let (mut w, mut h) = (i64::from(width), i64::from(height));
-        for _ in 0..3 {
-            self.s.cmd("POST", "/window/rect", Some(json!({ "width": w, "height": h })), Duration::from_secs(30))?;
-            let (iw, ih) = inner(&mut self.s)?;
-            if (iw, ih) == (i64::from(width), i64::from(height)) {
-                return Ok(());
+        let bars = match self.own_size.iter().find(|own| own.window == self.window) {
+            Some(own) => own.bars,
+            None => {
+                let (page, whole) = self.sizes()?;
+                // A page that doesn't know its window's size: no bars, and a
+                // second go adds them.
+                let bars = ((whole.0 - page.0).max(0), (whole.1 - page.1).max(0));
+                let rect = self.s.cmd("GET", "/window/rect", None, Duration::from_secs(10)).ok();
+                let outer = rect.and_then(|r| Some((r["width"].as_i64()?, r["height"].as_i64()?)));
+                self.own_size.push(OwnSize { window: self.window.clone(), outer, page, bars });
+                bars
             }
-            w += i64::from(width) - iw;
-            h += i64::from(height) - ih;
+        };
+        let (iw, ih) = size_window((width.into(), height.into()), bars, SIZE_SETTLED, |ask| {
+            if let Some((w, h)) = ask {
+                let rect = json!({ "width": w, "height": h });
+                self.s.cmd("POST", "/window/rect", Some(rect), Duration::from_secs(30))?;
+            }
+            Ok(self.sizes()?.0)
+        })?;
+        if (iw, ih) != (i64::from(width), i64::from(height)) {
+            bail!("the browser's window gave a viewport of {iw}x{ih}, not {width}x{height} (a headed window has a smallest and a largest size)");
         }
-        let (iw, ih) = inner(&mut self.s)?;
-        bail!("the browser's window gave a viewport of {iw}x{ih}, not {width}x{height} (a headed window has a smallest and a largest size)")
+        Ok(())
     }
 
     fn add_init_script(&mut self, _source: &str) -> Result<()> {
@@ -1013,6 +1092,82 @@ impl Wire for Classic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window whose page hears of a new size `late` looks after it.
+    struct Window {
+        size: (i64, i64),
+        bars: (i64, i64),
+        least: (i64, i64),
+        page: (i64, i64),
+        late: u32,
+        left: u32,
+        sized: u32,
+    }
+
+    impl Window {
+        fn new(size: (i64, i64), bars: (i64, i64), late: u32) -> Window {
+            let page = (size.0 - bars.0, size.1 - bars.1);
+            Window { size, bars, least: (0, 0), page, late, left: 0, sized: 0 }
+        }
+
+        fn ask(&mut self, to: Option<(i64, i64)>) -> Result<(i64, i64)> {
+            if let Some((w, h)) = to {
+                self.size = (w.max(self.least.0), h.max(self.least.1));
+                (self.left, self.sized) = (self.late, self.sized + 1);
+            }
+            if self.left == 0 {
+                self.page = (self.size.0 - self.bars.0, self.size.1 - self.bars.1);
+            }
+            self.left = self.left.saturating_sub(1);
+            Ok(self.page)
+        }
+    }
+
+    #[test]
+    fn a_window_is_sized_once_however_late_its_page_hears_of_it() {
+        for late in [0, 1, 3, 8] {
+            let mut w = Window::new((1200, 939), (0, 139), late);
+            let page = size_window((800, 600), (0, 139), Duration::from_millis(400), |to| w.ask(to)).unwrap();
+            assert_eq!((page, w.size, w.sized), ((800, 600), (800, 739), 1), "{late} looks late");
+        }
+        // Nor when the machine stands still between two looks.
+        let mut w = Window::new((1200, 939), (0, 139), 8);
+        let slow = |to| {
+            std::thread::sleep(Duration::from_millis(10));
+            w.ask(to)
+        };
+        let page = size_window((800, 600), (0, 139), Duration::from_millis(40), slow).unwrap();
+        assert_eq!((page, w.size, w.sized), ((800, 600), (800, 739), 1), "slow looks");
+    }
+
+    #[test]
+    fn a_page_that_has_not_heard_of_its_window_yet_does_not_pass_for_sized() {
+        // `off` gave the window its own size back, and the page still has the
+        // 800x600 of before when that size is asked for again.
+        let mut w = Window::new((1200, 939), (0, 139), 3);
+        (w.page, w.left) = ((800, 600), 3);
+        size_window((800, 600), (0, 139), Duration::from_millis(400), |to| w.ask(to)).unwrap();
+        let page = page_size((0, 0), Duration::from_millis(40), || w.ask(None)).unwrap();
+        assert_eq!((page, w.size), ((800, 600), (800, 739)));
+        // And `off` itself waits for the page.
+        let mut w = Window::new((800, 739), (0, 139), 3);
+        let mut size = Some((1200, 939));
+        let page = page_size((1200, 800), Duration::from_millis(400), || w.ask(size.take())).unwrap();
+        assert_eq!((page, w.sized), ((1200, 800), 1));
+    }
+
+    #[test]
+    fn a_window_of_unknown_bars_and_one_with_a_least_size() {
+        // The page did not know its window's size: a second go adds the bars.
+        let mut w = Window::new((1200, 939), (0, 139), 2);
+        let page = size_window((800, 600), (0, 0), Duration::from_millis(40), |to| w.ask(to)).unwrap();
+        assert_eq!((page, w.size), ((800, 600), (800, 739)));
+        // No narrower than 500: what the page has is said.
+        let mut w = Window::new((1200, 939), (0, 139), 2);
+        w.least = (500, 0);
+        let page = size_window((320, 600), (0, 139), Duration::from_millis(40), |to| w.ask(to)).unwrap();
+        assert_eq!(page, (500, 600));
+    }
 
     /// A driver for [`start_driver`]: a shell script that counts its starts
     /// in `n` and runs `body` with the port it was given in `$port`.

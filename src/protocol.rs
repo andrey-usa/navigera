@@ -7143,8 +7143,16 @@ impl Driver {
                 if s.is_lightpanda() {
                     anyhow::bail!("vitals: the lightpanda engine paints nothing, so it has no web vitals to measure");
                 }
-                let v: Value = s.evaluate(crate::vitals::JS).map_err(|e| e.context("vitals"))?;
-                Ok(crate::vitals::finish(v))
+                // Looked at from here, not by a timer in the page: a page
+                // can have a clock of its own (`clock`, a test's fake one).
+                let asked = std::time::Instant::now();
+                loop {
+                    let v: Value = s.evaluate(crate::vitals::JS).map_err(|e| e.context("vitals"))?;
+                    if !crate::vitals::painting(&v) || asked.elapsed() >= crate::vitals::PAINT_WAIT {
+                        return Ok(crate::vitals::finish(v));
+                    }
+                    std::thread::sleep(crate::vitals::PAINT_LOOK);
+                }
             }
             Command::Ax { max_depth, all, format, limit, refs, scope, timeout_ms, full_text } => {
                 let json_format = match format.as_deref() {

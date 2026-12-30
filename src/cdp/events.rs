@@ -103,7 +103,7 @@ impl Missing {
             (Some(_), Some(error)) => super::net_error(error, engine),
             (Some(_), None) => "`goto` it to see why".into(),
             (None, error) => format!(
-                "the page stopped coming halfway, so the tab shows only a part of it: read that, or `goto` it again ({})",
+                "the page stopped coming halfway, so the tab shows a part of it at most: read that, or `goto` it again ({})",
                 error.unwrap_or("net::ERR_FAILED")
             ),
         }
@@ -298,9 +298,20 @@ pub struct Long {
     times: u8,
     /// Only a request that started since then counts as the next of them.
     from: std::time::Instant,
-    /// The last one answered, or the last stream dropped, and when. It was
-    /// data unless the page sends it again at once.
-    last: Option<(Sent, std::time::Instant)>,
+    /// The last one answered, or the last stream dropped. It was data unless
+    /// the page sends it again at once.
+    last: Option<Ended>,
+}
+
+/// A request that is over, or as good as over for the page.
+#[derive(Clone, Debug)]
+struct Ended {
+    sent: Sent,
+    at: std::time::Instant,
+    /// When the page had its answer. That is where its response began if that
+    /// is what took long: the page may draw it then, and an agent that sees
+    /// it can act before the browser says that the request has ended.
+    had: std::time::Instant,
 }
 
 /// A tab's in-flight `fetch`/XHR requests (`Network` events), so a read
@@ -500,11 +511,14 @@ impl NetState {
             return;
         }
         let long = sent.since.elapsed() >= LONG_REQUEST;
-        let sent = Sent { answered: stream, ..sent };
-        if let Some(of) = self.long.get_mut(&sent.target) {
-            of.last = Some((sent, now));
+        let began = |at: &std::time::Instant| stream.is_none() && at.duration_since(sent.started) > at.elapsed();
+        let had = sent.answered.filter(began).unwrap_or(now);
+        let target = sent.target.clone();
+        let last = Some(Ended { sent: Sent { answered: stream, ..sent }, at: now, had });
+        if let Some(of) = self.long.get_mut(&target) {
+            of.last = last;
         } else if long {
-            self.long.insert(sent.target.clone(), Long { times: 0, from: now, last: Some((sent, now)) });
+            self.long.insert(target, Long { times: 0, from: now, last });
         }
     }
 
@@ -528,13 +542,14 @@ impl NetState {
         let answered = || {
             let sent = self.pending.values().chain(self.background_pending.values());
             let last = sent.filter(|s| s.target == target && s.arriving()).max_by_key(|s| s.answered)?;
-            Some((Sent { answered: None, ..last.clone() }, last.answered?))
+            let at = last.answered?;
+            Some(Ended { sent: Sent { answered: None, ..last.clone() }, at, had: at })
         };
-        let (last, at) = ended.or_else(answered)?;
-        let open = at.duration_since(last.since);
-        let after = |action| at > action && (last.since < action || open >= ACTION_LONG_REQUEST);
+        let Ended { sent, at, had } = ended.or_else(answered)?;
+        let open = at.duration_since(sent.since);
+        let after = |action| had > action && (sent.since < action || open >= ACTION_LONG_REQUEST);
         if at.elapsed() <= ACTION_CHAIN && open >= LONG_REQUEST && self.action_at.is_none_or(after) {
-            return Some(last);
+            return Some(sent);
         }
         if let Some(long) = self.long.get_mut(target) {
             (long.times, long.from) = (0, at);
@@ -3366,6 +3381,18 @@ mod tests {
         assert_eq!(said(), 1, "the third is data after all: one was answered with another on its way");
         assert!(holds(&reports, "next"));
 
+        // One that the page draws as its response begins, and the next click
+        // before it ends: that click's request is its own, each time.
+        let drawn = Shared::default();
+        for id in ["1", "2", "3"] {
+            open(&drawn, id, 4.0, true);
+            ev(&drawn, "Network.responseReceived", json!({ "requestId": id, "response": { "status": 200 } }));
+            drawn.mark_action("s", 0);
+            ev(&drawn, "Network.loadingFinished", json!({ "requestId": id }));
+            assert!(holds(&drawn, "next"), "after {id}, drawn");
+            ends(&drawn, "next", true);
+        }
+
         // A chat that each action opens anew: the third is known.
         let chat = Shared::default();
         for (id, age) in [("1", 20.0), ("2", 10.0)] {
@@ -3386,6 +3413,19 @@ mod tests {
         assert!(!holds(&page, "again"));
         ends(&page, "again", true);
         assert!(!holds(&page, "and again"), "a quick answer does not end it");
+        // One whose response begins at once brings its message at its end.
+        let headers = Shared::default();
+        open(&headers, "poll", 2.0, false);
+        for (last, next) in [("poll", "2"), ("2", "3")] {
+            ev(&headers, "Network.responseReceived", json!({ "requestId": last, "response": { "status": 200 } }));
+            if let Some(sent) = headers.net.lock().unwrap().get_mut("s").unwrap().pending.get_mut(last) {
+                sent.answered = Some(sent.started);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            headers.mark_action("s", 0);
+            ev(&headers, "Network.loadingFinished", json!({ "requestId": last }));
+            assert!(!holds(&headers, next), "sent at the end: {next}");
+        }
         // The page can send the next one before the last has ended.
         ev(&page, "Network.responseReceived", json!({ "requestId": "and again", "response": { "status": 200 } }));
         page.mark_action("s", 0);

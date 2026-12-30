@@ -732,6 +732,28 @@ fn vitals() {
     }
 }
 
+/// A page is loaded before it has painted: `vitals` right after `goto` waits
+/// for the first paint. A page that never paints costs a moment, no more.
+#[test]
+fn vitals_wait_for_the_first_paint() {
+    let late = "data:text/html,<h1 id=t></h1><script>setTimeout(()=>{t.textContent='Hello'},300)</script>";
+    for (engine, bin) in engines() {
+        if engine == "lightpanda" {
+            continue;
+        }
+        let a = Agent::new("vitals-paint", engine, bin);
+        a.ok(&["goto", late]);
+        let v = a.ok(&["vitals"]);
+        assert!(v["fcp"].is_number() && v["lcp"].is_number() && v["lcp_element"] == "#t", "[{engine}] {v}");
+        assert!(v["rating"]["fcp"].is_string() && v.get("painting").is_none(), "[{engine}] {v}");
+        a.ok(&["goto", "data:text/html,<title>empty</title>"]);
+        let asked = std::time::Instant::now();
+        let v = a.ok(&["vitals"]);
+        assert!(v["fcp"].is_null() && v["lcp"].is_null() && v.get("painting").is_none(), "[{engine}] {v}");
+        assert!(asked.elapsed() < std::time::Duration::from_secs(5), "[{engine}] took {:?}", asked.elapsed());
+    }
+}
+
 #[test]
 fn emulation() {
     let Some(site) = edge_site() else { return };
