@@ -2733,6 +2733,33 @@ const YOUNG_PAGE: Duration = Duration::from_secs(10);
 /// this long since the click, or after [`WIRING_MAX`] in all (and never
 /// past the element wait).
 const WIRING_QUIET: Duration = Duration::from_millis(500);
+/// The most that one look adds to it. On a machine that stands still for a
+/// moment, a look can come before the page's timer that was due meanwhile: the
+/// time was up, and the click was never sent again.
+const WIRING_LOOK: Duration = Duration::from_millis(100);
+
+/// How long a page has been quiet, as far as looks at it can tell.
+struct Quiet {
+    counted: Duration,
+    looked: Instant,
+}
+
+impl Quiet {
+    /// From a click on, whose effect was looked for until `now`.
+    fn since(pressed_at: Instant, now: Instant) -> Self {
+        Quiet { counted: now.duration_since(pressed_at).min(EFFECT_WINDOW + WIRING_LOOK), looked: now }
+    }
+
+    fn look(&mut self, now: Instant) -> Duration {
+        self.counted += now.duration_since(self.looked).min(WIRING_LOOK);
+        self.looked = now;
+        self.counted
+    }
+
+    fn broken(&mut self) {
+        (self.counted, self.looked) = (Duration::ZERO, Instant::now());
+    }
+}
 const WIRING_MAX: Duration = Duration::from_secs(5);
 
 /// How long a click that went to a fragment of its document waits for the
@@ -7945,7 +7972,7 @@ impl Page {
     /// saw it navigate, open a dialog, a tab or a download.
     fn wired_later(&self, watch: &Wiring, timeout: Duration) -> Option<Instant> {
         let expression = path_listeners(false);
-        let mut quiet_from = watch.pressed_at;
+        let mut quiet = Quiet::since(watch.pressed_at, Instant::now());
         let wired = loop {
             let listening = self
                 .send(
@@ -7965,9 +7992,9 @@ impl Page {
             if self.shared.net_state(&self.session_id).0 > 0
                 || self.shared.logs.lock().unwrap().scripts_loading(&self.session_id) > 0
             {
-                quiet_from = Instant::now();
+                quiet.broken();
             }
-            if quiet_from.elapsed() >= WIRING_QUIET || Instant::now() >= watch.until {
+            if quiet.look(Instant::now()) >= WIRING_QUIET || Instant::now() >= watch.until {
                 break None;
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -12140,5 +12167,22 @@ mod tests {
         assert_eq!(ops_text(json!([{ "k": "r", "f": [text, text] }]), &[5]), Err("fewer nodes than facts"));
         assert_eq!(ops_text(json!([{ "k": "r", "f": [] }]), &[5]), Err("facts"));
         assert_eq!(ops_text(json!([{ "k": "x" }]), &[5]), Err("op"));
+    }
+
+    /// On a machine that stands still, one look after it is not the end: the
+    /// page's timers that were due meanwhile get their turn.
+    #[test]
+    fn a_page_is_not_quiet_for_the_time_nobody_looked() {
+        let pressed = Instant::now();
+        let at = |ms| pressed + Duration::from_millis(ms);
+        let looks = |from: u64, times: &[u64]| {
+            let mut quiet = Quiet::since(pressed, at(from));
+            times.iter().position(|ms| quiet.look(at(*ms)) >= WIRING_QUIET).map(|n| times[n])
+        };
+        let every = |from: u64| (1..40).map(|n| from + n * 27).collect::<Vec<_>>();
+        assert_eq!(looks(265, &every(265)), Some(508));
+        // It stood still from 292 to 700, or while the effect was looked for.
+        assert_eq!(looks(265, &[&[292], &every(700)[..]].concat()), Some(835));
+        assert_eq!(looks(700, &every(700)), Some(916));
     }
 }
