@@ -54,11 +54,11 @@ impl Coming {
         }
     }
 
-    /// How long it is waited for, at most. The first paint came after 13 ms
-    /// at the median and 42 ms on a busy machine; a page that stays empty
-    /// costs this much. The browser leaves some pictures out (one that fills
-    /// the whole view, one of a single colour), so a drawn one is not waited
-    /// for long.
+    /// How long it is waited for, at most, as [`LOOK_COUNTS`] counts. The
+    /// first paint came after 13 ms at the median and 42 ms on a busy
+    /// machine; a page that stays empty costs this much. The browser leaves
+    /// some pictures out (one that fills the whole view, one of a single
+    /// colour), so a drawn one is not waited for long.
     fn at_most(self) -> Duration {
         match self {
             Coming::Paint => Duration::from_secs(1),
@@ -83,6 +83,11 @@ const AGAIN_CLS: &str = "`cls` can still grow: `vitals` again";
 /// Between two looks at a page that is about to paint: one frame.
 const LOOK: Duration = Duration::from_millis(16);
 
+/// What one look adds to a wait, at most, however long it took. A browser on
+/// a machine that is slow or stands still draws late too, and by the clock
+/// the wait would be over before it had drawn anything.
+const LOOK_COUNTS: Duration = Duration::from_millis(32);
+
 /// The vitals, read ([`JS`]) until nothing that the page is about to draw can
 /// change them any more. Looked at from here, not by a timer in the page: a
 /// page can have a clock of its own (`clock`, a test's fake one). `pictures`
@@ -93,7 +98,7 @@ pub fn read<E>(
     pictures: impl Fn() -> Vec<String>,
 ) -> Result<Value, E> {
     let asked = Instant::now();
-    let (mut since, mut was) = (asked, None);
+    let (mut waited, mut looked, mut was) = (Duration::ZERO, asked, None);
     // A picture that only [`SHOWN`] sees, until it is the largest.
     let mut other: Option<String> = None;
     // The `lcp` while a font was on its way, until its text is drawn.
@@ -121,10 +126,10 @@ pub fn read<E>(
                 coming = Some(Coming::Drawing);
             }
         }
-        if coming != was {
-            (since, was) = (Instant::now(), coming);
-        }
-        if coming.is_none_or(|c| since.elapsed() >= c.at_most()) || asked.elapsed() >= MOST {
+        let now = Instant::now();
+        waited = if coming == was { waited + now.duration_since(looked).min(LOOK_COUNTS) } else { Duration::ZERO };
+        (looked, was) = (now, coming);
+        if coming.is_none_or(|c| waited >= c.at_most()) || asked.elapsed() >= MOST {
             return Ok(finish(v));
         }
         std::thread::sleep(LOOK);
@@ -391,6 +396,11 @@ mod tests {
 
     /// Reads vitals from `looks`, the last one again and again.
     fn read_looks(looks: &[Value], pictures: &[&[&str]]) -> (Value, usize) {
+        read_slow_looks(looks, pictures, |_| 0)
+    }
+
+    /// The same, where the look number n takes `slow(n)` ms.
+    fn read_slow_looks(looks: &[Value], pictures: &[&[&str]], slow: impl Fn(usize) -> u64) -> (Value, usize) {
         let (at, asked) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
         let look = |js: &str| {
             if js != JS {
@@ -398,6 +408,7 @@ mod tests {
                 return Ok::<_, ()>(json!(shown));
             }
             at.set(at.get() + 1);
+            std::thread::sleep(Duration::from_millis(slow(at.get())));
             Ok(looks[(at.get() - 1).min(looks.len() - 1)].clone())
         };
         let urls = || {
@@ -431,7 +442,11 @@ mod tests {
         let mut looks = vec![loading];
         looks.extend(std::iter::repeat_n(there, 12));
         looks.push(drawn);
-        assert_eq!(read_looks(&looks, &[]), (json!({"lcp": 780.0, "rating": {"lcp": "good"}}), 14));
+        let all = (json!({"lcp": 780.0, "rating": {"lcp": "good"}}), 14);
+        assert_eq!(read_looks(&looks, &[]), all);
+        // Each look takes three frames there, or it stood still for a while.
+        assert_eq!(read_slow_looks(&looks, &[], |_| 50), all);
+        assert_eq!(read_slow_looks(&looks, &[], |n| if n == 3 { 700 } else { 0 }), all);
     }
 
     /// Something new to wait for at every look, as long as one looks.
