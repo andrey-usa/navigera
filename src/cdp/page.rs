@@ -1426,6 +1426,14 @@ const SETTLE_ARM: &str = crate::page_js!(
 })()"#
 );
 
+/// The parameters to run [`SETTLE_ARM`] or [`SETTLE_REARM`] with: `[what it
+/// answers, whether the tab is hidden]`. An action begins with it, so that
+/// its frames (see [`super::frames`]) need no question of their own.
+fn arm_and_look(arm: &str) -> Value {
+    let expression = format!("[{arm}, document.visibilityState === 'hidden']");
+    json!({ "expression": expression, "returnByValue": true })
+}
+
 /// `[location.href, document.title, also, doc]`: the state an action's
 /// answer reports, what the expression `also` gives (null if it throws),
 /// and what the document is ([`crate::docstatus::DOC_JS`]), in one read.
@@ -4860,6 +4868,8 @@ pub struct Page {
     /// device`, or one sent with `cdp`): Chrome then emulates for every
     /// capture, so none is asked twice at once (see [`Page::screenshot_clip`]).
     metrics: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the tab is hidden, and the captures that have it drawn.
+    unseen: Arc<super::frames::Unseen>,
     /// The top document's global object, to call navigera's own functions
     /// on (see [`Page::call_fn`]): the navigation generation it was asked
     /// for in, and its object id.
@@ -5119,6 +5129,7 @@ impl Page {
         target_id: String,
         shared: Arc<Shared>,
     ) -> Self {
+        let unseen = super::frames::Unseen::new(&client, &shared, &target_id, &session_id);
         Self {
             handle,
             client,
@@ -5149,6 +5160,7 @@ impl Page {
             tail_read: Default::default(),
             tail_quiet: Default::default(),
             metrics: Default::default(),
+            unseen,
             layout_token: Default::default(),
             text_fn: Default::default(),
         }
@@ -5334,6 +5346,12 @@ impl Page {
     /// windows the one in front, for a while after another was closed.
     pub fn is_hidden(&self) -> bool {
         self.evaluate("document.visibilityState", Duration::from_millis(250)).is_ok_and(|state| state == "hidden")
+    }
+
+    /// The tab's frames while a command runs, if nobody sees the tab: see
+    /// [`super::frames::frames`].
+    pub fn frames(&self, does: super::frames::Does) -> super::frames::Frames {
+        super::frames::frames(&self.handle, &self.unseen, does)
     }
 
     /// Have the tab drawn, hidden or not. Its page is told that it is
@@ -5837,18 +5855,14 @@ impl Page {
         // for the settle proof (see [`SETTLE_ARM`]). Harmless to a crash
         // retry: it only wraps the page's timer functions, again on a rerun.
         let arm = |expression| {
-            self.block_on(self.client.send_harmless(
-                "Runtime.evaluate",
-                json!({ "expression": expression, "returnByValue": true }),
-                Some(&self.session_id),
-                Duration::from_millis(500),
-            ))
+            let ask = arm_and_look(expression);
+            let wait = Duration::from_millis(500);
+            let call = self.client.send_harmless("Runtime.evaluate", ask, Some(&self.session_id), wait);
+            self.no_arm(&self.block_on(call))
         };
         let (expression, rearm) = self.arm_expression(generation);
-        let missed =
-            rearm && arm(expression).ok().and_then(|r| r.pointer("/result/value").and_then(Value::as_i64)) == Some(-1);
-        if !rearm || missed {
-            let _ = arm(SETTLE_ARM);
+        if !rearm || arm(expression) {
+            arm(SETTLE_ARM);
         }
         self.armed_generation.store(generation + 1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -5865,11 +5879,7 @@ impl Page {
         let generation = self.nav_generation();
         self.shared.mark_action(&self.session_id, generation);
         let (expression, rearm) = self.arm_expression(generation);
-        let posted = self.client.post_kept(
-            "Runtime.evaluate",
-            json!({ "expression": expression, "returnByValue": true }),
-            Some(&self.session_id),
-        );
+        let posted = self.client.post_kept("Runtime.evaluate", arm_and_look(expression), Some(&self.session_id));
         *self.posted_arm.lock().unwrap() = Some((posted, rearm));
         self.armed_generation.store(generation + 1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -5892,7 +5902,7 @@ impl Page {
             return;
         };
         let answer = self.block_on(posted.answer(Duration::from_millis(500)));
-        if rearm && answer.ok().and_then(|r| r.pointer("/result/value").and_then(Value::as_i64)) == Some(-1) {
+        if self.no_arm(&answer) && rearm {
             let _ = self.block_on(self.client.send_harmless(
                 "Runtime.evaluate",
                 json!({ "expression": SETTLE_ARM, "returnByValue": true }),
@@ -5936,6 +5946,16 @@ impl Page {
     fn tail_expression(&self) -> Option<String> {
         let also = (*self.tail_also.lock().unwrap())?;
         Some(tail_js(also))
+    }
+
+    /// What an [`arm_and_look`] answered: true from a rearm that found no
+    /// arm. Whether the tab is hidden is kept for its frames.
+    fn no_arm(&self, answer: &Result<Value>) -> bool {
+        let Some(said) = answer.as_ref().ok().and_then(|r| r.pointer("/result/value")) else { return false };
+        if let Some(hidden) = said.get(1).and_then(Value::as_bool) {
+            self.unseen.saw(hidden);
+        }
+        said.get(0).and_then(Value::as_i64) == Some(-1)
     }
 
     /// The arm to send: the whole of [`SETTLE_ARM`] in a document that may
@@ -6646,6 +6666,7 @@ impl Page {
         self.block_on(async {
             self.asked_in().await;
             let mut events = self.client.subscribe();
+            let _held = self.unseen.let_go().await;
             let res = self.send_page_op("Page.navigate", json!({ "url": url }), timeout).await;
             if res.as_ref().is_err_and(|e| format!("{e:#}").contains(super::client::NO_ANSWER)) {
                 if let Some(e) = self.no_answer(timeout).await {
@@ -6876,6 +6897,7 @@ impl Page {
         let id = entry.get("id").cloned().unwrap_or(Value::Null);
         self.block_on(async {
             let before = self.main_loader(LOAD_LOOK).await.unwrap_or_default();
+            let _held = self.unseen.let_go().await;
             let mut events = self.client.subscribe();
             self.client
                 .send("Page.navigateToHistoryEntry", json!({ "entryId": id }), Some(&self.session_id), timeout)
@@ -6918,6 +6940,7 @@ impl Page {
             // The document before, so a look at the page can tell the new one.
             let before = self.main_loader(LOAD_LOOK).await.unwrap_or_default();
             let mut events = self.client.subscribe();
+            let _held = self.unseen.let_go().await;
             self.send_page_op("Page.reload", json!({}), timeout).await?;
             let slow = || {
                 let ms = timeout.as_millis();
@@ -9613,6 +9636,7 @@ impl Page {
         let session = Some(self.session_id.as_str());
         let res = self.block_on(async {
             let first = self.client.send("Page.captureScreenshot", params.clone(), session, timeout);
+            let first = self.unseen.answered(first);
             if emulated {
                 return first.await;
             }

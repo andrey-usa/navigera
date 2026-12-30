@@ -203,10 +203,14 @@ impl NavState {
     /// The tab shows another document than `document`, or is on its way to
     /// one: asked for, or started and not here yet.
     pub fn left(&self, document: u64) -> bool {
+        self.document != document || self.leaves()
+    }
+
+    /// The tab is on its way to another document.
+    pub fn leaves(&self) -> bool {
         // A request that never starts loading (cancelled, 204, download)
         // stops counting after 2 s, as in [`crate::cdp::Page::settle`].
-        self.document != document
-            || self.requested_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        self.requested_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
             || (self.loading && self.committed_at.is_none())
     }
 }

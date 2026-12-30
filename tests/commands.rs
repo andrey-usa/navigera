@@ -1875,6 +1875,119 @@ fn a_screencast_has_what_a_hidden_tab_does() {
     }
 }
 
+/// A tab that nobody sees does what one in front does: a hover is as fast,
+/// what waits for the page's next frame happens, what a scroll brings into
+/// view loads, a transition ends, an element's picture comes; and the page
+/// is told nothing of it.
+#[test]
+fn a_hidden_tab_does_what_one_in_front_does() {
+    let Some((engine, bin)) = engines().into_iter().find(|(e, _)| *e == "chrome") else { return };
+    if navigera::browser::resolve_executable_for(None, true).is_some_and(|exe| exe.contains("headless-shell")) {
+        return; // It shows every tab.
+    }
+    let a = Agent::new("hiddentab", engine, bin);
+    let dir = tempfile::tempdir().unwrap();
+    let page = "data:text/html,<style>%23fade{transition:opacity .2s}%23fade.x{opacity:.3}</style>\
+        <body style='height:4000px'><a id=menu href=%23m onmouseover=\"over++\">menu</a>\
+        <button id=next onclick=\"requestAnimationFrame(() => this.textContent = 'drawn')\">next</button>\
+        <button id=fade ontransitionend=\"ended++\" onclick=\"this.classList.toggle('x')\">fade</button>\
+        <p id=far style='margin-top:3000px;width:90px;height:40px;background:red'>far</p>\
+        <script>over = ended = seen = told = 0; document.addEventListener('visibilitychange', () => told++);\
+        new IntersectionObserver(e => seen += e[0].isIntersecting).observe(far)</script>";
+    let raw = |method: &str, params: Value| a.ok(&["cdp", method, &params.to_string(), "--browser"])["result"].clone();
+    let picture = dir.path().join("far.png");
+    let works = |how: &str| {
+        a.ok(&["goto", page]);
+        // While it loads, Chrome may count it as visible for a moment.
+        a.ok(&["wait", "--ms", "100"]);
+        assert_eq!(a.ok(&["eval", "told = 0; document.hidden"]), how != "in front", "{how}");
+        for round in 1..=3 {
+            let started = std::time::Instant::now();
+            a.ok(&["hover", "--selector", "#menu"]);
+            let hover = started.elapsed();
+            assert!(hover < std::time::Duration::from_millis(2500), "{how}, {round}: a hover took {hover:?}");
+            assert_eq!(a.ok(&["eval", "over"]), 1, "{how}, {round}: hovered");
+            a.ok(&["click", "--selector", "#next"]);
+            a.ok(&["wait", "--js", "next.textContent === 'drawn'", "--timeout-ms", "3000"]);
+            a.ok(&["click", "--selector", "#fade"]);
+            a.ok(&["wait", "--js", &format!("ended >= {round}"), "--timeout-ms", "3000"]);
+            a.ok(&["scroll", "--selector", "#far"]);
+            a.ok(&["wait", "--js", &format!("seen >= {round}"), "--timeout-ms", "3000"]);
+            a.ok(&["screenshot", "--selector", "#far", "--timeout-ms", "8000", picture.to_str().unwrap()]);
+            let size = a.ok(&["eval", "innerWidth > 400 && innerHeight > 300"]).clone();
+            assert_eq!(size, true, "{how}, {round}: the page keeps its size");
+            a.ok(&["scroll", "--to", "top"]);
+            a.ok(&["eval", "next.textContent = 'next'"]);
+            a.ok(&["mouse", "move", "300", "200"]);
+            a.ok(&["eval", "over = 0"]);
+        }
+        assert_eq!(a.ok(&["eval", "told"]), 0, "{how}: the page is told nothing");
+        assert_eq!(a.ok(&["eval", "document.hidden"]), how != "in front", "{how}, after it");
+    };
+    works("in front");
+    let own = a.ok(&["cdp", "Target.getTargetInfo"])["result"]["targetInfo"].clone();
+    let behind = json!({ "url": "about:blank", "background": true, "browserContextId": own["browserContextId"] });
+    let other = raw("Target.createTarget", behind)["targetId"].clone();
+    raw("Target.activateTarget", json!({ "targetId": other }));
+    // The first command there, and a quick one, is followed by a frame too.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    a.ok(&["scroll", "--selector", "#far"]);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(
+        a.ok(&["eval", "[document.hidden, seen > 3]"]),
+        json!([true, true]),
+        "what the first scroll brought into view"
+    );
+    works("behind another tab");
+    if cfg!(target_os = "linux") {
+        raw("Target.activateTarget", json!({ "targetId": own["targetId"] }));
+        a.ok(&["wait", "--js", "!document.hidden"]);
+        let window = raw("Browser.getWindowForTarget", json!({ "targetId": own["targetId"] }))["windowId"].clone();
+        raw("Browser.setWindowBounds", json!({ "windowId": window, "bounds": { "windowState": "minimized" } }));
+        a.ok(&["wait", "--js", "document.hidden"]);
+        works("in a minimized window");
+    }
+}
+
+/// A viewport set, and set back, in a tab that nobody sees: the page has it
+/// at once, and an element's picture in between leaves it as it is.
+#[test]
+fn a_hidden_tab_takes_a_viewport_and_gives_it_back() {
+    let Some((engine, bin)) = engines().into_iter().find(|(e, _)| *e == "chrome") else { return };
+    if navigera::browser::resolve_executable_for(None, true).is_some_and(|exe| exe.contains("headless-shell")) {
+        return; // It shows every tab.
+    }
+    let a = Agent::new("hiddenview", engine, bin);
+    let dir = tempfile::tempdir().unwrap();
+    let picture = dir.path().join("b.png");
+    a.ok(&[
+        "goto",
+        "data:text/html,<body style='height:3000px'><button id=b onclick=\"this.textContent += 'x'\">go</button>",
+    ]);
+    let own = a.ok(&["cdp", "Target.getTargetInfo"])["result"]["targetInfo"].clone();
+    let raw = |method: &str, params: Value| a.ok(&["cdp", method, &params.to_string(), "--browser"])["result"].clone();
+    let behind = json!({ "url": "about:blank", "background": true, "browserContextId": own["browserContextId"] });
+    let other = raw("Target.createTarget", behind)["targetId"].clone();
+    raw("Target.activateTarget", json!({ "targetId": other }));
+    a.ok(&["wait", "--js", "document.hidden"]);
+    let size = "innerWidth + 'x' + innerHeight";
+    let before = a.ok(&["eval", size]).as_str().unwrap().to_string();
+    let is = |wanted: &str| a.ok(&["wait", "--js", &format!("{size} === '{wanted}'"), "--timeout-ms", "3000"]);
+    let element = || a.ok(&["screenshot", "--selector", "#b", "--timeout-ms", "8000", picture.to_str().unwrap()]);
+    for _ in 0..4 {
+        a.ok(&["click", "--selector", "#b"]);
+        a.ok(&["set", "viewport", "800x600"]);
+        is("800x600");
+        a.ok(&["click", "--selector", "#b"]);
+        element();
+        is("800x600");
+        a.ok(&["set", "viewport", "off"]);
+        is(&before);
+        element();
+        is(&before);
+    }
+}
+
 /// `clock`: a page's dates and timers at the test's command, in later
 /// documents too, while navigera's own waits keep real time.
 #[test]

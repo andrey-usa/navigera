@@ -6209,6 +6209,9 @@ impl Driver {
                 anyhow::bail!("{}", tab_closed_message(target));
             }
         }
+        // A tab that nobody sees is drawn meanwhile. Not for a raw protocol
+        // call: a capture of its own may be one that no other may overlap.
+        let _frames = (!matches!(command, Command::Cdp { .. })).then(|| self.session.frames(command.does())).flatten();
         // A navigation an earlier op started (link click, JS redirect) must
         // finish before we read or act on the page — bounded by this op's
         // own timeout, and never fatal: a page that never finishes loading
@@ -8103,6 +8106,19 @@ impl Command {
                 | Command::Eval { .. }
                 | Command::Dialog { .. }
         )
+    }
+
+    /// What it does to the page, for the frames of a tab that nobody sees.
+    fn does(&self) -> crate::cdp::Does {
+        match self {
+            Command::Hover { .. } | Command::Mouse { .. } | Command::Drag { .. } | Command::Scroll { .. } => {
+                crate::cdp::Does::Moves
+            }
+            // Its result shows only once the page is drawn again.
+            Command::Set { .. } | Command::Clock { .. } => crate::cdp::Does::Acts,
+            _ if self.steers() => crate::cdp::Does::Acts,
+            _ => crate::cdp::Does::Reads,
+        }
     }
 
     /// The agent steers the session: it acts on a page, navigates, or

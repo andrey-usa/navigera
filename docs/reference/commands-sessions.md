@@ -202,6 +202,10 @@ $ navigera -s shop tab-select 0
 
 It takes a tab's index, or its `target` id, which stays right when other tabs open and close. `tab-select current` is the tab you are on, in your own browser.
 
+The active tab doesn't have to be the one in front. Behind another tab, or in a minimized window, commands do what they do in front: menus open on hover, animations end, and pictures load as you scroll to them.
+
+The page still sees that it is hidden. There are two exceptions: a [`screencast`](commands-files.md#screencast) tells it that it is visible, and a page that is just loading may, rarely, count as visible for a few milliseconds.
+
 ## tab-close
 
 Closes the active tab, or the one you name: `tab-close 1`.

@@ -1889,6 +1889,13 @@ impl BrowserSession {
         &self.pages[self.active]
     }
 
+    /// The active tab's frames while a command runs, should nobody see the
+    /// tab (see [`cdp::Page::frames`]). None on an engine that isn't
+    /// Chrome's: it hides no tab.
+    pub fn frames(&self, does: cdp::Does) -> Option<cdp::Frames> {
+        (self.engine == "chrome").then(|| self.pages.get(self.active).map(|page| page.frames(does))).flatten()
+    }
+
     /// Which document the active tab shows: its target and
     /// [`cdp::Page::document_id`]. Two reads of one document have the same; a
     /// hash link and `pushState` stay in it.
