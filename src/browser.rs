@@ -1889,6 +1889,13 @@ impl BrowserSession {
         &self.pages[self.active]
     }
 
+    /// The active tab's frames while a command runs, should nobody see the
+    /// tab (see [`cdp::Page::frames`]). None on an engine that isn't
+    /// Chrome's: it hides no tab.
+    pub fn frames(&self, does: cdp::Does) -> Option<cdp::Frames> {
+        (self.engine == "chrome").then(|| self.pages.get(self.active).map(|page| page.frames(does))).flatten()
+    }
+
     /// Which document the active tab shows: its target and
     /// [`cdp::Page::document_id`]. Two reads of one document have the same; a
     /// hash link and `pushState` stay in it.
@@ -4212,6 +4219,16 @@ impl BrowserSession {
     /// [`Page::late_answer`] on the active tab.
     pub fn late_answer(&self, since: Option<std::time::Instant>) -> Duration {
         self.active_tab().late_answer(since)
+    }
+
+    /// [`cdp::Page::slow_answer_settled`] on the active tab.
+    pub fn slow_answer_settled(&self, quiet: Duration, max: Duration) -> (bool, Duration) {
+        self.active_tab().slow_answer_settled(quiet, max)
+    }
+
+    /// [`cdp::Page::pictures`] on the active tab.
+    pub fn pictures(&self) -> Vec<String> {
+        self.active_tab().pictures()
     }
 
     /// [`cdp::Page::wait_answered`] on the active tab.

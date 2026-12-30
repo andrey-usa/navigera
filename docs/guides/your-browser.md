@@ -44,6 +44,7 @@ The agent then works in your tab and opens no window. During a session, `tab-sel
 
 - `tab-list` shows them to the agent under `user_tabs`.
 - `quit` closes the tabs navigera opened and leaves yours alone. `--keep-tabs` leaves both.
+- The agent can work in a tab while you look at another one. [The page still sees that it is hidden](../reference/commands-sessions.md#tab-select).
 - When the agent needs you to look at something, `show` brings its tab to the front. From then on that tab is yours.
 - With [`--allow-domains`](allow-domains.md), tabs on other sites are only counted, never listed.
 

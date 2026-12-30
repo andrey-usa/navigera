@@ -1426,6 +1426,14 @@ const SETTLE_ARM: &str = crate::page_js!(
 })()"#
 );
 
+/// The parameters to run [`SETTLE_ARM`] or [`SETTLE_REARM`] with: `[what it
+/// answers, whether the tab is hidden]`. An action begins with it, so that
+/// its frames (see [`super::frames`]) need no question of their own.
+fn arm_and_look(arm: &str) -> Value {
+    let expression = format!("[{arm}, document.visibilityState === 'hidden']");
+    json!({ "expression": expression, "returnByValue": true })
+}
+
 /// `[location.href, document.title, also, doc]`: the state an action's
 /// answer reports, what the expression `also` gives (null if it throws),
 /// and what the document is ([`crate::docstatus::DOC_JS`]), in one read.
@@ -1496,6 +1504,30 @@ static SHOWS_PLACEHOLDER: std::sync::LazyLock<String> = std::sync::LazyLock::new
 /// How long after its last answer a page may still show the placeholder
 /// that answer replaces (see [`Page::placeholder_wait`]).
 const PLACEHOLDER_DRAW: Duration = Duration::from_millis(100);
+
+/// The time a wait must not count: a machine that is slow or stands still
+/// between two looks holds up the browser as well, and by the clock a short
+/// wait would be over before the browser could say anything. A look counts
+/// for [`Unseen::LOOK`] at most.
+struct Unseen {
+    time: Duration,
+    looked: Instant,
+}
+
+impl Unseen {
+    const LOOK: Duration = Duration::from_millis(20);
+
+    fn from(now: Instant) -> Self {
+        Unseen { time: Duration::ZERO, looked: now }
+    }
+
+    /// A look at `now`: the time not to count, in all.
+    fn look(&mut self, now: Instant) -> Duration {
+        self.time += now.duration_since(self.looked).saturating_sub(Self::LOOK);
+        self.looked = now;
+        self.time
+    }
+}
 
 /// The settle proof's minimum span after the last response (see
 /// [`Page::action_settle_wait`]): half the window.
@@ -2725,6 +2757,33 @@ const YOUNG_PAGE: Duration = Duration::from_secs(10);
 /// this long since the click, or after [`WIRING_MAX`] in all (and never
 /// past the element wait).
 const WIRING_QUIET: Duration = Duration::from_millis(500);
+/// The most that one look adds to it. On a machine that stands still for a
+/// moment, a look can come before the page's timer that was due meanwhile: the
+/// time was up, and the click was never sent again.
+const WIRING_LOOK: Duration = Duration::from_millis(100);
+
+/// How long a page has been quiet, as far as looks at it can tell.
+struct Quiet {
+    counted: Duration,
+    looked: Instant,
+}
+
+impl Quiet {
+    /// From a click on, whose effect was looked for until `now`.
+    fn since(pressed_at: Instant, now: Instant) -> Self {
+        Quiet { counted: now.duration_since(pressed_at).min(EFFECT_WINDOW + WIRING_LOOK), looked: now }
+    }
+
+    fn look(&mut self, now: Instant) -> Duration {
+        self.counted += now.duration_since(self.looked).min(WIRING_LOOK);
+        self.looked = now;
+        self.counted
+    }
+
+    fn broken(&mut self) {
+        (self.counted, self.looked) = (Duration::ZERO, Instant::now());
+    }
+}
 const WIRING_MAX: Duration = Duration::from_secs(5);
 
 /// How long a click that went to a fragment of its document waits for the
@@ -4860,6 +4919,8 @@ pub struct Page {
     /// device`, or one sent with `cdp`): Chrome then emulates for every
     /// capture, so none is asked twice at once (see [`Page::screenshot_clip`]).
     metrics: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the tab is hidden, and the captures that have it drawn.
+    unseen: Arc<super::frames::Unseen>,
     /// The top document's global object, to call navigera's own functions
     /// on (see [`Page::call_fn`]): the navigation generation it was asked
     /// for in, and its object id.
@@ -5119,6 +5180,7 @@ impl Page {
         target_id: String,
         shared: Arc<Shared>,
     ) -> Self {
+        let unseen = super::frames::Unseen::new(&client, &shared, &target_id, &session_id);
         Self {
             handle,
             client,
@@ -5149,6 +5211,7 @@ impl Page {
             tail_read: Default::default(),
             tail_quiet: Default::default(),
             metrics: Default::default(),
+            unseen,
             layout_token: Default::default(),
             text_fn: Default::default(),
         }
@@ -5334,6 +5397,12 @@ impl Page {
     /// windows the one in front, for a while after another was closed.
     pub fn is_hidden(&self) -> bool {
         self.evaluate("document.visibilityState", Duration::from_millis(250)).is_ok_and(|state| state == "hidden")
+    }
+
+    /// The tab's frames while a command runs, if nobody sees the tab: see
+    /// [`super::frames::frames`].
+    pub fn frames(&self, does: super::frames::Does) -> super::frames::Frames {
+        super::frames::frames(&self.handle, &self.unseen, does)
     }
 
     /// Have the tab drawn, hidden or not. Its page is told that it is
@@ -5630,10 +5699,7 @@ impl Page {
             quiet_from = if open() { None } else { quiet_from.or_else(|| Some(Instant::now())) };
             if !self.shows_placeholder() {
                 // Drawn as the response began: its end follows.
-                let end = Instant::now() + PLACEHOLDER_DRAW;
-                while self.shared.arriving(&self.session_id) && Instant::now() < end {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                self.wait_a_moment(|| self.shared.arriving(&self.session_id));
                 return (false, started.elapsed());
             }
             if quiet_from.is_some_and(|t| t.elapsed() >= PLACEHOLDER_DRAW) {
@@ -5678,15 +5744,53 @@ impl Page {
         }
     }
 
+    /// Wait on after a slow answer of the page's own that came less than
+    /// `quiet` ago, as [`Self::network_quiet`] does after a quick one, at most
+    /// `max` (see [`Shared::slow_answer_goes_on`]). Whether nothing is left
+    /// to come, and how long it took: zero when there was no such answer.
+    pub fn slow_answer_settled(&self, quiet: Duration, max: Duration) -> (bool, Duration) {
+        let started = Instant::now();
+        let mut unseen = Unseen::from(started);
+        // The page's next request comes that much later too.
+        while self.shared.slow_answer_goes_on(&self.session_id, quiet + unseen.look(Instant::now())) {
+            if started.elapsed() >= max + unseen.time {
+                return (false, started.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (true, started.elapsed())
+    }
+
+    /// See [`Shared::pictures`].
+    pub fn pictures(&self) -> Vec<String> {
+        self.shared.pictures(&self.session_id)
+    }
+
     /// For a page that shows now what it was loading: the browser's word that
     /// the request was answered can be a moment behind. Waits for it, up to
     /// 100 ms.
     pub fn wait_answered(&self) {
-        let until = Instant::now() + Duration::from_millis(100);
-        while Instant::now() < until
-            && !self.shared.given_up(&self.session_id, false, Waited::default(), false).is_empty()
-        {
+        self.wait_a_moment(|| !self.shared.given_up(&self.session_id, false, Waited::default(), false).is_empty());
+    }
+
+    /// Waits while `open`, for [`PLACEHOLDER_DRAW`] at most, not counting the
+    /// time that everything stood still ([`Unseen`]). Each look asks the page
+    /// something: what the browser had to say before is here with the answer.
+    fn wait_a_moment(&self, open: impl Fn() -> bool) {
+        let started = Instant::now();
+        let mut unseen = Unseen::from(started);
+        while open() && started.elapsed() < PLACEHOLDER_DRAW + unseen.look(Instant::now()) {
             std::thread::sleep(Duration::from_millis(5));
+            let nothing = json!({ "expression": "0", "returnByValue": true });
+            let ask = self.client.send_harmless(
+                "Runtime.evaluate",
+                nothing,
+                Some(&self.session_id),
+                Duration::from_millis(500),
+            );
+            if self.block_on(ask).is_err() {
+                return;
+            }
         }
     }
 
@@ -5837,18 +5941,14 @@ impl Page {
         // for the settle proof (see [`SETTLE_ARM`]). Harmless to a crash
         // retry: it only wraps the page's timer functions, again on a rerun.
         let arm = |expression| {
-            self.block_on(self.client.send_harmless(
-                "Runtime.evaluate",
-                json!({ "expression": expression, "returnByValue": true }),
-                Some(&self.session_id),
-                Duration::from_millis(500),
-            ))
+            let ask = arm_and_look(expression);
+            let wait = Duration::from_millis(500);
+            let call = self.client.send_harmless("Runtime.evaluate", ask, Some(&self.session_id), wait);
+            self.no_arm(&self.block_on(call))
         };
         let (expression, rearm) = self.arm_expression(generation);
-        let missed =
-            rearm && arm(expression).ok().and_then(|r| r.pointer("/result/value").and_then(Value::as_i64)) == Some(-1);
-        if !rearm || missed {
-            let _ = arm(SETTLE_ARM);
+        if !rearm || arm(expression) {
+            arm(SETTLE_ARM);
         }
         self.armed_generation.store(generation + 1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -5865,11 +5965,7 @@ impl Page {
         let generation = self.nav_generation();
         self.shared.mark_action(&self.session_id, generation);
         let (expression, rearm) = self.arm_expression(generation);
-        let posted = self.client.post_kept(
-            "Runtime.evaluate",
-            json!({ "expression": expression, "returnByValue": true }),
-            Some(&self.session_id),
-        );
+        let posted = self.client.post_kept("Runtime.evaluate", arm_and_look(expression), Some(&self.session_id));
         *self.posted_arm.lock().unwrap() = Some((posted, rearm));
         self.armed_generation.store(generation + 1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -5892,7 +5988,7 @@ impl Page {
             return;
         };
         let answer = self.block_on(posted.answer(Duration::from_millis(500)));
-        if rearm && answer.ok().and_then(|r| r.pointer("/result/value").and_then(Value::as_i64)) == Some(-1) {
+        if self.no_arm(&answer) && rearm {
             let _ = self.block_on(self.client.send_harmless(
                 "Runtime.evaluate",
                 json!({ "expression": SETTLE_ARM, "returnByValue": true }),
@@ -5936,6 +6032,16 @@ impl Page {
     fn tail_expression(&self) -> Option<String> {
         let also = (*self.tail_also.lock().unwrap())?;
         Some(tail_js(also))
+    }
+
+    /// What an [`arm_and_look`] answered: true from a rearm that found no
+    /// arm. Whether the tab is hidden is kept for its frames.
+    fn no_arm(&self, answer: &Result<Value>) -> bool {
+        let Some(said) = answer.as_ref().ok().and_then(|r| r.pointer("/result/value")) else { return false };
+        if let Some(hidden) = said.get(1).and_then(Value::as_bool) {
+            self.unseen.saw(hidden);
+        }
+        said.get(0).and_then(Value::as_i64) == Some(-1)
     }
 
     /// The arm to send: the whole of [`SETTLE_ARM`] in a document that may
@@ -6646,6 +6752,7 @@ impl Page {
         self.block_on(async {
             self.asked_in().await;
             let mut events = self.client.subscribe();
+            let _held = self.unseen.let_go().await;
             let res = self.send_page_op("Page.navigate", json!({ "url": url }), timeout).await;
             if res.as_ref().is_err_and(|e| format!("{e:#}").contains(super::client::NO_ANSWER)) {
                 if let Some(e) = self.no_answer(timeout).await {
@@ -6876,6 +6983,7 @@ impl Page {
         let id = entry.get("id").cloned().unwrap_or(Value::Null);
         self.block_on(async {
             let before = self.main_loader(LOAD_LOOK).await.unwrap_or_default();
+            let _held = self.unseen.let_go().await;
             let mut events = self.client.subscribe();
             self.client
                 .send("Page.navigateToHistoryEntry", json!({ "entryId": id }), Some(&self.session_id), timeout)
@@ -6918,6 +7026,7 @@ impl Page {
             // The document before, so a look at the page can tell the new one.
             let before = self.main_loader(LOAD_LOOK).await.unwrap_or_default();
             let mut events = self.client.subscribe();
+            let _held = self.unseen.let_go().await;
             self.send_page_op("Page.reload", json!({}), timeout).await?;
             let slow = || {
                 let ms = timeout.as_millis();
@@ -7902,7 +8011,7 @@ impl Page {
     /// saw it navigate, open a dialog, a tab or a download.
     fn wired_later(&self, watch: &Wiring, timeout: Duration) -> Option<Instant> {
         let expression = path_listeners(false);
-        let mut quiet_from = watch.pressed_at;
+        let mut quiet = Quiet::since(watch.pressed_at, Instant::now());
         let wired = loop {
             let listening = self
                 .send(
@@ -7922,9 +8031,9 @@ impl Page {
             if self.shared.net_state(&self.session_id).0 > 0
                 || self.shared.logs.lock().unwrap().scripts_loading(&self.session_id) > 0
             {
-                quiet_from = Instant::now();
+                quiet.broken();
             }
-            if quiet_from.elapsed() >= WIRING_QUIET || Instant::now() >= watch.until {
+            if quiet.look(Instant::now()) >= WIRING_QUIET || Instant::now() >= watch.until {
                 break None;
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -9613,6 +9722,7 @@ impl Page {
         let session = Some(self.session_id.as_str());
         let res = self.block_on(async {
             let first = self.client.send("Page.captureScreenshot", params.clone(), session, timeout);
+            let first = self.unseen.answered(first);
             if emulated {
                 return first.await;
             }
@@ -12096,5 +12206,32 @@ mod tests {
         assert_eq!(ops_text(json!([{ "k": "r", "f": [text, text] }]), &[5]), Err("fewer nodes than facts"));
         assert_eq!(ops_text(json!([{ "k": "r", "f": [] }]), &[5]), Err("facts"));
         assert_eq!(ops_text(json!([{ "k": "x" }]), &[5]), Err("op"));
+    }
+
+    #[test]
+    fn a_wait_does_not_count_the_time_nobody_looked() {
+        let started = Instant::now();
+        let at = |ms| started + Duration::from_millis(ms);
+        let mut unseen = Unseen::from(started);
+        assert_eq!([5, 11, 31].map(|ms| unseen.look(at(ms)).as_millis()), [0, 0, 0]);
+        // It stood still from 31 to 331, then each look took 50 ms.
+        assert_eq!([331, 381, 431].map(|ms| unseen.look(at(ms)).as_millis()), [280, 310, 340]);
+    }
+
+    /// On a machine that stands still, one look after it is not the end: the
+    /// page's timers that were due meanwhile get their turn.
+    #[test]
+    fn a_page_is_not_quiet_for_the_time_nobody_looked() {
+        let pressed = Instant::now();
+        let at = |ms| pressed + Duration::from_millis(ms);
+        let looks = |from: u64, times: &[u64]| {
+            let mut quiet = Quiet::since(pressed, at(from));
+            times.iter().position(|ms| quiet.look(at(*ms)) >= WIRING_QUIET).map(|n| times[n])
+        };
+        let every = |from: u64| (1..40).map(|n| from + n * 27).collect::<Vec<_>>();
+        assert_eq!(looks(265, &every(265)), Some(508));
+        // It stood still from 292 to 700, or while the effect was looked for.
+        assert_eq!(looks(265, &[&[292], &every(700)[..]].concat()), Some(835));
+        assert_eq!(looks(700, &every(700)), Some(916));
     }
 }

@@ -203,10 +203,14 @@ impl NavState {
     /// The tab shows another document than `document`, or is on its way to
     /// one: asked for, or started and not here yet.
     pub fn left(&self, document: u64) -> bool {
+        self.document != document || self.leaves()
+    }
+
+    /// The tab is on its way to another document.
+    pub fn leaves(&self) -> bool {
         // A request that never starts loading (cancelled, 204, download)
         // stops counting after 2 s, as in [`crate::cdp::Page::settle`].
-        self.document != document
-            || self.requested_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        self.requested_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
             || (self.loading && self.committed_at.is_none())
     }
 }
@@ -260,6 +264,14 @@ pub struct Sent {
     pub counted: bool,
     /// A read that gave up on it has said so.
     pub told: bool,
+}
+
+/// See [`NetState::slow_half`].
+#[derive(Clone, Copy, Debug)]
+struct Half {
+    ended: std::time::Instant,
+    /// The answer after it has come as well.
+    followed: bool,
 }
 
 /// How a read's wait for the page's requests ended.
@@ -340,6 +352,13 @@ pub struct NetState {
     /// When one of the page's own to a slow URL last ended. No read waited
     /// for it, but the page may still be drawing what it brought.
     pub slow_ended: Option<std::time::Instant>,
+    /// The slow answer that may be the first half of what the page loads (see
+    /// [`NetState::slow_answer_goes_on`]), and the addresses that had one on
+    /// this page: one that answers slowly again and again is polled.
+    slow_half: Option<Half>,
+    slow_halves: HashSet<String>,
+    /// The pictures on their way, by request id (see [`Shared::pictures`]).
+    pictures: HashMap<String, String>,
     /// Background requests in flight, by request id. No wait holds on them,
     /// but a cover over the page may be a loading overlay waiting on one
     /// (see [`Shared::fetching`]), and so may a placeholder (see
@@ -444,6 +463,27 @@ impl NetState {
             })
     }
 
+    /// See [`Shared::slow_answer_goes_on`].
+    fn slow_answer_goes_on(&self, quiet: Duration) -> bool {
+        let Some(half) = &self.slow_half else { return false };
+        let ended = self.last.map_or(half.ended, |last| last.max(half.ended));
+        let next = |s: &&Sent| !half.followed && self.slow.contains(&s.target) && !self.brings_nothing(&s.target);
+        let mut open = self.pending.values().chain(self.background_pending.values().filter(next));
+        // Its own age: one that follows at once may be a long poll again,
+        // and then counts from the first (see [`NetState::goes_on`]).
+        ended.elapsed() < quiet || open.any(|s| s.started > half.ended && s.started.elapsed() < LONG_REQUEST)
+    }
+
+    /// One of the page's own requests to a slow address was answered: the
+    /// first there, or the one that follows it.
+    fn slow_answer(&mut self, sent: &Sent, now: std::time::Instant) {
+        if self.slow_halves.insert(sent.target.clone()) {
+            self.slow_half = Some(Half { ended: now, followed: false });
+        } else if let Some(half) = self.slow_half.as_mut().filter(|h| !h.followed && sent.started > h.ended) {
+            *half = Half { ended: now, followed: true };
+        }
+    }
+
     /// The document is gone, and its requests with it: a new one's requests
     /// are not the old one's polls nor its last action's, and a wait on the
     /// old document does not sync the new one.
@@ -455,6 +495,9 @@ impl NetState {
         self.long.retain(|_, long| long.last.is_none());
         self.quick.values_mut().for_each(|at| *at = None);
         self.slow_ended = None;
+        self.slow_half = None;
+        self.slow_halves.clear();
+        self.pictures.clear();
         self.starts.clear();
         self.synced = None;
         self.synced_seq = None;
@@ -489,9 +532,17 @@ impl NetState {
         if unseen || self.is_background(&sent.target, sent.by_action) {
             if !self.brings_nothing(&sent.target) {
                 self.slow_ended = Some(now);
+                if whole {
+                    self.slow_answer(&sent, now);
+                }
             }
             self.recompute_last();
         } else if held {
+            // A read gives up on it after that long, whatever its address
+            // was before.
+            if whole && !sent.by_action && sent.since.elapsed() >= LONG_REQUEST {
+                self.slow_answer(&sent, now);
+            }
             self.touch(&sent.target, sent.by_action);
         }
         if !sent.by_action && sent.since.elapsed() >= DATA_BY {
@@ -1778,6 +1829,22 @@ impl Shared {
         (coming, state.slow_ended.max(state.last.filter(|last| since.is_none_or(|since| *last > since))))
     }
 
+    /// Whether a read has to wait on after a slow answer to one of the page's
+    /// own requests: it came less than `quiet` ago, or a request followed it
+    /// and is open, or was answered less than `quiet` ago. A page may load
+    /// the rest of a list some time after its first half, however long that
+    /// took. Only after the first slow answer of an address on the page, and
+    /// the one that follows it: a long poll's come again and again.
+    pub fn slow_answer_goes_on(&self, session_id: &str, quiet: Duration) -> bool {
+        self.net.lock().unwrap().get(session_id).is_some_and(|state| state.slow_answer_goes_on(quiet))
+    }
+
+    /// The addresses of the pictures that a tab is loading, whatever shows
+    /// them: an `<img>`, a style's background, a video's poster, or nothing.
+    pub fn pictures(&self, session_id: &str) -> Vec<String> {
+        self.net.lock().unwrap().get(session_id).map(|n| n.pictures.values().cloned().collect()).unwrap_or_default()
+    }
+
     /// The requests a read has given up on: (method and URL without the
     /// query, how long it has been open), oldest first, several to one URL
     /// as one. `waited` is how its wait for them ended.
@@ -2456,6 +2523,17 @@ fn note_network(shared: &Shared, method: &str, params: &Value, session: &str) {
     match method {
         "Network.requestWillBeSent" => {
             let kind = params.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "Image" && !session.is_empty() {
+                let text = |at: &str| params.pointer(at).and_then(Value::as_str);
+                let (Some(id), Some(url)) = (text("/requestId"), text("/request/url")) else { return };
+                if url.starts_with("http") {
+                    let mut net = shared.net.lock().unwrap();
+                    // After a redirect the page's address for it stays the first.
+                    let state = net.entry(session.to_string()).or_default();
+                    state.pictures.entry(id.to_string()).or_insert_with(|| url.to_string());
+                }
+                return;
+            }
             if session.is_empty() || !matches!(kind, "XHR" | "Fetch") {
                 return;
             }
@@ -2543,6 +2621,7 @@ fn note_network(shared: &Shared, method: &str, params: &Value, session: &str) {
                 let mut net = shared.net.lock().unwrap();
                 if let Some(state) = net.get_mut(session) {
                     let whole = method == "Network.loadingFinished";
+                    state.pictures.remove(id);
                     if let Some(sent) = state.background_pending.remove(id) {
                         state.ended(sent, false, whole);
                     }

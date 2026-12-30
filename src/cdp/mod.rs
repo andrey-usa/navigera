@@ -22,6 +22,7 @@ pub(crate) mod client;
 pub(crate) mod domax;
 pub mod downloads;
 mod events;
+mod frames;
 mod fxhash;
 pub mod import;
 mod login_window;
@@ -46,6 +47,7 @@ pub use events::{
     glob_match, DialogPolicy, HarEntry, Missing, Route, RouteAction, StoredSite, Waited, SIDE_EFFECTS_CHECKED,
     SIDE_EFFECTS_RUN,
 };
+pub use frames::{Does, Frames};
 pub use page::{
     locate_fn as locate_js, presses, AxOptions, ClickOptions, Drawn, Locator, Page, Pressed, RawCdp, Restated, Target,
     DEEP, DEFAULT_ELEMENT_WAIT,

@@ -100,6 +100,7 @@ pub fn launch_chrome(
     headless: bool,
     chrome_flags: &[String],
     debugging_port: Option<u16>,
+    steps: &mut crate::timing::Steps,
 ) -> Result<LaunchedChrome> {
     let profile_dir = super::profile::temp_profile()?;
 
@@ -130,6 +131,7 @@ pub fn launch_chrome(
         .stderr(Stdio::piped());
 
     let mut child = Owned::spawn_tied(&mut cmd).context("spawn chrome")?;
+    steps.ended("its process");
     profile_dir.record_browser(child.id());
     let stderr = child.take_stderr().context("chrome was spawned without a stderr pipe")?;
     let capture = Capture::start(stderr);
@@ -180,6 +182,7 @@ pub fn launch_chrome(
     // Keep draining the stderr pipe for the lifetime of the browser so Chrome
     // never blocks on a full pipe buffer; the thread ends itself on Chrome exit.
     capture.detach();
+    steps.ended("its address");
 
     Ok(LaunchedChrome { child, profile_dir, ws_url })
 }

@@ -1122,6 +1122,11 @@ fn stale_ref(e: &anyhow::Error) -> bool {
 /// its response starts and for the page to render the data.
 const AFTER_ACTION_QUIET: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// How long a read waits, whatever it has waited before, for what a page
+/// starts after a slow answer that has just come: the quiet window and an
+/// ordinary request.
+const AFTER_SLOW_ANSWER: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// `click --until-gone` with no `--max`: clicks in all, the first included.
 const UNTIL_GONE_MAX: u32 = 50;
 
@@ -4033,10 +4038,21 @@ impl Look {
 }
 
 /// The title (as JSON) and the address in a text tree's first line, and the
-/// lines below it.
+/// lines below it. The title ends at its closing quote, not at the last
+/// space: a `data:` address can hold spaces.
 fn page_head(tree: &str) -> (Option<(&str, &str)>, &str) {
     let (first, rest) = tree.split_once('\n').unwrap_or((tree, ""));
-    match first.strip_prefix("page ").and_then(|p| p.rsplit_once(' ')) {
+    let head = first.strip_prefix("page ").and_then(|line| {
+        let mut escaped = false;
+        let end = line.char_indices().skip(1).find(|&(_, c)| {
+            let closes = c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            closes
+        })?;
+        let (title, address) = line.split_at(end.0 + 1);
+        Some((title, address.strip_prefix(' ')?))
+    });
+    match head {
         Some(head) => (Some(head), rest),
         None => (None, tree),
     }
@@ -4181,6 +4197,9 @@ const QUIET_NOTE: &str = " ms for network quiet";
 /// 3.0 s: GET /api/orders`).
 const STILL_OPEN: &str = "still open after ";
 
+/// How it ends: what the reader can do about it.
+const READ_AGAIN: &str = "if something is missing, `ax` again";
+
 /// What a read gave up waiting for, so that a page without its data is not
 /// taken for the whole answer: the requests still open, at most two named.
 fn still_open_note(open: &[(String, Duration)], page: &str) -> Option<String> {
@@ -4197,11 +4216,7 @@ fn still_open_note(open: &[(String, Duration)], page: &str) -> Option<String> {
     };
     let named: Vec<String> = open.iter().take(2).map(|(target, _)| name(target)).collect();
     let more = if open.len() > 2 { format!(" (+{} more)", open.len() - 2) } else { String::new() };
-    Some(format!(
-        "{STILL_OPEN}{:.1} s: {}{more}; if something is missing, `ax` again",
-        age.as_secs_f64(),
-        named.join(", ")
-    ))
+    Some(format!("{STILL_OPEN}{:.1} s: {}{more}; {READ_AGAIN}", age.as_secs_f64(), named.join(", ")))
 }
 
 /// Whether compact output prints a note: not that a read waited, which is
@@ -5956,6 +5971,7 @@ impl Driver {
                 CRASH_LOOP.as_secs()
             );
         }
+        let mut steps = crate::timing::Steps::of("the relaunch");
         let exe = self.session.executable().to_string();
         // A host that was closing when the browser died can still answer for a
         // moment (joining it gets never-reached refusals), and a fresh
@@ -5982,6 +5998,7 @@ impl Driver {
                 anyhow::bail!("the shared browser is gone and could not be relaunched ({e:#}); this session has ended: run `start` again");
             }
         };
+        steps.ended("the browser");
         new.inherit_settings(&self.session);
         let (mut cookies, mut origins) = (0, 0);
         let mut stale_ms = None;
@@ -5991,6 +6008,7 @@ impl Driver {
             }
             stale_ms = self.crash.storage_at.map(|t| t.elapsed().as_millis() as u64);
         }
+        steps.ended("cookies and localStorage");
         let old = std::mem::replace(&mut self.session, new);
         old.close();
         let tabs = self.crash.tabs.clone();
@@ -6019,6 +6037,7 @@ impl Driver {
             let _ = self.session.select_page(self.crash.active);
         }
         self.crash.recovered_at = Some(Instant::now());
+        steps.ended("the tabs");
         let lost = [
             "back/forward history",
             "scroll positions",
@@ -6105,6 +6124,7 @@ impl Driver {
         // the whole window is for traffic not started yet (a page's
         // data after it loads). A window the session chose holds.
         let mut window = self.session.network_quiet_window();
+        let limit = std::time::Instant::now() + budget;
         let budget = budget.min(NETWORK_QUIET_MAX);
         let after_action = !self.session.network_quiet_chosen() && self.session.action_traffic_seen();
         if after_action {
@@ -6134,6 +6154,14 @@ impl Driver {
             let window = window.min(AFTER_ACTION_QUIET);
             let last = self.session.quiet_or_left(window, budget.saturating_sub(waited), document);
             (quiet, waited) = (last.0, waited + last.1);
+        }
+        // A slow answer of the page's own that has just come: what the page
+        // starts after it gets the time it has after a quick one.
+        if !after_action {
+            let left = limit.saturating_duration_since(std::time::Instant::now());
+            let max = budget.saturating_sub(waited).max(AFTER_SLOW_ANSWER).min(left);
+            let (done, more) = self.session.slow_answer_settled(self.session.network_quiet_window(), max);
+            (quiet, waited) = (quiet && done, waited + more);
         }
         self.waited.set(crate::cdp::Waited { out: !quiet || placeholder, answers });
         let still_open = if self.inner_read { None } else { self.still_open(placeholder) };
@@ -6209,6 +6237,9 @@ impl Driver {
                 anyhow::bail!("{}", tab_closed_message(target));
             }
         }
+        // A tab that nobody sees is drawn meanwhile. Not for a raw protocol
+        // call: a capture of its own may be one that no other may overlap.
+        let _frames = (!matches!(command, Command::Cdp { .. })).then(|| self.session.frames(command.does())).flatten();
         // A navigation an earlier op started (link click, JS redirect) must
         // finish before we read or act on the page — bounded by this op's
         // own timeout, and never fatal: a page that never finishes loading
@@ -6264,7 +6295,8 @@ impl Driver {
         let until = std::time::Instant::now() + budget;
         // Snapshots read what the page shows. What takes the whole page in
         // waits as they do: an audit or a PDF of the placeholder would say
-        // as little as a picture of it.
+        // as little as a picture of it, and its vitals would be those of the
+        // placeholder too.
         let snapshot = matches!(
             command,
             Command::Ax { .. }
@@ -6272,6 +6304,7 @@ impl Driver {
                 | Command::Grep { .. }
                 | Command::A11y { .. }
                 | Command::Pdf { .. }
+                | Command::Vitals {}
         );
         // The browser knows the address and the title itself. Once a command
         // has waited for the next page in vain, they are told at once.
@@ -6412,6 +6445,10 @@ impl Driver {
                 (quiet_waited_ms, still_open) = (quiet_waited_ms + ms, open);
                 result = self.dispatch_said(command);
             }
+        }
+        if let (Command::Vitals {}, Ok(vitals)) = (command, result.as_mut()) {
+            let (again, late) = crate::vitals::late(vitals);
+            still_open = still_open.map(|note| note.replace(READ_AGAIN, again)).or(late);
         }
         self.again.read_of = snapshot.then_some(read_of);
         // A ref the page re-rendered (a list redrawn, a button replaced
@@ -7143,16 +7180,7 @@ impl Driver {
                 if s.is_lightpanda() {
                     anyhow::bail!("vitals: the lightpanda engine paints nothing, so it has no web vitals to measure");
                 }
-                // Looked at from here, not by a timer in the page: a page
-                // can have a clock of its own (`clock`, a test's fake one).
-                let asked = std::time::Instant::now();
-                loop {
-                    let v: Value = s.evaluate(crate::vitals::JS).map_err(|e| e.context("vitals"))?;
-                    if !crate::vitals::painting(&v) || asked.elapsed() >= crate::vitals::PAINT_WAIT {
-                        return Ok(crate::vitals::finish(v));
-                    }
-                    std::thread::sleep(crate::vitals::PAINT_LOOK);
-                }
+                crate::vitals::read(|js| s.evaluate::<Value>(js), || s.pictures()).map_err(|e| e.context("vitals"))
             }
             Command::Ax { max_depth, all, format, limit, refs, scope, timeout_ms, full_text } => {
                 let json_format = match format.as_deref() {
@@ -8103,6 +8131,19 @@ impl Command {
                 | Command::Eval { .. }
                 | Command::Dialog { .. }
         )
+    }
+
+    /// What it does to the page, for the frames of a tab that nobody sees.
+    fn does(&self) -> crate::cdp::Does {
+        match self {
+            Command::Hover { .. } | Command::Mouse { .. } | Command::Drag { .. } | Command::Scroll { .. } => {
+                crate::cdp::Does::Moves
+            }
+            // Its result shows only once the page is drawn again.
+            Command::Set { .. } | Command::Clock { .. } => crate::cdp::Does::Acts,
+            _ if self.steers() => crate::cdp::Does::Acts,
+            _ => crate::cdp::Does::Reads,
+        }
     }
 
     /// The agent steers the session: it acts on a page, navigates, or
@@ -10968,6 +11009,10 @@ mod tests {
             page_head(tree),
             (Some(("\"Sign in to \\\"A\\\"\"", "http://x.test/a?b=1#c")), "- heading \"page a b\"\n")
         );
+        // A `data:` address can hold spaces and quotes, a title a backslash.
+        let own = "page \"C:\\\\\" data:text/html,<p id=\"a b\">Hi there</p>\n- paragraph: Hi there";
+        let address = "data:text/html,<p id=\"a b\">Hi there</p>";
+        assert_eq!(page_head(own), (Some(("\"C:\\\\\"", address)), "- paragraph: Hi there"));
         for part in ["- heading \"page a b\"\n- link \"x\"", "", "page"] {
             assert_eq!(page_head(part), (None, part));
         }
