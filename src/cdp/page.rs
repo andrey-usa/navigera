@@ -1505,6 +1505,30 @@ static SHOWS_PLACEHOLDER: std::sync::LazyLock<String> = std::sync::LazyLock::new
 /// that answer replaces (see [`Page::placeholder_wait`]).
 const PLACEHOLDER_DRAW: Duration = Duration::from_millis(100);
 
+/// The time a wait must not count: a machine that is slow or stands still
+/// between two looks holds up the browser as well, and by the clock a short
+/// wait would be over before the browser could say anything. A look counts
+/// for [`Unseen::LOOK`] at most.
+struct Unseen {
+    time: Duration,
+    looked: Instant,
+}
+
+impl Unseen {
+    const LOOK: Duration = Duration::from_millis(20);
+
+    fn from(now: Instant) -> Self {
+        Unseen { time: Duration::ZERO, looked: now }
+    }
+
+    /// A look at `now`: the time not to count, in all.
+    fn look(&mut self, now: Instant) -> Duration {
+        self.time += now.duration_since(self.looked).saturating_sub(Self::LOOK);
+        self.looked = now;
+        self.time
+    }
+}
+
 /// The settle proof's minimum span after the last response (see
 /// [`Page::action_settle_wait`]): half the window.
 fn settle_floor(quiet: Duration) -> Duration {
@@ -5675,10 +5699,7 @@ impl Page {
             quiet_from = if open() { None } else { quiet_from.or_else(|| Some(Instant::now())) };
             if !self.shows_placeholder() {
                 // Drawn as the response began: its end follows.
-                let end = Instant::now() + PLACEHOLDER_DRAW;
-                while self.shared.arriving(&self.session_id) && Instant::now() < end {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                self.wait_a_moment(|| self.shared.arriving(&self.session_id));
                 return (false, started.elapsed());
             }
             if quiet_from.is_some_and(|t| t.elapsed() >= PLACEHOLDER_DRAW) {
@@ -5729,8 +5750,10 @@ impl Page {
     /// to come, and how long it took: zero when there was no such answer.
     pub fn slow_answer_settled(&self, quiet: Duration, max: Duration) -> (bool, Duration) {
         let started = Instant::now();
-        while self.shared.slow_answer_goes_on(&self.session_id, quiet) {
-            if started.elapsed() >= max {
+        let mut unseen = Unseen::from(started);
+        // The page's next request comes that much later too.
+        while self.shared.slow_answer_goes_on(&self.session_id, quiet + unseen.look(Instant::now())) {
+            if started.elapsed() >= max + unseen.time {
                 return (false, started.elapsed());
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -5747,11 +5770,27 @@ impl Page {
     /// the request was answered can be a moment behind. Waits for it, up to
     /// 100 ms.
     pub fn wait_answered(&self) {
-        let until = Instant::now() + Duration::from_millis(100);
-        while Instant::now() < until
-            && !self.shared.given_up(&self.session_id, false, Waited::default(), false).is_empty()
-        {
+        self.wait_a_moment(|| !self.shared.given_up(&self.session_id, false, Waited::default(), false).is_empty());
+    }
+
+    /// Waits while `open`, for [`PLACEHOLDER_DRAW`] at most, not counting the
+    /// time that everything stood still ([`Unseen`]). Each look asks the page
+    /// something: what the browser had to say before is here with the answer.
+    fn wait_a_moment(&self, open: impl Fn() -> bool) {
+        let started = Instant::now();
+        let mut unseen = Unseen::from(started);
+        while open() && started.elapsed() < PLACEHOLDER_DRAW + unseen.look(Instant::now()) {
             std::thread::sleep(Duration::from_millis(5));
+            let nothing = json!({ "expression": "0", "returnByValue": true });
+            let ask = self.client.send_harmless(
+                "Runtime.evaluate",
+                nothing,
+                Some(&self.session_id),
+                Duration::from_millis(500),
+            );
+            if self.block_on(ask).is_err() {
+                return;
+            }
         }
     }
 
@@ -12167,6 +12206,16 @@ mod tests {
         assert_eq!(ops_text(json!([{ "k": "r", "f": [text, text] }]), &[5]), Err("fewer nodes than facts"));
         assert_eq!(ops_text(json!([{ "k": "r", "f": [] }]), &[5]), Err("facts"));
         assert_eq!(ops_text(json!([{ "k": "x" }]), &[5]), Err("op"));
+    }
+
+    #[test]
+    fn a_wait_does_not_count_the_time_nobody_looked() {
+        let started = Instant::now();
+        let at = |ms| started + Duration::from_millis(ms);
+        let mut unseen = Unseen::from(started);
+        assert_eq!([5, 11, 31].map(|ms| unseen.look(at(ms)).as_millis()), [0, 0, 0]);
+        // It stood still from 31 to 331, then each look took 50 ms.
+        assert_eq!([331, 381, 431].map(|ms| unseen.look(at(ms)).as_millis()), [280, 310, 340]);
     }
 
     /// On a machine that stands still, one look after it is not the end: the

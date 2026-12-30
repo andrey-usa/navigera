@@ -93,12 +93,19 @@ const LOOK_COUNTS: Duration = Duration::from_millis(32);
 /// page can have a clock of its own (`clock`, a test's fake one). `pictures`
 /// are the addresses that the page is loading a picture from: a page knows
 /// the state of its `<img>`s only, not that of a background.
-pub fn read<E>(
+pub fn read<E>(evaluate: impl FnMut(&str) -> Result<Value, E>, pictures: impl Fn() -> Vec<String>) -> Result<Value, E> {
+    let asked = Instant::now();
+    read_by(evaluate, pictures, || asked.elapsed(), std::thread::sleep)
+}
+
+/// [`read`] with a clock, the time since it was asked, and a way to `pause`.
+fn read_by<E>(
     mut evaluate: impl FnMut(&str) -> Result<Value, E>,
     pictures: impl Fn() -> Vec<String>,
+    clock: impl Fn() -> Duration,
+    pause: impl Fn(Duration),
 ) -> Result<Value, E> {
-    let asked = Instant::now();
-    let (mut waited, mut looked, mut was) = (Duration::ZERO, asked, None);
+    let (mut waited, mut looked, mut was) = (Duration::ZERO, Duration::ZERO, None);
     // A picture that only [`SHOWN`] sees, until it is the largest.
     let mut other: Option<String> = None;
     // The `lcp` while a font was on its way, until its text is drawn.
@@ -126,13 +133,13 @@ pub fn read<E>(
                 coming = Some(Coming::Drawing);
             }
         }
-        let now = Instant::now();
-        waited = if coming == was { waited + now.duration_since(looked).min(LOOK_COUNTS) } else { Duration::ZERO };
+        let now = clock();
+        waited = if coming == was { waited + (now - looked).min(LOOK_COUNTS) } else { Duration::ZERO };
         (looked, was) = (now, coming);
-        if coming.is_none_or(|c| waited >= c.at_most()) || asked.elapsed() >= MOST {
+        if coming.is_none_or(|c| waited >= c.at_most()) || now >= MOST {
             return Ok(finish(v));
         }
-        std::thread::sleep(LOOK);
+        pause(LOOK);
     }
 }
 
@@ -399,16 +406,18 @@ mod tests {
         read_slow_looks(looks, pictures, |_| 0)
     }
 
-    /// The same, where the look number n takes `slow(n)` ms.
+    /// The same, where the look number n takes `slow(n)` ms, on a clock of
+    /// its own: the machine that runs the test can be slow too.
     fn read_slow_looks(looks: &[Value], pictures: &[&[&str]], slow: impl Fn(usize) -> u64) -> (Value, usize) {
         let (at, asked) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let clock = std::cell::Cell::new(Duration::ZERO);
         let look = |js: &str| {
             if js != JS {
                 let shown = js.contains("http://x.test/pic").then_some("http://x.test/pic");
                 return Ok::<_, ()>(json!(shown));
             }
             at.set(at.get() + 1);
-            std::thread::sleep(Duration::from_millis(slow(at.get())));
+            clock.set(clock.get() + Duration::from_millis(slow(at.get())));
             Ok(looks[(at.get() - 1).min(looks.len() - 1)].clone())
         };
         let urls = || {
@@ -418,7 +427,8 @@ mod tests {
                 .map(|urls| urls.iter().map(|url| url.to_string()).collect())
                 .unwrap_or_default()
         };
-        (read(look, urls).unwrap(), at.get())
+        let read = read_by(look, urls, || clock.get(), |pause| clock.set(clock.get() + pause));
+        (read.unwrap(), at.get())
     }
 
     #[test]
@@ -454,9 +464,8 @@ mod tests {
     fn the_wait_ends_on_a_page_that_never_stands_still() {
         let looks: Vec<Value> =
             (0..1000).map(|n| json!({"lcp": 20.0, "coming": (["picture", "frame"][n % 2]), "picture": "a"})).collect();
-        let asked = Instant::now();
-        read_looks(&looks, &[]);
-        assert!(asked.elapsed() >= MOST && asked.elapsed() < MOST + Duration::from_secs(5), "{:?}", asked.elapsed());
+        // Three seconds of looks, 16 ms apart.
+        assert_eq!(read_looks(&looks, &[]).1, 189);
     }
 
     #[test]
