@@ -4,6 +4,11 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+### Fixed
+
+- With Firefox 162.0, and several versions before it, on Windows a command could get no answer for 20 to 50 seconds, or fail, when other programs used the disk while Firefox started. It wrote a cache for its next start and did nothing else until that was done ([Mozilla's bug 2095840](https://bugzilla.mozilla.org/show_bug.cgi?id=2095840)). The profile navigera gives it has no next start, so it writes none now. That also makes each start of Firefox shorter, on every system.
+- When Firefox takes over five seconds to start, the session's log says which step took the time, as it does for Chrome.
+
 ## [0.23.6] - 2026-12-30
 
 A tab behind another one, or in a minimized window, now works like one in front. `vitals` waits for what the page is still loading.
