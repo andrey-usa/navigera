@@ -4033,10 +4033,21 @@ impl Look {
 }
 
 /// The title (as JSON) and the address in a text tree's first line, and the
-/// lines below it.
+/// lines below it. The title ends at its closing quote, not at the last
+/// space: a `data:` address can hold spaces.
 fn page_head(tree: &str) -> (Option<(&str, &str)>, &str) {
     let (first, rest) = tree.split_once('\n').unwrap_or((tree, ""));
-    match first.strip_prefix("page ").and_then(|p| p.rsplit_once(' ')) {
+    let head = first.strip_prefix("page ").and_then(|line| {
+        let mut escaped = false;
+        let end = line.char_indices().skip(1).find(|&(_, c)| {
+            let closes = c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            closes
+        })?;
+        let (title, address) = line.split_at(end.0 + 1);
+        Some((title, address.strip_prefix(' ')?))
+    });
+    match head {
         Some(head) => (Some(head), rest),
         None => (None, tree),
     }
@@ -10988,6 +10999,10 @@ mod tests {
             page_head(tree),
             (Some(("\"Sign in to \\\"A\\\"\"", "http://x.test/a?b=1#c")), "- heading \"page a b\"\n")
         );
+        // A `data:` address can hold spaces and quotes, a title a backslash.
+        let own = "page \"C:\\\\\" data:text/html,<p id=\"a b\">Hi there</p>\n- paragraph: Hi there";
+        let address = "data:text/html,<p id=\"a b\">Hi there</p>";
+        assert_eq!(page_head(own), (Some(("\"C:\\\\\"", address)), "- paragraph: Hi there"));
         for part in ["- heading \"page a b\"\n- link \"x\"", "", "page"] {
             assert_eq!(page_head(part), (None, part));
         }
