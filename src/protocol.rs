@@ -4197,6 +4197,9 @@ const QUIET_NOTE: &str = " ms for network quiet";
 /// 3.0 s: GET /api/orders`).
 const STILL_OPEN: &str = "still open after ";
 
+/// How it ends: what the reader can do about it.
+const READ_AGAIN: &str = "if something is missing, `ax` again";
+
 /// What a read gave up waiting for, so that a page without its data is not
 /// taken for the whole answer: the requests still open, at most two named.
 fn still_open_note(open: &[(String, Duration)], page: &str) -> Option<String> {
@@ -4213,11 +4216,7 @@ fn still_open_note(open: &[(String, Duration)], page: &str) -> Option<String> {
     };
     let named: Vec<String> = open.iter().take(2).map(|(target, _)| name(target)).collect();
     let more = if open.len() > 2 { format!(" (+{} more)", open.len() - 2) } else { String::new() };
-    Some(format!(
-        "{STILL_OPEN}{:.1} s: {}{more}; if something is missing, `ax` again",
-        age.as_secs_f64(),
-        named.join(", ")
-    ))
+    Some(format!("{STILL_OPEN}{:.1} s: {}{more}; {READ_AGAIN}", age.as_secs_f64(), named.join(", ")))
 }
 
 /// Whether compact output prints a note: not that a read waited, which is
@@ -6296,7 +6295,8 @@ impl Driver {
         let until = std::time::Instant::now() + budget;
         // Snapshots read what the page shows. What takes the whole page in
         // waits as they do: an audit or a PDF of the placeholder would say
-        // as little as a picture of it.
+        // as little as a picture of it, and its vitals would be those of the
+        // placeholder too.
         let snapshot = matches!(
             command,
             Command::Ax { .. }
@@ -6304,6 +6304,7 @@ impl Driver {
                 | Command::Grep { .. }
                 | Command::A11y { .. }
                 | Command::Pdf { .. }
+                | Command::Vitals {}
         );
         // The browser knows the address and the title itself. Once a command
         // has waited for the next page in vain, they are told at once.
@@ -6444,6 +6445,10 @@ impl Driver {
                 (quiet_waited_ms, still_open) = (quiet_waited_ms + ms, open);
                 result = self.dispatch_said(command);
             }
+        }
+        if let (Command::Vitals {}, Ok(vitals)) = (command, result.as_mut()) {
+            let (again, late) = crate::vitals::late(vitals);
+            still_open = still_open.map(|note| note.replace(READ_AGAIN, again)).or(late);
         }
         self.again.read_of = snapshot.then_some(read_of);
         // A ref the page re-rendered (a list redrawn, a button replaced
@@ -7175,16 +7180,7 @@ impl Driver {
                 if s.is_lightpanda() {
                     anyhow::bail!("vitals: the lightpanda engine paints nothing, so it has no web vitals to measure");
                 }
-                // Looked at from here, not by a timer in the page: a page
-                // can have a clock of its own (`clock`, a test's fake one).
-                let asked = std::time::Instant::now();
-                loop {
-                    let v: Value = s.evaluate(crate::vitals::JS).map_err(|e| e.context("vitals"))?;
-                    if !crate::vitals::painting(&v) || asked.elapsed() >= crate::vitals::PAINT_WAIT {
-                        return Ok(crate::vitals::finish(v));
-                    }
-                    std::thread::sleep(crate::vitals::PAINT_LOOK);
-                }
+                crate::vitals::read(|js| s.evaluate::<Value>(js), || s.pictures()).map_err(|e| e.context("vitals"))
             }
             Command::Ax { max_depth, all, format, limit, refs, scope, timeout_ms, full_text } => {
                 let json_format = match format.as_deref() {

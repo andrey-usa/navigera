@@ -745,12 +745,68 @@ fn vitals_wait_for_the_first_paint() {
         a.ok(&["goto", late]);
         let v = a.ok(&["vitals"]);
         assert!(v["fcp"].is_number() && v["lcp"].is_number() && v["lcp_element"] == "#t", "[{engine}] {v}");
-        assert!(v["rating"]["fcp"].is_string() && v.get("painting").is_none(), "[{engine}] {v}");
+        assert!(v["rating"]["fcp"].is_string() && v.get("coming").is_none(), "[{engine}] {v}");
         a.ok(&["goto", "data:text/html,<title>empty</title>"]);
         let asked = std::time::Instant::now();
         let v = a.ok(&["vitals"]);
-        assert!(v["fcp"].is_null() && v["lcp"].is_null() && v.get("painting").is_none(), "[{engine}] {v}");
+        assert!(v["fcp"].is_null() && v["lcp"].is_null() && v.get("coming").is_none(), "[{engine}] {v}");
         assert!(asked.elapsed() < std::time::Duration::from_secs(5), "[{engine}] took {:?}", asked.elapsed());
+    }
+}
+
+/// `load` comes a frame or two before the browser has drawn the last picture,
+/// and before what the page's own requests bring: right after `goto`, `vitals`
+/// named the first line of such a page, and an `lcp` of 20 ms. It waits for
+/// what is on its way, and says so when that takes too long.
+#[test]
+fn vitals_wait_for_what_is_still_to_come() {
+    let Some(site) = edge_site() else { return };
+    for (engine, bin) in engines() {
+        if engine == "lightpanda" {
+            continue;
+        }
+        let a = Agent::new("vitals-late", engine, bin);
+        let shadow = format!("{}/picture?ms=400", site.base);
+        for (kind, largest) in [
+            ("html", "#pic"),
+            ("data", "#head"),
+            ("script", "#pic"),
+            ("background", "#pic"),
+            ("shadow", &shadow),
+            ("svg", "#pic"),
+            ("redirect", "#pic"),
+            ("before", "#big"),
+            ("font", "#head"),
+        ] {
+            a.ok(&["goto", &format!("{}/largest-late?kind={kind}", site.base)]);
+            let v = a.ok(&["vitals"]);
+            assert!(v["lcp"].as_f64().is_some_and(|ms| ms >= 400.0), "[{engine}] {kind}: {v}");
+            assert_eq!(v["lcp_element"], largest, "[{engine}] {kind}: {v}");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let later = a.ok(&["vitals"]);
+            assert_eq!((&v["lcp"], &v["cls"]), (&later["lcp"], &later["cls"]), "[{engine}] {kind}");
+        }
+        // An icon can't be the largest thing, nor can the next picture of a
+        // camera: no wait for those, and nothing to say.
+        for kind in ["icon", "camera"] {
+            a.ok(&["goto", &format!("{}/largest-late?kind={kind}", site.base)]);
+            a.ok(&["wait", "--ms", "300"]);
+            for _ in 0..3 {
+                let r = a.response(&["vitals"]);
+                assert!(!r["notes"].to_string().contains("still"), "[{engine}] {kind}: {r}");
+            }
+        }
+        a.ok(&["goto", &format!("{}/largest-late?kind=never", site.base)]);
+        let r = a.response(&["vitals"]);
+        assert!(r["notes"].to_string().contains("/picture?ms=9000; `lcp` and `cls` can still grow"), "[{engine}] {r}");
+        assert_eq!((&r["result"]["picture"], &r["result"]["coming"]), (&Value::Null, &Value::Null), "[{engine}] {r}");
+        // After a click the browser adds no `lcp`: what is there is final.
+        a.ok(&["goto", &format!("{}/largest-late?kind=click", site.base)]);
+        a.ok(&["vitals"]);
+        a.ok(&["click", "#more"]);
+        let r = a.response(&["vitals"]);
+        assert!(r["notes"].to_string().contains("/picture?ms=9000; `cls` can still grow"), "[{engine}] {r}");
+        assert_eq!(r["result"]["settled"], Value::Null, "[{engine}] {r}");
     }
 }
 

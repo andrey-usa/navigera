@@ -158,7 +158,9 @@ $ navigera -s shop --pretty vitals
 
 `lcp_element` and its like name the element to look at. `inp` needs clicks first, and the browser keeps only answers slower than 104 ms, so `null` there is good news.
 
-If the page has shown nothing yet, `vitals` waits for it, up to a second. `fcp` and `lcp` are `null` on a page that stays empty, and in a tab in the background.
+`vitals` waits for the page's data, and then for the pictures in view and the fonts, up to three seconds each. If something takes longer, a note names it, because `lcp` and `cls` can still grow. After the first click or key, only `cls` can.
+
+`fcp` and `lcp` are `null` on a page that stays empty, and in a tab in the background.
 
 To see a phone's numbers, run `set cpu 4` and `set network fast-3g` before you open the page.
 

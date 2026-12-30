@@ -14,6 +14,7 @@ A tab behind another one, or in a minimized window, now works like one in front.
 
 - In a tab that nobody sees, `hover` and `mouse move` took five seconds, and whatever a page does with its next frame never came: pictures that load as you scroll to them, the end of a fade, a counter that a click starts. All of it works there now, about as fast as in front, and the page still sees that it is hidden.
 - `screenshot` of an element or of the full page often got no answer in such a tab. It takes about 0.07 seconds now, like a plain `screenshot`, which took 0.43.
+- `vitals` right after `goto` measured too early. On a page whose largest picture took 1.5 seconds it said `"lcp": 20`, that of the line of text above it. It waits for the page's data, and then for its pictures and fonts, up to three seconds each. A note names what is still on its way.
 - A list that a page loads in two parts was read half when its first answer took over a second. `ax` waits for the second part now, as it always did after a quicker answer.
 - On a `data:` page with a space in its address, each action read the page twice.
 

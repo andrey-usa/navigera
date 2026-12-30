@@ -4226,6 +4226,11 @@ impl BrowserSession {
         self.active_tab().slow_answer_settled(quiet, max)
     }
 
+    /// [`cdp::Page::pictures`] on the active tab.
+    pub fn pictures(&self) -> Vec<String> {
+        self.active_tab().pictures()
+    }
+
     /// [`cdp::Page::wait_answered`] on the active tab.
     pub fn wait_answered(&self) {
         self.active_tab().wait_answered();

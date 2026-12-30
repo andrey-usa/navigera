@@ -357,6 +357,8 @@ pub struct NetState {
     /// this page: one that answers slowly again and again is polled.
     slow_half: Option<Half>,
     slow_halves: HashSet<String>,
+    /// The pictures on their way, by request id (see [`Shared::pictures`]).
+    pictures: HashMap<String, String>,
     /// Background requests in flight, by request id. No wait holds on them,
     /// but a cover over the page may be a loading overlay waiting on one
     /// (see [`Shared::fetching`]), and so may a placeholder (see
@@ -495,6 +497,7 @@ impl NetState {
         self.slow_ended = None;
         self.slow_half = None;
         self.slow_halves.clear();
+        self.pictures.clear();
         self.starts.clear();
         self.synced = None;
         self.synced_seq = None;
@@ -1836,6 +1839,12 @@ impl Shared {
         self.net.lock().unwrap().get(session_id).is_some_and(|state| state.slow_answer_goes_on(quiet))
     }
 
+    /// The addresses of the pictures that a tab is loading, whatever shows
+    /// them: an `<img>`, a style's background, a video's poster, or nothing.
+    pub fn pictures(&self, session_id: &str) -> Vec<String> {
+        self.net.lock().unwrap().get(session_id).map(|n| n.pictures.values().cloned().collect()).unwrap_or_default()
+    }
+
     /// The requests a read has given up on: (method and URL without the
     /// query, how long it has been open), oldest first, several to one URL
     /// as one. `waited` is how its wait for them ended.
@@ -2514,6 +2523,17 @@ fn note_network(shared: &Shared, method: &str, params: &Value, session: &str) {
     match method {
         "Network.requestWillBeSent" => {
             let kind = params.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "Image" && !session.is_empty() {
+                let text = |at: &str| params.pointer(at).and_then(Value::as_str);
+                let (Some(id), Some(url)) = (text("/requestId"), text("/request/url")) else { return };
+                if url.starts_with("http") {
+                    let mut net = shared.net.lock().unwrap();
+                    // After a redirect the page's address for it stays the first.
+                    let state = net.entry(session.to_string()).or_default();
+                    state.pictures.entry(id.to_string()).or_insert_with(|| url.to_string());
+                }
+                return;
+            }
             if session.is_empty() || !matches!(kind, "XHR" | "Fetch") {
                 return;
             }
@@ -2601,6 +2621,7 @@ fn note_network(shared: &Shared, method: &str, params: &Value, session: &str) {
                 let mut net = shared.net.lock().unwrap();
                 if let Some(state) = net.get_mut(session) {
                     let whole = method == "Network.loadingFinished";
+                    state.pictures.remove(id);
                     if let Some(sent) = state.background_pending.remove(id) {
                         state.ended(sent, false, whole);
                     }

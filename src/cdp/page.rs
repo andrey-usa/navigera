@@ -5711,6 +5711,11 @@ impl Page {
         (true, started.elapsed())
     }
 
+    /// See [`Shared::pictures`].
+    pub fn pictures(&self) -> Vec<String> {
+        self.shared.pictures(&self.session_id)
+    }
+
     /// For a page that shows now what it was loading: the browser's word that
     /// the request was answered can be a moment behind. Waits for it, up to
     /// 100 ms.

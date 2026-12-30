@@ -9,6 +9,8 @@ Prints `LISTENING http://127.0.0.1:<port> <other-port>` once both are up.
 """
 import http.server
 import json
+import random
+import struct
 import sys
 import threading
 import time
@@ -17,6 +19,39 @@ import urllib.parse
 from local_server import Server
 
 OTHER = {"port": 0}
+
+def picture(width=600, height=400):
+    """A picture with something on every pixel: the browser leaves plain ones
+    out of its largest contentful paint."""
+    pixels = random.Random(1).randbytes(width * height * 3)
+    head = struct.pack("<2sIIIIiiHHIIiiII", b"BM", 54 + len(pixels), 0, 54, 40, width, height, 1, 24, 0, len(pixels), 0, 0, 0, 0)
+    return head + pixels
+
+def largest_late(kind):
+    """A line of text at once, and the largest thing on the page later: a
+    picture in the HTML, a heading that comes with a request, a picture that a
+    script puts in after one, and one that doesn't come (or only an icon); a
+    background, and a camera that shows picture after picture. Then what the
+    page's own list of pictures lacks: one in a shadow root, in an SVG, behind a
+    redirect, in front of an element's text. A font holds its text back, and a
+    click asks for a picture after the browser closed its list."""
+    put = "fetch('/slow?ms=400').then((r) => r.text()).then(() => { big.innerHTML = %s; });"
+    box = "width:600px;height:400px;background:url(%s?ms=400)"
+    return "<!doctype html><title>late</title><p>Loading…</p><div id=big>" + {
+        "html": "<img id=pic src='/picture?ms=400' width=600 height=400></div>",
+        "data": "</div><script>" + put % "'<h1 id=head style=\"font-size:80px\">The heading</h1>'" + "</script>",
+        "script": "</div><script>" + put % "'<img id=pic src=\"/picture?ms=400\" width=600 height=400>'" + "</script>",
+        "icon": "</div><style>.dot { width: 2px; height: 2px }</style><script>onload = () => { big.innerHTML = '<img src=\"/picture?ms=9000\" width=9 height=9><img src=\"/picture?ms=9001\" class=dot>'; };</script>",
+        "background": "</div><script>onload = () => { big.innerHTML = '<div id=pic style=\"width:600px;height:400px;background:url(/picture?ms=400)\"></div>'; };</script>",
+        "shadow": "</div><script>onload = () => { big.attachShadow({ mode: 'open' }).innerHTML = '<img src=\"/picture?ms=400\">'; };</script>",
+        "svg": "</div><script>onload = () => { big.innerHTML = '<svg width=600 height=400><image id=pic href=\"/picture?ms=400\" width=600 height=400 /></svg>'; };</script>",
+        "redirect": "</div><script>onload = () => { big.innerHTML = '<div id=pic style=\"" + box % "/moved" + "\"></div>'; };</script>",
+        "before": "</div><style>.on::before { content: ''; display: block; " + box % "/picture" + " }</style><script>onload = () => { big.className = 'on'; };</script>",
+        "font": "</div><style>@font-face { font-family: Late; src: url(/slow?ms=400) }</style><script>onload = () => { big.innerHTML = '<h1 id=head style=\"font:80px Late\">The heading</h1>'; };</script>",
+        "click": "</div><button id=more onclick=\"big.innerHTML = '<img src=/picture?ms=9000 width=600 height=400>'\">More</button>",
+        "camera": "<img id=cam></div><script>onload = () => { let n = 0; cam.onload = () => { cam.src = '/picture?ms=100&n=' + n++; }; cam.src = '/picture?ms=0'; };</script>",
+        "never": "</div><script>onload = () => { big.innerHTML = '<img src=\"/picture?ms=9000\" width=600 height=400>'; };</script>",
+    }[kind]
 
 def shadow_rows(row):
     """100 rows of `row` ({i}: the row's number), a card after every 25th."""
@@ -210,6 +245,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if url.path == "/moved":
+            self.send_response(302)
+            self.send_header("Location", "/picture?" + url.query)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if url.path == "/picture":
+            time.sleep(int(query.get("ms", ["0"])[0]) / 1000)
+            body = picture()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/bmp")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if url.path == "/status":
             # A document that is not the page asked for: the server's error
             # page (?code=), or a bot challenge as its service answers one
@@ -238,6 +288,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if url.path == "/slow":
             time.sleep(int(query.get("ms", ["1000"])[0]) / 1000)
             body = b"<!doctype html><title>slow</title><h1>slow page</h1>"
+        elif url.path == "/largest-late":
+            body = largest_late(query["kind"][0]).encode()
         elif url.path in PAGES:
             body = PAGES[url.path].replace("{other}", str(OTHER["port"])).encode()
         else:
