@@ -5956,6 +5956,7 @@ impl Driver {
                 CRASH_LOOP.as_secs()
             );
         }
+        let mut steps = crate::timing::Steps::of("the relaunch");
         let exe = self.session.executable().to_string();
         // A host that was closing when the browser died can still answer for a
         // moment (joining it gets never-reached refusals), and a fresh
@@ -5982,6 +5983,7 @@ impl Driver {
                 anyhow::bail!("the shared browser is gone and could not be relaunched ({e:#}); this session has ended: run `start` again");
             }
         };
+        steps.ended("the browser");
         new.inherit_settings(&self.session);
         let (mut cookies, mut origins) = (0, 0);
         let mut stale_ms = None;
@@ -5991,6 +5993,7 @@ impl Driver {
             }
             stale_ms = self.crash.storage_at.map(|t| t.elapsed().as_millis() as u64);
         }
+        steps.ended("cookies and localStorage");
         let old = std::mem::replace(&mut self.session, new);
         old.close();
         let tabs = self.crash.tabs.clone();
@@ -6019,6 +6022,7 @@ impl Driver {
             let _ = self.session.select_page(self.crash.active);
         }
         self.crash.recovered_at = Some(Instant::now());
+        steps.ended("the tabs");
         let lost = [
             "back/forward history",
             "scroll positions",

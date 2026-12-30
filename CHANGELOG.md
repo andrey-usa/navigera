@@ -6,6 +6,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 A tab behind another one, or in a minimized window, now works like one in front.
 
+### Added
+
+- When a browser takes over five seconds to start, or to come back after a crash, the session's log says which step took the time.
+
 ### Fixed
 
 - In a tab that nobody sees, `hover` and `mouse move` took five seconds, and whatever a page does with its next frame never came: pictures that load as you scroll to them, the end of a fade, a counter that a click starts. All of it works there now, about as fast as in front, and the page still sees that it is hidden.

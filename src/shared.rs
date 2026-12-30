@@ -234,6 +234,13 @@ pub fn connect(spec: &Spec) -> Result<(Stream, Lease, PathBuf)> {
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
+            if started.elapsed() >= crate::timing::SLOW {
+                eprintln!(
+                    "navigera: the shared browser was there after {} ms; it says:\n{}",
+                    started.elapsed().as_millis(),
+                    crate::session::log_tail(&log, 5)
+                );
+            }
             return Ok((stream, lease, socket));
         }
         if let Ok(Some(status)) = child.try_wait() {

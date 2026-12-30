@@ -251,13 +251,15 @@ impl Browser {
             let _ = browser.shared.engine.set(chromium_name(&opts.exe));
             return Ok(browser);
         }
+        let mut steps = crate::timing::Steps::of("the browser's start");
         let LaunchedChrome { child, profile_dir, ws_url } =
-            transport::launch_chrome(&opts.exe, opts.headless, &opts.chrome_flags, opts.debugging_port)
+            transport::launch_chrome(&opts.exe, opts.headless, &opts.chrome_flags, opts.debugging_port, &mut steps)
                 .context("launch chrome")?;
         crate::timing::record("devtools_url", started);
         let connect_started = std::time::Instant::now();
         let client = handle.block_on(CdpClient::connect(&ws_url)).context("connect to the browser")?;
         crate::timing::record("ws_connect", connect_started);
+        steps.ended("the connection");
         let browser = Self::finish(handle, client, Some(child), Some(profile_dir), ws_url);
         let _ = browser.shared.engine.set(chromium_name(&opts.exe));
         Ok(browser)

@@ -478,11 +478,13 @@ fn a_killed_shared_browser_is_relaunched_and_sessions_carry_on() {
     let relaunch = |r: &Value| r["recovered"]["ms"].clone();
     assert!(
         took < Duration::from_secs(15),
-        "recovery took {took:?}: a {ta}, its recovery {} ms; b {tb}, its recovery {} ms\na: {}\nb: {}",
+        "recovery took {took:?}: a {ta}, its recovery {} ms; b {tb}, its recovery {} ms\na: {}\nb: {}\na's {}\nb's {}",
         relaunch(&ra.1),
         relaunch(&rb.1),
         ra.1,
-        rb.1
+        rb.1,
+        a.log_tail(20),
+        b.log_tail(20)
     );
     for (name, (success, r)) in [("a", ra), ("b", rb)] {
         assert!(success && r["ok"] == true, "{name}: {r}");
