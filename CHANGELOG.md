@@ -4,7 +4,9 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
-A tab behind another one, or in a minimized window, now works like one in front.
+## [0.23.6] - 2026-12-30
+
+A tab behind another one, or in a minimized window, now works like one in front. `vitals` waits for what the page is still loading.
 
 ### Added
 
@@ -830,6 +832,7 @@ The first public release.
 - `serve` takes commands from a program, and the skill explains navigera to an agent.
 - For Linux, macOS and Windows, from GitHub, npm, PyPI, crates.io, Homebrew and Scoop.
 
+[0.23.6]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.6
 [0.23.5]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.5
 [0.23.4]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.4
 [0.23.3]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.3
