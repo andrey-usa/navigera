@@ -3581,6 +3581,28 @@ fn a_short_quiet_window_reads_a_chained_list_early() {
     let _ = (std::fs::remove_file(&gap400), std::fs::remove_file(&gap1000));
 }
 
+/// The same list when its first answer takes over a second, past which a
+/// request of the page's own may be a long poll: a read right after `goto`,
+/// and one after the first half came, have both halves.
+#[test]
+fn a_chained_list_is_read_whole_after_a_slow_first_answer() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("slow-chain", &[]);
+    let steps = std::env::temp_dir().join(format!("nv-slow-chain-{}.txt", std::process::id()));
+    // Each page twice: what the first visit taught of the address (its second
+    // answer was quick) must not end the wait on the next one. With no gap
+    // the second request looks like a long poll's next.
+    for (gap, between) in [(300, ""), (300, "wait --ms 1400\n"), (300, ""), (0, ""), (0, "wait --ms 1400\n")] {
+        let page = format!("{}/two-fetch?first=1300&gap={gap}", site.url);
+        std::fs::write(&steps, format!("goto {page}\n{between}ax\n")).unwrap();
+        let r = s.ok(&["batch", &steps.display().to_string()]);
+        let tree = r["results"].as_array().into_iter().flatten().find(|v| v["do"] == "ax").cloned().unwrap_or_default();
+        let whole = tree.to_string().contains("Alpha") && tree.to_string().contains("Beta");
+        assert!(whole, "gap {gap}, {between:?}: {r}, {}", s.ok(&["eval", "JSON.stringify(window.__t)"]));
+    }
+    let _ = std::fs::remove_file(&steps);
+}
+
 /// `check` on a controlled checkbox (the click's default is cancelled and the
 /// app commits the state later, as a React onChange re-render does) succeeds
 /// once the state lands, not only when it is already there as the click

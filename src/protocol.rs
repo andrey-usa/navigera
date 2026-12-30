@@ -1122,6 +1122,11 @@ fn stale_ref(e: &anyhow::Error) -> bool {
 /// its response starts and for the page to render the data.
 const AFTER_ACTION_QUIET: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// How long a read waits, whatever it has waited before, for what a page
+/// starts after a slow answer that has just come: the quiet window and an
+/// ordinary request.
+const AFTER_SLOW_ANSWER: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// `click --until-gone` with no `--max`: clicks in all, the first included.
 const UNTIL_GONE_MAX: u32 = 50;
 
@@ -6120,6 +6125,7 @@ impl Driver {
         // the whole window is for traffic not started yet (a page's
         // data after it loads). A window the session chose holds.
         let mut window = self.session.network_quiet_window();
+        let limit = std::time::Instant::now() + budget;
         let budget = budget.min(NETWORK_QUIET_MAX);
         let after_action = !self.session.network_quiet_chosen() && self.session.action_traffic_seen();
         if after_action {
@@ -6149,6 +6155,14 @@ impl Driver {
             let window = window.min(AFTER_ACTION_QUIET);
             let last = self.session.quiet_or_left(window, budget.saturating_sub(waited), document);
             (quiet, waited) = (last.0, waited + last.1);
+        }
+        // A slow answer of the page's own that has just come: what the page
+        // starts after it gets the time it has after a quick one.
+        if !after_action {
+            let left = limit.saturating_duration_since(std::time::Instant::now());
+            let max = budget.saturating_sub(waited).max(AFTER_SLOW_ANSWER).min(left);
+            let (done, more) = self.session.slow_answer_settled(self.session.network_quiet_window(), max);
+            (quiet, waited) = (quiet && done, waited + more);
         }
         self.waited.set(crate::cdp::Waited { out: !quiet || placeholder, answers });
         let still_open = if self.inner_read { None } else { self.still_open(placeholder) };

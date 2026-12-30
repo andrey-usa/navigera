@@ -5696,6 +5696,21 @@ impl Page {
         }
     }
 
+    /// Wait on after a slow answer of the page's own that came less than
+    /// `quiet` ago, as [`Self::network_quiet`] does after a quick one, at most
+    /// `max` (see [`Shared::slow_answer_goes_on`]). Whether nothing is left
+    /// to come, and how long it took: zero when there was no such answer.
+    pub fn slow_answer_settled(&self, quiet: Duration, max: Duration) -> (bool, Duration) {
+        let started = Instant::now();
+        while self.shared.slow_answer_goes_on(&self.session_id, quiet) {
+            if started.elapsed() >= max {
+                return (false, started.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (true, started.elapsed())
+    }
+
     /// For a page that shows now what it was loading: the browser's word that
     /// the request was answered can be a moment behind. Waits for it, up to
     /// 100 ms.

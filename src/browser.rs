@@ -4221,6 +4221,11 @@ impl BrowserSession {
         self.active_tab().late_answer(since)
     }
 
+    /// [`cdp::Page::slow_answer_settled`] on the active tab.
+    pub fn slow_answer_settled(&self, quiet: Duration, max: Duration) -> (bool, Duration) {
+        self.active_tab().slow_answer_settled(quiet, max)
+    }
+
     /// [`cdp::Page::wait_answered`] on the active tab.
     pub fn wait_answered(&self) {
         self.active_tab().wait_answered();

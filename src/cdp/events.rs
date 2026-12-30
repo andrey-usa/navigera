@@ -266,6 +266,14 @@ pub struct Sent {
     pub told: bool,
 }
 
+/// See [`NetState::slow_half`].
+#[derive(Clone, Copy, Debug)]
+struct Half {
+    ended: std::time::Instant,
+    /// The answer after it has come as well.
+    followed: bool,
+}
+
 /// How a read's wait for the page's requests ended.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Waited {
@@ -344,6 +352,11 @@ pub struct NetState {
     /// When one of the page's own to a slow URL last ended. No read waited
     /// for it, but the page may still be drawing what it brought.
     pub slow_ended: Option<std::time::Instant>,
+    /// The slow answer that may be the first half of what the page loads (see
+    /// [`NetState::slow_answer_goes_on`]), and the addresses that had one on
+    /// this page: one that answers slowly again and again is polled.
+    slow_half: Option<Half>,
+    slow_halves: HashSet<String>,
     /// Background requests in flight, by request id. No wait holds on them,
     /// but a cover over the page may be a loading overlay waiting on one
     /// (see [`Shared::fetching`]), and so may a placeholder (see
@@ -448,6 +461,27 @@ impl NetState {
             })
     }
 
+    /// See [`Shared::slow_answer_goes_on`].
+    fn slow_answer_goes_on(&self, quiet: Duration) -> bool {
+        let Some(half) = &self.slow_half else { return false };
+        let ended = self.last.map_or(half.ended, |last| last.max(half.ended));
+        let next = |s: &&Sent| !half.followed && self.slow.contains(&s.target) && !self.brings_nothing(&s.target);
+        let mut open = self.pending.values().chain(self.background_pending.values().filter(next));
+        // Its own age: one that follows at once may be a long poll again,
+        // and then counts from the first (see [`NetState::goes_on`]).
+        ended.elapsed() < quiet || open.any(|s| s.started > half.ended && s.started.elapsed() < LONG_REQUEST)
+    }
+
+    /// One of the page's own requests to a slow address was answered: the
+    /// first there, or the one that follows it.
+    fn slow_answer(&mut self, sent: &Sent, now: std::time::Instant) {
+        if self.slow_halves.insert(sent.target.clone()) {
+            self.slow_half = Some(Half { ended: now, followed: false });
+        } else if let Some(half) = self.slow_half.as_mut().filter(|h| !h.followed && sent.started > h.ended) {
+            *half = Half { ended: now, followed: true };
+        }
+    }
+
     /// The document is gone, and its requests with it: a new one's requests
     /// are not the old one's polls nor its last action's, and a wait on the
     /// old document does not sync the new one.
@@ -459,6 +493,8 @@ impl NetState {
         self.long.retain(|_, long| long.last.is_none());
         self.quick.values_mut().for_each(|at| *at = None);
         self.slow_ended = None;
+        self.slow_half = None;
+        self.slow_halves.clear();
         self.starts.clear();
         self.synced = None;
         self.synced_seq = None;
@@ -493,9 +529,17 @@ impl NetState {
         if unseen || self.is_background(&sent.target, sent.by_action) {
             if !self.brings_nothing(&sent.target) {
                 self.slow_ended = Some(now);
+                if whole {
+                    self.slow_answer(&sent, now);
+                }
             }
             self.recompute_last();
         } else if held {
+            // A read gives up on it after that long, whatever its address
+            // was before.
+            if whole && !sent.by_action && sent.since.elapsed() >= LONG_REQUEST {
+                self.slow_answer(&sent, now);
+            }
             self.touch(&sent.target, sent.by_action);
         }
         if !sent.by_action && sent.since.elapsed() >= DATA_BY {
@@ -1780,6 +1824,16 @@ impl Shared {
         let slow = |s: &&Sent| state.slow.contains(&s.target) && !state.brings_nothing(&s.target);
         let coming = state.pending.values().chain(state.background_pending.values().filter(slow)).any(Sent::arriving);
         (coming, state.slow_ended.max(state.last.filter(|last| since.is_none_or(|since| *last > since))))
+    }
+
+    /// Whether a read has to wait on after a slow answer to one of the page's
+    /// own requests: it came less than `quiet` ago, or a request followed it
+    /// and is open, or was answered less than `quiet` ago. A page may load
+    /// the rest of a list some time after its first half, however long that
+    /// took. Only after the first slow answer of an address on the page, and
+    /// the one that follows it: a long poll's come again and again.
+    pub fn slow_answer_goes_on(&self, session_id: &str, quiet: Duration) -> bool {
+        self.net.lock().unwrap().get(session_id).is_some_and(|state| state.slow_answer_goes_on(quiet))
     }
 
     /// The requests a read has given up on: (method and URL without the
