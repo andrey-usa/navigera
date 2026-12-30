@@ -96,9 +96,14 @@ pub fn read<E>(
     let (mut since, mut was) = (asked, None);
     // A picture that only [`SHOWN`] sees, until it is the largest.
     let mut other: Option<String> = None;
+    // The `lcp` while a font was on its way, until its text is drawn.
+    let mut unlettered: Option<Value> = None;
     loop {
         let mut v = evaluate(JS)?;
         let mut coming = Coming::of(&v);
+        if coming == Some(Coming::Font) {
+            unlettered = Some(v["lcp"].clone());
+        }
         if coming.is_none_or(|c| c == Coming::Frame) {
             let urls = pictures();
             let shown = if urls.is_empty() {
@@ -109,7 +114,10 @@ pub fn read<E>(
             if let Some(url) = shown.as_str() {
                 (coming, other) = (Some(Coming::Picture), Some(url.to_string()));
                 v["picture"] = shown;
-            } else if v["settled"] != true && other.as_deref().is_some_and(|url| v["largest"][1] != url) {
+            } else if v["settled"] != true
+                && (other.as_deref().is_some_and(|url| v["largest"][1] != url)
+                    || unlettered.as_ref().is_some_and(|lcp| *lcp == v["lcp"]))
+            {
                 coming = Some(Coming::Drawing);
             }
         }
@@ -412,6 +420,18 @@ mod tests {
         assert_eq!(read_looks(&looks, loading), (json!({"lcp": 700.0, "rating": {"lcp": "good"}}), 4));
         // Nothing in view shows this one.
         assert_eq!(read_looks(&looks, &[&["http://x.test/dot"]]).1, 1);
+    }
+
+    /// On a slow machine the text comes many frames after its font.
+    #[test]
+    fn a_text_is_waited_for_until_it_is_drawn_in_its_font() {
+        let loading = json!({"lcp": 36.0, "coming": "font", "font": "Late"});
+        let there = json!({"lcp": 36.0, "coming": null});
+        let drawn = json!({"lcp": 780.0, "coming": null});
+        let mut looks = vec![loading];
+        looks.extend(std::iter::repeat_n(there, 12));
+        looks.push(drawn);
+        assert_eq!(read_looks(&looks, &[]), (json!({"lcp": 780.0, "rating": {"lcp": "good"}}), 14));
     }
 
     /// Something new to wait for at every look, as long as one looks.
