@@ -4,6 +4,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+### Fixed
+
+- A session with Lightpanda, Obscura or Moli could fail to start with "address already in use" when another program had the browser's port for just a moment, a connection of its own for example. The browser is started again on another port now, as it already was when the port stayed taken.
+
 ## [0.23.7] - 2026-12-31
 
 Fixes for Firefox and for sessions that start at the same moment.

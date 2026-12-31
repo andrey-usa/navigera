@@ -160,6 +160,8 @@ fn try_launch_server(
 
 /// [`try_launch_server`] on a port no other session has. When another
 /// program took it before the server did, on another one: three tries in all.
+/// That program may have let go of it by the time this looks (a connection
+/// that ended), so what the server said counts too.
 fn serve_on_a_free_port(
     program: &str,
     args: impl Fn(u16) -> Vec<String>,
@@ -172,12 +174,18 @@ fn serve_on_a_free_port(
         let port = crate::port::FreePort::pick()?;
         let started = try_launch_server(program, &args(port.number()), server, port.number(), temp);
         match started {
-            Err(e) if tries < 3 && port.taken() => {
+            Err(e) if tries < 3 && (port.taken() || says_in_use(&format!("{e:#}"))) => {
                 crate::timing::log(&format!("[browser] {e:#}; starting it on another port"));
             }
             started => return started,
         }
     }
+}
+
+/// A server's own word that its port was taken. Windows words it in the
+/// user's language, so there only the number counts.
+fn says_in_use(said: &str) -> bool {
+    said.contains("(os error 10048)") || said.to_ascii_lowercase().contains("address already in use")
 }
 
 impl Browser {
@@ -1304,30 +1312,52 @@ mod tests {
     use crate::cdp::client::Codec;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// A server that ends because another program has its port gets another
-    /// one, twice at most; one that ends by itself doesn't.
+    /// A server that ends because another program has its port, or had it for
+    /// a moment, gets another one, twice at most; one that ends by itself
+    /// doesn't.
     #[test]
     fn a_server_whose_port_was_taken_is_started_on_another() {
         let temp = tempfile::tempdir().unwrap();
-        for (taken, starts) in [(0, 1), (1, 2), (9, 3)] {
+        for (taken, held, starts) in [(0, true, 1), (1, true, 2), (9, true, 3), (1, false, 2), (9, false, 3)] {
             let mut ports = Vec::new();
             let seen = std::cell::RefCell::new(&mut ports);
             let args = |port: u16| {
                 let mut seen = seen.borrow_mut();
                 seen.push(port);
-                if seen.len() <= taken {
+                let mut says = "it ends by itself";
+                if seen.len() <= taken && held {
                     // Takes the port, and closes each connection to it.
                     let other = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
                     std::thread::spawn(move || other.incoming().for_each(drop));
+                } else if seen.len() <= taken {
+                    // The port is free again by the time anyone looks.
+                    says = "address already in use";
                 }
-                ["/C", "exit 1"].map(String::from).to_vec()
+                [if cfg!(windows) { "/C" } else { "-c" }.to_string(), format!("echo {says}&& exit 1")].to_vec()
             };
-            let program = if cfg!(windows) { "cmd" } else { "false" };
+            let program = if cfg!(windows) { "cmd" } else { "sh" };
             let e = serve_on_a_free_port(program, args, CdpServer::Lightpanda, temp.path()).err().unwrap();
             assert!(format!("{e:#}").contains("before listening on 127.0.0.1:"), "{e:#}");
-            assert_eq!(ports.len(), starts, "{ports:?}");
+            assert_eq!(ports.len(), starts, "taken {taken}, held {held}: {ports:?}");
             ports.dedup();
             assert_eq!(ports.len(), starts, "the same port again: {ports:?}");
+        }
+    }
+
+    #[test]
+    fn a_taken_port_is_read_from_what_each_server_says() {
+        for said in [
+            // Lightpanda 1.0.10, Moli 1.1.35, Obscura 0.2.9.
+            r#"$scope=app $level=fatal $msg="address already in use" host=127.0.0.1 port=54425 hint="Another process""#,
+            "Error: protocol server failed: failed to bind protocol server to 127.0.0.1:60999: Address already in use (os error 98)",
+            "Error: bind 127.0.0.1:50081: Address already in use (os error 98)",
+            // Windows, in German.
+            "Error: bind 127.0.0.1:50081: Normalerweise darf jede Socketadresse nur jeweils einmal verwendet werden. (os error 10048)",
+        ] {
+            assert!(says_in_use(said), "{said}");
+        }
+        for said in ["", "error: unexpected argument '--realtime' found", "Permission denied (os error 13)"] {
+            assert!(!says_in_use(said), "{said}");
         }
     }
 
