@@ -94,10 +94,14 @@ impl Browser {
         Session { sock, downloads: tempfile::tempdir().unwrap() }
     }
 
-    /// Pids of this test's browser processes (Chrome's main process: no
-    /// `--type=`).
+    /// This test's browser processes (Chrome's main process: no `--type=`).
+    fn listed(&self) -> Vec<(u32, u32, String)> {
+        processes().into_iter().filter(|(_, _, cmd)| self.is_browser(cmd)).collect()
+    }
+
+    /// Their pids.
     fn browsers(&self) -> Vec<u32> {
-        processes().into_iter().filter(|(_, _, cmd)| self.is_browser(cmd)).map(|(pid, ..)| pid).collect()
+        self.listed().into_iter().map(|(pid, ..)| pid).collect()
     }
 
     /// [`Self::wait_browsers`] for one, and what came and went until then: a
@@ -135,15 +139,29 @@ impl Browser {
         cmd.contains(&self.marker) && !cmd.contains("--type=")
     }
 
-    /// Wait until `browsers()` has `n` entries.
+    /// Wait until `browsers()` has `n` entries, and return their pids. A test
+    /// that fails shows which there were.
     fn wait_browsers(&self, n: usize, within: Duration) -> Vec<u32> {
-        let deadline = Instant::now() + within;
+        let started = Instant::now();
         loop {
-            let found = self.browsers();
-            if found.len() == n || Instant::now() > deadline {
-                return found;
+            let found = self.listed();
+            if found.len() == n || started.elapsed() > within {
+                println!("{} browser(s) after {:.1?}, {n} expected", found.len(), started.elapsed());
+                for (pid, parent, cmd) in &found {
+                    println!("  {pid}, started by {parent}{}", if found.len() == n { "" } else { cmd });
+                }
+                return found.into_iter().map(|(pid, ..)| pid).collect();
             }
             std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// A test that fails shows what is still there, after its sessions' logs.
+impl Drop for Browser {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            println!("still there: {:#?}", self.listed());
         }
     }
 }
@@ -259,6 +277,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            println!("{}: {}\nits host's {}", self.sock, self.log_tail(40), self.host_log_tail(20));
+        }
         let _ = Command::new(tool_exe()).arg("--session").arg(&self.sock).arg("quit").output();
     }
 }

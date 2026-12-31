@@ -264,6 +264,11 @@ pub fn connect(spec: &Spec) -> Result<(Stream, Lease, PathBuf)> {
 
 fn spawn_host(spec: &Spec, socket: &Path, log: &Path) -> Result<std::process::Child> {
     let exe = std::env::current_exe().context("locate the navigera binary")?;
+    // Written anew below: why the host before this one closed is in there.
+    crate::timing::log(&format!(
+        "[browser] a new host for the shared browser; the log of the one before ends with:\n{}",
+        crate::session::log_tail(log, 5)
+    ));
     let log = crate::session::create_log(log).with_context(|| format!("create {}", log.display()))?;
     let mut cmd = std::process::Command::new(exe);
     // `--session` first: a program that embeds navigera (bitti) hands
