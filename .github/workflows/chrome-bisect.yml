@@ -125,6 +125,8 @@ jobs:
               fi
             done
             resends=$(cat /tmp/nv-*.log "$tmp"/nv-*.log 2>/dev/null | grep -c -F -- "$COUNT")
+            # What they say, with the lines after them: in the job's log.
+            cat /tmp/nv-*.log "$tmp"/nv-*.log 2>/dev/null | grep -F -A6 -- "$COUNT" | head -80
             echo "| \`$v\` | $pass/$REPEAT | $first | $resends |" >> $out
           done
           cat $out

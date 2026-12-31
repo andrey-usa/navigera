@@ -175,12 +175,20 @@ fn processes() -> Vec<(u32, u32, String)> {
 /// src/protocol.rs).
 const CRASH_LOOP: Duration = Duration::from_secs(10);
 
+/// A test that fails shows what the system said to it, and how long it took:
+/// a process that is slow to end is one more browser, or one not seen to go.
 fn kill(pid: u32) {
-    if cfg!(windows) {
-        let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
+    let (started, pid) = (Instant::now(), pid.to_string());
+    let said = if cfg!(windows) {
+        Command::new("taskkill").args(["/F", "/PID", &pid]).output()
     } else {
-        let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
-    }
+        Command::new("kill").args(["-9", &pid]).output()
+    };
+    let said = match said {
+        Ok(o) => format!("{} {}", o.status, String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).trim()),
+        Err(e) => e.to_string(),
+    };
+    println!("killed {pid} in {:.1?}: {said}", started.elapsed());
 }
 
 struct Session {
@@ -591,7 +599,13 @@ fn a_tab_the_storage_snapshot_cannot_read_keeps_its_last_localstorage() {
     kill(pids[0]);
     std::thread::sleep(Duration::from_millis(300));
     let (success, r) = after_crash(&a, &["eval", "location.hostname"]);
-    assert!(success && r["ok"] == true, "{r}");
+    assert!(
+        success && r["ok"] == true,
+        "{r}\nstill there:\n{}a's {}\nthe host's {}",
+        browser.wait_one_browser(&a.host_socket(), Duration::ZERO).1,
+        a.log_tail(20),
+        a.host_log_tail(20)
+    );
     assert_eq!(r["recovered"]["reopened"], 2, "{r}");
     assert_eq!(r["recovered"]["storage_origins"], 1, "{r}");
     a.ok(&["tab-select", "0"]);
