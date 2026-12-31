@@ -13,12 +13,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
-use tokio_tungstenite::tungstenite::{self, stream::MaybeTlsStream, Message, WebSocket};
+use tokio_tungstenite::tungstenite::{self, Message, WebSocket};
 
 use super::{wrap, Wait, Watch, Wire, LISTEN};
 use crate::cdp::downloads::Download;
 use crate::cdp::{Route, RouteAction};
 use crate::owned::Owned;
+use crate::steady::Steady;
 
 /// Events every session listens to.
 const EVENTS: &[&str] = &[
@@ -234,7 +235,7 @@ const CONSOLE_MAX: usize = 1000;
 const CONSOLE_TEXT_MAX: usize = 16 << 10;
 
 /// A WebSocket to a BiDi endpoint (`ws://` only).
-pub(crate) fn open_ws(url: &str, timeout: Duration) -> Result<WebSocket<MaybeTlsStream<TcpStream>>> {
+pub(crate) fn open_ws(url: &str, timeout: Duration) -> Result<WebSocket<Steady>> {
     // The endpoint as shown: a grid's may carry a key.
     let shown = super::classic::mask(url);
     let rest = url.strip_prefix("ws://").ok_or_else(|| {
@@ -250,17 +251,13 @@ pub(crate) fn open_ws(url: &str, timeout: Duration) -> Result<WebSocket<MaybeTls
         .with_context(|| format!("could not connect to the BiDi endpoint {shown}"))?;
     stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(timeout)).ok();
-    let (ws, _) = tungstenite::client::client_with_config(
-        url,
-        MaybeTlsStream::Plain(stream),
-        Some(crate::cdp::client::ws_config()),
-    )
-    .map_err(|e| anyhow!("BiDi handshake with {shown} failed: {e}"))?;
+    let (ws, _) = tungstenite::client::client_with_config(url, Steady(stream), Some(crate::cdp::client::ws_config()))
+        .map_err(|e| anyhow!("BiDi handshake with {shown} failed: {e}"))?;
     Ok(ws)
 }
 
 pub struct Bidi {
-    ws: WebSocket<MaybeTlsStream<TcpStream>>,
+    ws: WebSocket<Steady>,
     /// `screencast start`, until `stop`: its looks go out and come back on
     /// this connection ([`Self::read_one`]).
     looks: Option<super::screencast::Looks>,
@@ -928,10 +925,19 @@ impl Bidi {
             cmd.arg("--headless");
         }
         cmd.arg("about:blank").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut steps = crate::timing::Steps::of("Firefox's start");
         // Firefox reads MOZ_HEADLESS too; a caller's MOZ_* settings that
         // would change the profile or the remote agent are dropped.
         cmd.env_remove("MOZ_REMOTE_SETTINGS_DEVTOOLS").env("MOZ_CRASHREPORTER_DISABLE", "1");
+        // Firefox keeps the scripts it compiled for its next start. This
+        // profile has no next start, so the file gets a folder that isn't
+        // there and is never written: 4 MB less, and a start 0.1 s shorter.
+        // Up to Firefox 162.0 the whole browser waited for that write, for
+        // 20 to 50 s on Windows while others used the disk (Mozilla's bug
+        // 2095840).
+        cmd.env("MOZ_STARTUP_CACHE", profile.path().join("no-startup-cache").join("file"));
         let mut child = Owned::spawn_tied(&mut cmd).with_context(|| format!("could not start Firefox ({exe})"))?;
+        steps.ended("its process");
         let stderr = child.take_stderr().expect("piped stderr");
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
@@ -975,8 +981,10 @@ impl Bidi {
                 bail!("Firefox did not open its BiDi endpoint in {} s ({exe})", bound.as_secs());
             }
         };
+        steps.ended("its address");
         let url = format!("{}/session", ws_base.trim_end_matches('/'));
         let mut me = Self::connect(&url, timeout)?;
+        steps.ended("the connection");
         me.child = Some(child);
         me._profile = Some(profile);
         // Certificates are checked, as on Chrome; `--capabilities
@@ -990,6 +998,7 @@ impl Bidi {
         let session = me
             .send("session.new", json!({ "capabilities": { "alwaysMatch": always } }), timeout)
             .context("Firefox refused a BiDi session")?;
+        steps.ended("the session");
         let caps = &session["capabilities"];
         me.browser = json!({
             "name": caps["browserName"].as_str().unwrap_or("firefox"),
@@ -999,7 +1008,7 @@ impl Bidi {
             "startup_ms": started.elapsed().as_millis() as u64,
         });
         me.endpoint = ws_base;
-        me.start(timeout)?;
+        me.start(timeout, &mut steps)?;
         Ok(me)
     }
 
@@ -1009,6 +1018,7 @@ impl Bidi {
     /// one session at a time.
     pub fn attach_firefox(spec: &str, caps: Value, timeout: Duration) -> Result<Self> {
         let started = Instant::now();
+        let mut steps = crate::timing::Steps::of("attaching to Firefox");
         let candidates = attach_candidates(spec)?;
         let named = candidates.len() == 1;
         let mut refused: Option<anyhow::Error> = None;
@@ -1048,6 +1058,7 @@ impl Bidi {
                     continue;
                 }
             };
+            steps.ended("the session");
             let caps = &session["capabilities"];
             me.browser = json!({
                 "name": caps["browserName"].as_str().unwrap_or("firefox"),
@@ -1057,7 +1068,7 @@ impl Bidi {
                 "attached": true,
                 "startup_ms": started.elapsed().as_millis() as u64,
             });
-            me.start(timeout)?;
+            me.start(timeout, &mut steps)?;
             return Ok(me);
         }
         match refused {
@@ -1084,7 +1095,7 @@ impl Bidi {
         me.browser = session.describe();
         me.endpoint = session.endpoint();
         me.classic = Some(session);
-        me.start(timeout)?;
+        me.start(timeout, &mut crate::timing::Steps::of("the BiDi connection"))?;
         Ok(me)
     }
 
@@ -1139,10 +1150,11 @@ impl Bidi {
 
     /// Listen to the events, record listeners in every new document, and
     /// pick the first tab.
-    fn start(&mut self, timeout: Duration) -> Result<()> {
+    fn start(&mut self, timeout: Duration, steps: &mut crate::timing::Steps) -> Result<()> {
         self.send("session.subscribe", json!({ "events": EVENTS }), timeout)?;
         let _ = self.send("session.subscribe", json!({ "events": DOWNLOAD_EVENTS }), timeout);
         let _ = self.send("session.subscribe", json!({ "events": COMMIT_EVENTS }), timeout);
+        steps.ended("the events");
         if self.attached {
             // A browser without these events still works: a frame's
             // console lines are then not heard.
@@ -1160,6 +1172,7 @@ impl Bidi {
             return Ok(());
         }
         self.send("script.addPreloadScript", json!({ "functionDeclaration": LISTEN }), timeout)?;
+        steps.ended("the preload script");
         let tree = self.send("browsingContext.getTree", json!({ "maxDepth": 0 }), timeout)?;
         self.context = tree["contexts"]
             .as_array()
@@ -1320,9 +1333,7 @@ impl Bidi {
         let until = Instant::now() + slice;
         loop {
             let wait = self.look(until);
-            if let MaybeTlsStream::Plain(s) = self.ws.get_mut() {
-                s.set_read_timeout(Some(wait.max(Duration::from_millis(1)))).ok();
-            }
+            self.ws.get_ref().0.set_read_timeout(Some(wait.max(Duration::from_millis(1)))).ok();
             match self.ws.read() {
                 Ok(Message::Text(t)) => {
                     // Firefox writes a lone UTF-16 surrogate as `\ud800`, which
@@ -2847,7 +2858,7 @@ mod tests {
         });
         let mut b = Bidi::connect(&format!("ws://{addr}/"), Duration::from_secs(5)).unwrap();
         b.browser["name"] = json!("firefox");
-        b.start(Duration::from_secs(5)).unwrap();
+        b.start(Duration::from_secs(5), &mut crate::timing::Steps::of("a test")).unwrap();
         let at_start = b.send("session.status", json!({}), Duration::from_secs(5)).map(|_| ());
         assert!(at_start.is_ok() && b.requests.is_none() && b.collector.is_none());
         assert_eq!(b.requests(false).unwrap().len(), 0);

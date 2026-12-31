@@ -267,12 +267,19 @@ struct Live {
 
 impl Live {
     fn start(args: &[&str]) -> Live {
+        Live::start_in(args, &[])
+    }
+
+    /// [`Live::start`] with environment variables set for navigera.
+    fn start_in(args: &[&str], env: &[(&str, &std::path::Path)]) -> Live {
         let mut child = Command::new(env!("CARGO_BIN_EXE_navigera"))
+            .envs(env.iter().copied())
             .args(args)
             .arg("serve")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            // Into the test's own output: it says why navigera ended.
+            .stderr(Stdio::inherit())
             .spawn()
             .expect("navigera starts");
         let stdin = child.stdin.take().unwrap();
@@ -1291,6 +1298,45 @@ fn firefox_over_bidi_reads_acts_and_navigates() {
     nav_clicks(&["--engine", "firefox", "--executable", &firefox], "firefox");
     hash_links(&["--engine", "firefox", "--executable", &firefox], "firefox");
     error_pages(&["--engine", "firefox", "--executable", &firefox], "firefox", true, true);
+    no_startup_cache(&["--engine", "firefox", "--executable", &firefox]);
+    #[cfg(target_os = "linux")]
+    goes_on_after_a_pause(&["--engine", "firefox", "--executable", &firefox]);
+}
+
+/// navigera is stopped while it waits for the page, and goes on: Ctrl+Z and
+/// `fg`. Linux ends the read it was in with an error.
+#[cfg(target_os = "linux")]
+fn goes_on_after_a_pause(args: &[&str]) {
+    let mut s = Live::start(args);
+    let page = "<p id=a>one</p><script>setTimeout(() => a.textContent = 'two', 1000)</script>";
+    s.ok(json!({ "op": "goto", "url": format!("data:text/html,{page}") }));
+    writeln!(s.stdin, "{}", json!({ "op": "wait", "text": "two" })).unwrap();
+    for signal in ["-STOP", "-CONT", "-STOP", "-CONT"] {
+        std::thread::sleep(Duration::from_millis(100));
+        let sent = Command::new("kill").args([signal, &s.child.id().to_string()]).status().unwrap();
+        assert!(sent.success(), "{signal}");
+    }
+    let mut waited = String::new();
+    s.out.read_line(&mut waited).unwrap();
+    assert!(waited.contains(r#""ok":true"#), "{waited}");
+    assert_eq!(s.ok(json!({ "op": "text" })), "two");
+}
+
+/// A Firefox that navigera starts doesn't write its startup cache: the
+/// profile goes with the session, and Firefox 162.0 waits for that write.
+fn no_startup_cache(args: &[&str]) {
+    let temp = tempfile::tempdir().unwrap();
+    let env = ["TMPDIR", "TEMP", "TMP"].map(|name| (name, temp.path()));
+    let mut s = Live::start_in(args, &env);
+    s.ok(json!({ "op": "goto", "url": "data:text/html,<p>here</p>" }));
+    let of = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir).map(|d| d.map(|e| e.unwrap().path()).collect()).unwrap_or_default()
+    };
+    let profile = of(temp.path()).into_iter().find(|p| p.join("user.js").is_file()).expect("Firefox's profile");
+    // Firefox writes it right after its start.
+    s.ok(json!({ "op": "wait", "ms": 1500 }));
+    let written = of(&profile.join("startupCache"));
+    assert!(written.is_empty(), "written: {written:?}");
 }
 
 /// One WebDriver BiDi command in a session of its own, ended after it:
@@ -1303,9 +1349,14 @@ fn bidi_once(port: &str, method: &str, params: Value) {
     let url = format!("ws://127.0.0.1:{port}/session");
     let (mut ws, _) = tungstenite::client::client(url.as_str(), stream).expect("BiDi handshake");
     let mut ask = |id: u64, method: &str, params: Value| {
+        let asked = Instant::now();
         ws.send(Message::text(json!({ "id": id, "method": method, "params": params }).to_string())).unwrap();
         loop {
-            let Message::Text(text) = ws.read().expect("an answer from Firefox") else { continue };
+            let Message::Text(text) =
+                ws.read().unwrap_or_else(|e| panic!("{method}: no answer from Firefox in {:?}: {e}", asked.elapsed()))
+            else {
+                continue;
+            };
             let v: Value = serde_json::from_str(text.as_str()).unwrap();
             if v["id"] == id {
                 assert_eq!(v["type"], "success", "{method}: {v}");
@@ -1345,6 +1396,10 @@ fn a_running_firefox_is_attached_to_and_left_running() {
         .arg("--remote-debugging-port=0")
         .arg("--profile")
         .arg(&profile)
+        // A user's Firefox has this file from an earlier start. Writing it
+        // stops Firefox 162.0 for up to 50 s on Windows (Mozilla's bug
+        // 2095840).
+        .env("MOZ_STARTUP_CACHE", home.join("no-startup-cache").join("file"))
         .args(["--no-remote", "--new-instance", "--headless"])
         .arg(format!("{site}/next.html"))
         .stdin(Stdio::null())
@@ -1525,9 +1580,11 @@ fn chromedriver() -> Option<Driver> {
     let caps = json!({ "browserName": "chrome", "goog:chromeOptions": opts }).to_string();
     let started = Instant::now();
     loop {
-        // Another process can take the port before chromedriver does: it
-        // ends then, and gets another.
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // Kept from the other test here, whose chromedriver would end with
+        // that test. When any other program takes it before chromedriver
+        // does, chromedriver ends and gets another.
+        let held = navigera::port::FreePort::pick().unwrap();
+        let port = held.number();
         let mut cmd = Command::new(&exe);
         cmd.arg(format!("--port={port}")).arg("--disable-build-check").stdout(Stdio::null()).stderr(Stdio::null());
         // Its own process group: a wrapper script's chromedriver goes with it.

@@ -144,8 +144,24 @@ impl Http {
         Ok(conn)
     }
 
-    /// One request; the answer's `value`. A connection the server closed
-    /// is made again once, for a request that never reached it.
+    /// The kept connection is no good for another request: the server has
+    /// closed it by now (or sent something nobody asked for). Looked at
+    /// before each request, so a request isn't sent into nothing.
+    fn drop_a_closed_connection(&mut self) {
+        let Some(conn) = &self.conn else { return };
+        let stream = &conn.get_ref().stream;
+        let quiet = conn.buffer().is_empty()
+            && stream.set_nonblocking(true).is_ok()
+            && matches!(stream.peek(&mut [0]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+        if !quiet || stream.set_nonblocking(false).is_err() {
+            self.conn = None;
+        }
+    }
+
+    /// One request; the answer's `value`. When a kept connection ends just
+    /// as the request is sent, the server was closing it: the request goes
+    /// out once more, on a new one. On a new connection it did arrive, so
+    /// it isn't sent again: a click stays one click.
     fn request(&mut self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value> {
         let body = body.map(|b| b.to_string());
         let mut head =
@@ -160,17 +176,36 @@ impl Http {
             )),
             None => head.push_str("Content-Length: 0\r\n\r\n"),
         }
-        for attempt in 0..2 {
+        self.drop_a_closed_connection();
+        loop {
+            let kept = self.conn.is_some();
             let conn = self.stream(timeout)?;
             let sent = conn.get_mut().stream.write_all(head.as_bytes()).and_then(|_| match &body {
                 Some(b) => conn.get_mut().stream.write_all(b.as_bytes()),
                 None => Ok(()),
             });
-            if sent.is_err() && attempt == 0 {
+            if sent.is_err() {
                 self.conn = None;
-                continue;
+                if kept {
+                    continue;
+                }
             }
             sent.with_context(|| format!("{method} {path}: the WebDriver server took no request"))?;
+            // The end, or on Windows an error that says the same.
+            let over = match self.conn.as_mut().unwrap().fill_buf() {
+                Ok(bytes) => bytes.is_empty(),
+                Err(e) => {
+                    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+                    matches!(e.kind(), BrokenPipe | ConnectionAborted | ConnectionReset)
+                }
+            };
+            if over {
+                self.conn = None;
+                if kept {
+                    continue;
+                }
+                bail!("{method} {path}: the WebDriver server closed the connection and gave no answer; look at its log, or start it again");
+            }
             match read_response(self.conn.as_mut().unwrap()) {
                 Ok((status, text, keep)) => {
                     if !keep {
@@ -197,18 +232,12 @@ impl Http {
                     }
                     return Ok(value);
                 }
-                // An idle kept connection the server had closed: nothing was
-                // read, so the request never ran.
-                Err(e) if attempt == 0 && format!("{e:#}").contains("closed before") => {
-                    self.conn = None;
-                }
                 Err(e) => {
                     self.conn = None;
                     return Err(e.context(format!("{method} {path}")));
                 }
             }
         }
-        bail!("{method} {path}: the WebDriver server closed the connection twice")
     }
 }
 
@@ -423,16 +452,10 @@ for (const form of forms) {
 }
 throw errors[1] || errors[0];"#;
 
-/// A free port on this machine, for a driver navigera starts.
-fn free_port() -> Result<u16> {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").context("no free port for the driver")?;
-    Ok(l.local_addr()?.port())
-}
-
 /// Start `exe` (a WebDriver server that takes `--port`) and wait until it
 /// answers `/status`. One that exits before it serves is started again on
-/// another port, three tries in all: the port can be taken between
-/// [`free_port`] and the driver's bind, and safaridriver once exited with
+/// another port, three tries in all: another program can take the port
+/// before the driver does, and safaridriver once exited with
 /// status 1 at a test's second session, the first one's just ended (macOS
 /// runner, nothing printed: its output was not read then). What it printed
 /// last is in the error when every try fails.
@@ -461,7 +484,8 @@ enum Start {
 }
 
 fn start_driver_once(exe: &str, args: &[String], started: Instant, bound: Duration) -> Result<(Owned, String), Start> {
-    let port = free_port().map_err(Start::Failed)?;
+    let held = crate::port::FreePort::pick().map_err(Start::Failed)?;
+    let port = held.number();
     let mut cmd = std::process::Command::new(exe);
     cmd.arg(format!("--port={port}")).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child =
@@ -1261,6 +1285,61 @@ socketserver.TCPServer(("127.0.0.1", '"$port"'), H).serve_forever()'"#;
         assert_eq!(h.request("GET", "/a", None, Duration::from_secs(5)).unwrap(), json!("one"));
         let e = h.request("GET", "/b", None, Duration::from_secs(5)).unwrap_err();
         assert!(format!("{e:#}").contains("no such window"), "{e:#}");
+    }
+
+    /// A server that closes a kept connection, before the next request or as
+    /// it arrives, gets that request on a new one. One that takes a request on
+    /// a new connection and ends without an answer gets it once.
+    #[test]
+    fn a_connection_the_server_closed_is_made_again_and_no_request_runs_twice() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (closed, is_closed) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut take = |s: &mut TcpStream, answer: &str| {
+                let n = s.read(&mut buf).unwrap();
+                asked.push(String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or("").to_string());
+                if !answer.is_empty() {
+                    write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{answer}", answer.len()).unwrap();
+                }
+            };
+            // Closed while nobody asks.
+            let (mut s, _) = l.accept().unwrap();
+            take(&mut s, r#"{"value":1}"#);
+            drop(s);
+            closed.send(()).unwrap();
+            // Closed as the next request arrives, unread: a reset.
+            let (mut s, _) = l.accept().unwrap();
+            take(&mut s, r#"{"value":2}"#);
+            assert!(s.peek(&mut [0]).unwrap() > 0);
+            drop(s);
+            let (mut s, _) = l.accept().unwrap();
+            take(&mut s, r#"{"value":3}"#);
+            drop(s);
+            closed.send(()).unwrap();
+            // Takes the request and ends.
+            let (mut s, _) = l.accept().unwrap();
+            take(&mut s, "");
+            drop(s);
+            l.set_nonblocking(true).unwrap();
+            closed.send(()).unwrap();
+            (asked, l)
+        });
+        let mut h = Http::new(&format!("http://127.0.0.1:{port}")).unwrap();
+        let mut ask = |path: &str| h.request("GET", path, None, Duration::from_secs(5));
+        assert_eq!(ask("/one").unwrap(), json!(1));
+        is_closed.recv().unwrap();
+        assert_eq!(ask("/two").unwrap(), json!(2));
+        assert_eq!(ask("/three").unwrap(), json!(3));
+        is_closed.recv().unwrap();
+        let e = format!("{:#}", ask("/four").unwrap_err());
+        assert!(e.contains("closed the connection and gave no answer"), "{e}");
+        is_closed.recv().unwrap();
+        let (asked, l) = server.join().unwrap();
+        assert_eq!(asked, ["/one", "/two", "/three", "/four"]);
+        assert!(l.accept().is_err(), "asked again");
     }
 
     /// safaridriver's refusal when Safari was slow to start is asked
