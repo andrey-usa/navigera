@@ -1559,9 +1559,11 @@ fn chromedriver() -> Option<Driver> {
     let caps = json!({ "browserName": "chrome", "goog:chromeOptions": opts }).to_string();
     let started = Instant::now();
     loop {
-        // Another process can take the port before chromedriver does: it
-        // ends then, and gets another.
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // Kept from the other test here, whose chromedriver would end with
+        // that test. When any other program takes it before chromedriver
+        // does, chromedriver ends and gets another.
+        let held = navigera::port::FreePort::pick().unwrap();
+        let port = held.number();
         let mut cmd = Command::new(&exe);
         cmd.arg(format!("--port={port}")).arg("--disable-build-check").stdout(Stdio::null()).stderr(Stdio::null());
         // Its own process group: a wrapper script's chromedriver goes with it.

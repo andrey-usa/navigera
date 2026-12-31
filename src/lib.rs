@@ -24,6 +24,7 @@ mod lean;
 pub mod mcp;
 pub mod owned;
 pub mod passkey;
+pub mod port;
 pub mod proc;
 pub mod protocol;
 pub mod proxy;
