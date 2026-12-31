@@ -1333,9 +1333,13 @@ fn no_startup_cache(args: &[&str]) {
         std::fs::read_dir(dir).map(|d| d.map(|e| e.unwrap().path()).collect()).unwrap_or_default()
     };
     let profile = of(temp.path()).into_iter().find(|p| p.join("user.js").is_file()).expect("Firefox's profile");
-    // Firefox writes it right after its start.
+    // Firefox writes it right after its start. Its preloaders write files of
+    // their own into the same folder, three seconds after the start's work is
+    // over: the page is there later than that on a slow machine, and nothing
+    // waits for those.
     s.ok(json!({ "op": "wait", "ms": 1500 }));
-    let written = of(&profile.join("startupCache"));
+    let mut written = of(&profile.join("startupCache"));
+    written.retain(|file| file.file_name().is_some_and(|name| name.to_string_lossy().starts_with("startupCache")));
     assert!(written.is_empty(), "written: {written:?}");
 }
 
