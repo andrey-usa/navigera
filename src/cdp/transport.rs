@@ -649,9 +649,10 @@ const HTTP_ANSWER_TIME: Duration = Duration::from_secs(30);
 
 fn http_get_body_within(host: &str, port: u16, path: &str, limit: usize, within: Duration) -> Result<String> {
     let deadline = Instant::now() + within;
-    let mut stream = TcpStream::connect((host, port))?;
+    let stream = TcpStream::connect((host, port))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut stream = crate::steady::Steady(stream);
     // NB: Chrome's DevTools HTTP server rejects HTTP/1.0 outright.
     // With the port: Chrome builds the WebSocket URL it returns from it.
     write!(stream, "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n")?;

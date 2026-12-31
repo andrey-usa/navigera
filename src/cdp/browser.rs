@@ -158,6 +158,28 @@ fn try_launch_server(
     }
 }
 
+/// [`try_launch_server`] on a port no other session has. When another
+/// program took it before the server did, on another one: three tries in all.
+fn serve_on_a_free_port(
+    program: &str,
+    args: impl Fn(u16) -> Vec<String>,
+    server: CdpServer,
+    temp: &std::path::Path,
+) -> Result<(Owned, transport::StderrTail, String)> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let port = crate::port::FreePort::pick()?;
+        let started = try_launch_server(program, &args(port.number()), server, port.number(), temp);
+        match started {
+            Err(e) if tries < 3 && port.taken() => {
+                crate::timing::log(&format!("[browser] {e:#}; starting it on another port"));
+            }
+            started => return started,
+        }
+    }
+}
+
 impl Browser {
     /// Launch a CDP server engine's `serve` directly (no Chromium flags, no
     /// shim) and connect the browser-level CDP session.
@@ -168,14 +190,13 @@ impl Browser {
     /// endpoint.
     pub fn launch_server(handle: &tokio::runtime::Handle, server: CdpServer, bin: &str) -> Result<Self> {
         let name = server.name();
-        let port = free_port().with_context(|| format!("pick a free port for {name} serve"))?;
         let program = bin.to_string();
-        let args = serve_args(server, port);
         let temp = super::profile::temp_profile()?;
         // Old Moli (before 1.1.28) rejects --realtime at startup: run it
         // once more with --layout only. It still works; the probe falls
         // back to the 1x1 refresh for layout.
-        let (child, output, ws_url) = match try_launch_server(&program, &args, server, port, temp.path()) {
+        let started = serve_on_a_free_port(&program, |port| serve_args(server, port), server, temp.path());
+        let (child, output, ws_url) = match started {
             Ok(v) => v,
             Err(e) => {
                 if server == CdpServer::Moli && rejects_realtime(&format!("{e:#}")) {
@@ -188,15 +209,14 @@ impl Browser {
                     eprintln!(
                         "[browser] {who} has no --realtime: started with --layout; layouts are refreshed by a 1x1 screenshot; update Moli to 1.1.28+"
                     );
-                    let fallback = moli_serve_args_layout_only(port);
-                    try_launch_server(&program, &fallback, server, port, temp.path())?
+                    serve_on_a_free_port(&program, moli_serve_args_layout_only, server, temp.path())?
                 } else {
                     return Err(e);
                 }
             }
         };
         temp.record_browser(child.id());
-        crate::timing::log(&format!("[browser] {name} serve on 127.0.0.1:{port} -> {ws_url}"));
+        crate::timing::log(&format!("[browser] {name} serve -> {ws_url}"));
         let client = handle.block_on(CdpClient::connect(&ws_url)).with_context(|| format!("connect to {name}"))?;
         if !server.single_target() {
             // Tabs, contexts and popups as Chrome has them: the same setup,
@@ -1253,7 +1273,6 @@ fn lightpanda_serve_args(port: u16) -> Vec<String> {
         .collect()
 }
 
-/// Pick a free localhost TCP port by binding to port 0 and releasing it.
 /// The endpoint answered `Target.createTarget` without a tab: it speaks
 /// WebSocket but is not a browser's own DevTools endpoint (a page's or a
 /// worker's `/devtools/page/...` URL, a relay that answers for the browser).
@@ -1263,11 +1282,6 @@ fn no_target_id() -> anyhow::Error {
          DevTools endpoint. Attach to the browser's own WebSocket URL (`webSocketDebuggerUrl` of its \
          /json/version, a path starting /devtools/browser/), not a page's"
     )
-}
-
-fn free_port() -> Result<u16> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind 127.0.0.1:0 for a free port")?;
-    Ok(listener.local_addr()?.port())
 }
 
 /// The child's exit status once it has exited, polling for up to `wait`.
@@ -1289,6 +1303,33 @@ mod tests {
     use super::*;
     use crate::cdp::client::Codec;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A server that ends because another program has its port gets another
+    /// one, twice at most; one that ends by itself doesn't.
+    #[test]
+    fn a_server_whose_port_was_taken_is_started_on_another() {
+        let temp = tempfile::tempdir().unwrap();
+        for (taken, starts) in [(0, 1), (1, 2), (9, 3)] {
+            let mut ports = Vec::new();
+            let seen = std::cell::RefCell::new(&mut ports);
+            let args = |port: u16| {
+                let mut seen = seen.borrow_mut();
+                seen.push(port);
+                if seen.len() <= taken {
+                    // Takes the port, and closes each connection to it.
+                    let other = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+                    std::thread::spawn(move || other.incoming().for_each(drop));
+                }
+                ["/C", "exit 1"].map(String::from).to_vec()
+            };
+            let program = if cfg!(windows) { "cmd" } else { "false" };
+            let e = serve_on_a_free_port(program, args, CdpServer::Lightpanda, temp.path()).err().unwrap();
+            assert!(format!("{e:#}").contains("before listening on 127.0.0.1:"), "{e:#}");
+            assert_eq!(ports.len(), starts, "{ports:?}");
+            ports.dedup();
+            assert_eq!(ports.len(), starts, "the same port again: {ports:?}");
+        }
+    }
 
     /// The browser says that a tab is held right after it says that it is
     /// there. A session that looks in between waits for that word: with a
