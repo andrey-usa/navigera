@@ -1405,6 +1405,56 @@ mod tests {
         assert!(!asked.lock().unwrap().iter().any(|method| method == "Target.attachToTarget"));
     }
 
+    /// A tab whose old document is gone and whose new one isn't there yet
+    /// refuses a capture. That is over in a moment, so it is asked again; any
+    /// other refusal is told at once.
+    #[test]
+    fn a_capture_refused_between_two_documents_is_asked_again() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        for (refusal, times, asked, works) in [
+            ("Not attached to an active page", 1, 2, true),
+            ("Not attached to an active page", 9, 4, false),
+            ("Unable to capture screenshot", 9, 1, false),
+        ] {
+            let (ours, theirs) = tokio::io::duplex(1 << 16);
+            let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = Arc::clone(&captures);
+            runtime.spawn(async move {
+                let (mut read, mut write) = tokio::io::split(theirs);
+                let (mut all, mut chunk) = (Vec::new(), [0; 4096]);
+                while let Ok(n @ 1..) = read.read(&mut chunk).await {
+                    all.extend_from_slice(&chunk[..n]);
+                    while let Some(end) = all.iter().position(|b| *b == 0) {
+                        let command: Value = serde_json::from_slice(&all[..end]).unwrap();
+                        all.drain(..=end);
+                        let mut says =
+                            json!({ "id": command["id"], "result": { "sessionId": "first", "data": "aGk=" } });
+                        if command["method"] == "Page.captureScreenshot"
+                            && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < times
+                        {
+                            says = json!({ "id": command["id"], "error": { "code": -32000, "message": refusal } });
+                        }
+                        write.write_all(format!("{says}\0").as_bytes()).await.unwrap();
+                    }
+                }
+            });
+            let (read, write) = tokio::io::split(ours);
+            let client = runtime.block_on(async { CdpClient::connect_framed(read, write, Codec::Json) });
+            let mut browser = Browser::finish(runtime.handle(), client, None, None, String::new());
+            browser.on_host = true;
+            browser.shared.register("opener", "tab", "mine");
+            let (page, _) = browser.attach_opened("new", "mine").unwrap();
+            // A clip: one capture at a time.
+            let clip = json!({ "x": 0, "y": 0, "width": 1, "height": 1 });
+            let shot = page.screenshot_clip(Duration::from_secs(5), false, None, Some(clip));
+            assert_eq!(captures.load(std::sync::atomic::Ordering::SeqCst), asked, "{refusal}, {times}: {shot:?}");
+            match shot {
+                Ok(png) => assert!(works && png == b"hi"),
+                Err(e) => assert!(!works && format!("{e:#}").contains(refusal), "{e:#}"),
+            }
+        }
+    }
+
     #[test]
     fn a_chrome_family_browser_is_named_by_its_executable() {
         for (exe, name) in [
