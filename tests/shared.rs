@@ -97,21 +97,35 @@ impl Browser {
     /// Pids of this test's browser processes (Chrome's main process: no
     /// `--type=`).
     fn browsers(&self) -> Vec<u32> {
-        processes().into_iter().filter(|(_, cmd)| self.is_browser(cmd)).map(|(pid, _)| pid).collect()
+        processes().into_iter().filter(|(_, _, cmd)| self.is_browser(cmd)).map(|(pid, ..)| pid).collect()
     }
 
-    /// [`Self::wait_browsers`] for one, and all that was seen until then: a
-    /// second browser can be gone by the time anyone asks what it was.
-    fn wait_one_browser(&self, within: Duration) -> (usize, String) {
-        let (started, mut seen) = (Instant::now(), String::new());
+    /// [`Self::wait_browsers`] for one, and what came and went until then: a
+    /// second browser can be gone by the time anyone asks what it was. Its
+    /// parent is its host, one of those on `socket`. Each process is told once,
+    /// so that the whole of it fits in what `chrome-bisect` keeps of a failure.
+    fn wait_one_browser(&self, socket: &str, within: Duration) -> (usize, String) {
+        let (started, mut there, mut seen) = (Instant::now(), Vec::new(), String::new());
         loop {
             let at = started.elapsed();
-            let all = processes();
-            let found: Vec<_> = all.iter().filter(|(_, cmd)| self.is_browser(cmd)).collect();
-            let hosts: Vec<_> = all.iter().filter(|(_, cmd)| cmd.contains("browser-host")).collect();
-            seen.push_str(&format!("{at:?}: browsers {found:?}\n  hosts {hosts:?}\n"));
-            if found.len() == 1 || started.elapsed() > within {
-                return (found.len(), seen);
+            let mut all = processes();
+            all.retain(|(_, _, cmd)| self.is_browser(cmd) || (cmd.contains("browser-host") && cmd.contains(socket)));
+            there.retain(|pid| {
+                let stays = all.iter().any(|(p, ..)| p == pid);
+                if !stays {
+                    seen.push_str(&format!("{at:.1?}: {pid} is gone\n"));
+                }
+                stays
+            });
+            for (pid, parent, cmd) in &all {
+                if !there.contains(pid) {
+                    seen.push_str(&format!("{at:.1?}: {pid}, started by {parent}: {cmd}\n"));
+                    there.push(*pid);
+                }
+            }
+            let left = all.iter().filter(|(_, _, cmd)| self.is_browser(cmd)).count();
+            if left == 1 || started.elapsed() > within {
+                return (left, seen);
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -134,25 +148,25 @@ impl Browser {
     }
 }
 
-/// (pid, command line) of every process.
-fn processes() -> Vec<(u32, String)> {
+/// (pid, parent's pid, command line) of every process.
+fn processes() -> Vec<(u32, u32, String)> {
     let out = if cfg!(windows) {
         Command::new("powershell")
             .args([
                 "-NoProfile",
                 "-Command",
-                "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }",
+                "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)\" }",
             ])
             .output()
     } else {
-        Command::new("ps").args(["-axww", "-o", "pid=,command="]).output()
+        Command::new("ps").args(["-axww", "-o", "pid=,ppid=,command="]).output()
     };
     let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     text.lines()
         .filter_map(|l| {
-            let l = l.trim_start();
-            let (pid, cmd) = l.split_once(' ')?;
-            Some((pid.parse().ok()?, cmd.to_string()))
+            let (pid, l) = l.trim_start().split_once(' ')?;
+            let (parent, cmd) = l.trim_start().split_once(' ')?;
+            Some((pid.parse().ok()?, parent.parse().ok()?, cmd.to_string()))
         })
         .collect()
 }
@@ -195,11 +209,16 @@ impl Session {
         format!("session log, last lines:\n{}", lines[lines.len().saturating_sub(n)..].join("\n"))
     }
 
-    /// The same of the shared browser's host, which the session's log names.
-    fn host_log_tail(&self, n: usize) -> String {
+    /// The socket of the shared browser's host, which the session's log names.
+    fn host_socket(&self) -> String {
         let log = self.log_tail(usize::MAX);
-        let socket = log.split("(shared browser ").nth(1).and_then(|rest| rest.split(')').next()).unwrap_or_default();
-        let log = std::fs::read_to_string(std::path::Path::new(socket).with_extension("log")).unwrap_or_default();
+        log.split("(shared browser ").nth(1).and_then(|rest| rest.split(')').next()).unwrap_or_default().to_string()
+    }
+
+    /// The end of that host's log.
+    fn host_log_tail(&self, n: usize) -> String {
+        let log = std::path::Path::new(&self.host_socket()).with_extension("log");
+        let log = std::fs::read_to_string(log).unwrap_or_default();
         let lines: Vec<&str> = log.lines().collect();
         format!("log, last lines:\n{}", lines[lines.len().saturating_sub(n)..].join("\n"))
     }
@@ -530,7 +549,7 @@ fn a_killed_shared_browser_is_relaunched_and_sessions_carry_on() {
     let tabs = a.ok(&["tab-list"]);
     assert_eq!(tabs["tabs"].as_array().map(Vec::len), Some(2), "{tabs}");
     // One browser for both.
-    let (left, seen) = browser.wait_one_browser(Duration::from_secs(5));
+    let (left, seen) = browser.wait_one_browser(&a.host_socket(), Duration::from_secs(5));
     assert_eq!(
         left,
         1,
@@ -953,7 +972,7 @@ fn sessions_with_lists_keep_to_them_side_by_side_and_after_a_crash() {
     anywhere.arrivals_with(&["websocket", "webrtc stun", "webtransport", "shared worker"]);
 
     assert_eq!(browser.wait_browsers(2, Duration::from_secs(5)).len(), 2, "one for the lists, one for the rest");
-    let listed = processes().into_iter().find(|(_, cmd)| {
+    let listed = processes().into_iter().find(|(_, _, cmd)| {
         cmd.contains(&browser.marker) && !cmd.contains("--type=") && cmd.contains("--webrtc-ip-handling-policy=")
     });
     kill(listed.expect("the browser of the sessions with lists").0);
@@ -986,7 +1005,7 @@ fn a_session_that_hangs_holds_no_tab_of_another() {
     for s in [&stopped, &other, &plain] {
         s.ok(&["goto", &site.url]);
     }
-    let server = processes().into_iter().find(|(_, cmd)| cmd.contains(&stopped.sock) && cmd.contains(" serve"));
+    let server = processes().into_iter().find(|(_, _, cmd)| cmd.contains(&stopped.sock) && cmd.contains(" serve"));
     let server = server.expect("the session's server").0.to_string();
     let signal = |name: &str| assert!(Command::new("kill").args([name, &server]).status().unwrap().success());
     // It hangs before its page opens a tab, which waits for /go.
