@@ -219,11 +219,17 @@ pub fn connect(spec: &Spec) -> Result<(Stream, Lease, PathBuf)> {
     let lock = lock_file(&lock_path)?;
     lock.lock().with_context(|| format!("lock {}", lock_path.display()))?;
     let lease = Lease { _lock: lock };
-    if let Ok(stream) = endpoint::connect(&socket) {
-        return Ok((stream, lease, socket));
+    match endpoint::connect(&socket) {
+        Ok(stream) => return Ok((stream, lease, socket)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        // Left over from a host that crashed. If that host is there after
+        // all, its sessions and this one no longer share a browser: the log
+        // says why this one took it for gone.
+        Err(e) => {
+            eprintln!("navigera: starting a new shared browser: nobody answers at {} ({e})", socket.display());
+            let _ = std::fs::remove_file(&socket);
+        }
     }
-    // A socket nobody answers on is left over from a host that crashed.
-    let _ = std::fs::remove_file(&socket);
     let mut child = spawn_host(spec, &socket, &log)?;
     let deadline = Instant::now() + HOST_START;
     let started = Instant::now();

@@ -504,7 +504,17 @@ fn a_killed_shared_browser_is_relaunched_and_sessions_carry_on() {
     let tabs = a.ok(&["tab-list"]);
     assert_eq!(tabs["tabs"].as_array().map(Vec::len), Some(2), "{tabs}");
     // One browser for both.
-    assert_eq!(browser.wait_browsers(1, Duration::from_secs(5)).len(), 1, "one relaunch, one browser");
+    let left = browser.wait_browsers(1, Duration::from_secs(5));
+    let which = || processes().into_iter().filter(|(pid, _)| left.contains(pid)).collect::<Vec<_>>();
+    assert_eq!(
+        left.len(),
+        1,
+        "one relaunch, one browser: {} was killed, there are {:?}\na's {}\nb's {}",
+        pids[0],
+        which(),
+        a.log_tail(20),
+        b.log_tail(20)
+    );
     assert_eq!(a.sessions_on_browser(), "shared (2 sessions)");
     // `b` had tab 0 active when it died; it still is.
     let tabs = b.ok(&["tab-list"]);
