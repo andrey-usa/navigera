@@ -13,12 +13,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
-use tokio_tungstenite::tungstenite::{self, stream::MaybeTlsStream, Message, WebSocket};
+use tokio_tungstenite::tungstenite::{self, Message, WebSocket};
 
 use super::{wrap, Wait, Watch, Wire, LISTEN};
 use crate::cdp::downloads::Download;
 use crate::cdp::{Route, RouteAction};
 use crate::owned::Owned;
+use crate::steady::Steady;
 
 /// Events every session listens to.
 const EVENTS: &[&str] = &[
@@ -234,7 +235,7 @@ const CONSOLE_MAX: usize = 1000;
 const CONSOLE_TEXT_MAX: usize = 16 << 10;
 
 /// A WebSocket to a BiDi endpoint (`ws://` only).
-pub(crate) fn open_ws(url: &str, timeout: Duration) -> Result<WebSocket<MaybeTlsStream<TcpStream>>> {
+pub(crate) fn open_ws(url: &str, timeout: Duration) -> Result<WebSocket<Steady>> {
     // The endpoint as shown: a grid's may carry a key.
     let shown = super::classic::mask(url);
     let rest = url.strip_prefix("ws://").ok_or_else(|| {
@@ -250,17 +251,13 @@ pub(crate) fn open_ws(url: &str, timeout: Duration) -> Result<WebSocket<MaybeTls
         .with_context(|| format!("could not connect to the BiDi endpoint {shown}"))?;
     stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(timeout)).ok();
-    let (ws, _) = tungstenite::client::client_with_config(
-        url,
-        MaybeTlsStream::Plain(stream),
-        Some(crate::cdp::client::ws_config()),
-    )
-    .map_err(|e| anyhow!("BiDi handshake with {shown} failed: {e}"))?;
+    let (ws, _) = tungstenite::client::client_with_config(url, Steady(stream), Some(crate::cdp::client::ws_config()))
+        .map_err(|e| anyhow!("BiDi handshake with {shown} failed: {e}"))?;
     Ok(ws)
 }
 
 pub struct Bidi {
-    ws: WebSocket<MaybeTlsStream<TcpStream>>,
+    ws: WebSocket<Steady>,
     /// `screencast start`, until `stop`: its looks go out and come back on
     /// this connection ([`Self::read_one`]).
     looks: Option<super::screencast::Looks>,
@@ -1336,9 +1333,7 @@ impl Bidi {
         let until = Instant::now() + slice;
         loop {
             let wait = self.look(until);
-            if let MaybeTlsStream::Plain(s) = self.ws.get_mut() {
-                s.set_read_timeout(Some(wait.max(Duration::from_millis(1)))).ok();
-            }
+            self.ws.get_ref().0.set_read_timeout(Some(wait.max(Duration::from_millis(1)))).ok();
             match self.ws.read() {
                 Ok(Message::Text(t)) => {
                     // Firefox writes a lone UTF-16 surrogate as `\ud800`, which

@@ -1299,6 +1299,27 @@ fn firefox_over_bidi_reads_acts_and_navigates() {
     hash_links(&["--engine", "firefox", "--executable", &firefox], "firefox");
     error_pages(&["--engine", "firefox", "--executable", &firefox], "firefox", true, true);
     no_startup_cache(&["--engine", "firefox", "--executable", &firefox]);
+    #[cfg(target_os = "linux")]
+    goes_on_after_a_pause(&["--engine", "firefox", "--executable", &firefox]);
+}
+
+/// navigera is stopped while it waits for the page, and goes on: Ctrl+Z and
+/// `fg`. Linux ends the read it was in with an error.
+#[cfg(target_os = "linux")]
+fn goes_on_after_a_pause(args: &[&str]) {
+    let mut s = Live::start(args);
+    let page = "<p id=a>one</p><script>setTimeout(() => a.textContent = 'two', 1000)</script>";
+    s.ok(json!({ "op": "goto", "url": format!("data:text/html,{page}") }));
+    writeln!(s.stdin, "{}", json!({ "op": "wait", "text": "two" })).unwrap();
+    for signal in ["-STOP", "-CONT", "-STOP", "-CONT"] {
+        std::thread::sleep(Duration::from_millis(100));
+        let sent = Command::new("kill").args([signal, &s.child.id().to_string()]).status().unwrap();
+        assert!(sent.success(), "{signal}");
+    }
+    let mut waited = String::new();
+    s.out.read_line(&mut waited).unwrap();
+    assert!(waited.contains(r#""ok":true"#), "{waited}");
+    assert_eq!(s.ok(json!({ "op": "text" })), "two");
 }
 
 /// A Firefox that navigera starts doesn't write its startup cache: the
