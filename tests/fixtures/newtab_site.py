@@ -44,7 +44,7 @@ first.textContent = JSON.stringify({
   script: window.mine > 0,
   zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
   locale: [Intl.DateTimeFormat().resolvedOptions().locale, navigator.languages, ASKED].join(" "),
-  year: new Date().getFullYear(),
+  clock: new Date().getUTCFullYear() === 2001,
   dark: matchMedia('(prefers-color-scheme: dark)').matches,
   width: innerWidth,
   agent: navigator.userAgent,

@@ -159,7 +159,7 @@ const GERMAN: &str = "de-DE de-DE,de de-DE,de;q=0.9";
 /// localStorage.
 fn all(stored: Value) -> Value {
     json!({
-        "header": "1", "script": true, "zone": "Asia/Tokyo", "locale": GERMAN, "year": 2001, "dark": true, "width": 700,
+        "header": "1", "script": true, "zone": "Asia/Tokyo", "locale": GERMAN, "clock": true, "dark": true, "width": 700,
         "agent": "Mine/1.0", "stored": stored,
     })
 }
@@ -218,7 +218,7 @@ fn each_setting_comes_and_goes_alone() {
         ("dark", json!(true), &["set", "media", "dark"], &["set", "media", "off"]),
         ("width", json!(700), &["set", "viewport", "700", "500"], &["set", "viewport", "off"]),
         ("script", json!(true), &["init-script", "window.mine = 1"], &["init-script", "--clear"]),
-        ("year", json!(2001), &["clock", "install", "--time", "2001-02-03T04:05:06Z"], &["clock", "uninstall"]),
+        ("clock", json!(true), &["clock", "install", "--time", "2001-02-03T04:05:06Z"], &["clock", "uninstall"]),
     ] {
         s.ok(&["reset", "--all"]);
         s.ok(on);
