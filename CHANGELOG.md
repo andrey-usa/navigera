@@ -4,6 +4,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+## [0.23.7] - 2026-12-31
+
+Fixes for Firefox and for sessions that start at the same moment.
+
 ### Fixed
 
 - With Firefox 162.0, and several versions before it, on Windows a command could get no answer for 20 to 50 seconds, or fail, when other programs used the disk while Firefox started. It wrote a cache for its next start and did nothing else until that was done ([Mozilla's bug 2095840](https://bugzilla.mozilla.org/show_bug.cgi?id=2095840)). The profile navigera gives it has no next start, so it writes none now. That also makes each start of Firefox shorter, on every system.
@@ -840,6 +844,7 @@ The first public release.
 - `serve` takes commands from a program, and the skill explains navigera to an agent.
 - For Linux, macOS and Windows, from GitHub, npm, PyPI, crates.io, Homebrew and Scoop.
 
+[0.23.7]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.7
 [0.23.6]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.6
 [0.23.5]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.5
 [0.23.4]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.4
