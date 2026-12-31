@@ -97,11 +97,28 @@ impl Browser {
     /// Pids of this test's browser processes (Chrome's main process: no
     /// `--type=`).
     fn browsers(&self) -> Vec<u32> {
-        processes()
-            .into_iter()
-            .filter(|(_, cmd)| cmd.contains(&self.marker) && !cmd.contains("--type="))
-            .map(|(pid, _)| pid)
-            .collect()
+        processes().into_iter().filter(|(_, cmd)| self.is_browser(cmd)).map(|(pid, _)| pid).collect()
+    }
+
+    /// [`Self::wait_browsers`] for one, and all that was seen until then: a
+    /// second browser can be gone by the time anyone asks what it was.
+    fn wait_one_browser(&self, within: Duration) -> (usize, String) {
+        let (started, mut seen) = (Instant::now(), String::new());
+        loop {
+            let at = started.elapsed();
+            let all = processes();
+            let found: Vec<_> = all.iter().filter(|(_, cmd)| self.is_browser(cmd)).collect();
+            let hosts: Vec<_> = all.iter().filter(|(_, cmd)| cmd.contains("browser-host")).collect();
+            seen.push_str(&format!("{at:?}: browsers {found:?}\n  hosts {hosts:?}\n"));
+            if found.len() == 1 || started.elapsed() > within {
+                return (found.len(), seen);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn is_browser(&self, cmd: &str) -> bool {
+        cmd.contains(&self.marker) && !cmd.contains("--type=")
     }
 
     /// Wait until `browsers()` has `n` entries.
@@ -176,6 +193,15 @@ impl Session {
         let log = std::fs::read_to_string(std::path::Path::new(&self.sock).with_extension("log")).unwrap_or_default();
         let lines: Vec<&str> = log.lines().collect();
         format!("session log, last lines:\n{}", lines[lines.len().saturating_sub(n)..].join("\n"))
+    }
+
+    /// The same of the shared browser's host, which the session's log names.
+    fn host_log_tail(&self, n: usize) -> String {
+        let log = self.log_tail(usize::MAX);
+        let socket = log.split("(shared browser ").nth(1).and_then(|rest| rest.split(')').next()).unwrap_or_default();
+        let log = std::fs::read_to_string(std::path::Path::new(socket).with_extension("log")).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        format!("log, last lines:\n{}", lines[lines.len().saturating_sub(n)..].join("\n"))
     }
 
     fn run(&self, args: &[&str]) -> (bool, Value) {
@@ -504,16 +530,15 @@ fn a_killed_shared_browser_is_relaunched_and_sessions_carry_on() {
     let tabs = a.ok(&["tab-list"]);
     assert_eq!(tabs["tabs"].as_array().map(Vec::len), Some(2), "{tabs}");
     // One browser for both.
-    let left = browser.wait_browsers(1, Duration::from_secs(5));
-    let which = || processes().into_iter().filter(|(pid, _)| left.contains(pid)).collect::<Vec<_>>();
+    let (left, seen) = browser.wait_one_browser(Duration::from_secs(5));
     assert_eq!(
-        left.len(),
+        left,
         1,
-        "one relaunch, one browser: {} was killed, there are {:?}\na's {}\nb's {}",
+        "one relaunch, one browser: {} was killed, then there were\n{seen}a's {}\nb's {}\nthe host's {}",
         pids[0],
-        which(),
         a.log_tail(20),
-        b.log_tail(20)
+        b.log_tail(20),
+        a.host_log_tail(20)
     );
     assert_eq!(a.sessions_on_browser(), "shared (2 sessions)");
     // `b` had tab 0 active when it died; it still is.

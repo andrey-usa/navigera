@@ -5985,8 +5985,11 @@ impl Driver {
         };
         let mut launched = launch();
         for _ in 0..9 {
-            if launched.is_ok() {
-                break;
+            // A host that a failed try leaves behind lives on for its grace
+            // period, and the next one writes its log anew: said here.
+            match &launched {
+                Ok(_) => break,
+                Err(e) => eprintln!("navigera: the shared browser could not be relaunched, trying again: {e:#}"),
             }
             std::thread::sleep(Duration::from_millis(300));
             launched = launch();
