@@ -4,6 +4,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+## [0.23.8] - 2027-01-01
+
+Fixes for starts and crashes on a busy machine, and for `screenshot` right after a reload.
+
 ### Fixed
 
 - A session with Lightpanda, Obscura or Moli could fail to start with "address already in use" when another program had the browser's port for just a moment, a connection of its own for example. The browser is started again on another port now, as it already was when the port stayed taken.
@@ -851,6 +855,7 @@ The first public release.
 - `serve` takes commands from a program, and the skill explains navigera to an agent.
 - For Linux, macOS and Windows, from GitHub, npm, PyPI, crates.io, Homebrew and Scoop.
 
+[0.23.8]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.8
 [0.23.7]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.7
 [0.23.6]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.6
 [0.23.5]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.5
