@@ -14,6 +14,7 @@ Fixes for starts and crashes on a busy machine, and for `screenshot` right after
 - `screenshot` right after a click that reloads the page could fail with "Not attached to an active page". It asks again a moment later now, as `goto` and `reload` always did.
 - After the browser that sessions share had crashed or was killed, the next command could take over ten seconds on a busy Windows machine. Its session had joined the old browser's host, which waits for the browser to end and gave no answer until then. The host now says at once that its browser is gone, and the session starts a new one.
 - On Windows `show`, `hide` or the start of a session could fail with "could not connect to the browser ... within 15 s" when Chrome had started and then stood still for a while, on a busy machine. It is waited for up to 30 s now.
+- With Lightpanda 1.0.12, on a page that has replaced `setTimeout` (a test's fake clock for example), each click took half a second longer. That version keeps the browser's own timer in another place, so navigera waited for the page's.
 
 ## [0.23.7] - 2026-12-31
 

@@ -7173,9 +7173,12 @@ impl Page {
     pub fn flush_events(&self, timeout: Duration) {
         if self.shared.is_single_target() {
             // The engine's own timer, also where the page has put another in
-            // its place.
-            let turn =
-                "new Promise((r) => { (window.Window?.prototype?.setTimeout || setTimeout).call(window, r, 0); })";
+            // its place: on `Window.prototype` up to Lightpanda 1.0.11, on the
+            // window alone from 1.0.12. There a page's own is no native
+            // function, and a message of a channel is a turn too.
+            let turn = "new Promise((r) => { const own = window.Window?.prototype?.setTimeout || setTimeout; \
+                if (/\\[native code\\]/.test(Function.prototype.toString.call(own))) return own.call(window, r, 0); \
+                const c = new MessageChannel(); c.port1.onmessage = () => r(); c.port2.postMessage(0); })";
             let params = json!({ "expression": turn, "awaitPromise": true, "returnByValue": true });
             let _ = self.send("Runtime.evaluate", params, timeout);
         }
