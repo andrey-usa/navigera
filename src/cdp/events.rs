@@ -700,6 +700,10 @@ const ACTION_REQUEST_WINDOW: Duration = Duration::from_secs(1);
 /// or attached it.
 pub type Scope = String;
 
+/// [`Shared::asked_tabs`] waits this long for the tab. It is there 5 to 30 ms
+/// after it was asked for (Chrome 159); one that Chrome blocked never comes.
+const ASKED_TAB: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// [`Shared::been`] holds this many sites for each session, the latest.
 const SITES_MAX: usize = 1000;
 
@@ -746,6 +750,10 @@ pub struct Shared {
     pub holding: AtomicBool,
     /// for this session of the browser (none: the host of a shared one).
     pub holder: OnceLock<String>,
+    /// The keys `keydown` holds until their `keyup`, per scope, with the bit
+    /// of a modifier (0 for other keys): what comes in between is pressed
+    /// with them, in any tab of the session.
+    pub held: Mutex<HashMap<Scope, Vec<(String, u32)>>>,
     /// How dialogs are answered, per scope (the default when unset).
     pub policy: Mutex<HashMap<Scope, DialogPolicy>>,
     /// Dialogs answered since the last drain: (scope, `{type, message,
@@ -766,6 +774,10 @@ pub struct Shared {
     /// is drained when popups are adopted): whose a popup's requests are
     /// before it is a tab (see [`browser_verdict`]).
     pub openers: Mutex<HashMap<String, String>>,
+    /// Tabs (targets) that just asked for a page in a tab of its own, and
+    /// when: of a tab that a Control, Shift or middle click opened, Chrome
+    /// names no opener, but says this right before (see [`Shared::opener_of`]).
+    pub asked_tabs: Mutex<Vec<(String, std::time::Instant)>>,
     /// The allowlist's browser-wide interception is on (see
     /// [`Shared::set_intercept_all`]): requests paused with no session are
     /// its, answered by [`browser_verdict`]. `INTERCEPT_SHARED` when other
@@ -1431,6 +1443,38 @@ impl Shared {
         self.scopes.lock().unwrap().get(session_id).cloned().unwrap_or_default()
     }
 
+    /// The tab that opened a new page target: the one it names, or the one
+    /// that asked for a tab right before it came, in the same context ("":
+    /// none; the user's own new tab in an attached browser).
+    fn opener_of(&self, info: &Value) -> String {
+        let text = |key: &str| info.get(key).and_then(Value::as_str).unwrap_or("");
+        let (named, context) = (text("openerId"), text("browserContextId"));
+        let mut asked = self.asked_tabs.lock().unwrap();
+        asked.retain(|(_, at)| at.elapsed() < ASKED_TAB);
+        let in_context = |target: &str| {
+            let sessions = self.sessions.lock().unwrap();
+            let session = sessions.iter().find(|(_, t)| *t == target).map(|(s, _)| s.as_str());
+            session.is_some_and(
+                |s| matches!(self.scopes.lock().unwrap().get(s), Some(scope) if scope.is_empty() || scope == context),
+            )
+        };
+        let at = asked.iter().position(|(tab, _)| if named.is_empty() { in_context(tab) } else { tab == named });
+        match at.map(|at| asked.remove(at)) {
+            Some((tab, _)) => tab,
+            None => named.to_string(),
+        }
+    }
+
+    /// The keys held in the session that a tab belongs to (see [`Shared::held`]).
+    pub fn held_keys(&self, session_id: &str) -> Vec<(String, u32)> {
+        self.held.lock().unwrap().get(&self.scope_of(session_id)).cloned().unwrap_or_default()
+    }
+
+    /// From now on these are held.
+    pub fn hold_keys(&self, session_id: &str, keys: Vec<(String, u32)>) {
+        self.held.lock().unwrap().insert(self.scope_of(session_id), keys);
+    }
+
     /// What `Fetch.enable` takes for the tabs of `scope`: a pause for exactly
     /// the addresses that a rule, a login or a site that asked for one names
     /// (all of them for a login that is for any site). Other requests never
@@ -1564,6 +1608,7 @@ impl Shared {
         self.stored.lock().unwrap().remove(from);
         self.been.lock().unwrap().remove(from);
         self.new_tabs.lock().unwrap().remove(from);
+        self.held.lock().unwrap().remove(from);
         fn mv<T>(map: &Mutex<HashMap<Scope, T>>, from: &str, to: &str, keep: bool) {
             let mut m = map.lock().unwrap();
             if let Some(v) = m.remove(from) {
@@ -1750,6 +1795,7 @@ impl Shared {
         self.routes.lock().unwrap().remove(scope);
         self.logins.lock().unwrap().remove(scope);
         self.policy.lock().unwrap().remove(scope);
+        self.held.lock().unwrap().remove(scope);
         self.allow.lock().unwrap().remove(scope);
         self.denied.lock().unwrap().retain(|(s, _, _, _)| s != scope);
         self.dialogs.lock().unwrap().retain(|(s, _)| s != scope);
@@ -2931,10 +2977,10 @@ pub(super) fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) 
             let info = params.get("targetInfo").cloned().unwrap_or(Value::Null);
             let kind = info.get("type").and_then(Value::as_str);
             let is_page = kind == Some("page");
-            let opener = info.get("openerId").and_then(Value::as_str).unwrap_or("");
-            if is_page && !opener.is_empty() {
+            let opener = if is_page { shared.opener_of(&info) } else { String::new() };
+            if !opener.is_empty() {
                 if let Some(id) = info.get("targetId").and_then(Value::as_str) {
-                    shared.openers.lock().unwrap().insert(id.to_string(), opener.to_string());
+                    shared.openers.lock().unwrap().insert(id.to_string(), opener.clone());
                 }
             }
             let url = info.get("url").and_then(Value::as_str).unwrap_or("");
@@ -2947,7 +2993,7 @@ pub(super) fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) 
                     if webview {
                         shared.embedded.lock().unwrap().insert(id.to_string());
                     }
-                    shared.opened.lock().unwrap().push((id.to_string(), opener.to_string()));
+                    shared.opened.lock().unwrap().push((id.to_string(), opener));
                 }
             }
         }
@@ -2991,6 +3037,16 @@ pub(super) fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) 
                 params.get("frameId").or_else(|| params.get("frame").and_then(|f| f.get("id"))).and_then(Value::as_str);
             let Some((session, main_frame)) = shared.tab_of(session, frame) else { return };
             let session = session.as_str();
+            // A link opening a new tab is "requested" by this frame but
+            // navigates the other tab.
+            if method == "Page.frameRequestedNavigation"
+                && params.get("disposition").and_then(Value::as_str).is_some_and(|d| d != "currentTab")
+            {
+                if params["disposition"] != "download" {
+                    shared.asked_tabs.lock().unwrap().push((main_frame, std::time::Instant::now()));
+                }
+                return;
+            }
             let of_a_tab = !shared.empty_pages.lock().unwrap().contains(session);
             if let Some(frame) = params.get("frame").filter(|f| of_a_tab && f["id"] == main_frame.as_str()) {
                 let origin = frame["securityOrigin"].as_str().unwrap_or("");
@@ -3002,13 +3058,6 @@ pub(super) fn on_event(client: &CdpClient, shared: &Arc<Shared>, event: &Value) 
                 if frame != main_frame {
                     return;
                 }
-            }
-            // A link opening a new tab is "requested" by this frame but
-            // navigates the other tab.
-            if method == "Page.frameRequestedNavigation"
-                && params.get("disposition").and_then(Value::as_str).is_some_and(|d| d != "currentTab")
-            {
-                return;
             }
             let mut nav = shared.nav.lock().unwrap();
             let nav = nav.entry(session.to_string()).or_default();

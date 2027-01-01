@@ -927,6 +927,133 @@ fn a_click_waits_for_a_button_shown_later() {
     }
 }
 
+/// A hidden match that is there first doesn't keep an action from the
+/// visible one that comes later, however the target is named. A question
+/// about what is there now still gets the hidden one.
+#[test]
+fn an_action_takes_the_match_that_shows_later() {
+    if !chrome() {
+        return;
+    }
+    let s = Session::start("second-match", &[]);
+    let page = "data:text/html,<div style='display:none'><button class=go>Go</button><input class=f aria-label=Name></div><script>const log=[];function later(){const d=document.createElement('div');d.innerHTML='<button class=go>Go</button><input class=f aria-label=Name>';document.body.append(d);for(const t of ['click','dblclick','mouseover'])d.firstChild.addEventListener(t,()=>log.push(t))}</script>";
+    let css: &[&str] = &["--selector", ".go"];
+    let role: &[&str] = &["--role", "button", "--name", "Go"];
+    let text: &[&str] = &["--text", "Go"];
+    for (op, target, last) in [
+        ("click", css, "click"),
+        ("click", role, "click"),
+        ("click", text, "click"),
+        ("dblclick", css, "dblclick"),
+        ("hover", role, "mouseover"),
+    ] {
+        s.ok(&["goto", page]);
+        s.ok(&["eval", "(() => { setTimeout(later, 700); })()"]);
+        assert_eq!(s.ok(&["is", "visible", "--selector", ".go"]), false);
+        s.ok(&[&[op], target].concat());
+        assert_eq!(s.text(&["eval", "log.at(-1)"]), last, "{op} {target:?}");
+    }
+    for target in [["--selector", ".f"], ["--label", "Name"]] {
+        s.ok(&["goto", page]);
+        s.ok(&["eval", "(() => { setTimeout(later, 700); })()"]);
+        s.ok(&["fill", target[0], target[1], "Ada"]);
+        let values = s.text(&["eval", "[...document.querySelectorAll('.f')].map((f) => f.value).join()"]);
+        assert_eq!(values, ",Ada", "{target:?}");
+    }
+    // Hidden for good: said as before.
+    s.ok(&["goto", page]);
+    let e = s.fails(&["click", "--selector", ".go", "--timeout-ms", "700"]);
+    assert!(e.contains("it has no box on screen"), "{e}");
+}
+
+/// Of two buttons that read the same, the one in an open dialog is taken, not
+/// the one behind it that nobody can click; by its number each keeps its
+/// place in the page.
+#[test]
+fn a_button_behind_an_open_dialog_comes_last() {
+    if !chrome() {
+        return;
+    }
+    let s = Session::start("behind", &[]);
+    let page = "data:text/html,<div id=w><button onclick=\"log.push('page')\">OK</button></div><dialog id=d><button onclick=\"log.push('dialog')\">OK</button></dialog><div id=n><button onclick=\"log.push('next')\">OK</button></div><script>const log=[]</script>";
+    for (make, by, want) in [
+        ("1", &["--role", "button", "--name", "OK"][..], "page"),
+        ("d.showModal()", &["--role", "button", "--name", "OK"], "dialog"),
+        ("d.showModal()", &["--text", "OK"], "dialog"),
+        ("w.inert = true", &["--role", "button", "--name", "OK"], "next"),
+        ("w.inert = true", &["--text", "OK"], "next"),
+        ("w.inert = true", &["--role", "button", "--name", "OK", "--nth", "1"], "next"),
+    ] {
+        s.ok(&["goto", page]);
+        s.ok(&["eval", &format!("(() => {{ {make}; }})()")]);
+        s.ok(&[&["click"], by].concat());
+        assert_eq!(s.text(&["eval", "log.join()"]), want, "{make}: {by:?}");
+    }
+}
+
+/// A page's own `setTimeout`, brought after the first action, is called by
+/// the page and still there after the next one (that put the browser's back
+/// for good); and navigera waits by the browser's, so a page whose timers
+/// stand still is no slower to act on.
+#[test]
+fn a_page_keeps_the_timers_it_brings_after_an_action() {
+    if !chrome() {
+        return;
+    }
+    let s = Session::start("own-timers", &[]);
+    let page = "data:text/html,<button id=a>a</button><button id=b>b</button><script>a.onclick=()=>{a.textContent='was a'};b.onclick=()=>{b.textContent='was b';setTimeout(()=>{document.title='late'},5)};</script>";
+    s.ok(&["goto", page]);
+    s.ok(&["click", "--selector", "#a"]);
+    let own = "(() => { const real = setTimeout; window.calls = []; window.setTimeout = function own(f, d) { calls.push(d); return real(f, d); }; })()";
+    s.ok(&["eval", own]);
+    s.ok(&["click", "--selector", "#b"]);
+    s.ok(&["wait", "--js", "document.title === 'late'"]);
+    s.ok(&["click", "--selector", "#a"]);
+    assert_eq!(s.ok(&["eval", "calls.filter((d) => d === 5).length"]), 1);
+
+    s.ok(&["goto", page]);
+    s.ok(&["click", "--selector", "#a"]);
+    let still =
+        "(() => { for (const k of ['setTimeout', 'setInterval', 'requestAnimationFrame']) window[k] = () => 1; })()";
+    s.ok(&["eval", still]);
+    let started = std::time::Instant::now();
+    for op in [["hover", "#b"], ["click", "#b"], ["hover", "#a"]] {
+        s.ok(&[op[0], "--selector", op[1]]);
+    }
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    assert_eq!(s.text(&["get", "text", "--selector", "#b"]), "was b");
+}
+
+/// Chrome names no opener for the tab of a click with Control or Shift held,
+/// or with the middle button: it is a tab of the session all the same.
+#[test]
+fn a_click_that_opens_a_tab_by_its_key_or_button_says_so() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("click-tab", &[]);
+    let home = format!("{}/right-click", site.url);
+    for how in ["Control", "Shift", "middle"] {
+        s.ok(&["goto", &home]);
+        s.ok(&[
+            "eval",
+            "(() => { document.body.insertAdjacentHTML('afterbegin', '<a id=l href=/download>files</a>'); })()",
+        ]);
+        let button = if how == "middle" { "middle" } else { "left" };
+        if how != "middle" {
+            s.ok(&["keydown", how]);
+        }
+        let (_, r) = s.run(&["click", "--selector", "#l", "--button", button]);
+        if how != "middle" {
+            s.ok(&["keyup", how]);
+        }
+        assert_eq!(r["new_tabs"], serde_json::json!([1]), "{how}: {r}");
+        assert!(r["result"]["url"].as_str().is_some_and(|u| u.ends_with("/download")), "{how}: {r}");
+        let tabs = s.ok(&["tab-list"]);
+        assert_eq!(tabs["tabs"].as_array().map(Vec::len), Some(2), "{how}: {tabs}");
+        s.ok(&["tab-close"]);
+        assert!(s.text(&["url"]).contains("/right-click"), "{how}");
+    }
+}
+
 #[test]
 fn select_works_on_an_aria_combobox() {
     let (true, Some(site)) = (chrome(), site()) else { return };

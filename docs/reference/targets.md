@@ -30,9 +30,9 @@ Shop
 
 ## How a match is chosen
 
-Upper and lower case don't matter. An exact match wins over a partial one, something you can act on wins over plain text, and a visible element wins over a hidden one. The text of a label stands for its field.
+Upper and lower case don't matter. An exact match wins over a partial one, something you can act on wins over plain text, and a visible element wins over a hidden one. While a dialog is open, what is in it wins over what is behind it. The text of a label stands for its field.
 
-If the element isn't there yet, the command waits for it, up to 5 seconds.
+If the element isn't there yet, or only a hidden one is, the command waits for it, up to 5 seconds.
 
 ## When several match
 

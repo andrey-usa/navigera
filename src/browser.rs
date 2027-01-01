@@ -1223,9 +1223,6 @@ pub struct BrowserSession {
     clock: Clock,
     /// `screencast start`'s recording, following the active tab.
     screencast: std::sync::Mutex<Option<crate::screencast::Recording>>,
-    /// Modifiers held with `keydown` (Shift, Control, Alt, Meta): later
-    /// `press`es carry them until `keyup`.
-    held: std::sync::Mutex<Vec<String>>,
     /// The agent has steered the session since it started: an action, a
     /// navigation or a tab command (see [`BrowserSession::mark_steered`]).
     steered: std::sync::atomic::AtomicBool,
@@ -1269,6 +1266,13 @@ pub struct BrowserSession {
 /// returns only the first half), so it is opt-in per session, not the
 /// default.
 const DEFAULT_NETWORK_QUIET_MS: u64 = 500;
+
+/// The shared browser a session was joining died meanwhile (see
+/// [`BrowserSession::launch_shared`]).
+fn died_while_joining(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<crate::cdp::NeverReached>().is_some())
+        || format!("{e:#}").contains(crate::cdp::CONNECTION_CLOSED)
+}
 
 impl BrowserSession {
     /// Launch a headless CDP browser ready for navigation.
@@ -1380,7 +1384,6 @@ impl BrowserSession {
             init_ids: Default::default(),
             clock: Default::default(),
             screencast: Default::default(),
-            held: Default::default(),
             steered: Default::default(),
             user_tabs: Default::default(),
             keep_tabs: Default::default(),
@@ -1404,14 +1407,13 @@ impl BrowserSession {
         only: Option<&DomainPolicy>,
     ) -> Result<Self> {
         // A host whose browser has just died refuses the join (never
-        // reached) and takes its files away: the next try starts a new host.
+        // reached), or ends the connection in the middle of it, and takes
+        // its files away: the next try starts a new host. Nothing of the
+        // session is lost by another try, for it has only begun.
         let until = Instant::now() + Duration::from_secs(5);
         loop {
             match Self::launch_shared_once(headless, executable, nav_timeout_ms, only) {
-                Err(e)
-                    if Instant::now() < until
-                        && e.chain().any(|c| c.downcast_ref::<crate::cdp::NeverReached>().is_some()) =>
-                {
+                Err(e) if Instant::now() < until && died_while_joining(&e) => {
                     crate::timing::log(&format!("[browser] the shared browser died while joining it: {e:#}; again"));
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -1489,7 +1491,6 @@ impl BrowserSession {
             init_ids: Default::default(),
             clock: Default::default(),
             screencast: Default::default(),
-            held: Default::default(),
             steered: Default::default(),
             user_tabs: Default::default(),
             keep_tabs: Default::default(),
@@ -1687,7 +1688,6 @@ impl BrowserSession {
             init_ids: Default::default(),
             clock: Default::default(),
             screencast: Default::default(),
-            held: Default::default(),
             steered: Default::default(),
             user_tabs: handed.into_iter().collect(),
             keep_tabs: Default::default(),
@@ -1814,7 +1814,6 @@ impl BrowserSession {
             init_ids: Default::default(),
             clock: Default::default(),
             screencast: Default::default(),
-            held: Default::default(),
             steered: Default::default(),
             user_tabs: Default::default(),
             keep_tabs: Default::default(),
@@ -2251,7 +2250,6 @@ impl BrowserSession {
             init_ids: Default::default(),
             clock: Default::default(),
             screencast: Default::default(),
-            held: std::sync::Mutex::new(Vec::new()),
             steered: Default::default(),
             user_tabs: Default::default(),
             keep_tabs: Default::default(),
@@ -3312,16 +3310,7 @@ impl BrowserSession {
     /// Press or release one key. Like every op that types, it says whether
     /// what it typed is a secret (see [`cdp::Page::key_event`]).
     pub fn key_event(&self, key: &str, down: bool) -> Result<bool> {
-        let secret = self.active_tab().key_event(key, down, self.timeout(None))?;
-        let modifier = ["Shift", "Control", "Alt", "Meta"].into_iter().find(|m| m.eq_ignore_ascii_case(key));
-        if let Some(m) = modifier {
-            let mut held = self.held.lock().unwrap();
-            held.retain(|h| h != m);
-            if down {
-                held.push(m.to_string());
-            }
-        }
-        Ok(secret)
+        self.active_tab().key_event(key, down, self.timeout(None))
     }
 
     pub fn insert_text(&self, target: Option<&Target>, text: &str, timeout_ms: Option<f64>) -> Result<bool> {
@@ -5139,16 +5128,7 @@ impl BrowserSession {
     pub fn press(&self, target: Option<&Target>, key: &str, timeout_ms: Option<f64>) -> Result<cdp::Pressed> {
         let (wait, timeout) = self.element_budget(timeout_ms);
         let before = self.active_tab().activity();
-        // Modifiers held with `keydown` apply, as on a real keyboard.
-        let held = self.held.lock().unwrap().clone();
-        let chord = held
-            .iter()
-            .filter(|m| !key.split('+').any(|k| k.eq_ignore_ascii_case(m)))
-            .map(String::as_str)
-            .chain(std::iter::once(key))
-            .collect::<Vec<_>>()
-            .join("+");
-        let pressed = self.active_tab().press(target, &chord, wait, timeout)?;
+        let pressed = self.active_tab().press(target, key, wait, timeout)?;
         if pressed.may_navigate {
             // Enter in a form submits it (implicit submission); on a link
             // it follows it.

@@ -147,6 +147,10 @@ pub(super) fn drop_session(client: &CdpClient, shared: &Shared, session: &str) {
 fn scope_of_new(shared: &Shared, target: &str, opener: &str) -> Option<Scope> {
     let session = {
         let sessions = shared.sessions.lock().unwrap();
+        // That the tab is there came before this, and with it who asked for
+        // it (see `Shared::opener_of`).
+        let asked = shared.openers.lock().unwrap().get(target).cloned().unwrap_or_default();
+        let opener = if opener.is_empty() { asked.as_str() } else { opener };
         if opener.is_empty() || sessions.values().any(|t| t == target) {
             return None;
         }

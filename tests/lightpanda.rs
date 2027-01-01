@@ -437,12 +437,15 @@ fn a_click_whose_handler_navigates_returns_the_new_page() {
         assert!(page["url"].as_str().unwrap().ends_with("ms=1") && page.get("loading").is_none(), "{r}");
     }
     // It waits for no timer of a page that has put its own in their place,
-    // and is no sooner there either.
-    for does in ["", "b.onclick = () => { location.href = '/slow?ms=1'; };"] {
-        let r = button(&format!("window.setTimeout = () => 1; {does}"));
-        let (page, left) = (&r["result"], if does.is_empty() { "ms=0" } else { "ms=1" });
-        assert!(page["url"].as_str().unwrap().ends_with(left) && page.get("loading").is_none(), "{r}");
-        assert!(r["elapsed_ms"].as_f64().unwrap() < 400.0, "{r}");
+    // and is no sooner there either. The text of a bound function and of a
+    // proxy says native code too.
+    for own in ["() => 1", "(() => 1).bind(null)", "new Proxy(setTimeout, { apply: () => 1 })"] {
+        for does in ["", "b.onclick = () => { location.href = '/slow?ms=1'; };"] {
+            let r = button(&format!("window.setTimeout = {own}; {does}"));
+            let (page, left) = (&r["result"], if does.is_empty() { "ms=0" } else { "ms=1" });
+            assert!(page["url"].as_str().unwrap().ends_with(left) && page.get("loading").is_none(), "{own}: {r}");
+            assert!(r["elapsed_ms"].as_f64().unwrap() < 400.0, "{own}: {r}");
+        }
     }
 }
 

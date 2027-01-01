@@ -465,6 +465,52 @@ fn loaded_storage_waits_for_the_first_page_of_its_site() {
     }
 }
 
+/// What `keydown` holds goes with what the mouse does and with other keys,
+/// until `keyup`, as on a real keyboard; `type` writes what it is given.
+#[test]
+fn a_held_key_goes_with_the_mouse_and_other_keys() {
+    // (Away from the corner: the headless shell has the mouse there from the
+    // start, and hovers what is under it before any key is down.)
+    let page = "data:text/html,<body style='margin:40px'><button id=b>b</button><input id=i><div id=src draggable=true>src</div><div id=dst>dst</div><script>const log=[],m=e=>(e.altKey?'a':'')+(e.ctrlKey?'c':'')+(e.metaKey?'m':'')+(e.shiftKey?'s':'');const on=(el,...ts)=>ts.forEach(t=>el.addEventListener(t,e=>{if(t=='dragover'||t=='drop')e.preventDefault();else if(t=='dragstart')e.dataTransfer.setData('text','x');if(t!='dragover')log.push(t+':'+(e.key?e.key+':':'')+m(e)+(e.repeat?':again':''))}));on(b,'mouseover','mousedown','mouseup','click','dblclick','contextmenu');on(i,'keydown','keyup');on(src,'dragstart');on(dst,'dragover','drop');on(window,'wheel')</script>";
+    for (engine, bin) in engines() {
+        let a = Agent::new("held", engine, bin);
+        a.ok(&["goto", page]);
+        let does = |ops: &[&[&str]], want: &str| {
+            ops.iter().for_each(|op| drop(a.ok(op)));
+            // (A wheel turn is answered before the page has it.)
+            let all = format!("log.join(' ').includes({})", json!(want));
+            a.ok(&["wait", "--js", &all, "--timeout-ms", "3000"]);
+            assert_eq!(a.text(&["eval", "log.splice(0).join(' ')"]), want, "[{engine}] {ops:?}");
+        };
+        does(&[&["keydown", "Shift"], &["click", "#b"]], "mouseover:s mousedown:s mouseup:s click:s");
+        does(&[&["click", "#b", "--force"]], "mousedown:s mouseup:s click:s");
+        let twice = "mousedown:s mouseup:s click:s mousedown:s mouseup:s click:s dblclick:s";
+        does(&[&["dblclick", "#b"]], twice);
+        does(&[&["hover", "#i"], &["hover", "#b"]], "mouseover:s");
+        does(&[&["mouse", "wheel", "0", "10"]], "wheel:s");
+        does(&[&["drag", "#src", "#dst"]], "dragstart:s drop:s");
+        // A second `keydown` is the key that is still held; `type` is literal.
+        does(
+            &[&["focus", "#i"], &["keydown", "x"], &["keydown", "x"], &["keyup", "x"], &["press", "y"]],
+            "keydown:X:s keydown:X:s:again keyup:X:s keydown:Y:s keyup:Y:s",
+        );
+        a.ok(&["type", "z"]);
+        assert_eq!(a.ok(&["get", "value", "#i"]), "XXYz", "[{engine}]");
+        a.ok(&["eval", "log.splice(0).length"]);
+        does(&[&["keydown", "Control"], &["keyup", "Shift"]], "keydown:Control:cs keyup:Shift:c");
+        does(&[&["click", "#b", "--button", "right"]], "mouseover:c mousedown:c contextmenu:c mouseup:c");
+        a.ok(&["keyup", "Control"]);
+        a.ok(&["eval", "log.splice(0).length"]);
+        does(&[&["hover", "#i"], &["click", "#b"]], "mouseover: mousedown: mouseup: click:");
+        if engine == "chrome" {
+            a.ok(&["keydown", "Shift"]);
+            a.ok(&["reset"]);
+            a.ok(&["goto", page]);
+            does(&[&["click", "#b"]], "mouseover: mousedown: mouseup: click:");
+        }
+    }
+}
+
 /// HTML5 drag and drop onto a drop zone, and a slider dragged with the
 /// button held, on both engines.
 #[test]
@@ -1505,7 +1551,8 @@ fn locators_reads_states_and_keys() {
         a.ok(&["keydown", "Shift"]);
         a.ok(&["press", "a"]);
         a.ok(&["keyup", "Shift"]);
-        assert_eq!(a.ok(&["get", "text", "#keys"]), "d:Shift d:A(shift) u:A u:Shift", "[{engine}]");
+        // As on a keyboard: Shift's own `keydown` has Shift down already.
+        assert_eq!(a.ok(&["get", "text", "#keys"]), "d:Shift(shift) d:A(shift) u:A u:Shift", "[{engine}]");
         a.ok(&["insert-text", "!", "--selector", "#em"]);
         assert_eq!(a.ok(&["get", "value", "#em"]), "a@b.cA!", "[{engine}]");
         a.ok(&["wait", "--idle"]);

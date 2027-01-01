@@ -76,6 +76,26 @@ mod tests {
         TcpListener::bind(("127.0.0.1", number))
     }
 
+    /// Whether it holds within ten seconds. A program that another test
+    /// starts has a copy of each socket open here until it runs, so a port
+    /// let go is free only a moment later.
+    fn soon(holds: impl Fn() -> bool) -> bool {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !holds() {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    fn free_listener(number: u16) -> std::io::Result<TcpListener> {
+        let listening = std::cell::OnceCell::new();
+        soon(|| listener(number).map(|l| listening.set(l)).is_ok());
+        listening.into_inner().ok_or(std::io::ErrorKind::AddrInUse.into())
+    }
+
     fn udp(number: u16) -> std::io::Result<UdpSocket> {
         UdpSocket::bind(("127.0.0.1", number))
     }
@@ -92,13 +112,13 @@ mod tests {
         let mut offers = 0;
         let mut offer = || {
             offers += 1;
-            listener(if offers < 3 { number } else { 0 })
+            free_listener(if offers < 3 { number } else { 0 })
         };
         assert_ne!(FreePort::from(&mut offer, udp).unwrap().number(), number);
-        assert_eq!(offers, 3);
+        assert!(offers >= 3, "{offers}");
         // Nothing but navigera is kept off it: its server can start.
-        assert!(!first.as_ref().unwrap().taken());
-        let server = listener(number).unwrap();
+        assert!(soon(|| !first.as_ref().unwrap().taken()));
+        let server = free_listener(number).unwrap();
         assert!(first.as_ref().unwrap().taken());
         drop(server);
         // With no other port left, the next one waits until this is let go.
@@ -108,16 +128,16 @@ mod tests {
             if offers == 60 {
                 first = None;
             }
-            listener(number)
+            free_listener(number)
         };
         assert_eq!(FreePort::from(&mut offer, udp).unwrap().number(), number);
-        assert_eq!(offers, 60);
+        assert!(offers >= 60, "{offers}");
     }
 
     #[test]
     fn without_udp_there_is_still_a_port() {
         let none = |_| Err(std::io::ErrorKind::PermissionDenied.into());
         let found = FreePort::from(|| listener(0), none).unwrap();
-        assert!(!found.taken());
+        assert!(soon(|| !found.taken()));
     }
 }
