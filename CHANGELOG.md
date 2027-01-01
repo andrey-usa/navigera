@@ -4,7 +4,7 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
-## [0.23.9] - 2027-01-01
+## [0.23.9] - 2027-01-02
 
 Fixes for held keys, for buttons that exist twice, and for pages with timers of their own.
 

@@ -116,6 +116,19 @@ impl Session {
         std::fs::read_to_string(self.dir.path().join("sent.jsonl")).unwrap()
     }
 
+    /// Once navigera's own tab, which asks a site in the page's place, is
+    /// gone. On a slow machine it asks once more while the page goes on.
+    fn asked(&self) {
+        let sent = |what: &str| self.sent().matches(what).count();
+        for _ in 0..500 {
+            if sent("Network.setBypassServiceWorker") == sent("Target.closeTarget") {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the tab that asks is still there");
+    }
+
     /// Everything a command prints, and whether it went well.
     fn output(&self, args: &[&str], format: &str) -> (bool, String, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_navigera"));
@@ -517,7 +530,7 @@ fn soon<T>(what: &str, run: impl FnOnce() -> T) -> T {
 #[test]
 fn a_part_of_a_page_that_asks() {
     let Some(site) = Site::start().filter(|_| chrome()) else { return };
-    let s = Session::start(&[]);
+    let s = Session::traced();
     let pictures: String = (0..20).map(|n| format!("<img src=/{n}.png>")).collect();
     let script = |method: &str| BUTTON.to_string() + &format!("<script>{}</script>", asks(method));
     let parts = [
@@ -549,6 +562,7 @@ fn a_part_of_a_page_that_asks() {
         assert!(clicked.get("synthetic_click").is_none(), "{path}: {clicked}");
         assert_eq!(s.ok(&["get", "text", "#b"]), "1", "{path}");
         // From now on it says so at once: no window, and no second request.
+        s.asked();
         site.seen();
         soon(path, || s.ok(&["reload"]));
         soon(path, || s.ok(&["wait", "--text", says]));
