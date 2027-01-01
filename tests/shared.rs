@@ -9,6 +9,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -63,11 +64,17 @@ fn site_of(script: &str) -> Option<Site> {
 struct Browser {
     marker: String,
     grace_s: u64,
+    /// The browsers that the last [`Self::wait_browsers`] found.
+    found: Mutex<Vec<(u32, u32, String)>>,
+    /// The command lines of those that the test killed. Each is another one's:
+    /// every browser has a profile of its own.
+    killed: Mutex<Vec<String>>,
 }
 
 impl Browser {
     fn new(test: &str, grace_s: u64) -> Browser {
-        Browser { marker: format!("--nv-shared-test={test}-{}", std::process::id()), grace_s }
+        let marker = format!("--nv-shared-test={test}-{}", std::process::id());
+        Browser { marker, grace_s, found: Mutex::default(), killed: Mutex::default() }
     }
 
     fn command(&self) -> Command {
@@ -113,7 +120,7 @@ impl Browser {
         loop {
             let at = started.elapsed();
             let mut all = processes();
-            all.retain(|(_, _, cmd)| self.is_browser(cmd) || (cmd.contains("browser-host") && cmd.contains(socket)));
+            all.retain(|(_, _, cmd)| self.is_marked(cmd) || (cmd.contains("browser-host") && cmd.contains(socket)));
             there.retain(|pid| {
                 let stays = all.iter().any(|(p, ..)| p == pid);
                 if !stays {
@@ -135,8 +142,23 @@ impl Browser {
         }
     }
 
-    fn is_browser(&self, cmd: &str) -> bool {
+    fn is_marked(&self, cmd: &str) -> bool {
         cmd.contains(&self.marker) && !cmd.contains("--type=")
+    }
+
+    /// One that the test killed is none any more. Windows lists it until it has
+    /// ended, which took over five seconds on a busy machine: counted, it was a
+    /// second browser, and the next one to be killed.
+    fn is_browser(&self, cmd: &str) -> bool {
+        self.is_marked(cmd) && !self.killed.lock().unwrap().iter().any(|killed| killed == cmd)
+    }
+
+    /// Kill one that [`Self::wait_browsers`] found.
+    fn kill(&self, pid: u32) {
+        let found = self.found.lock().unwrap();
+        let (.., cmd) = found.iter().find(|(found, ..)| *found == pid).expect("a browser that was found");
+        self.killed.lock().unwrap().push(cmd.clone());
+        kill(pid);
     }
 
     /// Wait until `browsers()` has `n` entries, and return their pids. A test
@@ -150,7 +172,9 @@ impl Browser {
                 for (pid, parent, cmd) in &found {
                     println!("  {pid}, started by {parent}{}", if found.len() == n { "" } else { cmd });
                 }
-                return found.into_iter().map(|(pid, ..)| pid).collect();
+                let pids = found.iter().map(|(pid, ..)| *pid).collect();
+                *self.found.lock().unwrap() = found;
+                return pids;
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -523,7 +547,7 @@ fn a_killed_shared_browser_is_relaunched_and_sessions_carry_on() {
     }
     let pids = browser.wait_browsers(1, Duration::from_secs(5));
     assert_eq!(pids.len(), 1);
-    kill(pids[0]);
+    browser.kill(pids[0]);
     // The sessions see the connection end (a command racing it is in flight).
     std::thread::sleep(Duration::from_millis(300));
 
@@ -617,7 +641,7 @@ fn a_tab_the_storage_snapshot_cannot_read_keeps_its_last_localstorage() {
     a.ok(&["tab-select", "1"]);
     snapshot_missing(1, Instant::now(), &a);
     let pids = browser.wait_browsers(1, Duration::from_secs(5));
-    kill(pids[0]);
+    browser.kill(pids[0]);
     std::thread::sleep(Duration::from_millis(300));
     let (success, r) = after_crash(&a, &["eval", "location.hostname"]);
     assert!(
@@ -651,7 +675,7 @@ fn a_cleared_origin_no_tab_shows_is_not_restored() {
     a.ok(&["goto", &format!("{other}/download")]);
     snapshot_missing(0, Instant::now(), &a);
     let pids = browser.wait_browsers(1, Duration::from_secs(5));
-    kill(pids[0]);
+    browser.kill(pids[0]);
     std::thread::sleep(Duration::from_millis(300));
     let (success, r) = after_crash(&a, &["eval", "location.hostname"]);
     assert!(success && r["ok"] == true, "{r}");
@@ -693,7 +717,7 @@ fn a_storage_snapshot_that_missed_a_tab_is_tried_again() {
         snapshot_since(done, &a).is_some_and(|status| status["storage_snapshot_missed_tabs"] == 0)
     });
     let pids = browser.wait_browsers(1, Duration::from_secs(5));
-    kill(pids[0]);
+    browser.kill(pids[0]);
     std::thread::sleep(Duration::from_millis(300));
     let (success, r) = after_crash(&a, &["eval", "localStorage.getItem('gone')"]);
     assert!(success && r["ok"] == true, "{r}");
@@ -723,7 +747,7 @@ fn a_tab_loaded_by_a_post_is_reopened_with_get_and_named() {
     });
 
     let pids = browser.wait_browsers(1, Duration::from_secs(5));
-    kill(pids[0]);
+    browser.kill(pids[0]);
     std::thread::sleep(Duration::from_millis(300));
     let (success, r) = after_crash(&a, &["eval", "location.pathname"]);
     assert!(success && r["ok"] == true, "{r}");
@@ -744,7 +768,7 @@ fn a_command_running_when_the_browser_dies_is_not_retried() {
     let err = std::thread::scope(|scope| {
         let h = scope.spawn(|| a.fails(&["eval", "new Promise(r => setTimeout(r, 6000))"]));
         std::thread::sleep(Duration::from_millis(700));
-        kill(pids[0]);
+        browser.kill(pids[0]);
         h.join().unwrap()
     });
     assert!(err.contains("was not retried") && err.contains("next command relaunches"), "{err}");
@@ -764,7 +788,7 @@ fn a_never_reached_command_runs_once_after_the_relaunch() {
     let a = browser.start("a", &[]);
     a.ok(&["goto", &format!("{}/download", site.url)]);
     let pids = browser.wait_browsers(1, Duration::from_secs(5));
-    kill(pids[0]);
+    browser.kill(pids[0]);
     std::thread::sleep(Duration::from_millis(300));
     let bump = &["eval", "fetch('/bump', {method: 'POST'}).then(r => r.text())"];
     let bumps = &["eval", "fetch('/bumps').then(r => r.text())"];
@@ -815,7 +839,7 @@ fn second_crash_ends_the_session(name: &str, pause: Duration) {
     let browser = Browser::new(name, 5);
     let a = browser.start("a", &[]);
     a.ok(&["goto", &format!("{}/download", site.url)]);
-    kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
+    browser.kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
     std::thread::sleep(Duration::from_millis(300));
     let mut asked = Instant::now();
     let (success, r) = after_crash(&a, &["eval", "1"]);
@@ -828,7 +852,7 @@ fn second_crash_ends_the_session(name: &str, pause: Duration) {
     // about the loop. Crash again until one lands inside it.
     let mut late = Vec::new();
     let r = loop {
-        kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
+        browser.kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
         std::thread::sleep(pause);
         let sent = Instant::now();
         let (_, r) = after_crash(&a, &["eval", "1"]);
@@ -948,7 +972,7 @@ fn a_crash_keeps_what_the_session_had_set() {
     s.ok(&["eval", "localStorage.clear(); 1"]);
     s.ok(&["tab-select", "0"]);
     snapshot_missing(0, Instant::now(), &s);
-    kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
+    browser.kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
     std::thread::sleep(Duration::from_millis(300));
     let (success, r) = after_crash(&s, &["eval", "localStorage.token"]);
     assert!(success && r["recovered"].is_object(), "{r}");
@@ -1010,7 +1034,7 @@ fn sessions_with_lists_keep_to_them_side_by_side_and_after_a_crash() {
     let listed = processes().into_iter().find(|(_, _, cmd)| {
         cmd.contains(&browser.marker) && !cmd.contains("--type=") && cmd.contains("--webrtc-ip-handling-policy=")
     });
-    kill(listed.expect("the browser of the sessions with lists").0);
+    browser.kill(listed.expect("the browser of the sessions with lists").0);
     std::thread::sleep(Duration::from_millis(300));
     for s in [&a, &b] {
         let (success, r) = after_crash(s, &["eval", "1"]);
@@ -1076,7 +1100,7 @@ fn a_new_tab_has_the_settings_after_a_crash_and_a_reset() {
     let s = browser.start("s", &[]);
     s.ok(&["set", "headers", "X-Mine: kept"]);
     s.ok(&["goto", &site.url]);
-    kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
+    browser.kill(browser.wait_browsers(1, Duration::from_secs(5))[0]);
     std::thread::sleep(Duration::from_millis(300));
     let (success, r) = after_crash(&s, &["title"]);
     assert!(success && r["recovered"].is_object(), "{r}");
