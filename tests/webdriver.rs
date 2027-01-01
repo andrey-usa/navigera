@@ -1070,6 +1070,9 @@ fn download_ops(args: &[&str], engine: &str) {
         json!({ "id": 10, "op": "quit" }),
     ];
     let a = session(args, &script);
+    // In the log of a run that passes too: how near the first is to a limit.
+    let took = |id: u64| a.iter().find(|x| x["id"] == id).map_or(Value::Null, |x| x["elapsed_ms"].clone());
+    eprintln!("{engine}: the first download ended after {} ms, the second after {} ms", took(4), took(7));
     assert_eq!(ok(&a, 2), "(no downloads)", "{engine}");
     let first = &ok(&a, 4)["download"];
     assert_eq!(
