@@ -82,7 +82,11 @@ mod tests {
 
     #[test]
     fn a_port_is_given_once_until_it_is_dropped() {
-        let mut first = Some(FreePort::pick().unwrap());
+        // Asked for by its number below, so it is one the system gives to no
+        // other program's connection: those start at 32768, or higher.
+        let mut numbers = (0..10_000).map(|i| 20_000 + (std::process::id() as u16 % 10_000 + i) % 10_000);
+        let next = || numbers.find_map(|number| listener(number).ok()).ok_or(std::io::ErrorKind::AddrInUse.into());
+        let mut first = Some(FreePort::from(next, udp).unwrap());
         let number = first.as_ref().unwrap().number();
         // The system offers the first one's port twice, then another.
         let mut offers = 0;

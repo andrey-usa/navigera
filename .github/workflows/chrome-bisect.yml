@@ -117,7 +117,11 @@ jobs:
               log=/tmp/run.log; rm -f /tmp/chrome.log
               if [ "$v" = "baseline" ]; then envs=(); else read -ra envs <<< "$v"; fi
               env "${envs[@]}" NAVIGERA_CHROME_LOG=/tmp/chrome.log cargo test --locked $TEST > $log 2>&1
-              if [ $? -eq 0 ]; then pass=$((pass+1)); elif [ -z "$first" ]; then
+              if [ $? -eq 0 ]; then pass=$((pass+1)); continue; fi
+              # Every round that fails, whole: in the job's log.
+              echo "== round $i of $v failed"
+              { sed -n '/^---- /,/^test result/p' $log; tail -n 15 $log; } | head -c 60000
+              if [ -z "$first" ]; then
                 first=$( { grep -m1 -E "panicked at|error:" $log; grep -m1 -E "Received signal|Check failed|FATAL" /tmp/chrome.log 2>/dev/null; } | tr '|\n' '/ ' | cut -c1-300)
                 # The whole failure (the scenario's page-state dump) as its own annotation.
                 sed -n '/^---- /,/^test result/p' $log | grep -v -E '^ +[0-9]+: |^ +at ' | tail -c 12000 > /tmp/first-failure.md
@@ -125,6 +129,8 @@ jobs:
               fi
             done
             resends=$(cat /tmp/nv-*.log "$tmp"/nv-*.log 2>/dev/null | grep -c -F -- "$COUNT")
+            # What they say, with the lines after them: in the job's log.
+            cat /tmp/nv-*.log "$tmp"/nv-*.log 2>/dev/null | grep -F -A6 -- "$COUNT" | head -80
             echo "| \`$v\` | $pass/$REPEAT | $first | $resends |" >> $out
           done
           cat $out

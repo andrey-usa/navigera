@@ -377,7 +377,9 @@ fn a_page_that_never_came_is_told() {
         let said = r["error"].as_str().unwrap_or_default();
         assert!(r["ok"] == false && said.contains(address.as_str()) && said.contains(refused), "{args:?}: {r}");
         let (r, _) = s.run(&["ax"]);
-        assert!(r["ok"] == true && r.get("notes").is_none(), "{args:?}, said once: {r}");
+        // On a busy machine a read may have waited, and says so.
+        let mut notes = r["notes"].as_array().into_iter().flatten().filter_map(|note| note.as_str());
+        assert!(r["ok"] == true && notes.all(|n| n.starts_with("waited ")), "{args:?}, said once: {r}");
     }
     s.ok(&["tab-close"]);
     // At once after it: the browser may still be putting up its error page.
@@ -445,6 +447,12 @@ fn a_site_that_stops_answering_is_named_and_leaves_the_tab_usable() {
     // The limit after the command, and before it.
     for args in [&["reload", "--timeout-ms", "1500"][..], &["--timeout-ms", "1500", "back"]] {
         let (r, took) = s.run(args);
+        // Chrome can have the page before still and bring it back without
+        // asking the site, about once in a hundred times: then it is there.
+        if args.contains(&"back") && r["ok"] == true {
+            assert_eq!(r["result"]["title"], "/one", "{r}");
+            continue;
+        }
         assert!(r["error"].as_str().unwrap_or_default().contains("no answer from the site within"), "{args:?}: {r}");
         assert!(took < Duration::from_secs(8), "{args:?} took {took:?}");
         let (r, took) = s.run(&["url"]);

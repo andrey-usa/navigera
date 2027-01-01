@@ -4,6 +4,18 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+## [0.23.8] - 2027-01-01
+
+Fixes for starts and crashes on a busy machine, and for `screenshot` right after a reload.
+
+### Fixed
+
+- A session with Lightpanda, Obscura or Moli could fail to start with "address already in use" when another program had the browser's port for just a moment, a connection of its own for example. The browser is started again on another port now, as it already was when the port stayed taken.
+- `screenshot` right after a click that reloads the page could fail with "Not attached to an active page". It asks again a moment later now, as `goto` and `reload` always did.
+- After the browser that sessions share had crashed or was killed, the next command could take over ten seconds on a busy Windows machine. Its session had joined the old browser's host, which waits for the browser to end and gave no answer until then. The host now says at once that its browser is gone, and the session starts a new one.
+- On Windows `show`, `hide` or the start of a session could fail with "could not connect to the browser ... within 15 s" when Chrome had started and then stood still for a while, on a busy machine. It is waited for up to 30 s now.
+- With Lightpanda 1.0.12, on a page that has replaced `setTimeout` (a test's fake clock for example), each click took half a second longer. That version keeps the browser's own timer in another place, so navigera waited for the page's.
+
 ## [0.23.7] - 2026-12-31
 
 Fixes for Firefox and for sessions that start at the same moment.
@@ -844,6 +856,7 @@ The first public release.
 - `serve` takes commands from a program, and the skill explains navigera to an agent.
 - For Linux, macOS and Windows, from GitHub, npm, PyPI, crates.io, Homebrew and Scoop.
 
+[0.23.8]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.8
 [0.23.7]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.7
 [0.23.6]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.6
 [0.23.5]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.5

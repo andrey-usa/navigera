@@ -62,7 +62,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/base/navigera-x86_64-unknown-linux-musl.tar.gz" -C "$RUNNER_TEMP/base"
           "$RUNNER_TEMP/base/navigera" --version
           echo "BASE_TAG=$tag" >> "$GITHUB_ENV"
-      - name: Probes (median of 10 each, interleaved)
+      - name: Probes (median of 10 or more each, in turns)
         run: |
           set -o pipefail
           export CHROME_BIN="$(command -v google-chrome)"

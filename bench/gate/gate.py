@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Timing gate: a release candidate against the release before it.
 
-Runs the same fixed probes with both binaries on this machine (one `serve`
-process each, one browser, warm), takes the median of each probe, and fails
-when the candidate is slower than the base by more than the threshold on
-any probe (and by more than a small absolute floor, so a 3 ms probe can't
-fail on noise). Most probes time one op by its own `elapsed_ms`; the eval
-probe times 200 ops from this side of the pipe and sums them, so work done
-before an op starts its clock or after it stops (a round trip before the
-reply) counts too, and a sub-millisecond op clears the floor.
+Runs the same fixed probes with both binaries on this machine, takes the
+median of each probe, and fails when the candidate is slower than the base by
+more than the threshold on any probe (and by more than a small absolute floor,
+so a 3 ms probe can't fail on noise). Both have a `serve` process and a warm
+browser open at the same time and are told to do the same thing in turns, so a
+machine whose speed changes from one second to the next slows both. Most
+probes time one op by its own `elapsed_ms`; the eval probe times 200 ops from
+this side of the pipe and sums them, so work done before an op starts its
+clock or after it stops (a round trip before the reply) counts too, and a
+sub-millisecond op clears the floor.
 
     python3 bench/gate/gate.py --base <old navigera> --candidate <new navigera> \
         [--runs 5] [--threshold 0.25] [--summary out.md]
@@ -105,23 +107,14 @@ def start_site() -> tuple[subprocess.Popen, str]:
 EVAL_BLOCK = 200
 
 
-def probes(site: str, pages: str, runs: int) -> list[tuple]:
-    """(name, ops, ids of the ops whose time counts[, block]). Each probe's
-    ops run `runs` times; for a probe that reads a fresh load, the load is
-    repeated. With a block, the timed ops are timed by the client in runs
-    of `block` and each run's sum is one sample (see `run_streamed`)."""
+def probes(site: str, pages: str) -> list[tuple]:
+    """(name, setup, step, block). `setup` is done once in a session, `step`
+    again and again: its last op is the one whose time counts. A probe that
+    reads a fresh load has the load in its step. With a block, a step's time
+    is its round trip seen from here, and `block` of them sum to one sample."""
 
     def repeat(name, setup, measured, fresh):
-        ops, timed = [], set()
-        if not fresh:
-            ops += setup
-        for _ in range(runs + 1):  # one warm-up
-            if fresh:
-                ops += setup
-            ops.append(dict(measured))
-            if _ > 0:
-                timed.add(len(ops) - 1)
-        return name, ops, timed
+        return (name, [], [*setup, measured], 0) if fresh else (name, setup, [measured], 0)
 
     ax = {"op": "ax", "format": "text"}
     return [
@@ -140,78 +133,94 @@ def probes(site: str, pages: str, runs: int) -> list[tuple]:
                {"op": "click", "selector": "#buy"}, True),
         repeat("select on 2,000 options", [{"op": "goto", "url": f"{pages}/select.html"}],
                {"op": "select", "selector": "#c", "value": ["Country 1500"]}, False),
-        evals(pages, runs, "() => document.title", "warm evals"),
-        evals(pages, runs, "document.title = 'x'", "warm evals that write"),
+        evals(pages, "() => document.title", "warm evals"),
+        evals(pages, "document.title = 'x'", "warm evals that write"),
     ]
 
 
-def evals(pages: str, runs: int, expression: str, what: str) -> tuple:
+def evals(pages: str, expression: str, what: str) -> tuple:
     """200 warm `eval`s of `expression`, timed round trip by round trip from
     this side of the pipe: an eval is under a millisecond, so one more
     CDP round trip per call doubles it. A read is answered in one message;
     a write runs as an action after the read is refused."""
-    ops = [{"op": "goto", "url": f"{pages}/mid-table.html"}]
-    timed = set()
-    for r in range(runs + 1):  # one warm-up block
-        for _ in range(EVAL_BLOCK):
-            ops.append({"op": "eval", "expression": expression})
-            if r > 0:
-                timed.add(len(ops) - 1)
-    return f"{EVAL_BLOCK} {what}, answered one by one", ops, timed, EVAL_BLOCK
+    setup = [{"op": "goto", "url": f"{pages}/mid-table.html"}]
+    return f"{EVAL_BLOCK} {what}, answered one by one", setup, [{"op": "eval", "expression": expression}], EVAL_BLOCK
 
 
-def run_once(binary: str, ops: list[dict], timed: set[int]) -> list[float]:
-    lines = [json.dumps({"id": i, **op}) for i, op in enumerate(ops)]
-    lines.append(json.dumps({"id": len(ops), "op": "quit"}))
-    env = dict(os.environ)
-    out = subprocess.run(
-        [binary, "serve"], input="\n".join(lines) + "\n", capture_output=True, text=True, env=env, timeout=600
-    ).stdout
-    times = []
-    for line in out.splitlines():
+class Session:
+    """A `serve` process that gets an op once the one before has answered."""
+
+    def __init__(self, binary: str):
+        self.binary, self.sent = binary, 0
+        self.process = subprocess.Popen([binary, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True, env=dict(os.environ))
+
+    def do(self, op: dict) -> tuple[dict, float]:
+        """The op's answer, and the ms from the write to it."""
+        self.sent += 1
+        started = time.perf_counter()
+        self.process.stdin.write(json.dumps({"id": self.sent, **op}) + "\n")
+        self.process.stdin.flush()
+        for line in self.process.stdout:
+            try:
+                answer = json.loads(line)
+            except ValueError:
+                continue
+            if answer.get("id") == self.sent:
+                return answer, (time.perf_counter() - started) * 1000.0
+        raise RuntimeError(f"{self.binary}: serve ended before answering {op['op']}")
+
+    def must(self, op: dict) -> float:
+        answer, ms = self.do(op)
+        if not answer.get("ok"):
+            raise RuntimeError(f"{self.binary}: {op['op']} failed: {str(answer.get('error'))[:80]}")
+        return ms
+
+    def step(self, ops: list[dict], block: int) -> float:
+        for op in ops[:-1]:
+            self.must(op)
+        # An op timed by itself may fail: a click that can't is a probe too.
+        return self.must(ops[-1]) if block else float(self.do(ops[-1])[0]["elapsed_ms"])
+
+    def end(self) -> None:
         try:
-            r = json.loads(line)
-        except ValueError:
-            continue
-        if r.get("id") in timed:
-            times.append(float(r["elapsed_ms"]))
-    if len(times) != len(timed):
-        raise RuntimeError(f"{binary}: {len(times)} of {len(timed)} timed answers")
-    return times
+            self.process.stdin.write('{"op": "quit"}\n')
+            self.process.stdin.flush()
+            self.process.wait(timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            self.process.kill()
 
 
-def run_streamed(binary: str, ops: list[dict], timed: set[int], block: int) -> list[float]:
-    """Each op sent once the one before has answered, timed from the write
-    to its answer; the timed ops' times summed per `block` of them."""
-    p = subprocess.Popen([binary, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, text=True, env=dict(os.environ))
-    times = []
-    try:
-        for i, op in enumerate(ops):
-            t0 = time.perf_counter()
-            p.stdin.write(json.dumps({"id": i, **op}) + "\n")
-            p.stdin.flush()
-            while True:
-                line = p.stdout.readline()
-                if not line:
-                    raise RuntimeError(f"{binary}: serve ended before answering op {i}")
-                try:
-                    r = json.loads(line)
-                except ValueError:
-                    continue
-                if r.get("id") == i:
-                    break
-            if not r.get("ok"):
-                raise RuntimeError(f"{binary}: op {i} failed: {str(r.get('error'))[:80]}")
-            if i in timed:
-                times.append((time.perf_counter() - t0) * 1000.0)
-        p.stdin.write(json.dumps({"id": len(ops), "op": "quit"}) + "\n")
-        p.stdin.flush()
-        p.wait(timeout=60)
-    finally:
-        if p.poll() is None:
-            p.kill()
-    return [sum(times[i:i + block]) for i in range(0, len(times), block)]
+def compare(binaries: tuple[str, str], runs: int, setup: list[dict], step: list[dict], block: int) -> list[float]:
+    """The median of `2 * runs` samples for each of the two binaries, or of
+    three times as many where a sample is one quick op on a page that stays:
+    one such op can take a quarter longer than the next. Two sessions of each,
+    one at a time; the binary that starts first, and the one that does a step
+    first, changes every time."""
+    if not block and len(step) == 1:
+        runs *= 3
+    samples: tuple[list[float], list[float]] = ([], [])
+    for first in (0, 1):
+        open_: dict[int, Session] = {}
+        try:
+            for which in (first, 1 - first):
+                open_[which] = Session(binaries[which])
+                for op in setup:
+                    open_[which].must(op)
+            turn = first
+            for run in range(runs + 1):  # one warm-up
+                sums = [0.0, 0.0]
+                for _ in range(block or 1):
+                    for which in (turn, 1 - turn):
+                        sums[which] += open_[which].step(step, block)
+                    turn = 1 - turn
+                if run > 0:
+                    for which in (0, 1):
+                        samples[which].append(sums[which])
+        finally:
+            for session in open_.values():
+                session.end()
+    return [statistics.median(s) for s in samples]
 
 
 def main() -> int:
@@ -229,14 +238,9 @@ def main() -> int:
         pages = serve_dir(Path(tmp))
         rows, failed, broken = [], [], []
         try:
-            for name, ops, timed, *block in probes(site_url, pages, args.runs):
-                run_probe = partial(run_streamed, block=block[0]) if block else run_once
+            for name, *probe in probes(site_url, pages):
                 try:
-                    # Interleaved: base, candidate, base, candidate (drift hits both).
-                    b1 = run_probe(args.base, ops, timed)
-                    c1 = run_probe(args.candidate, ops, timed)
-                    b = statistics.median(b1 + run_probe(args.base, ops, timed))
-                    c = statistics.median(c1 + run_probe(args.candidate, ops, timed))
+                    b, c = compare((args.base, args.candidate), args.runs, *probe)
                 except Exception as e:  # noqa: BLE001 - reported in the table
                     broken.append(name)
                     rows.append(f"| {name} | - | - | - | could not run: {str(e)[:80]} |")
@@ -252,7 +256,7 @@ def main() -> int:
 
     table = "\n".join(
         [
-            f"Timing gate: candidate vs base, median of {2 * args.runs} per probe (ms), "
+            f"Timing gate: candidate vs base, median of {2 * args.runs} or more per probe (ms), "
             f"fails above +{args.threshold:.0%} and +{FLOOR_MS:.0f} ms",
             "",
             "| probe | base | candidate | ratio | |",

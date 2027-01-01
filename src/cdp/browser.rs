@@ -34,6 +34,11 @@ pub struct LaunchOptions {
     pub pipe_codec: super::client::Codec,
 }
 
+/// How long a browser that navigera has started may take to answer at the
+/// address it has printed. One that ended refuses at once; one that stands
+/// still (a busy machine, seen on Windows) comes back.
+const CONNECT_STARTED: Duration = Duration::from_secs(30);
+
 /// The name messages give a Chrome-family browser, by its executable's
 /// file name: Edge, Brave, Vivaldi, Opera or Chromium, else Chrome (its
 /// channels and chrome-headless-shell too).
@@ -160,6 +165,8 @@ fn try_launch_server(
 
 /// [`try_launch_server`] on a port no other session has. When another
 /// program took it before the server did, on another one: three tries in all.
+/// That program may have let go of it by the time this looks (a connection
+/// that ended), so what the server said counts too.
 fn serve_on_a_free_port(
     program: &str,
     args: impl Fn(u16) -> Vec<String>,
@@ -172,12 +179,18 @@ fn serve_on_a_free_port(
         let port = crate::port::FreePort::pick()?;
         let started = try_launch_server(program, &args(port.number()), server, port.number(), temp);
         match started {
-            Err(e) if tries < 3 && port.taken() => {
+            Err(e) if tries < 3 && (port.taken() || says_in_use(&format!("{e:#}"))) => {
                 crate::timing::log(&format!("[browser] {e:#}; starting it on another port"));
             }
             started => return started,
         }
     }
+}
+
+/// A server's own word that its port was taken. Windows words it in the
+/// user's language, so there only the number counts.
+fn says_in_use(said: &str) -> bool {
+    said.contains("(os error 10048)") || said.to_ascii_lowercase().contains("address already in use")
 }
 
 impl Browser {
@@ -277,7 +290,8 @@ impl Browser {
                 .context("launch chrome")?;
         crate::timing::record("devtools_url", started);
         let connect_started = std::time::Instant::now();
-        let client = handle.block_on(CdpClient::connect(&ws_url)).context("connect to the browser")?;
+        let client =
+            handle.block_on(CdpClient::connect_within(&ws_url, CONNECT_STARTED)).context("connect to the browser")?;
         crate::timing::record("ws_connect", connect_started);
         steps.ended("the connection");
         let browser = Self::finish(handle, client, Some(child), Some(profile_dir), ws_url);
@@ -1304,30 +1318,85 @@ mod tests {
     use crate::cdp::client::Codec;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// A server that ends because another program has its port gets another
-    /// one, twice at most; one that ends by itself doesn't.
+    /// A browser that says its address and then stands still is waited for: on
+    /// a busy Windows machine one took no connection for over 15 s, and `show`
+    /// failed.
+    #[test]
+    #[cfg(unix)]
+    fn a_browser_that_stands_still_after_its_start_is_waited_for() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("ws://{}/devtools/browser/it", port.local_addr().unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("chrome").display().to_string();
+        // Written by another process: a program that any of this one's threads
+        // has open for writing can't be started.
+        let script = format!("#!/bin/sh\necho 'DevTools listening on {address}' >&2\nexec sleep 60\n");
+        let write = ["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh", &exe, &script];
+        assert!(std::process::Command::new("sh").args(write).status().unwrap().success());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(16));
+            // It answers, and hangs up: nothing to close.
+            drop(tokio_tungstenite::tungstenite::accept(port.accept().unwrap().0).unwrap());
+        });
+        let opts = LaunchOptions {
+            exe,
+            headless: false,
+            chrome_flags: Vec::new(),
+            debugging_port: None,
+            pipe: false,
+            pipe_codec: Codec::Json,
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let browser = Browser::launch(runtime.handle(), &opts).map(|browser| browser.ws_url.clone());
+        assert_eq!(browser.map_err(|e| format!("{e:#}")), Ok(address));
+    }
+
+    /// A server that ends because another program has its port, or had it for
+    /// a moment, gets another one, twice at most; one that ends by itself
+    /// doesn't.
     #[test]
     fn a_server_whose_port_was_taken_is_started_on_another() {
         let temp = tempfile::tempdir().unwrap();
-        for (taken, starts) in [(0, 1), (1, 2), (9, 3)] {
+        for (taken, held, starts) in [(0, true, 1), (1, true, 2), (9, true, 3), (1, false, 2), (9, false, 3)] {
             let mut ports = Vec::new();
             let seen = std::cell::RefCell::new(&mut ports);
             let args = |port: u16| {
                 let mut seen = seen.borrow_mut();
                 seen.push(port);
-                if seen.len() <= taken {
+                let mut says = "it ends by itself";
+                if seen.len() <= taken && held {
                     // Takes the port, and closes each connection to it.
                     let other = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
                     std::thread::spawn(move || other.incoming().for_each(drop));
+                } else if seen.len() <= taken {
+                    // The port is free again by the time anyone looks.
+                    says = "address already in use";
                 }
-                ["/C", "exit 1"].map(String::from).to_vec()
+                [if cfg!(windows) { "/C" } else { "-c" }.to_string(), format!("echo {says}&& exit 1")].to_vec()
             };
-            let program = if cfg!(windows) { "cmd" } else { "false" };
+            let program = if cfg!(windows) { "cmd" } else { "sh" };
             let e = serve_on_a_free_port(program, args, CdpServer::Lightpanda, temp.path()).err().unwrap();
             assert!(format!("{e:#}").contains("before listening on 127.0.0.1:"), "{e:#}");
-            assert_eq!(ports.len(), starts, "{ports:?}");
+            assert_eq!(ports.len(), starts, "taken {taken}, held {held}: {ports:?}");
             ports.dedup();
             assert_eq!(ports.len(), starts, "the same port again: {ports:?}");
+        }
+    }
+
+    #[test]
+    fn a_taken_port_is_read_from_what_each_server_says() {
+        for said in [
+            // Lightpanda 1.0.10, Moli 1.1.35, Obscura 0.2.9.
+            r#"$scope=app $level=fatal $msg="address already in use" host=127.0.0.1 port=54425 hint="Another process""#,
+            "Error: protocol server failed: failed to bind protocol server to 127.0.0.1:60999: Address already in use (os error 98)",
+            "Error: bind 127.0.0.1:50081: Address already in use (os error 98)",
+            // Windows, in German.
+            "Error: bind 127.0.0.1:50081: Normalerweise darf jede Socketadresse nur jeweils einmal verwendet werden. (os error 10048)",
+        ] {
+            assert!(says_in_use(said), "{said}");
+        }
+        for said in ["", "error: unexpected argument '--realtime' found", "Permission denied (os error 13)"] {
+            assert!(!says_in_use(said), "{said}");
         }
     }
 
@@ -1373,6 +1442,56 @@ mod tests {
         let (page, got) = browser.attach_opened("new", "mine").unwrap();
         assert_eq!((page.session_id(), got.is_some()), ("first", true));
         assert!(!asked.lock().unwrap().iter().any(|method| method == "Target.attachToTarget"));
+    }
+
+    /// A tab whose old document is gone and whose new one isn't there yet
+    /// refuses a capture. That is over in a moment, so it is asked again; any
+    /// other refusal is told at once.
+    #[test]
+    fn a_capture_refused_between_two_documents_is_asked_again() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        for (refusal, times, asked, works) in [
+            ("Not attached to an active page", 1, 2, true),
+            ("Not attached to an active page", 9, 4, false),
+            ("Unable to capture screenshot", 9, 1, false),
+        ] {
+            let (ours, theirs) = tokio::io::duplex(1 << 16);
+            let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = Arc::clone(&captures);
+            runtime.spawn(async move {
+                let (mut read, mut write) = tokio::io::split(theirs);
+                let (mut all, mut chunk) = (Vec::new(), [0; 4096]);
+                while let Ok(n @ 1..) = read.read(&mut chunk).await {
+                    all.extend_from_slice(&chunk[..n]);
+                    while let Some(end) = all.iter().position(|b| *b == 0) {
+                        let command: Value = serde_json::from_slice(&all[..end]).unwrap();
+                        all.drain(..=end);
+                        let mut says =
+                            json!({ "id": command["id"], "result": { "sessionId": "first", "data": "aGk=" } });
+                        if command["method"] == "Page.captureScreenshot"
+                            && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < times
+                        {
+                            says = json!({ "id": command["id"], "error": { "code": -32000, "message": refusal } });
+                        }
+                        write.write_all(format!("{says}\0").as_bytes()).await.unwrap();
+                    }
+                }
+            });
+            let (read, write) = tokio::io::split(ours);
+            let client = runtime.block_on(async { CdpClient::connect_framed(read, write, Codec::Json) });
+            let mut browser = Browser::finish(runtime.handle(), client, None, None, String::new());
+            browser.on_host = true;
+            browser.shared.register("opener", "tab", "mine");
+            let (page, _) = browser.attach_opened("new", "mine").unwrap();
+            // A clip: one capture at a time.
+            let clip = json!({ "x": 0, "y": 0, "width": 1, "height": 1 });
+            let shot = page.screenshot_clip(Duration::from_secs(5), false, None, Some(clip));
+            assert_eq!(captures.load(std::sync::atomic::Ordering::SeqCst), asked, "{refusal}, {times}: {shot:?}");
+            match shot {
+                Ok(png) => assert!(works && png == b"hi"),
+                Err(e) => assert!(!works && format!("{e:#}").contains(refusal), "{e:#}"),
+            }
+        }
     }
 
     #[test]

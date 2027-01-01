@@ -7041,10 +7041,11 @@ impl Page {
         })
     }
 
-    /// `Page.navigate`/`Page.reload`, again after a moment when the tab's
-    /// frame was between two documents ("Not attached to an active page":
-    /// refused before anything happened, so trying again is safe). Seen once
-    /// in ~700 reloads of a parallel test run.
+    /// `Page.navigate`, `Page.reload` or a capture, again after a moment when
+    /// the tab's frame was between two documents ("Not attached to an active
+    /// page": refused before anything happened, so trying again is safe). Seen
+    /// once in ~700 reloads of a parallel test run, and once for a capture
+    /// right after a click that reloads.
     async fn send_page_op(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         let mut tries = 0;
         loop {
@@ -7172,9 +7173,12 @@ impl Page {
     pub fn flush_events(&self, timeout: Duration) {
         if self.shared.is_single_target() {
             // The engine's own timer, also where the page has put another in
-            // its place.
-            let turn =
-                "new Promise((r) => { (window.Window?.prototype?.setTimeout || setTimeout).call(window, r, 0); })";
+            // its place: on `Window.prototype` up to Lightpanda 1.0.11, on the
+            // window alone from 1.0.12. There a page's own is no native
+            // function, and a message of a channel is a turn too.
+            let turn = "new Promise((r) => { const own = window.Window?.prototype?.setTimeout || setTimeout; \
+                if (/\\[native code\\]/.test(Function.prototype.toString.call(own))) return own.call(window, r, 0); \
+                const c = new MessageChannel(); c.port1.onmessage = () => r(); c.port2.postMessage(0); })";
             let params = json!({ "expression": turn, "awaitPromise": true, "returnByValue": true });
             let _ = self.send("Runtime.evaluate", params, timeout);
         }
@@ -9719,9 +9723,8 @@ impl Page {
             std::env::var("NAVIGERA_SCREENSHOT_RESEND_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(400),
         );
         let started = std::time::Instant::now();
-        let session = Some(self.session_id.as_str());
         let res = self.block_on(async {
-            let first = self.client.send("Page.captureScreenshot", params.clone(), session, timeout);
+            let first = self.send_page_op("Page.captureScreenshot", params.clone(), timeout);
             let first = self.unseen.answered(first);
             if emulated {
                 return first.await;
@@ -9735,7 +9738,7 @@ impl Page {
             if left.is_zero() {
                 return first.await;
             }
-            let second = self.client.send("Page.captureScreenshot", params, session, left);
+            let second = self.send_page_op("Page.captureScreenshot", params, left);
             tokio::pin!(second);
             tokio::select! {
                 r = &mut first => match r {
