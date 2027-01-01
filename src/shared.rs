@@ -491,6 +491,14 @@ impl Client {
         }
     }
 
+    /// Say that its command `text` positively never ran: the session relaunches
+    /// the browser and runs it.
+    fn refuse_unsent(&self, text: &str) {
+        if let Some(id) = serde_json::from_str::<Envelope>(text).ok().and_then(|message| message.id) {
+            self.send(refusal(id, crate::cdp::NEVER_REACHED));
+        }
+    }
+
     /// A CBOR message from the browser, given as parts one after another:
     /// to a CBOR client as it is, without a copy; to a JSON one as text.
     fn send_cbor(&self, parts: &[&[u8]]) {
@@ -838,7 +846,13 @@ impl Router {
     fn on_client(&mut self, cid: u64, text: String) {
         let Some(client) = self.clients.get_mut(&cid) else { return };
         let Some(root) = client.root.clone() else {
-            client.queued.push(text);
+            // A dead browser makes no session for it: what it asks would
+            // wait until this process ends.
+            if self.chrome_dead.load(Ordering::SeqCst) {
+                client.refuse_unsent(&text);
+            } else {
+                client.queued.push(text);
+            }
             return;
         };
         // A command the router only passes on: renumbered, and sent on the
@@ -1180,6 +1194,15 @@ impl Router {
         self.send_chrome(Pending::Host, "Target.detachFromTarget", &params, None);
     }
 
+    /// The browser is gone: every client's connection ends. What one still
+    /// waits with has never left the host, and it is told so first.
+    fn end_clients(&mut self) {
+        for (_, client) in self.clients.drain() {
+            client.queued.iter().for_each(|text| client.refuse_unsent(text));
+            client.close();
+        }
+    }
+
     fn gone(&mut self, cid: u64) {
         let Some(client) = self.clients.remove(&cid) else { return };
         // Its contexts (and their tabs) first, then its session.
@@ -1396,12 +1419,8 @@ pub fn serve_host(config: &SessionConfig, listed: bool) -> ExitCode {
     // Removed now unless a death or the idle exit already did (then a new
     // host may own these paths): either way, never again after this.
     on_death();
-    // Every client's connection ends with its socket.
     if let Ok(mut r) = router.lock() {
-        for client in r.clients.values() {
-            client.close();
-        }
-        r.clients.clear();
+        r.end_clients();
     }
     browser.close();
     drop(runtime);
@@ -1956,6 +1975,43 @@ mod tests {
         assert!(!after.iter().any(|m| m.0 == "Target.setAutoAttach"), "{after:?}");
         assert!(after.contains(&(GO_ON.to_string(), "S6".into(), none.clone())), "{after:?}");
         assert_eq!(w.received(&clients[2]), [json(r#"{"id":7,"result":{}}"#)]);
+    }
+
+    /// A session can join as the browser dies. What it asks is refused as never
+    /// run, before the death and after it, so that it starts a new browser: with
+    /// no answer it waited until this host's process ended, which on Windows
+    /// waits for the browser's.
+    #[test]
+    fn a_client_of_a_dead_browser_is_refused_at_once() {
+        for chrome in [Codec::Json, Codec::Cbor] {
+            for client in [Codec::Json, Codec::Cbor] {
+                let w = Wire { chrome, client };
+                let (mut r, mut to_chrome) = router_in(chrome);
+                let (out, early) = mpsc::channel();
+                r.new_client(1, Out::Channel(out));
+                r.client_codec(1, client);
+                // Its session is asked for, and never comes.
+                assert_eq!(w.chrome_got(&mut to_chrome)["method"], "Target.attachToBrowserTarget");
+                w.client_says(&mut r, 1, r#"{"id":1,"method":"Target.createBrowserContext","params":{}}"#);
+                assert!(early.try_recv().is_err(), "{w:?}: waits for its session");
+                r.chrome_dead.store(true, Ordering::SeqCst);
+                let (out, late) = mpsc::channel();
+                r.new_client(2, Out::Channel(out));
+                r.client_codec(2, client);
+                w.client_says(&mut r, 2, r#"{"id":7,"method":"Target.createBrowserContext","params":{}}"#);
+                let refused = |got: Vec<serde_json::Value>, id: u64| {
+                    assert_eq!(got.len(), 1, "{w:?}: {got:?}");
+                    assert_eq!(
+                        (&got[0]["id"], &got[0]["error"]["message"]),
+                        (&id.into(), &crate::cdp::NEVER_REACHED.into())
+                    );
+                };
+                refused(w.received(&late), 7);
+                r.end_clients();
+                refused(w.received(&early), 1);
+                assert!(r.clients.is_empty() && to_chrome.try_recv().is_err(), "{w:?}");
+            }
+        }
     }
 
     /// Two clients: each gets its own root session, sees only its own

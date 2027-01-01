@@ -8,6 +8,7 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 - A session with Lightpanda, Obscura or Moli could fail to start with "address already in use" when another program had the browser's port for just a moment, a connection of its own for example. The browser is started again on another port now, as it already was when the port stayed taken.
 - `screenshot` right after a click that reloads the page could fail with "Not attached to an active page". It asks again a moment later now, as `goto` and `reload` always did.
+- After the browser that sessions share had crashed or was killed, the next command could take over ten seconds on a busy Windows machine. Its session had joined the old browser's host, which waits for the browser to end and gave no answer until then. The host now says at once that its browser is gone, and the session starts a new one.
 
 ## [0.23.7] - 2026-12-31
 
