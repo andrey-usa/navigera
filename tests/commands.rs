@@ -498,7 +498,13 @@ fn a_held_key_goes_with_the_mouse_and_other_keys() {
         assert_eq!(a.ok(&["get", "value", "#i"]), "XXYz", "[{engine}]");
         a.ok(&["eval", "log.splice(0).length"]);
         does(&[&["keydown", "Control"], &["keyup", "Shift"]], "keydown:Control:cs keyup:Shift:c");
-        does(&[&["click", "#b", "--button", "right"]], "mouseover:c mousedown:c contextmenu:c mouseup:c");
+        // (The menu opens when the button is let go on Windows, and when it
+        // goes down everywhere else.)
+        let right = match cfg!(windows) && engine == "chrome" {
+            true => "mouseover:c mousedown:c mouseup:c contextmenu:c",
+            false => "mouseover:c mousedown:c contextmenu:c mouseup:c",
+        };
+        does(&[&["click", "#b", "--button", "right"]], right);
         a.ok(&["keyup", "Control"]);
         a.ok(&["eval", "log.splice(0).length"]);
         does(&[&["hover", "#i"], &["click", "#b"]], "mouseover: mousedown: mouseup: click:");

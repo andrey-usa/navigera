@@ -1024,14 +1024,15 @@ fn a_page_keeps_the_timers_it_brings_after_an_action() {
     assert_eq!(s.text(&["get", "text", "--selector", "#b"]), "was b");
 }
 
-/// Chrome names no opener for the tab of a click with Control or Shift held,
-/// or with the middle button: it is a tab of the session all the same.
+/// Chrome names no opener for the tab of a click with Control (Command on a
+/// Mac) or Shift held, or with the middle button: it is a tab of the session
+/// all the same.
 #[test]
 fn a_click_that_opens_a_tab_by_its_key_or_button_says_so() {
     let (true, Some(site)) = (chrome(), site()) else { return };
     let s = Session::start("click-tab", &[]);
     let home = format!("{}/right-click", site.url);
-    for how in ["Control", "Shift", "middle"] {
+    for how in [if cfg!(target_os = "macos") { "Meta" } else { "Control" }, "Shift", "middle"] {
         s.ok(&["goto", &home]);
         s.ok(&[
             "eval",

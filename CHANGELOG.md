@@ -11,7 +11,7 @@ Fixes for held keys, for buttons that exist twice, and for pages with timers of 
 ### Fixed
 
 - A key held with `keydown` goes with everything until its `keyup`: clicks, double clicks, hovers, drags, the wheel and other keys, in every tab of the session. The page saw a click without Shift before, so selecting a range or adding to a selection could not be done. A second `keydown` of a key that is down counts as a repeat, and the `keydown` of Shift, Control, Alt or Meta itself says that the key is down, as on a keyboard. `reset` lets go of all keys.
-- A click with Control or Shift held, or with the middle button, opens a link in a new tab, and that tab is now one of the session's, as with any other link that opens one. With the middle button navigera said that nothing had changed.
+- A click with Control (Command on a Mac) or Shift held, or with the middle button, opens a link in a new tab, and that tab is now one of the session's, as with any other link that opens one. With the middle button navigera said that nothing had changed.
 - When a hidden element matched first and a visible one came later, `click`, `dblclick`, `hover`, `drag` and `fill` waited for the hidden one until their time was up. They take the visible one as soon as it shows.
 - `wait --text` takes a line break, an indent or a no-break space on the page for a space, as `click --text` does. It did not find "Memory 416 GiB" where the page shows that on two lines.
 - Of two elements that fit a role, a label or a text, the one in an open dialog is taken, not the one behind it that nobody can click. `--nth` counts as before.
