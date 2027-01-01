@@ -34,6 +34,11 @@ pub struct LaunchOptions {
     pub pipe_codec: super::client::Codec,
 }
 
+/// How long a browser that navigera has started may take to answer at the
+/// address it has printed. One that ended refuses at once; one that stands
+/// still (a busy machine, seen on Windows) comes back.
+const CONNECT_STARTED: Duration = Duration::from_secs(30);
+
 /// The name messages give a Chrome-family browser, by its executable's
 /// file name: Edge, Brave, Vivaldi, Opera or Chromium, else Chrome (its
 /// channels and chrome-headless-shell too).
@@ -285,7 +290,8 @@ impl Browser {
                 .context("launch chrome")?;
         crate::timing::record("devtools_url", started);
         let connect_started = std::time::Instant::now();
-        let client = handle.block_on(CdpClient::connect(&ws_url)).context("connect to the browser")?;
+        let client =
+            handle.block_on(CdpClient::connect_within(&ws_url, CONNECT_STARTED)).context("connect to the browser")?;
         crate::timing::record("ws_connect", connect_started);
         steps.ended("the connection");
         let browser = Self::finish(handle, client, Some(child), Some(profile_dir), ws_url);
@@ -1311,6 +1317,39 @@ mod tests {
     use super::*;
     use crate::cdp::client::Codec;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A browser that says its address and then stands still is waited for: on
+    /// a busy Windows machine one took no connection for over 15 s, and `show`
+    /// failed.
+    #[test]
+    #[cfg(unix)]
+    fn a_browser_that_stands_still_after_its_start_is_waited_for() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("ws://{}/devtools/browser/it", port.local_addr().unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("chrome").display().to_string();
+        // Written by another process: a program that any of this one's threads
+        // has open for writing can't be started.
+        let script = format!("#!/bin/sh\necho 'DevTools listening on {address}' >&2\nexec sleep 60\n");
+        let write = ["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh", &exe, &script];
+        assert!(std::process::Command::new("sh").args(write).status().unwrap().success());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(16));
+            // It answers, and hangs up: nothing to close.
+            drop(tokio_tungstenite::tungstenite::accept(port.accept().unwrap().0).unwrap());
+        });
+        let opts = LaunchOptions {
+            exe,
+            headless: false,
+            chrome_flags: Vec::new(),
+            debugging_port: None,
+            pipe: false,
+            pipe_codec: Codec::Json,
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let browser = Browser::launch(runtime.handle(), &opts).map(|browser| browser.ws_url.clone());
+        assert_eq!(browser.map_err(|e| format!("{e:#}")), Ok(address));
+    }
 
     /// A server that ends because another program has its port, or had it for
     /// a moment, gets another one, twice at most; one that ends by itself
