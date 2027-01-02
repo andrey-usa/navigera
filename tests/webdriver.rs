@@ -615,6 +615,10 @@ fn more_ops(args: &[&str], engine: &str, bidi: bool) {
         json!({ "id": 8, "op": "text", "selector": "#zone" }),
         json!({ "id": 9, "op": "drag", "from": { "selector": "#knob" }, "to": { "selector": "#pad" } }),
         json!({ "id": 10, "op": "eval", "expression": "[window.knob, window.heldMoves > 0]" }),
+        // The page cancels the drag: no drop.
+        json!({ "id": 45, "op": "eval", "expression": "zone.textContent = 'empty'; card.addEventListener('dragstart', (e) => e.preventDefault()); 0" }),
+        json!({ "id": 46, "op": "drag", "from": { "selector": "#card" }, "to": { "selector": "#zone" } }),
+        json!({ "id": 47, "op": "text", "selector": "#zone" }),
         json!({ "id": 11, "op": "eval", "expression": "window.seen.length = 0" }),
         json!({ "id": 12, "op": "keydown", "key": "Shift" }),
         json!({ "id": 13, "op": "mouse", "action": "click", "x": 10, "y": 20, "selector": "#pad" }),
@@ -665,6 +669,8 @@ fn more_ops(args: &[&str], engine: &str, bidi: bool) {
     assert_eq!(ok(&a, 8), "got card", "{engine}: the drop's data");
     assert_eq!(ok(&a, 9)["drag"]["path"], "mouse", "{engine}: {}", ok(&a, 9));
     assert_eq!(ok(&a, 10), &json!(["dropped on pad", true]), "{engine}: a held mouse from the knob to the pad");
+    assert_eq!(ok(&a, 46)["drag"]["path"], "mouse", "{engine}: {}", ok(&a, 46));
+    assert_eq!(ok(&a, 47), "empty", "{engine}: a cancelled drag drops nothing");
     assert_eq!(ok(&a, 12)["down"], "Shift", "{engine}");
     assert_eq!(ok(&a, 15)["mouse"]["held"], json!(["left"]), "{engine}");
     assert_eq!(ok(&a, 17)["mouse"]["held"], json!([]), "{engine}");

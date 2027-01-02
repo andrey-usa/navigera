@@ -463,6 +463,12 @@ fn a_drag_of_a_draggable_element_waits_for_no_report() {
     let r = agent.ok_response(&["drag", "#a", "#c"]);
     assert_eq!(r["result"]["drag"]["dropped"], true, "{r}");
     assert!(r["elapsed_ms"].as_f64().unwrap() < 2000.0, "{r}");
+    // A page that cancels the drag gets the mouse, and no drop.
+    agent.ok(&["goto", &format!("{}/drag-own?own", site.base)]);
+    let r = agent.ok_response(&["drag", "#src", "#dst"]);
+    assert_eq!(r["result"]["drag"]["path"], "mouse", "{r}");
+    let seen = agent.ok(&["eval", "seen.join(' ')"]).to_string();
+    assert!(seen.contains("start") && !seen.contains("drop"), "{seen}: {r}");
 }
 
 /// Lightpanda sends such an answer in one frame (30.6 MB for the bench's

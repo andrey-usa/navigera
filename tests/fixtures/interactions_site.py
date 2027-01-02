@@ -67,6 +67,8 @@ getting wrong, one page each, built the way those sites behave:
                 sheet; ?closed: a field that changes a closed shadow root
 /stale-ref      a button and a bare draggable=true handle (no handlers)
 /drag-native    a list of draggable items that reorders on drop (reads dataTransfer)
+/drag-own       a draggable card and a box; ?own: the page cancels the browser's drag and
+                has one of its own, ?frame: both are in a frame; window.seen
 /drag-pointer   the same list, each item made draggable on pointerdown (as
                 React Aria does)
 /drag-position  a drop box that reports where in it the drop (and the press) landed
@@ -533,6 +535,24 @@ for (const li of document.querySelectorAll('li')) {
     if (src && src !== li) li.after(src);
   });
   li.addEventListener('dragend', () => { note('end');  });
+}
+</script>""")
+
+PAGES["/drag-own"] = ("drag own", "", """
+<style>#src,#dst{width:200px;height:60px;border:1px solid #888}#dst{margin-top:60px}</style>
+<div id=src draggable=true>Card</div><div id=dst>Box</div><div id=in></div>
+<script>
+// ?own: the page cancels the browser's drag and follows the mouse itself.
+// ?frame: the card and the box are in a frame.
+const asked = new URLSearchParams(location.search), seen = top.seen = top.seen || [];
+const own = asked.has('own'), src = document.getElementById('src'), dst = document.getElementById('dst');
+src.addEventListener('dragstart', (e) => { seen.push('start'); if (own) e.preventDefault(); });
+dst.addEventListener('dragover', (e) => e.preventDefault());
+dst.addEventListener('drop', (e) => { e.preventDefault(); seen.push('drop'); });
+dst.addEventListener('mouseup', () => seen.push('up'));
+if (asked.has('frame')) {
+  src.remove(); dst.remove();
+  document.getElementById('in').innerHTML = '<iframe width=400 height=300 src="/drag-own' + (own ? '?own' : '') + '"></iframe>';
 }
 </script>""")
 

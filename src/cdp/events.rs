@@ -464,14 +464,14 @@ impl NetState {
     }
 
     /// See [`Shared::slow_answer_goes_on`].
-    fn slow_answer_goes_on(&self, quiet: Duration) -> bool {
+    fn slow_answer_goes_on(&self, quiet: Duration, since: impl Fn(std::time::Instant) -> Duration) -> bool {
         let Some(half) = &self.slow_half else { return false };
         let ended = self.last.map_or(half.ended, |last| last.max(half.ended));
         let next = |s: &&Sent| !half.followed && self.slow.contains(&s.target) && !self.brings_nothing(&s.target);
         let mut open = self.pending.values().chain(self.background_pending.values().filter(next));
         // Its own age: one that follows at once may be a long poll again,
         // and then counts from the first (see [`NetState::goes_on`]).
-        ended.elapsed() < quiet || open.any(|s| s.started > half.ended && s.started.elapsed() < LONG_REQUEST)
+        since(ended) < quiet || open.any(|s| s.started > half.ended && s.started.elapsed() < LONG_REQUEST)
     }
 
     /// One of the page's own requests to a slow address was answered: the
@@ -1881,8 +1881,14 @@ impl Shared {
     /// the rest of a list some time after its first half, however long that
     /// took. Only after the first slow answer of an address on the page, and
     /// the one that follows it: a long poll's come again and again.
-    pub fn slow_answer_goes_on(&self, session_id: &str, quiet: Duration) -> bool {
-        self.net.lock().unwrap().get(session_id).is_some_and(|state| state.slow_answer_goes_on(quiet))
+    /// `since` is the time since a moment, as the wait counts it.
+    pub fn slow_answer_goes_on(
+        &self,
+        session_id: &str,
+        quiet: Duration,
+        since: impl Fn(std::time::Instant) -> Duration,
+    ) -> bool {
+        self.net.lock().unwrap().get(session_id).is_some_and(|state| state.slow_answer_goes_on(quiet, since))
     }
 
     /// The addresses of the pictures that a tab is loading, whatever shows

@@ -1544,27 +1544,38 @@ static SHOWS_PLACEHOLDER: std::sync::LazyLock<String> = std::sync::LazyLock::new
 /// that answer replaces (see [`Page::placeholder_wait`]).
 const PLACEHOLDER_DRAW: Duration = Duration::from_millis(100);
 
-/// The time a wait must not count: a machine that is slow or stands still
-/// between two looks holds up the browser as well, and by the clock a short
-/// wait would be over before the browser could say anything. A look counts
-/// for [`Unseen::LOOK`] at most.
-struct Unseen {
-    time: Duration,
-    looked: Instant,
-}
+/// When nothing moved for a while: the machine or the browser stood still. A
+/// wait for silence must not count that time: what the browser has to say,
+/// and the page's next request, come after it. A wait looks every few ms, and
+/// a look ([`Page::look_again`]) that takes much longer is such a time.
+#[derive(Default)]
+struct StoodStill(std::sync::Mutex<std::collections::VecDeque<(Instant, Instant)>>);
 
-impl Unseen {
+impl StoodStill {
+    /// What a look takes at most on a page and a machine with little to do.
     const LOOK: Duration = Duration::from_millis(20);
+    /// A page that is busy in every frame answers late each time, and a read
+    /// must not wait longer there. A look this long is no frame any more.
+    const LONG: Duration = Duration::from_millis(200);
+    /// The most a wait leaves out, for a page that is never free.
+    const MOST: Duration = Duration::from_secs(1);
 
-    fn from(now: Instant) -> Self {
-        Unseen { time: Duration::ZERO, looked: now }
+    /// A look went from `from` to `to`.
+    fn looked(&self, from: Instant, to: Instant) {
+        if to.duration_since(from) > Self::LOOK {
+            let mut times = self.0.lock().unwrap();
+            times.truncate(63);
+            times.push_front((from, to));
+        }
     }
 
-    /// A look at `now`: the time not to count, in all.
-    fn look(&mut self, now: Instant) -> Duration {
-        self.time += now.duration_since(self.looked).saturating_sub(Self::LOOK);
-        self.looked = now;
-        self.time
+    /// How long it was since `start`, in looks of over `least`.
+    fn since(&self, start: Instant, least: Duration) -> Duration {
+        let times = self.0.lock().unwrap();
+        let long = times.iter().filter(|(from, to)| to.duration_since(*from) > least);
+        long.map(|(from, to)| to.saturating_duration_since(start.max(*from + Self::LOOK)))
+            .sum::<Duration>()
+            .min(Self::MOST)
     }
 }
 
@@ -3438,7 +3449,8 @@ const SCROLL_EL: &str = r#"async function (el, dy, to, grow) {
 /// Is the element (or an ancestor) an HTML5 drag source?
 pub(crate) const DRAG_IS_HTML5: &str = "function (el) { return !!el.closest('[draggable=true]'); }";
 
-/// dragstart on the drag source, with a DataTransfer kept for the drop.
+/// dragstart on the drag source, with a DataTransfer kept for the drop. False
+/// when the page cancelled it: then there is no drag.
 pub(crate) const DRAG_START: &str = r#"function (el, mods) {
   const keys = { altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
   const fire = (t, type, dt) => {
@@ -3462,8 +3474,8 @@ pub(crate) const DRAG_START: &str = r#"function (el, mods) {
            getData(k) { return data[k] ?? ''; }, clearData(k) { if (k) delete data[k]; else for (const x in data) delete data[x]; },
            setDragImage() {} };
   }
+  if (!fire(src, 'dragstart', dt)) return false;
   window.__nvDrag = { src, dt };
-  fire(src, 'dragstart', dt);
   return true;
 }"#;
 
@@ -3503,9 +3515,27 @@ const DRAG_STEPS: usize = 8;
 /// the walk once the drag has started).
 const DRAG_START_STEPS: [(f64, f64); 5] = [(3.0, 3.0), (6.0, 6.0), (10.0, 10.0), (15.0, 15.0), (20.0, 20.0)];
 
+/// `each(f)`: `f` of the page's window and of each frame's that it can reach.
+const IN_EACH_FRAME: &str = "const each = (f, w = window) => { \
+     try { f(w); } catch { return; } for (let i = 0; i < w.length; i++) each(f, w[i]); };";
+
+/// How long the browser's report of a drag that has begun is waited for.
+const DRAG_REPORT: Duration = Duration::from_secs(2);
+
+/// What the page saw of a drag ([`Page::drag_with_intercept`]).
+enum Begun {
+    No,
+    Yes,
+    /// `dragstart` came and the page cancelled it.
+    Refused,
+}
+
 /// A held drag's end: the result and the point it ended at, or the target
 /// had no on-screen point (its `on_element` result) and the drag was let go.
 enum Held {
+    /// The page cancelled the browser's drag (`dragstart`) and had the mouse
+    /// for a drag of its own.
+    Refused(Value, (f64, f64)),
     Done(Value, (f64, f64)),
     NoTarget(Result<Value>),
 }
@@ -5021,6 +5051,7 @@ pub struct Page {
     metrics: Arc<std::sync::atomic::AtomicBool>,
     /// Whether the tab is hidden, and the captures that have it drawn.
     unseen: Arc<super::frames::Unseen>,
+    stood_still: Arc<StoodStill>,
     /// The top document's global object, to call navigera's own functions
     /// on (see [`Page::call_fn`]): the navigation generation it was asked
     /// for in, and its object id.
@@ -5312,6 +5343,7 @@ impl Page {
             tail_quiet: Default::default(),
             metrics: Default::default(),
             unseen,
+            stood_still: Default::default(),
             layout_token: Default::default(),
             text_fn: Default::default(),
         }
@@ -5756,21 +5788,24 @@ impl Page {
     /// [`Self::network_quiet_waited`], over at once when the tab leaves
     /// `document`: what the page fetched was not for this document's read.
     pub fn quiet_or_left(&self, quiet: Duration, max: Duration, document: Option<u64>) -> (bool, Duration) {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let deadline = started + max;
         loop {
             if document.is_some_and(|d| self.left(d)) {
                 return (true, started.elapsed());
             }
             let (pending, last) = self.shared.net_state(&self.session_id);
-            let idle_for = last.map(|t| t.elapsed()).unwrap_or(Duration::MAX);
-            if pending == 0 && idle_for >= quiet {
+            if pending == 0 && last.is_none_or(|last| self.seen_since(last) >= quiet) {
                 return (true, started.elapsed());
             }
-            if std::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return (false, started.elapsed());
             }
-            std::thread::sleep(Duration::from_millis(10));
+            if pending == 0 {
+                self.look_again(Duration::from_millis(10));
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
@@ -5802,7 +5837,7 @@ impl Page {
                 self.wait_a_moment(|| self.shared.arriving(&self.session_id));
                 return (false, started.elapsed());
             }
-            if quiet_from.is_some_and(|t| t.elapsed() >= PLACEHOLDER_DRAW) {
+            if quiet_from.is_some_and(|t| self.seen_since(t) >= PLACEHOLDER_DRAW) {
                 break;
             }
         }
@@ -5810,15 +5845,20 @@ impl Page {
     }
 
     fn shows_placeholder(&self) -> bool {
-        self.block_on(self.client.send_harmless(
+        let from = Instant::now();
+        let limit = Duration::from_millis(500);
+        let answer = self.block_on(self.client.send_harmless(
             "Runtime.evaluate",
             json!({ "expression": SHOWS_PLACEHOLDER.as_str(), "returnByValue": true }),
             Some(&self.session_id),
-            Duration::from_millis(500),
-        ))
-        .ok()
-        .and_then(|r| r.pointer("/result/value").and_then(Value::as_bool))
-        .unwrap_or(false)
+            limit,
+        ));
+        self.stood_still.looked(from, Instant::now());
+        match answer {
+            Ok(r) => r.pointer("/result/value").and_then(Value::as_bool).unwrap_or(false),
+            // No answer in time: it did before, as far as is known.
+            Err(_) => from.elapsed() >= limit,
+        }
     }
 
     /// The requests a read has given up on (see [`Shared::given_up`]).
@@ -5835,12 +5875,14 @@ impl Page {
         let mut waited = false;
         loop {
             let (coming, ended) = self.shared.late_answer(&self.session_id, since);
-            let left = ended.map_or(Duration::ZERO, |ended| PLACEHOLDER_DRAW.saturating_sub(ended.elapsed()));
-            if (!coming && left.is_zero()) || started.elapsed() >= Duration::from_secs(1) {
+            let left = ended.map_or(Duration::ZERO, |ended| PLACEHOLDER_DRAW.saturating_sub(self.seen_since(ended)));
+            let over =
+                self.seen_since(started) >= Duration::from_secs(1) || started.elapsed() >= Duration::from_secs(2);
+            if (!coming && left.is_zero()) || over {
                 return if waited { started.elapsed() } else { Duration::ZERO };
             }
             waited = true;
-            std::thread::sleep(if coming { Duration::from_millis(5) } else { left });
+            self.look_again(Duration::from_millis(5));
         }
     }
 
@@ -5850,13 +5892,11 @@ impl Page {
     /// to come, and how long it took: zero when there was no such answer.
     pub fn slow_answer_settled(&self, quiet: Duration, max: Duration) -> (bool, Duration) {
         let started = Instant::now();
-        let mut unseen = Unseen::from(started);
-        // The page's next request comes that much later too.
-        while self.shared.slow_answer_goes_on(&self.session_id, quiet + unseen.look(Instant::now())) {
-            if started.elapsed() >= max + unseen.time {
+        while self.shared.slow_answer_goes_on(&self.session_id, quiet, |at| self.seen_since(at)) {
+            if self.seen_since(started) >= max || started.elapsed() >= max * 2 {
                 return (false, started.elapsed());
             }
-            std::thread::sleep(Duration::from_millis(10));
+            self.look_again(Duration::from_millis(10));
         }
         (true, started.elapsed())
     }
@@ -5874,24 +5914,31 @@ impl Page {
     }
 
     /// Waits while `open`, for [`PLACEHOLDER_DRAW`] at most, not counting the
-    /// time that everything stood still ([`Unseen`]). Each look asks the page
-    /// something: what the browser had to say before is here with the answer.
+    /// time that everything stood still ([`StoodStill`]), nor what a slow
+    /// machine takes longer for each look: this wait is a short one.
     fn wait_a_moment(&self, open: impl Fn() -> bool) {
         let started = Instant::now();
-        let mut unseen = Unseen::from(started);
-        while open() && started.elapsed() < PLACEHOLDER_DRAW + unseen.look(Instant::now()) {
-            std::thread::sleep(Duration::from_millis(5));
-            let nothing = json!({ "expression": "0", "returnByValue": true });
-            let ask = self.client.send_harmless(
-                "Runtime.evaluate",
-                nothing,
-                Some(&self.session_id),
-                Duration::from_millis(500),
-            );
-            if self.block_on(ask).is_err() {
-                return;
-            }
+        while open() && started.elapsed() < PLACEHOLDER_DRAW + self.stood_still.since(started, StoodStill::LOOK) {
+            self.look_again(Duration::from_millis(5));
         }
+    }
+
+    /// Sleeps for `pause` and then asks the page for nothing: what the browser
+    /// had to say before is here with the answer, and how long that took says
+    /// whether it stood still ([`StoodStill`]). Waits 500 ms for it at most.
+    fn look_again(&self, pause: Duration) {
+        let nothing = json!({ "expression": "0", "returnByValue": true });
+        let limit = Duration::from_millis(500);
+        let from = Instant::now();
+        std::thread::sleep(pause);
+        let ask = self.client.send_harmless("Runtime.evaluate", nothing, Some(&self.session_id), limit);
+        let _ = self.block_on(ask);
+        self.stood_still.looked(from, Instant::now());
+    }
+
+    /// The time since `start`, without what nothing moved in ([`StoodStill`]).
+    fn seen_since(&self, start: Instant) -> Duration {
+        start.elapsed().saturating_sub(self.stood_still.since(start, StoodStill::LONG))
     }
 
     /// The wait after an action's own requests, ended on proof instead of
@@ -8712,10 +8759,14 @@ impl Page {
     /// mouse was a plain mouse drag and is released over `to`: `{from, to,
     /// path: "mouse"}`.
     ///
+    /// The page cancelled the browser's drag (`dragstart`), to follow the mouse
+    /// itself: the same, and no drag events of ours on top.
+    ///
     /// An engine that cannot intercept drags (no `Input.setInterceptDrags`,
-    /// or one that never reports a drag) gets the events a browser fires, dragstart through dragend, from the
-    /// page, for a `draggable` source (`{html5: true, dropped, path:
-    /// "synthetic"}`), with one DataTransfer shared from start to drop.
+    /// or one that never reports a drag) gets the events a browser fires,
+    /// dragstart through dragend, from the page, for a `draggable` source
+    /// (`{html5: true, dropped, path: "synthetic"}`), with one DataTransfer
+    /// shared from start to drop.
     ///
     /// The target is scrolled into view only once the source is held, as
     /// Playwright does: scrolling it into view first could move the source
@@ -8749,6 +8800,11 @@ impl Page {
                 let r = self.drag_with_intercept((ax, ay), &resolve_to, timeout);
                 // Whatever happened, Chrome gets its own drags back.
                 let _ = self.send("Input.setInterceptDrags", json!({ "enabled": false }), timeout);
+                let js = format!(
+                    "(() => {{ {IN_EACH_FRAME} const d = window.__nvDragStart; if (!d) return; \
+                     each((w) => w.removeEventListener('dragstart', d.on, true)); delete window.__nvDragStart; }})()"
+                );
+                self.client.post_harmless("Runtime.evaluate", json!({ "expression": js }), Some(&self.session_id));
                 r?
             }
             Err(_) => {
@@ -8771,6 +8827,10 @@ impl Page {
                 }
                 Ok(r)
             }
+            Held::Refused(r, (bx, by)) => {
+                self.moved_to(bx, by);
+                Ok(r)
+            }
             Held::NoTarget(b) => {
                 // No on-screen point for the target (a drop zone that appears
                 // only once the drag starts, a covered target, a frame out
@@ -8787,13 +8847,16 @@ impl Page {
 
     /// The page-side drag for a `draggable` source: the events a browser
     /// fires, dragstart through dragend, with one DataTransfer shared from
-    /// start to drop. `None` when the source is not draggable.
+    /// start to drop. `None` when the source is not draggable, or the page
+    /// cancels the drag.
     fn drag_synthetic(&self, from: &Target, to: &Target, wait: Duration, timeout: Duration) -> Result<Option<Value>> {
         if self.on_element(from, "drag", DRAG_IS_HTML5, &[], wait, timeout)? != Value::Bool(true) {
             return Ok(None);
         }
         let held = [json!(self.held_modifiers())];
-        self.on_element(from, "drag", DRAG_START, &held, wait, timeout)?;
+        if self.on_element(from, "drag", DRAG_START, &held, wait, timeout)? == Value::Bool(false) {
+            return Ok(None);
+        }
         let dropped = self.on_element(to, "drag", DRAG_DROP, &held, wait, timeout)?;
         Ok(Some(json!({ "html5": true, "dropped": dropped, "path": "synthetic" })))
     }
@@ -8839,6 +8902,12 @@ impl Page {
     ) -> Result<Held> {
         let mut events = self.client.subscribe();
         let session = self.session_id.clone();
+        let js = format!(
+            "(() => {{ {IN_EACH_FRAME} const d = {{ e: null, on: (e) => {{ d.e = e; }} }}; \
+             each((w) => w.addEventListener('dragstart', d.on, true)); \
+             Object.defineProperty(window, '__nvDragStart', {{ value: d, configurable: true }}); }})()"
+        );
+        self.client.post_harmless("Runtime.evaluate", json!({ "expression": js }), Some(&self.session_id));
         // The drag Chrome would have started, if it has, from what has come in.
         let intercepted = |events: &mut tokio::sync::broadcast::Receiver<Value>| -> Option<Value> {
             loop {
@@ -8856,54 +8925,55 @@ impl Page {
         };
         self.mouse_event("mouseMoved", a.0, a.1, "none", 0, timeout)?;
         self.mouse_event("mousePressed", a.0, a.1, "left", 1, timeout)?;
-        // A source the page made draggable (before this press or on it) gets
-        // time to start the drag; any other, no more than the event takes.
-        let expecting = self
-            .send(
-                "Runtime.evaluate",
-                json!({
-                    "expression": format!(
-                        "(() => {{ let e = document.elementFromPoint({}, {}); \
-                         while (e && e.shadowRoot && e.shadowRoot.elementFromPoint) {{ \
-                           const i = e.shadowRoot.elementFromPoint({}, {}); if (!i || i === e) break; e = i; }} \
-                         return !!(e && e.closest('[draggable=true]')); }})()",
-                        a.0, a.1, a.0, a.1
-                    ),
-                    "returnByValue": true,
-                }),
-                timeout,
-            )
-            .ok()
-            .and_then(|v| v["result"]["value"].as_bool())
-            .unwrap_or(false);
-        // Lightpanda takes the command and never reports a drag: each of the
-        // moves below waited its time out there, 5 s in all.
-        let patience = Duration::from_millis(if expecting && !self.shared.is_single_target() { 400 } else { 0 });
-        // One move: the drag Chrome started on it, if any, waited for when
-        // the source is draggable.
+        // What the page has seen of a drag since the press: `dragstart` comes
+        // within the move that starts one. Lightpanda takes the command, and
+        // never starts a drag from the mouse.
+        let begun = || -> Begun {
+            if self.shared.is_single_target() {
+                return Begun::No;
+            }
+            let js = "(() => { const d = window.__nvDragStart; return d && d.e ? (d.e.defaultPrevented ? 'refused' : 'yes') : 'no'; })()";
+            let r = self.send("Runtime.evaluate", json!({ "expression": js, "returnByValue": true }), timeout);
+            match r.ok().as_ref().and_then(|r| r["result"]["value"].as_str()) {
+                Some("yes") => Begun::Yes,
+                Some("refused") => Begun::Refused,
+                _ => Begun::No,
+            }
+        };
+        let refused = std::cell::Cell::new(false);
+        // One move: the drag Chrome started on it, if any. Its report can come
+        // a moment after the move's answer, and on a busy machine much later.
         let step = |x: f64, y: f64, events: &mut tokio::sync::broadcast::Receiver<Value>| -> Result<Option<Value>> {
             self.mouse_event("mouseMoved", x, y, "left", 1, timeout)?;
-            let mut data = intercepted(events);
-            if data.is_none() && !patience.is_zero() {
-                data = self.block_on(async {
-                    let wait = async {
-                        loop {
-                            match events.recv().await {
-                                Ok(e)
-                                    if e.get("method").and_then(Value::as_str) == Some("Input.dragIntercepted")
-                                        && e.get("sessionId").and_then(Value::as_str) == Some(session.as_str()) =>
-                                {
-                                    return Some(e["params"]["data"].clone());
-                                }
-                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                                Err(_) => return None,
-                            }
-                        }
-                    };
-                    tokio::time::timeout(patience, wait).await.ok().flatten()
-                });
+            let data = intercepted(events);
+            if data.is_some() || refused.get() {
+                return Ok(data);
             }
-            Ok(data)
+            match begun() {
+                Begun::No => return Ok(intercepted(events)),
+                Begun::Refused => {
+                    refused.set(true);
+                    return Ok(None);
+                }
+                Begun::Yes => {}
+            }
+            Ok(self.block_on(async {
+                let wait = async {
+                    loop {
+                        match events.recv().await {
+                            Ok(e)
+                                if e.get("method").and_then(Value::as_str) == Some("Input.dragIntercepted")
+                                    && e.get("sessionId").and_then(Value::as_str) == Some(session.as_str()) =>
+                            {
+                                return Some(e["params"]["data"].clone());
+                            }
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(_) => return None,
+                        }
+                    }
+                };
+                tokio::time::timeout(DRAG_REPORT, wait).await.ok().flatten()
+            }))
         };
         // Off the source past the drag threshold, where Chrome starts a drag.
         let mut data = None;
@@ -8948,7 +9018,7 @@ impl Page {
             }
             self.mouse_event("mouseReleased", b.0, b.1, "left", 0, timeout)?;
             let r = json!({ "from": { "x": a.0, "y": a.1 }, "to": { "x": b.0, "y": b.1 }, "path": "mouse" });
-            return Ok(Held::Done(r, b));
+            return Ok(if refused.get() { Held::Refused(r, b) } else { Held::Done(r, b) });
         };
         Ok(Held::Done(self.finish_drag(&data, &path, b, timeout)?, b))
     }
@@ -8957,11 +9027,11 @@ impl Page {
     fn finish_drag(&self, data: &Value, path: &[(f64, f64)], b: (f64, f64), timeout: Duration) -> Result<Value> {
         // Whether the page took the drop: Chrome sends `drop` only to a target
         // that accepted the last `dragover`.
-        let _ = self.send(
-            "Runtime.evaluate",
-            json!({ "expression": "window.__nvDropped = false; addEventListener('drop', () => { window.__nvDropped = true; }, { capture: true, once: true }); 1" }),
-            timeout,
+        let js = format!(
+            "(() => {{ {IN_EACH_FRAME} window.__nvDropped = false; \
+             each((w) => w.addEventListener('drop', () => {{ window.__nvDropped = true; }}, {{ capture: true, once: true }})); }})()"
         );
+        let _ = self.send("Runtime.evaluate", json!({ "expression": js }), timeout);
         for (x, y) in path {
             self.drag_event("dragOver", *x, *y, Some(data), timeout)?;
         }
@@ -12351,13 +12421,29 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_does_not_count_the_time_nobody_looked() {
+    fn a_wait_does_not_count_the_time_nothing_moved() {
         let started = Instant::now();
         let at = |ms| started + Duration::from_millis(ms);
-        let mut unseen = Unseen::from(started);
-        assert_eq!([5, 11, 31].map(|ms| unseen.look(at(ms)).as_millis()), [0, 0, 0]);
-        // It stood still from 31 to 331, then each look took 50 ms.
-        assert_eq!([331, 381, 431].map(|ms| unseen.look(at(ms)).as_millis()), [280, 310, 340]);
+        let still = StoodStill::default();
+        let look = |from, to| still.looked(at(from), at(to));
+        let since = |ms, least| still.since(at(ms), least).as_millis();
+        for (from, to) in [(0, 5), (5, 16), (16, 36)] {
+            look(from, to);
+        }
+        assert_eq!(since(0, StoodStill::LOOK), 0);
+        // It stood still from 36 to 336, then each look took 50 ms.
+        for (from, to) in [(36, 336), (336, 386), (386, 436)] {
+            look(from, to);
+        }
+        assert_eq!(
+            [0, 36, 56, 236, 336, 420, 436].map(|ms| since(ms, StoodStill::LOOK)),
+            [340, 340, 340, 160, 60, 16, 0]
+        );
+        // A page that is busy for 50 ms at a time doesn't stand still.
+        assert_eq!([0, 236, 336].map(|ms| since(ms, StoodStill::LONG)), [280, 100, 0]);
+        // One that is never free doesn't hold a wait for good.
+        (0..100).for_each(|i| look(1000 + i * 300, 1300 + i * 300));
+        assert_eq!(since(0, StoodStill::LONG), 1000);
     }
 
     /// On a machine that stands still, one look after it is not the end: the

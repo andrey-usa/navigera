@@ -2215,6 +2215,37 @@ fn drag_without_a_drag_is_a_held_mouse() {
     }
 }
 
+/// The page says whether a move began a drag, in a frame as well: no time is
+/// spent waiting for one that doesn't come, and a page that cancels the
+/// browser's drag for one of its own doesn't get a second from navigera.
+#[test]
+fn drag_knows_whether_the_browser_began_one() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("dragown", &[]);
+    for (page, path, seen) in [
+        ("/drag-own", "drag", "start drop"),
+        ("/drag-own?frame", "drag", "start drop"),
+        ("/drag-own?own", "mouse", "start up"),
+        ("/drag-own?own&frame", "mouse", "start up"),
+    ] {
+        let mut least = f64::MAX;
+        for _ in 0..5 {
+            s.ok(&["goto", &format!("{}{page}", site.url)]);
+            let (_, r) = s.run(&["drag", "#src", "#dst"]);
+            assert_eq!(r["result"]["drag"]["path"], path, "{page}: {r}");
+            if path == "drag" {
+                assert_eq!(r["result"]["drag"]["dropped"], true, "{page}: {r}");
+            }
+            assert_eq!(s.text(&["eval", "seen.join(' ')"]), seen, "{page}: {r}");
+            least = least.min(r["elapsed_ms"].as_f64().unwrap());
+        }
+        // 0.06 and 0.26 s here; waiting for a drag that did not begin took
+        // 0.4 s for each of up to 13 moves.
+        let most = if path == "drag" { 400.0 } else { 2000.0 };
+        assert!(least < most, "{page}: {least} ms at least");
+    }
+}
+
 /// How long `args` takes to run on the session, in ms (the CLI start-up is in
 /// it for every sample alike).
 /// Held by the tests that time an op against another, and by the ones that
@@ -3766,6 +3797,41 @@ fn a_chained_list_is_read_whole_after_a_slow_first_answer() {
         assert!(whole, "gap {gap}, {between:?}: {r}, {}", s.ok(&["eval", "JSON.stringify(window.__t)"]));
     }
     let _ = std::fs::remove_file(&steps);
+}
+
+/// The browser of a busy machine can stand still for half a second between the
+/// two halves. It sends no request then, and that is not the end of the list.
+#[cfg(unix)]
+#[test]
+fn a_chained_list_is_read_whole_when_the_browser_stands_still() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("still-chain", &["--own-browser"]);
+    let all = Command::new("ps").args(["-axww", "-o", "pid=,ppid=,command="]).output().unwrap().stdout;
+    let all = String::from_utf8_lossy(&all).into_owned();
+    let all: Vec<Vec<&str>> = all.lines().map(|l| l.split_whitespace().collect()).collect();
+    let server =
+        all.iter().find(|p| p.contains(&"serve") && p.contains(&s.name.as_str())).expect("the session's server");
+    // It leads a group of its own, with all it started.
+    let browser = all.iter().find(|p| p[1] == server[0] && !p.contains(&"serve")).expect("its browser");
+    let group = format!("-{}", browser[0]);
+    let signal = |name: &str| assert!(Command::new("kill").args([name, "--", &group]).status().unwrap().success());
+    // It stops 150 ms after the answer with the first half.
+    for first in [100, 1300, 100, 1300] {
+        s.ok(&["goto", &format!("{}/two-fetch?first={first}&gap=300", site.url)]);
+        let at = s.ok(&["eval", "performance.now()"]).as_f64().unwrap() as i64;
+        let asked = std::time::Instant::now();
+        let tree = std::thread::scope(|scope| {
+            let read = scope.spawn(|| s.text(&["ax"]));
+            let stop = std::time::Duration::from_millis((first + 150 - at).max(0) as u64);
+            std::thread::sleep(stop.saturating_sub(asked.elapsed()));
+            signal("-STOP");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            signal("-CONT");
+            read.join().unwrap()
+        });
+        let when = s.ok(&["eval", "JSON.stringify(window.__t)"]);
+        assert!(tree.contains("Alpha") && tree.contains("Beta"), "first after {first} ms: {tree}, {when}");
+    }
 }
 
 /// `check` on a controlled checkbox (the click's default is cancelled and the
