@@ -4,6 +4,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+## [0.23.11] - 2027-01-02
+
+Fixes for lists read only by half on a busy machine, and for drags: faster, right in frames, and no second drag on a page that has its own.
+
 ### Fixed
 
 - `ax`, `text` and the other reads could bring only the first half of a list that loads in two parts when the browser stood still around that time for a third of a second or more, as on a very busy machine: it sends no request then, and navigera took that for the end of loading. Such a gap doesn't count as silence now.
@@ -888,6 +892,7 @@ The first public release.
 - `serve` takes commands from a program, and the skill explains navigera to an agent.
 - For Linux, macOS and Windows, from GitHub, npm, PyPI, crates.io, Homebrew and Scoop.
 
+[0.23.11]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.11
 [0.23.10]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.10
 [0.23.9]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.9
 [0.23.8]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.8
