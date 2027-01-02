@@ -3449,7 +3449,8 @@ const SCROLL_EL: &str = r#"async function (el, dy, to, grow) {
 /// Is the element (or an ancestor) an HTML5 drag source?
 pub(crate) const DRAG_IS_HTML5: &str = "function (el) { return !!el.closest('[draggable=true]'); }";
 
-/// dragstart on the drag source, with a DataTransfer kept for the drop.
+/// dragstart on the drag source, with a DataTransfer kept for the drop. False
+/// when the page cancelled it: then there is no drag.
 pub(crate) const DRAG_START: &str = r#"function (el, mods) {
   const keys = { altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
   const fire = (t, type, dt) => {
@@ -3473,8 +3474,8 @@ pub(crate) const DRAG_START: &str = r#"function (el, mods) {
            getData(k) { return data[k] ?? ''; }, clearData(k) { if (k) delete data[k]; else for (const x in data) delete data[x]; },
            setDragImage() {} };
   }
+  if (!fire(src, 'dragstart', dt)) return false;
   window.__nvDrag = { src, dt };
-  fire(src, 'dragstart', dt);
   return true;
 }"#;
 
@@ -3514,9 +3515,27 @@ const DRAG_STEPS: usize = 8;
 /// the walk once the drag has started).
 const DRAG_START_STEPS: [(f64, f64); 5] = [(3.0, 3.0), (6.0, 6.0), (10.0, 10.0), (15.0, 15.0), (20.0, 20.0)];
 
+/// `each(f)`: `f` of the page's window and of each frame's that it can reach.
+const IN_EACH_FRAME: &str = "const each = (f, w = window) => { \
+     try { f(w); } catch { return; } for (let i = 0; i < w.length; i++) each(f, w[i]); };";
+
+/// How long the browser's report of a drag that has begun is waited for.
+const DRAG_REPORT: Duration = Duration::from_secs(2);
+
+/// What the page saw of a drag ([`Page::drag_with_intercept`]).
+enum Begun {
+    No,
+    Yes,
+    /// `dragstart` came and the page cancelled it.
+    Refused,
+}
+
 /// A held drag's end: the result and the point it ended at, or the target
 /// had no on-screen point (its `on_element` result) and the drag was let go.
 enum Held {
+    /// The page cancelled the browser's drag (`dragstart`) and had the mouse
+    /// for a drag of its own.
+    Refused(Value, (f64, f64)),
     Done(Value, (f64, f64)),
     NoTarget(Result<Value>),
 }
@@ -8740,10 +8759,14 @@ impl Page {
     /// mouse was a plain mouse drag and is released over `to`: `{from, to,
     /// path: "mouse"}`.
     ///
+    /// The page cancelled the browser's drag (`dragstart`), to follow the mouse
+    /// itself: the same, and no drag events of ours on top.
+    ///
     /// An engine that cannot intercept drags (no `Input.setInterceptDrags`,
-    /// or one that never reports a drag) gets the events a browser fires, dragstart through dragend, from the
-    /// page, for a `draggable` source (`{html5: true, dropped, path:
-    /// "synthetic"}`), with one DataTransfer shared from start to drop.
+    /// or one that never reports a drag) gets the events a browser fires,
+    /// dragstart through dragend, from the page, for a `draggable` source
+    /// (`{html5: true, dropped, path: "synthetic"}`), with one DataTransfer
+    /// shared from start to drop.
     ///
     /// The target is scrolled into view only once the source is held, as
     /// Playwright does: scrolling it into view first could move the source
@@ -8777,6 +8800,11 @@ impl Page {
                 let r = self.drag_with_intercept((ax, ay), &resolve_to, timeout);
                 // Whatever happened, Chrome gets its own drags back.
                 let _ = self.send("Input.setInterceptDrags", json!({ "enabled": false }), timeout);
+                let js = format!(
+                    "(() => {{ {IN_EACH_FRAME} const d = window.__nvDragStart; if (!d) return; \
+                     each((w) => w.removeEventListener('dragstart', d.on, true)); delete window.__nvDragStart; }})()"
+                );
+                self.client.post_harmless("Runtime.evaluate", json!({ "expression": js }), Some(&self.session_id));
                 r?
             }
             Err(_) => {
@@ -8799,6 +8827,10 @@ impl Page {
                 }
                 Ok(r)
             }
+            Held::Refused(r, (bx, by)) => {
+                self.moved_to(bx, by);
+                Ok(r)
+            }
             Held::NoTarget(b) => {
                 // No on-screen point for the target (a drop zone that appears
                 // only once the drag starts, a covered target, a frame out
@@ -8815,13 +8847,16 @@ impl Page {
 
     /// The page-side drag for a `draggable` source: the events a browser
     /// fires, dragstart through dragend, with one DataTransfer shared from
-    /// start to drop. `None` when the source is not draggable.
+    /// start to drop. `None` when the source is not draggable, or the page
+    /// cancels the drag.
     fn drag_synthetic(&self, from: &Target, to: &Target, wait: Duration, timeout: Duration) -> Result<Option<Value>> {
         if self.on_element(from, "drag", DRAG_IS_HTML5, &[], wait, timeout)? != Value::Bool(true) {
             return Ok(None);
         }
         let held = [json!(self.held_modifiers())];
-        self.on_element(from, "drag", DRAG_START, &held, wait, timeout)?;
+        if self.on_element(from, "drag", DRAG_START, &held, wait, timeout)? == Value::Bool(false) {
+            return Ok(None);
+        }
         let dropped = self.on_element(to, "drag", DRAG_DROP, &held, wait, timeout)?;
         Ok(Some(json!({ "html5": true, "dropped": dropped, "path": "synthetic" })))
     }
@@ -8867,6 +8902,12 @@ impl Page {
     ) -> Result<Held> {
         let mut events = self.client.subscribe();
         let session = self.session_id.clone();
+        let js = format!(
+            "(() => {{ {IN_EACH_FRAME} const d = {{ e: null, on: (e) => {{ d.e = e; }} }}; \
+             each((w) => w.addEventListener('dragstart', d.on, true)); \
+             Object.defineProperty(window, '__nvDragStart', {{ value: d, configurable: true }}); }})()"
+        );
+        self.client.post_harmless("Runtime.evaluate", json!({ "expression": js }), Some(&self.session_id));
         // The drag Chrome would have started, if it has, from what has come in.
         let intercepted = |events: &mut tokio::sync::broadcast::Receiver<Value>| -> Option<Value> {
             loop {
@@ -8884,54 +8925,55 @@ impl Page {
         };
         self.mouse_event("mouseMoved", a.0, a.1, "none", 0, timeout)?;
         self.mouse_event("mousePressed", a.0, a.1, "left", 1, timeout)?;
-        // A source the page made draggable (before this press or on it) gets
-        // time to start the drag; any other, no more than the event takes.
-        let expecting = self
-            .send(
-                "Runtime.evaluate",
-                json!({
-                    "expression": format!(
-                        "(() => {{ let e = document.elementFromPoint({}, {}); \
-                         while (e && e.shadowRoot && e.shadowRoot.elementFromPoint) {{ \
-                           const i = e.shadowRoot.elementFromPoint({}, {}); if (!i || i === e) break; e = i; }} \
-                         return !!(e && e.closest('[draggable=true]')); }})()",
-                        a.0, a.1, a.0, a.1
-                    ),
-                    "returnByValue": true,
-                }),
-                timeout,
-            )
-            .ok()
-            .and_then(|v| v["result"]["value"].as_bool())
-            .unwrap_or(false);
-        // Lightpanda takes the command and never reports a drag: each of the
-        // moves below waited its time out there, 5 s in all.
-        let patience = Duration::from_millis(if expecting && !self.shared.is_single_target() { 400 } else { 0 });
-        // One move: the drag Chrome started on it, if any, waited for when
-        // the source is draggable.
+        // What the page has seen of a drag since the press: `dragstart` comes
+        // within the move that starts one. Lightpanda takes the command, and
+        // never starts a drag from the mouse.
+        let begun = || -> Begun {
+            if self.shared.is_single_target() {
+                return Begun::No;
+            }
+            let js = "(() => { const d = window.__nvDragStart; return d && d.e ? (d.e.defaultPrevented ? 'refused' : 'yes') : 'no'; })()";
+            let r = self.send("Runtime.evaluate", json!({ "expression": js, "returnByValue": true }), timeout);
+            match r.ok().as_ref().and_then(|r| r["result"]["value"].as_str()) {
+                Some("yes") => Begun::Yes,
+                Some("refused") => Begun::Refused,
+                _ => Begun::No,
+            }
+        };
+        let refused = std::cell::Cell::new(false);
+        // One move: the drag Chrome started on it, if any. Its report can come
+        // a moment after the move's answer, and on a busy machine much later.
         let step = |x: f64, y: f64, events: &mut tokio::sync::broadcast::Receiver<Value>| -> Result<Option<Value>> {
             self.mouse_event("mouseMoved", x, y, "left", 1, timeout)?;
-            let mut data = intercepted(events);
-            if data.is_none() && !patience.is_zero() {
-                data = self.block_on(async {
-                    let wait = async {
-                        loop {
-                            match events.recv().await {
-                                Ok(e)
-                                    if e.get("method").and_then(Value::as_str) == Some("Input.dragIntercepted")
-                                        && e.get("sessionId").and_then(Value::as_str) == Some(session.as_str()) =>
-                                {
-                                    return Some(e["params"]["data"].clone());
-                                }
-                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                                Err(_) => return None,
-                            }
-                        }
-                    };
-                    tokio::time::timeout(patience, wait).await.ok().flatten()
-                });
+            let data = intercepted(events);
+            if data.is_some() || refused.get() {
+                return Ok(data);
             }
-            Ok(data)
+            match begun() {
+                Begun::No => return Ok(intercepted(events)),
+                Begun::Refused => {
+                    refused.set(true);
+                    return Ok(None);
+                }
+                Begun::Yes => {}
+            }
+            Ok(self.block_on(async {
+                let wait = async {
+                    loop {
+                        match events.recv().await {
+                            Ok(e)
+                                if e.get("method").and_then(Value::as_str) == Some("Input.dragIntercepted")
+                                    && e.get("sessionId").and_then(Value::as_str) == Some(session.as_str()) =>
+                            {
+                                return Some(e["params"]["data"].clone());
+                            }
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(_) => return None,
+                        }
+                    }
+                };
+                tokio::time::timeout(DRAG_REPORT, wait).await.ok().flatten()
+            }))
         };
         // Off the source past the drag threshold, where Chrome starts a drag.
         let mut data = None;
@@ -8976,7 +9018,7 @@ impl Page {
             }
             self.mouse_event("mouseReleased", b.0, b.1, "left", 0, timeout)?;
             let r = json!({ "from": { "x": a.0, "y": a.1 }, "to": { "x": b.0, "y": b.1 }, "path": "mouse" });
-            return Ok(Held::Done(r, b));
+            return Ok(if refused.get() { Held::Refused(r, b) } else { Held::Done(r, b) });
         };
         Ok(Held::Done(self.finish_drag(&data, &path, b, timeout)?, b))
     }
@@ -8985,11 +9027,11 @@ impl Page {
     fn finish_drag(&self, data: &Value, path: &[(f64, f64)], b: (f64, f64), timeout: Duration) -> Result<Value> {
         // Whether the page took the drop: Chrome sends `drop` only to a target
         // that accepted the last `dragover`.
-        let _ = self.send(
-            "Runtime.evaluate",
-            json!({ "expression": "window.__nvDropped = false; addEventListener('drop', () => { window.__nvDropped = true; }, { capture: true, once: true }); 1" }),
-            timeout,
+        let js = format!(
+            "(() => {{ {IN_EACH_FRAME} window.__nvDropped = false; \
+             each((w) => w.addEventListener('drop', () => {{ window.__nvDropped = true; }}, {{ capture: true, once: true }})); }})()"
         );
+        let _ = self.send("Runtime.evaluate", json!({ "expression": js }), timeout);
         for (x, y) in path {
             self.drag_event("dragOver", *x, *y, Some(data), timeout)?;
         }

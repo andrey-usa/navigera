@@ -1650,13 +1650,16 @@ impl Driver {
                 let html5 = self
                     .on(&f, "drag", crate::cdp::page::DRAG_IS_HTML5, json!([]))
                     .map_err(|e| e.context(what.clone()))?;
-                let r = if html5 == Value::Bool(true) {
-                    // A `draggable` source: the events a browser fires,
-                    // dragstart through dragend, in the page (no driver
-                    // starts a real drag from input actions on every
-                    // browser).
-                    self.on(&f, "drag", crate::cdp::page::DRAG_START, json!([]))
-                        .map_err(|e| e.context(what.clone()))?;
+                // A `draggable` source: the events a browser fires, dragstart
+                // through dragend, in the page (no driver starts a real drag
+                // from input actions on every browser). A page that cancels
+                // dragstart follows the mouse itself.
+                let began = html5 == Value::Bool(true)
+                    && self
+                        .on(&f, "drag", crate::cdp::page::DRAG_START, json!([]))
+                        .map_err(|e| e.context(what.clone()))?
+                        != Value::Bool(false);
+                let r = if began {
                     let dropped = self
                         .on(&t, "drag", crate::cdp::page::DRAG_DROP, json!([]))
                         .map_err(|e| e.context(what.clone()))?;

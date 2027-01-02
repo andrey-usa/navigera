@@ -2215,6 +2215,37 @@ fn drag_without_a_drag_is_a_held_mouse() {
     }
 }
 
+/// The page says whether a move began a drag, in a frame as well: no time is
+/// spent waiting for one that doesn't come, and a page that cancels the
+/// browser's drag for one of its own doesn't get a second from navigera.
+#[test]
+fn drag_knows_whether_the_browser_began_one() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("dragown", &[]);
+    for (page, path, seen) in [
+        ("/drag-own", "drag", "start drop"),
+        ("/drag-own?frame", "drag", "start drop"),
+        ("/drag-own?own", "mouse", "start up"),
+        ("/drag-own?own&frame", "mouse", "start up"),
+    ] {
+        let mut least = f64::MAX;
+        for _ in 0..5 {
+            s.ok(&["goto", &format!("{}{page}", site.url)]);
+            let (_, r) = s.run(&["drag", "#src", "#dst"]);
+            assert_eq!(r["result"]["drag"]["path"], path, "{page}: {r}");
+            if path == "drag" {
+                assert_eq!(r["result"]["drag"]["dropped"], true, "{page}: {r}");
+            }
+            assert_eq!(s.text(&["eval", "seen.join(' ')"]), seen, "{page}: {r}");
+            least = least.min(r["elapsed_ms"].as_f64().unwrap());
+        }
+        // 0.06 and 0.26 s here; waiting for a drag that did not begin took
+        // 0.4 s for each of up to 13 moves.
+        let most = if path == "drag" { 400.0 } else { 2000.0 };
+        assert!(least < most, "{page}: {least} ms at least");
+    }
+}
+
 /// How long `args` takes to run on the session, in ms (the CLI start-up is in
 /// it for every sample alike).
 /// Held by the tests that time an op against another, and by the ones that

@@ -7,6 +7,9 @@ What changed in each release of navigera, newest first. A speed links to the ben
 ### Fixed
 
 - `ax`, `text` and the other reads could bring only the first half of a list that loads in two parts when the browser stood still around that time for a third of a second or more, as on a very busy machine: it sends no request then, and navigera took that for the end of loading. Such a gap doesn't count as silence now.
+- `drag` of a draggable element took over 0.4 seconds, most of it waiting to see whether the browser had begun a drag. The page says so at once now, and it takes less than a tenth of a second.
+- `drag` of an element whose page cancels the browser's drag to follow the mouse itself took over 5 seconds, and the page then got a second drag from navigera, with a drop that no user could have caused. It gets the mouse alone now, on every engine.
+- `drag` inside a frame said `dropped: false` although the page had taken the drop.
 
 ## [0.23.10] - 2027-01-02
 
