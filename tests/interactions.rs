@@ -3768,6 +3768,41 @@ fn a_chained_list_is_read_whole_after_a_slow_first_answer() {
     let _ = std::fs::remove_file(&steps);
 }
 
+/// The browser of a busy machine can stand still for half a second between the
+/// two halves. It sends no request then, and that is not the end of the list.
+#[cfg(unix)]
+#[test]
+fn a_chained_list_is_read_whole_when_the_browser_stands_still() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("still-chain", &["--own-browser"]);
+    let all = Command::new("ps").args(["-axww", "-o", "pid=,ppid=,command="]).output().unwrap().stdout;
+    let all = String::from_utf8_lossy(&all).into_owned();
+    let all: Vec<Vec<&str>> = all.lines().map(|l| l.split_whitespace().collect()).collect();
+    let server =
+        all.iter().find(|p| p.contains(&"serve") && p.contains(&s.name.as_str())).expect("the session's server");
+    // It leads a group of its own, with all it started.
+    let browser = all.iter().find(|p| p[1] == server[0] && !p.contains(&"serve")).expect("its browser");
+    let group = format!("-{}", browser[0]);
+    let signal = |name: &str| assert!(Command::new("kill").args([name, "--", &group]).status().unwrap().success());
+    // It stops 150 ms after the answer with the first half.
+    for first in [100, 1300, 100, 1300] {
+        s.ok(&["goto", &format!("{}/two-fetch?first={first}&gap=300", site.url)]);
+        let at = s.ok(&["eval", "performance.now()"]).as_f64().unwrap() as i64;
+        let asked = std::time::Instant::now();
+        let tree = std::thread::scope(|scope| {
+            let read = scope.spawn(|| s.text(&["ax"]));
+            let stop = std::time::Duration::from_millis((first + 150 - at).max(0) as u64);
+            std::thread::sleep(stop.saturating_sub(asked.elapsed()));
+            signal("-STOP");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            signal("-CONT");
+            read.join().unwrap()
+        });
+        let when = s.ok(&["eval", "JSON.stringify(window.__t)"]);
+        assert!(tree.contains("Alpha") && tree.contains("Beta"), "first after {first} ms: {tree}, {when}");
+    }
+}
+
 /// `check` on a controlled checkbox (the click's default is cancelled and the
 /// app commits the state later, as a React onChange re-render does) succeeds
 /// once the state lands, not only when it is already there as the click

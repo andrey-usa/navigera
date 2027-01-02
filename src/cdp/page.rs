@@ -1544,27 +1544,38 @@ static SHOWS_PLACEHOLDER: std::sync::LazyLock<String> = std::sync::LazyLock::new
 /// that answer replaces (see [`Page::placeholder_wait`]).
 const PLACEHOLDER_DRAW: Duration = Duration::from_millis(100);
 
-/// The time a wait must not count: a machine that is slow or stands still
-/// between two looks holds up the browser as well, and by the clock a short
-/// wait would be over before the browser could say anything. A look counts
-/// for [`Unseen::LOOK`] at most.
-struct Unseen {
-    time: Duration,
-    looked: Instant,
-}
+/// When nothing moved for a while: the machine or the browser stood still. A
+/// wait for silence must not count that time: what the browser has to say,
+/// and the page's next request, come after it. A wait looks every few ms, and
+/// a look ([`Page::look_again`]) that takes much longer is such a time.
+#[derive(Default)]
+struct StoodStill(std::sync::Mutex<std::collections::VecDeque<(Instant, Instant)>>);
 
-impl Unseen {
+impl StoodStill {
+    /// What a look takes at most on a page and a machine with little to do.
     const LOOK: Duration = Duration::from_millis(20);
+    /// A page that is busy in every frame answers late each time, and a read
+    /// must not wait longer there. A look this long is no frame any more.
+    const LONG: Duration = Duration::from_millis(200);
+    /// The most a wait leaves out, for a page that is never free.
+    const MOST: Duration = Duration::from_secs(1);
 
-    fn from(now: Instant) -> Self {
-        Unseen { time: Duration::ZERO, looked: now }
+    /// A look went from `from` to `to`.
+    fn looked(&self, from: Instant, to: Instant) {
+        if to.duration_since(from) > Self::LOOK {
+            let mut times = self.0.lock().unwrap();
+            times.truncate(63);
+            times.push_front((from, to));
+        }
     }
 
-    /// A look at `now`: the time not to count, in all.
-    fn look(&mut self, now: Instant) -> Duration {
-        self.time += now.duration_since(self.looked).saturating_sub(Self::LOOK);
-        self.looked = now;
-        self.time
+    /// How long it was since `start`, in looks of over `least`.
+    fn since(&self, start: Instant, least: Duration) -> Duration {
+        let times = self.0.lock().unwrap();
+        let long = times.iter().filter(|(from, to)| to.duration_since(*from) > least);
+        long.map(|(from, to)| to.saturating_duration_since(start.max(*from + Self::LOOK)))
+            .sum::<Duration>()
+            .min(Self::MOST)
     }
 }
 
@@ -5021,6 +5032,7 @@ pub struct Page {
     metrics: Arc<std::sync::atomic::AtomicBool>,
     /// Whether the tab is hidden, and the captures that have it drawn.
     unseen: Arc<super::frames::Unseen>,
+    stood_still: Arc<StoodStill>,
     /// The top document's global object, to call navigera's own functions
     /// on (see [`Page::call_fn`]): the navigation generation it was asked
     /// for in, and its object id.
@@ -5312,6 +5324,7 @@ impl Page {
             tail_quiet: Default::default(),
             metrics: Default::default(),
             unseen,
+            stood_still: Default::default(),
             layout_token: Default::default(),
             text_fn: Default::default(),
         }
@@ -5756,21 +5769,24 @@ impl Page {
     /// [`Self::network_quiet_waited`], over at once when the tab leaves
     /// `document`: what the page fetched was not for this document's read.
     pub fn quiet_or_left(&self, quiet: Duration, max: Duration, document: Option<u64>) -> (bool, Duration) {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let deadline = started + max;
         loop {
             if document.is_some_and(|d| self.left(d)) {
                 return (true, started.elapsed());
             }
             let (pending, last) = self.shared.net_state(&self.session_id);
-            let idle_for = last.map(|t| t.elapsed()).unwrap_or(Duration::MAX);
-            if pending == 0 && idle_for >= quiet {
+            if pending == 0 && last.is_none_or(|last| self.seen_since(last) >= quiet) {
                 return (true, started.elapsed());
             }
-            if std::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return (false, started.elapsed());
             }
-            std::thread::sleep(Duration::from_millis(10));
+            if pending == 0 {
+                self.look_again(Duration::from_millis(10));
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
@@ -5802,7 +5818,7 @@ impl Page {
                 self.wait_a_moment(|| self.shared.arriving(&self.session_id));
                 return (false, started.elapsed());
             }
-            if quiet_from.is_some_and(|t| t.elapsed() >= PLACEHOLDER_DRAW) {
+            if quiet_from.is_some_and(|t| self.seen_since(t) >= PLACEHOLDER_DRAW) {
                 break;
             }
         }
@@ -5810,15 +5826,20 @@ impl Page {
     }
 
     fn shows_placeholder(&self) -> bool {
-        self.block_on(self.client.send_harmless(
+        let from = Instant::now();
+        let limit = Duration::from_millis(500);
+        let answer = self.block_on(self.client.send_harmless(
             "Runtime.evaluate",
             json!({ "expression": SHOWS_PLACEHOLDER.as_str(), "returnByValue": true }),
             Some(&self.session_id),
-            Duration::from_millis(500),
-        ))
-        .ok()
-        .and_then(|r| r.pointer("/result/value").and_then(Value::as_bool))
-        .unwrap_or(false)
+            limit,
+        ));
+        self.stood_still.looked(from, Instant::now());
+        match answer {
+            Ok(r) => r.pointer("/result/value").and_then(Value::as_bool).unwrap_or(false),
+            // No answer in time: it did before, as far as is known.
+            Err(_) => from.elapsed() >= limit,
+        }
     }
 
     /// The requests a read has given up on (see [`Shared::given_up`]).
@@ -5835,12 +5856,14 @@ impl Page {
         let mut waited = false;
         loop {
             let (coming, ended) = self.shared.late_answer(&self.session_id, since);
-            let left = ended.map_or(Duration::ZERO, |ended| PLACEHOLDER_DRAW.saturating_sub(ended.elapsed()));
-            if (!coming && left.is_zero()) || started.elapsed() >= Duration::from_secs(1) {
+            let left = ended.map_or(Duration::ZERO, |ended| PLACEHOLDER_DRAW.saturating_sub(self.seen_since(ended)));
+            let over =
+                self.seen_since(started) >= Duration::from_secs(1) || started.elapsed() >= Duration::from_secs(2);
+            if (!coming && left.is_zero()) || over {
                 return if waited { started.elapsed() } else { Duration::ZERO };
             }
             waited = true;
-            std::thread::sleep(if coming { Duration::from_millis(5) } else { left });
+            self.look_again(Duration::from_millis(5));
         }
     }
 
@@ -5850,13 +5873,11 @@ impl Page {
     /// to come, and how long it took: zero when there was no such answer.
     pub fn slow_answer_settled(&self, quiet: Duration, max: Duration) -> (bool, Duration) {
         let started = Instant::now();
-        let mut unseen = Unseen::from(started);
-        // The page's next request comes that much later too.
-        while self.shared.slow_answer_goes_on(&self.session_id, quiet + unseen.look(Instant::now())) {
-            if started.elapsed() >= max + unseen.time {
+        while self.shared.slow_answer_goes_on(&self.session_id, quiet, |at| self.seen_since(at)) {
+            if self.seen_since(started) >= max || started.elapsed() >= max * 2 {
                 return (false, started.elapsed());
             }
-            std::thread::sleep(Duration::from_millis(10));
+            self.look_again(Duration::from_millis(10));
         }
         (true, started.elapsed())
     }
@@ -5874,24 +5895,31 @@ impl Page {
     }
 
     /// Waits while `open`, for [`PLACEHOLDER_DRAW`] at most, not counting the
-    /// time that everything stood still ([`Unseen`]). Each look asks the page
-    /// something: what the browser had to say before is here with the answer.
+    /// time that everything stood still ([`StoodStill`]), nor what a slow
+    /// machine takes longer for each look: this wait is a short one.
     fn wait_a_moment(&self, open: impl Fn() -> bool) {
         let started = Instant::now();
-        let mut unseen = Unseen::from(started);
-        while open() && started.elapsed() < PLACEHOLDER_DRAW + unseen.look(Instant::now()) {
-            std::thread::sleep(Duration::from_millis(5));
-            let nothing = json!({ "expression": "0", "returnByValue": true });
-            let ask = self.client.send_harmless(
-                "Runtime.evaluate",
-                nothing,
-                Some(&self.session_id),
-                Duration::from_millis(500),
-            );
-            if self.block_on(ask).is_err() {
-                return;
-            }
+        while open() && started.elapsed() < PLACEHOLDER_DRAW + self.stood_still.since(started, StoodStill::LOOK) {
+            self.look_again(Duration::from_millis(5));
         }
+    }
+
+    /// Sleeps for `pause` and then asks the page for nothing: what the browser
+    /// had to say before is here with the answer, and how long that took says
+    /// whether it stood still ([`StoodStill`]). Waits 500 ms for it at most.
+    fn look_again(&self, pause: Duration) {
+        let nothing = json!({ "expression": "0", "returnByValue": true });
+        let limit = Duration::from_millis(500);
+        let from = Instant::now();
+        std::thread::sleep(pause);
+        let ask = self.client.send_harmless("Runtime.evaluate", nothing, Some(&self.session_id), limit);
+        let _ = self.block_on(ask);
+        self.stood_still.looked(from, Instant::now());
+    }
+
+    /// The time since `start`, without what nothing moved in ([`StoodStill`]).
+    fn seen_since(&self, start: Instant) -> Duration {
+        start.elapsed().saturating_sub(self.stood_still.since(start, StoodStill::LONG))
     }
 
     /// The wait after an action's own requests, ended on proof instead of
@@ -12351,13 +12379,29 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_does_not_count_the_time_nobody_looked() {
+    fn a_wait_does_not_count_the_time_nothing_moved() {
         let started = Instant::now();
         let at = |ms| started + Duration::from_millis(ms);
-        let mut unseen = Unseen::from(started);
-        assert_eq!([5, 11, 31].map(|ms| unseen.look(at(ms)).as_millis()), [0, 0, 0]);
-        // It stood still from 31 to 331, then each look took 50 ms.
-        assert_eq!([331, 381, 431].map(|ms| unseen.look(at(ms)).as_millis()), [280, 310, 340]);
+        let still = StoodStill::default();
+        let look = |from, to| still.looked(at(from), at(to));
+        let since = |ms, least| still.since(at(ms), least).as_millis();
+        for (from, to) in [(0, 5), (5, 16), (16, 36)] {
+            look(from, to);
+        }
+        assert_eq!(since(0, StoodStill::LOOK), 0);
+        // It stood still from 36 to 336, then each look took 50 ms.
+        for (from, to) in [(36, 336), (336, 386), (386, 436)] {
+            look(from, to);
+        }
+        assert_eq!(
+            [0, 36, 56, 236, 336, 420, 436].map(|ms| since(ms, StoodStill::LOOK)),
+            [340, 340, 340, 160, 60, 16, 0]
+        );
+        // A page that is busy for 50 ms at a time doesn't stand still.
+        assert_eq!([0, 236, 336].map(|ms| since(ms, StoodStill::LONG)), [280, 100, 0]);
+        // One that is never free doesn't hold a wait for good.
+        (0..100).for_each(|i| look(1000 + i * 300, 1300 + i * 300));
+        assert_eq!(since(0, StoodStill::LONG), 1000);
     }
 
     /// On a machine that stands still, one look after it is not the end: the

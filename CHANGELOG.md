@@ -4,6 +4,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+### Fixed
+
+- `ax`, `text` and the other reads could bring only the first half of a list that loads in two parts when the browser stood still around that time for a third of a second or more, as on a very busy machine: it sends no request then, and navigera took that for the end of loading. Such a gap doesn't count as silence now.
+
 ## [0.23.10] - 2027-01-02
 
 Fixes for pages whose clock stands still, for drags on Lightpanda, and for browsers that are slow to close.
