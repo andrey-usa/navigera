@@ -22,6 +22,7 @@ use super::domax;
 use super::events::{Shared, Waited};
 use super::fxhash::{FxMap, FxSet};
 use super::logs::Report;
+use super::own_time::{KEPT, OWN as OWN_TIME};
 use super::snap::{Child, Dirt, NewLayout, NewNode, Op, Snap, SnapDoc, CAPTURE_STYLES, STYLES};
 
 /// Mouse presses the browser acknowledged, in this process. An op that
@@ -1279,7 +1280,7 @@ const CLICK_PREP: &str = crate::page_js!(concat!(
                 // element, its ancestors through shadow hosts, its document
                 // and window. In the top document only: DevTools' listener
                 // count, read there, doesn't see a frame's nodes.
-                const young = !!effects && youngMs > 0 && w === w.top && w.performance.now() < youngMs;
+                const young = !!effects && youngMs > 0 && w === w.top && performance.now() < youngMs;
                 if (young) {
                     const nodes = [];
                     for (let n = el; n; n = n.parentNode || (n.nodeType === 11 && n.host) || null) nodes.push(n);
@@ -1406,12 +1407,16 @@ const CLICK_PREP: &str = crate::page_js!(concat!(
 /// message, a scheduler task), and keeps the last action's timer set
 /// (`c.pp`): [`TURN_QUIET`] reads both to tell whether anything the action
 /// queued is still to run.
-const SETTLE_ARM: &str = crate::page_js!(
-    r#"(() => {
+const SETTLE_ARM: &str = crate::page_js!(concat!(
+    "(() => {
+    const real = ",
+    super::own_time::real_time!(),
+    r#";
     let c = window.__nvMut;
     if (!c) {
-        c = { n: 0, w: null, w2: null, t: performance.now() };
-        c.o = new MutationObserver((r) => { c.n += r.length; c.t = performance.now(); const w = c.w; if (w) { c.w = null; w(); } const w2 = c.w2; if (w2) { c.w2 = null; w2(); } });
+        const T = real(), P = T.P;
+        c = { n: 0, w: null, w2: null, T, t: P.now() };
+        c.o = new MutationObserver((r) => { c.n += r.length; c.t = P.now(); const w = c.w; if (w) { c.w = null; w(); } const w2 = c.w2; if (w2) { c.w2 = null; w2(); } });
         c.o.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
         Object.defineProperty(window, '__nvMut', { value: c, configurable: true, enumerable: false });
     }
@@ -1420,9 +1425,9 @@ const SETTLE_ARM: &str = crate::page_js!(
     if (c.unT) c.unT();
     // The page's timers as they are now, which the hooks call and are put
     // back to: a page may have brought its own since the last action. `c.T`
-    // are the first ones seen, for navigera's own use.
+    // are the browser's, as the first action found them, for navigera's own use.
     const T = { st: window.setTimeout, ct: window.clearTimeout, si: window.setInterval, ci: window.clearInterval };
-    if (!c.T) c.T = T;
+    if (!c.T) c.T = real();
     const p = new Set();
     c.pp = c.p; c.p = p; c.e = null; c.lim = 100; c.q = 0;
     const done = (id) => { if (p.delete(id) && !p.size && c.p === p && c.e) { const e = c.e; c.e = null; e(); } };
@@ -1458,14 +1463,7 @@ const SETTLE_ARM: &str = crate::page_js!(
     };
     return c.arm();
 })()"#
-);
-
-/// First in a script of navigera's own that waits: the timers that were
-/// there at the first action (`c.T`, see [`SETTLE_ARM`]), for a page's own
-/// may stand still, as those of a test that sets the time.
-const OWN_TIMERS: &str = "const __nvT = window.__nvMut && window.__nvMut.T, \
-     setTimeout = (...a) => (__nvT ? __nvT.st : window.setTimeout).apply(window, a), \
-     clearTimeout = (...a) => (__nvT ? __nvT.ct : window.clearTimeout).apply(window, a);";
+));
 
 /// The parameters to run [`SETTLE_ARM`] or [`SETTLE_REARM`] with: `[what it
 /// answers, whether the tab is hidden]`. An action begins with it, so that
@@ -4849,7 +4847,7 @@ fn text_key(text: &str) -> u64 {
 fn turn_params(max: Duration) -> Value {
     let ms = max.as_millis();
     let js =
-        format!("new Promise(r => {{ {OWN_TIMERS} setTimeout(() => r(true), 0); setTimeout(() => r(false), {ms}); }})");
+        format!("new Promise(r => {{ {OWN_TIME} setTimeout(() => r(true), 0); setTimeout(() => r(false), {ms}); }})");
     json!({ "expression": js, "awaitPromise": true, "returnByValue": true })
 }
 
@@ -5466,7 +5464,7 @@ impl Page {
     pub fn wait_frame(&self, max: Duration) -> bool {
         let ms = max.as_millis();
         let js = format!(
-            "new Promise(r => {{ {OWN_TIMERS} setTimeout(() => r(false), {ms}); \
+            "new Promise(r => {{ {OWN_TIME} setTimeout(() => r(false), {ms}); \
              requestAnimationFrame(() => requestAnimationFrame(() => r(true))); }})"
         );
         self.send(
@@ -5718,7 +5716,7 @@ impl Page {
     /// [`Page::count_changes`]). False when nothing changed in time.
     pub fn next_change(&self, seen: u64, max: Duration) -> bool {
         let js = format!(
-            "new Promise((r) => {{ {OWN_TIMERS} const c = window.__nvMut; if (!c || c.n > {seen}) return r(true); \
+            "new Promise((r) => {{ {OWN_TIME} const c = window.__nvMut; if (!c || c.n > {seen}) return r(true); \
              const t = setTimeout(() => {{ c.w = null; r(false); }}, {}); c.w = () => {{ clearTimeout(t); r(true); }}; }})",
             max.as_millis()
         );
@@ -5964,11 +5962,11 @@ impl Page {
             let floor = settle_floor(quiet).saturating_sub(since_last).as_millis();
             let js = format!(
                 "new Promise((r) => {{ const c = window.__nvMut; \
-             if (!c || document.visibilityState !== 'visible') return r(false); \
-             const st = (c.T && c.T.st) || setTimeout; const ct = (c.T && c.T.ct) || clearTimeout; \
+             if (!c || !c.T || document.visibilityState !== 'visible') return r(false); \
+             const {{ st, ct, raf }} = c.T; \
              let proved = false; let floor = false; \
              const t = st.call(window, () => {{ c.e = null; r(false); }}, {ms}); \
-             const probe = () => requestAnimationFrame(() => {{ const ch = new MessageChannel(); \
+             const probe = () => raf.call(window, () => {{ const ch = new MessageChannel(); \
                ch.port1.onmessage = () => {{ proved = true; maybe(); }}; ch.port2.postMessage(1); }}); \
              const maybe = () => {{ if (!(proved && floor)) return; \
                if (c.p && c.p.size) {{ proved = false; c.e = probe; return; }} \
@@ -7233,7 +7231,7 @@ impl Page {
             std::thread::sleep(Duration::from_millis(5));
         }
         let js = format!(
-            "new Promise((r) => {{ {OWN_TIMERS} \
+            "new Promise((r) => {{ {OWN_TIME} \
              setTimeout(r, document.visibilityState === 'visible' ? 250 : 50); \
              requestAnimationFrame(() => requestAnimationFrame(() => {{ \
                const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(1); }})); }})"
@@ -7456,7 +7454,7 @@ impl Page {
         let finder = match target {
             Target::Ref(node) => {
                 let fn_on_this = format!(
-                    "function (...args) {{ {OWN_TIMERS} const el = this.nodeType === 1 ? this : this.parentElement; \
+                    "function (...args) {{ {OWN_TIME} const el = this.nodeType === 1 ? this : this.parentElement; \
                      if (!el) throw new Error({}); if (!el.isConnected) throw new Error({}); \
                      return ({function})(el, ...args); }}",
                     json!(format!("{what}: ref is not inside an element")),
@@ -7469,7 +7467,7 @@ impl Page {
         let _ = finder;
         let expr_in = |ms: u128, mode: TextMode| {
             format!(
-                "(async () => {{ {OWN_TIMERS} const __nvAgain = (ms) => {}; const el = await __nvAgain({ms}); \
+                "(async () => {{ {OWN_TIME} const __nvAgain = (ms) => {}; const el = await __nvAgain({ms}); \
                  return ({function}).call({{ __nvAgain }}, el{extra}); }})()",
                 finder_expr_in(target, "ms", what, mode)
             )
@@ -7495,7 +7493,7 @@ impl Page {
             // Of another origin: in a world navigera makes inside it.
             let context = self.foreign_frame_context(chain, timeout)?;
             let inner_expr = format!(
-                "(async () => {{ {OWN_TIMERS} const __nvAgain = (ms) => {}; const el = await __nvAgain({wait_ms}); \
+                "(async () => {{ {OWN_TIME} const __nvAgain = (ms) => {}; const el = await __nvAgain({wait_ms}); \
                  return ({function}).call({{ __nvAgain }}, el{extra}); }})()",
                 finder_expr_in(inner, "ms", what, TextMode::Best)
             );
@@ -7514,15 +7512,15 @@ impl Page {
             let ms = json!(ms as u64);
             let (found, mut values) = match target {
                 Target::Selector(sel) => (
-                    format!("async function (sel, ms, what, ...args) {{ {OWN_TIMERS} const __nvAgain = (ms) => ({WAIT_FOR})(sel, ms, what, () => {DEEP});"),
+                    format!("async function (sel, ms, what, ...args) {{ {OWN_TIME} const __nvAgain = (ms) => ({WAIT_FOR})(sel, ms, what, () => {DEEP});"),
                     vec![json!(sel), ms, json!(what)],
                 ),
                 Target::Text(text) => (
-                    format!("async function (text, ms, what, mode, ...args) {{ {OWN_TIMERS} const __nvAgain = (ms) => ({WAIT_TEXT})(text, ms, what, {DEEP}, mode);"),
+                    format!("async function (text, ms, what, mode, ...args) {{ {OWN_TIME} const __nvAgain = (ms) => ({WAIT_TEXT})(text, ms, what, {DEEP}, mode);"),
                     vec![json!(text), ms, json!(what), json!(mode as u8)],
                 ),
                 Target::Locator(loc) => (
-                    format!("async function (spec, ms, what, ...args) {{ {OWN_TIMERS} const __nvAgain = (ms) => ({WAIT_LOCATOR})(spec, ms, what, {DEEP});"),
+                    format!("async function (spec, ms, what, ...args) {{ {OWN_TIME} const __nvAgain = (ms) => ({WAIT_LOCATOR})(spec, ms, what, {DEEP});"),
                     vec![json!(loc), ms, json!(what)],
                 ),
                 Target::InFrame(..) | Target::Ref(_) => return self.evaluate_raw(&expr_in(ms.as_u64().unwrap_or(0) as u128, mode), timeout),
@@ -8878,7 +8876,9 @@ impl Page {
             .ok()
             .and_then(|v| v["result"]["value"].as_bool())
             .unwrap_or(false);
-        let patience = if expecting { Duration::from_millis(400) } else { Duration::from_millis(0) };
+        // Lightpanda takes the command and never reports a drag: each of the
+        // moves below waited its time out there, 5 s in all.
+        let patience = Duration::from_millis(if expecting && !self.shared.is_single_target() { 400 } else { 0 });
         // One move: the drag Chrome started on it, if any, waited for when
         // the source is draggable.
         let step = |x: f64, y: f64, events: &mut tokio::sync::broadcast::Receiver<Value>| -> Result<Option<Value>> {
@@ -9170,7 +9170,7 @@ impl Page {
             // :hover styles apply on the next frame; let two pass so an `ax`
             // right after sees the opened menu.
             self.evaluate_raw(
-                &format!("new Promise((r) => {{ {OWN_TIMERS} requestAnimationFrame(() => requestAnimationFrame(() => r(true))); setTimeout(() => r(false), 250); }})"),
+                &format!("new Promise((r) => {{ {OWN_TIME} requestAnimationFrame(() => requestAnimationFrame(() => r(true))); setTimeout(() => r(false), 250); }})"),
                 timeout,
             )?;
         }
@@ -9239,7 +9239,7 @@ impl Page {
             Some("top") => "window.scrollTo({ top: 0, behavior: 'instant' })".to_string(),
             // At the end already: wait for a page that loads more to grow.
             Some("bottom") => format!(
-                "{OWN_TIMERS} const d = document.documentElement, h = d.scrollHeight, until = Date.now() + {}; \
+                "{OWN_TIME} const d = document.documentElement, h = d.scrollHeight, until = Date.now() + {}; \
                  if (window.scrollY + window.innerHeight >= h - 2) \
                    while (d.scrollHeight <= h && Date.now() < until) await new Promise((r) => setTimeout(r, 50)); \
                  window.scrollTo({{ top: d.scrollHeight, behavior: 'instant' }})",
@@ -9290,7 +9290,7 @@ impl Page {
         // (Cross-origin frames hide their focus: assume it might.) Asked
         // once the key is known to be sent: a form's watch is read after.
         let (may_navigate, hash, form) = if enter {
-            match self.evaluate_raw(ENTER_MAY_NAVIGATE, timeout).ok() {
+            match self.evaluate_raw(&format!("(() => {{ {OWN_TIME} return {ENTER_MAY_NAVIGATE}; }})()"), timeout).ok() {
                 Some(Value::Bool(b)) => (b, false, false),
                 Some(Value::String(s)) if s == "hash" => (true, true, false),
                 Some(Value::String(s)) if s == "form" => (true, false, true),
@@ -9450,7 +9450,9 @@ impl Page {
                 let finder = finder_expr(target, wait_budget_ms(wait, timeout), "upload");
                 let [count, folder] = &asked;
                 self.kept(
-                    &format!("(async () => ({UPLOAD_FIELD})(await {finder}, {count}, {folder}))()"),
+                    &format!(
+                        "(async () => {{ {OWN_TIME} return ({UPLOAD_FIELD})(await {finder}, {count}, {folder}); }})()"
+                    ),
                     None,
                     timeout,
                 )?
@@ -9772,10 +9774,11 @@ impl Page {
     /// is checked from here once and, unmet, waited on for the old 100 ms.
     pub fn watch_in_frame(&self, chain: &str, js_predicate: &str, chunk: Duration, timeout: Duration) -> Result<bool> {
         let watched = format!(
-            "(() => {{ const __nvStart = () => ({FRAME_DOC})({}); const __nvDeep = {DEEP}, __nvEnd = Date.now() + {}; \
-             return (async () => {{ for (;;) {{ if (await ({js_predicate}\n)) return true; const __nvLeft = __nvEnd - Date.now(); \
+            "(() => {{ {KEPT} const __nvStart = () => ({FRAME_DOC})({}); const __nvDeep = {}, __nvEnd = __nvT.D.now() + {}; \
+             return (async () => {{ for (;;) {{ if (await ({js_predicate}\n)) return true; const __nvLeft = __nvEnd - __nvT.D.now(); \
              if (__nvLeft <= 0) return false; await __nvDeep.wake(Math.min(100, __nvLeft)); }} }})(); }})()",
             json!(chain),
+            super::own_time::deep(),
             chunk.as_millis()
         );
         match self.check(&watched, timeout + chunk) {
@@ -10797,7 +10800,7 @@ impl Page {
         let finder = finder_expr(target, wait_budget_ms(wait, timeout), "ax");
         let res = self.send(
             "Runtime.evaluate",
-            json!({ "expression": format!("(async () => await {finder})()"), "awaitPromise": true, "objectGroup": "nv-ax" }),
+            json!({ "expression": format!("(async () => {{ {OWN_TIME} return await {finder}; }})()"), "awaitPromise": true, "objectGroup": "nv-ax" }),
             timeout,
         )?;
         if let Some(details) = res.get("exceptionDetails") {

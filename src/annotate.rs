@@ -6,6 +6,8 @@
 
 use serde_json::json;
 
+use crate::cdp::own_time::OWN;
+
 /// The refs an `ax` text tree shows, in order, each once.
 pub fn refs_in(tree: &str) -> Vec<u64> {
     let mut seen = std::collections::HashSet::new();
@@ -31,6 +33,7 @@ pub fn draw(boxes: &[(u64, f64, f64, f64, f64)]) -> String {
     let marks = json!(boxes.iter().map(|&(id, x, y, w, h)| json!([id, x, y, w, h])).collect::<Vec<_>>());
     format!(
         r#"(() => {{
+  {OWN}
   document.getElementById('__nv_marks')?.remove();
   const host = document.createElement('div');
   host.id = '__nv_marks';
@@ -258,8 +261,9 @@ fn rows(png: &[u8], last: Option<u32>, mut visit: impl FnMut(u32, &[u8], usize))
 }
 
 /// Answers after the page's next frame (100 ms at most).
-pub const NEXT_FRAME: &str =
-    "new Promise((done) => { setTimeout(() => done(true), 100); requestAnimationFrame(() => done(true)); })";
+pub fn next_frame() -> String {
+    format!("new Promise((done) => {{ {OWN} setTimeout(() => done(true), 100); requestAnimationFrame(() => done(true)); }})")
+}
 
 /// Takes the marks away.
 pub const REMOVE: &str = "(() => { document.getElementById('__nv_marks')?.remove(); return true; })()";

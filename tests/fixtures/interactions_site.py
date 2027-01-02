@@ -17,6 +17,9 @@ getting wrong, one page each, built the way those sites behave:
 /overlapped     an input whose centre is under a panel until the box
                 scrolls; typing into a covered field clears it
 /right-click    a button that reports right and double clicks
+/still-clock    a page whose timers, frames and dates stand still from its
+                first moment, as a test library's clock; ?more: event times
+                and signals that abort by themselves too
 /wizard         a step that saves with fetch, then reloads into the next
 /card-radios    radio cards whose real inputs are visually hidden
 /combobox       a react-select-style dropdown: ArrowDown opens a listbox
@@ -794,6 +797,20 @@ name.addEventListener('input', () => {
 });
 </script>""")
 
+PAGES["/still-clock"] = ("still clock", "", """
+<script>
+for (const k of ['setTimeout', 'setInterval', 'requestAnimationFrame', 'requestIdleCallback']) window[k] = () => 1;
+for (const k of ['clearTimeout', 'clearInterval', 'cancelAnimationFrame', 'cancelIdleCallback']) window[k] = () => {};
+Date.now = () => 1700000000000;
+performance.now = () => 0;
+if (location.search === '?more') {
+  AbortSignal.timeout = () => new AbortController().signal;
+  Object.defineProperty(Event.prototype, 'timeStamp', { get: () => 0 });
+}
+const told = (e) => { document.getElementById('log').textContent += ' ' + e.type; };
+addEventListener('DOMContentLoaded', () => { for (const t of ['mouseover', 'click', 'dblclick']) document.getElementById('b').addEventListener(t, told); });
+</script>
+<button id="b">Go</button> <a id="a" href="#there">there</a><p id="log"></p>""")
 PAGES["/right-click"] = ("right click", "", """
 <button id=rightClickBtn type=button>Right Click Me</button>
 <button id=doubleClickBtn type=button>Double Click Me</button>

@@ -3635,7 +3635,7 @@ pub struct Driver {
     /// does not pay the refused try again (cleared at [`REFUSED_MAX`]).
     refused_reads: std::collections::HashSet<u64>,
     /// The page's own viewport, read as `set viewport` or `set device`
-    /// first overrode it, for `off` to wait for ([`crate::emulate::VIEWPORT_BACK`]).
+    /// first overrode it, for `off` to wait for ([`crate::emulate::viewport_back`]).
     viewport_own: Option<Value>,
 }
 
@@ -5141,9 +5141,9 @@ impl Driver {
         };
         let new = match self.session.profile_dir() {
             Some(dir) => {
-                if !self.session.close_browser()? {
+                if let Some(left) = self.session.close_browser()? {
                     anyhow::bail!(
-                        "{what}: the browser of profile {} still holds it 15 s after it was asked to close; \
+                        "{what}: the browser of profile {} still holds it 30 s after it was asked to close ({left}); \
                          run {what} again once it has exited",
                         dir.display()
                     );
@@ -7584,7 +7584,7 @@ impl Driver {
                 // A viewport override taken away reaches the page after the
                 // browser answers: the page's own size (read as the first
                 // override is set), or, unknown, what it shows under the
-                // override, for the wait below (`emulate::VIEWPORT_BACK`).
+                // override, for the wait below (`emulate::viewport_back`).
                 let sizes = plan.kind == "viewport" && !lightpanda;
                 let had = sizes && self.session.has_override("viewport");
                 let now = || self.session.evaluate::<Value>(crate::emulate::VIEWPORT_NOW).ok();
@@ -7611,7 +7611,7 @@ impl Driver {
                 if let Some((under, own)) = back {
                     let back = format!(
                         "({})({under}, {own}, {})",
-                        crate::emulate::VIEWPORT_BACK,
+                        crate::emulate::viewport_back(),
                         crate::emulate::VIEWPORT_BACK_MS
                     );
                     let _ = self.session.evaluate::<Value>(&back);
@@ -7909,15 +7909,14 @@ impl Driver {
             // Attached: the browser stays open, and so do the user's tabs;
             // navigera's own close (all of them stay with `--keep-tabs`).
             Command::Quit { close_browser: true, .. } if s.is_attached() => {
-                if s.close_browser()? {
-                    Ok(json!({ "bye": true, "browser": "closed" }))
-                } else {
-                    Ok(json!({
-                        "bye": true,
-                        "browser": "closing: it still holds its profile 15 s after it was asked to close; \
-                                    wait for it to exit before a start or --from on that profile",
-                    }))
-                }
+                let browser = match s.close_browser()? {
+                    None => "closed".to_string(),
+                    Some(left) => format!(
+                        "closing: it still holds its profile 30 s after it was asked to close ({left}); \
+                         wait for it to exit before a start or --from on that profile"
+                    ),
+                };
+                Ok(json!({ "bye": true, "browser": browser }))
             }
             Command::Quit { keep_tabs, .. } if s.is_attached() => {
                 let mut bye = json!({ "bye": true, "browser": "left open" });

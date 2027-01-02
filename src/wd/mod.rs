@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
+use crate::cdp::own_time::OWN;
 use crate::cdp::{Route, Target};
 use crate::protocol::{Command, Outcome, SessionConfig};
 
@@ -880,9 +881,9 @@ impl Driver {
     /// [`Wire::set_viewport`] for `set viewport` and `set device`. The
     /// first size reads the page's own viewport; `off` (`None`) answers once
     /// the page shows it again, as the browser may take an override away
-    /// after it answers ([`crate::emulate::VIEWPORT_BACK`]).
+    /// after it answers ([`crate::emulate::viewport_back`]).
     fn size_page(&mut self, size: Option<(u32, u32)>, scale: Option<f64>) -> Result<()> {
-        use crate::emulate::{VIEWPORT_BACK, VIEWPORT_BACK_MS, VIEWPORT_NOW};
+        use crate::emulate::{viewport_back, VIEWPORT_BACK_MS, VIEWPORT_NOW};
         if size.is_none() {
             let Some(own) = self.viewport_own.take() else {
                 return self.wire.set_viewport(None, scale);
@@ -892,7 +893,7 @@ impl Driver {
                 if own.is_null() { self.call(VIEWPORT_NOW, json!([])).unwrap_or(Value::Null) } else { Value::Null };
             self.wire.set_viewport(None, scale)?;
             if !own.is_null() || !under.is_null() {
-                let _ = self.call(VIEWPORT_BACK, json!([under, own, VIEWPORT_BACK_MS]));
+                let _ = self.call(&viewport_back(), json!([under, own, VIEWPORT_BACK_MS]));
             }
             return Ok(());
         }
@@ -971,7 +972,7 @@ impl Driver {
     fn on(&mut self, target: &Target, what: &str, then: &str, args: Value) -> Result<Value> {
         let finder = self.finder(target, what);
         let function =
-            format!("async (...args) => {{ const el = await ({finder}); return await ({then})(el, ...args); }}");
+            format!("async (...args) => {{ {OWN} const el = await ({finder}); return await ({then})(el, ...args); }}");
         self.call(&function, args).map_err(|e| e.context(what.to_string()))
     }
 
@@ -980,7 +981,7 @@ impl Driver {
     fn on_here(&mut self, target: &Target, what: &str, then: &str, args: Value) -> Result<(Value, Value)> {
         let finder = self.finder(target, what);
         let function = format!(
-            "async (...args) => {{ const el = await ({finder}); return [await ({then})(el, ...args), location.href, document.title]; }}"
+            "async (...args) => {{ {OWN} const el = await ({finder}); return [await ({then})(el, ...args), location.href, document.title]; }}"
         );
         let (mut v, tabs) = self.call_tabs(&function, args).map_err(|e| e.context(what.to_string()))?;
         let text = |v: &Value, i: usize| v.get(i).and_then(Value::as_str).unwrap_or("").to_string();
@@ -1297,7 +1298,7 @@ impl Driver {
                     self.act_watched(press_actions(key)?, Watch::No)?;
                     return self.state();
                 }
-                let armed = format!("() => ({ARM_NAV})(null, true)");
+                let armed = format!("() => {{ {OWN} return ({ARM_NAV})(null, true); }}");
                 let may = self.call(&armed, json!([])).ok().and_then(|v| v.as_bool()).unwrap_or(true);
                 self.act_watched(press_actions(key)?, Watch::No)?;
                 self.after_armed(if may { Watch::Planned } else { Watch::Brief })

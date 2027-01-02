@@ -1100,8 +1100,70 @@ const TAB_VIEW_WAIT: Duration = Duration::from_millis(1000);
 const NAV_GRACE: Duration = Duration::from_millis(150);
 
 /// How long `quit --close-browser` waits for a `--profile` browser to let
-/// go of its profile.
-const CLOSE_WAIT: Duration = Duration::from_secs(15);
+/// go of its profile: as long as `start` waits for one to come up.
+const CLOSE_WAIT: Duration = Duration::from_secs(30);
+
+/// A `--profile` browser on its way out: what of it was still there at the
+/// last look, and when each part went (since it was asked to close).
+struct Closing {
+    /// The browser's process, where it is known.
+    pid: Option<u32>,
+    runs: Option<Duration>,
+    /// Its DevTools port.
+    answers: Option<Duration>,
+    /// Its lock on the profile, see [`profile_held`].
+    holds: Option<Duration>,
+}
+
+impl Closing {
+    fn of(pid: Option<u32>) -> Self {
+        let gone = pid.is_none().then_some(Duration::ZERO);
+        Closing { pid, runs: gone, answers: None, holds: None }
+    }
+
+    /// Look again, `after` it was asked: true once nothing is left. A lock
+    /// that Chrome left behind on Linux or macOS (it crashed on its way out)
+    /// holds nothing once its process has ended; on Windows the file is
+    /// there as long as something has it open.
+    fn look(&mut self, after: Duration, runs: bool, answers: bool, lock: bool) -> bool {
+        let holds = lock && (cfg!(windows) || self.pid.is_none() || runs);
+        for (part, there) in [(&mut self.runs, runs), (&mut self.answers, answers), (&mut self.holds, holds)] {
+            *part = if there { None } else { part.or(Some(after)) };
+        }
+        self.runs.is_some() && self.answers.is_some() && self.holds.is_some()
+    }
+
+    /// What is left, for the answer.
+    fn left(&self) -> String {
+        let mut left = Vec::new();
+        match (self.pid, self.runs) {
+            (Some(pid), None) => left.push(format!("its process {pid} still runs")),
+            (Some(pid), Some(_)) => left.push(format!("its process {pid} has ended")),
+            (None, _) => {}
+        }
+        if self.answers.is_none() {
+            left.push("its DevTools port still answers".into());
+        }
+        if self.holds.is_none() {
+            let lock = if cfg!(windows) { "lockfile" } else { "SingletonLock" };
+            left.push(match self.pid.zip(self.runs) {
+                Some(_) => format!("but another program has the profile's {lock} open (a virus scanner?)"),
+                None => format!("the profile's {lock} is still there"),
+            });
+        }
+        left.join(", ")
+    }
+
+    /// When each part went, for the session's log.
+    fn times(&self) -> String {
+        let at = |what: &str, t: Option<Duration>| match t {
+            Some(t) => format!("{what} gone after {} ms", t.as_millis()),
+            None => format!("{what} still there"),
+        };
+        let pid = self.pid.map_or("process unknown".into(), |pid| at(&format!("process {pid}"), self.runs));
+        format!("{pid}, {}, {}", at("DevTools port", self.answers), at("lock", self.holds))
+    }
+}
 
 /// True while a Chrome-family browser holds the user data directory `dir`:
 /// its process singleton is there. On Linux and macOS that is the
@@ -1830,23 +1892,40 @@ impl BrowserSession {
 
     /// Ask the browser itself to shut down (`quit --close-browser` on an
     /// attached session): Chrome closes its windows and saves its profile.
-    /// False when a `--profile` browser still held its profile
-    /// [`CLOSE_WAIT`] later.
-    pub fn close_browser(&self) -> Result<bool> {
-        let pid = self.profile_dir.as_deref().and_then(profile_browser_pid);
+    /// What is left of a `--profile` browser that still held its profile
+    /// [`CLOSE_WAIT`] later; `None` when it let go of it.
+    pub fn close_browser(&self) -> Result<Option<String>> {
+        let Some(dir) = &self.profile_dir else {
+            self.browser.close_remote()?;
+            return Ok(None);
+        };
+        // One that doesn't run here before it is asked is of no use: it is
+        // that of a container of the browser's own, or the browser crashed
+        // and answers no more.
+        let named = profile_browser_pid(dir).or_else(|| self.browser.browser_pid());
+        let pid = named.filter(|&pid| !crate::proc::process_gone(pid));
+        if named != pid && cdp::attach::live_endpoint(dir).is_none() {
+            return Ok(None);
+        }
+        let asked = std::time::Instant::now();
         self.browser.close_remote()?;
         // A `--profile` browser is done when its profile is free again, so
         // the next `start` on it (or a `--from` that copies or replaces it)
         // finds no browser still on its way out.
-        let Some(dir) = &self.profile_dir else { return Ok(true) };
-        let deadline = std::time::Instant::now() + CLOSE_WAIT;
+        let mut closing = Closing::of(pid);
         loop {
-            let ended = pid.is_none_or(crate::proc::process_gone);
-            if ended && cdp::attach::live_endpoint(dir).is_none() && !profile_held(dir) {
-                return Ok(true);
+            let runs = pid.is_some_and(|pid| !crate::proc::process_gone(pid));
+            let done =
+                closing.look(asked.elapsed(), runs, cdp::attach::live_endpoint(dir).is_some(), profile_held(dir));
+            let late = asked.elapsed() >= CLOSE_WAIT;
+            if (done && asked.elapsed() >= Duration::from_secs(5)) || (late && !done) {
+                eprintln!("[quit] the browser was slow to close: {}", closing.times());
             }
-            if std::time::Instant::now() >= deadline {
-                return Ok(false);
+            if done {
+                return Ok(None);
+            }
+            if late {
+                return Ok(Some(closing.left()));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -5211,10 +5290,11 @@ impl BrowserSession {
             tab.fresh_layout(timeout);
             let chunk = wait.saturating_sub(started.elapsed()).min(watch).as_millis();
             let watched = format!(
-                "(async () => {{ const __nvDeep = {}, __nvEnd = Date.now() + {chunk}; \
-                 for (;;) {{ if (await ({js_predicate}\n)) return true; const __nvLeft = __nvEnd - Date.now(); \
+                "(async () => {{ {} const __nvDeep = {}, __nvEnd = __nvT.D.now() + {chunk}; \
+                 for (;;) {{ if (await ({js_predicate}\n)) return true; const __nvLeft = __nvEnd - __nvT.D.now(); \
                  if (__nvLeft <= 0) return false; await __nvDeep.wake(Math.min(100, __nvLeft)); }} }})()",
-                crate::cdp::DEEP
+                crate::cdp::own_time::KEPT,
+                crate::cdp::own_time::deep()
             );
             match self.active_tab().check(&watched, timeout + WATCH) {
                 Ok(true) => return Ok((started.elapsed().as_secs_f64() * 1000.0).round()),
@@ -5415,7 +5495,7 @@ impl BrowserSession {
                     "[screenshot] --annotate: the capture came without the labels ({}); taking it again ({again})",
                     shot.as_deref().map_or_else(|_| String::new(), crate::annotate::content_census)
                 );
-                let _ = tab.evaluate(crate::annotate::NEXT_FRAME, timeout);
+                let _ = tab.evaluate(&crate::annotate::next_frame(), timeout);
                 shot = if full_page {
                     tab.screenshot_as(timeout, true, quality)
                 } else {
@@ -5714,6 +5794,31 @@ mod tests {
             assert!(profile_held(dir.path()));
             assert_eq!(profile_browser_pid(dir.path()), Some(4242), "the pid after the host name's own dashes");
         }
+    }
+
+    /// A browser slow to close says what of it is left; a lock whose process
+    /// has ended holds nothing on Linux and macOS, and on Windows it is
+    /// somebody else's.
+    #[test]
+    fn a_browser_slow_to_close_says_what_is_left_of_it() {
+        let s = Duration::from_secs;
+        let mut c = Closing::of(Some(4242));
+        assert!(!c.look(s(0), true, true, true));
+        assert!(c.left().starts_with("its process 4242 still runs, its DevTools port still answers, the profile's "));
+        assert!(!c.look(s(1), true, false, true));
+        assert!(!c.left().contains("DevTools"), "{}", c.left());
+        assert_eq!(c.look(s(2), false, false, true), !cfg!(windows));
+        if cfg!(windows) {
+            assert!(c.left().starts_with("its process 4242 has ended, but another program has the profile's lockfile"));
+            assert!(c.look(s(3), false, false, false));
+        }
+        assert!(c.times().starts_with("process 4242 gone after 2000 ms, DevTools port gone after 1000 ms, lock gone"));
+
+        // Not known which process: the lock decides.
+        let mut c = Closing::of(None);
+        assert!(!c.look(s(1), false, false, true));
+        assert!(c.left().starts_with("the profile's ") && c.left().ends_with(" is still there"), "{}", c.left());
+        assert!(c.look(s(2), false, false, false));
     }
 
     #[test]

@@ -402,9 +402,6 @@ fn acme_supply_on_lightpanda() {
 }
 
 /// A page whose tree is larger than tungstenite's default 16 MiB frame:
-/// Lightpanda sends such an answer in one frame (30.6 MB for the bench's
-/// 60,051-element page), and the session read it instead of losing the
-/// connection ("the browser is gone").
 /// Lightpanda starts a navigation that a click's handler asks for only after
 /// it has answered the click, and the click still returns the page it leads
 /// to. With both programs on one processor core, 7 of 10 clicks returned the
@@ -449,6 +446,28 @@ fn a_click_whose_handler_navigates_returns_the_new_page() {
     }
 }
 
+/// Lightpanda never reports that a drag began. It isn't waited for: with the
+/// eight moves and the five before them that took over 5 s.
+#[test]
+fn a_drag_of_a_draggable_element_waits_for_no_report() {
+    let Some(bin) = lightpanda() else {
+        eprintln!("skipping: no lightpanda binary");
+        return;
+    };
+    let Some(site) = start_site("tests/fixtures/interactions_site.py", &[]) else {
+        eprintln!("skipping: python3 not available for the fixture site");
+        return;
+    };
+    let agent = Agent::new("drag", bin);
+    agent.ok(&["goto", &format!("{}/drag-native", site.base)]);
+    let r = agent.ok_response(&["drag", "#a", "#c"]);
+    assert_eq!(r["result"]["drag"]["dropped"], true, "{r}");
+    assert!(r["elapsed_ms"].as_f64().unwrap() < 2000.0, "{r}");
+}
+
+/// Lightpanda sends such an answer in one frame (30.6 MB for the bench's
+/// 60,051-element page), and the session read it instead of losing the
+/// connection ("the browser is gone").
 #[test]
 fn a_page_whose_tree_is_larger_than_a_websocket_frame_is_read() {
     let Some(bin) = lightpanda() else {

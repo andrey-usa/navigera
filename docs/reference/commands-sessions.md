@@ -62,7 +62,7 @@ $ navigera -s shop --pretty status
   "executable": "/usr/bin/google-chrome",
 …
   "url": "about:blank",
-  "version": "0.23.9"
+  "version": "0.23.10"
 }
 ```
 
