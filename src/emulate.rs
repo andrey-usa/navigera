@@ -181,7 +181,7 @@ pub fn device_ua_step(ua: Option<&'static str>, set_by_device: bool) -> UaStep {
 
 /// The page's viewport and pixel ratio: read before a viewport override is
 /// set (the page's own), and before one is taken away when that is unknown
-/// (what it shows under it), for [`VIEWPORT_BACK`].
+/// (what it shows under it), for [`viewport_back`].
 pub const VIEWPORT_NOW: &str = "() => [innerWidth, innerHeight, devicePixelRatio]";
 
 /// After `set viewport off` or `set device off`: the browser answers before
@@ -195,20 +195,26 @@ pub const VIEWPORT_NOW: &str = "() => [innerWidth, innerHeight, devicePixelRatio
 /// (`own`); with those unknown (`null`), once its size has left the one it
 /// had under the override (`under`); or after `ms`. Polled, not waited on
 /// `resize`: a page that keeps its size gets no event.
-pub const VIEWPORT_BACK: &str = "(under, own, ms) => new Promise((done) => {
+pub fn viewport_back() -> String {
+    format!(
+        "(under, own, ms) => new Promise((done) => {{
+  {}
   const t0 = performance.now();
-  const look = () => {
+  const look = () => {{
     const now = [innerWidth, innerHeight, devicePixelRatio];
     const back = Array.isArray(own)
       ? now[0] === own[0] && now[1] === own[1] && now[2] === own[2]
       : !Array.isArray(under) || now[0] !== under[0] || now[1] !== under[1];
     if (back || performance.now() - t0 >= ms) return done(now);
     setTimeout(look, 5);
-  };
+  }};
   look();
-})";
+}})",
+        crate::cdp::own_time::OWN
+    )
+}
 
-/// How long [`VIEWPORT_BACK`] waits at most: reached only when the page's
+/// How long [`viewport_back`] waits at most: reached only when the page's
 /// own size changed while the override was on (its window was resized, or
 /// it is a tab whose window differs from the one it was read in).
 pub const VIEWPORT_BACK_MS: u64 = 1000;

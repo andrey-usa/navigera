@@ -1024,6 +1024,43 @@ fn a_page_keeps_the_timers_it_brings_after_an_action() {
     assert_eq!(s.text(&["get", "text", "--selector", "#b"]), "was b");
 }
 
+/// A page whose clock stands still from its first moment, as one that a test
+/// library gave it. Each action works there and takes no longer than on any
+/// page, and a wait for what doesn't come ends in its time.
+#[test]
+fn a_page_whose_clock_stands_still_is_worked_as_any_other() {
+    let (true, Some(site)) = (chrome(), site()) else { return };
+    let s = Session::start("still-clock", &[]);
+    let shot = std::env::temp_dir().join(format!("nv-still-clock-{}.png", std::process::id()));
+    let shot = shot.to_str().unwrap();
+    for page in [format!("{}/still-clock", site.url), format!("{}/still-clock?more", site.url)] {
+        let did = |op: &[&str]| {
+            s.ok(&["goto", &page]);
+            let started = std::time::Instant::now();
+            s.ok(op);
+            assert!(started.elapsed().as_secs() < 5, "{op:?}: {:?}", started.elapsed());
+            s.text(&["eval", "document.getElementById('log').textContent.trim() + location.hash"])
+        };
+        assert_eq!(did(&["hover", "--selector", "#b"]), "mouseover");
+        assert_eq!(did(&["click", "--selector", "#b"]), "mouseover click");
+        assert_eq!(did(&["dblclick", "--selector", "#b"]), "mouseover click click dblclick");
+        assert_eq!(did(&["click", "--selector", "#a"]), "#there");
+        assert_eq!(did(&["press", "Enter", "--selector", "#a"]), "#there");
+        assert_eq!(did(&["screenshot", shot, "--annotate"]), "");
+        // Nothing of the page changes here: the wait looks again by itself.
+        assert_eq!(did(&["wait", "--js", "(window.n = (window.n || 0) + 1) > 3"]), "");
+        for nothing in
+            [&["click", "--selector", "#c"][..], &["hover", "--text", "nothing"], &["wait", "--selector", "#c"]]
+        {
+            s.ok(&["goto", &page]);
+            let started = std::time::Instant::now();
+            s.fails(&[nothing, &["--timeout-ms", "600"]].concat());
+            assert!(started.elapsed().as_secs() < 3, "{nothing:?}: {:?}", started.elapsed());
+        }
+    }
+    let _ = std::fs::remove_file(shot);
+}
+
 /// Chrome names no opener for the tab of a click with Control (Command on a
 /// Mac) or Shift held, or with the middle button: it is a tab of the session
 /// all the same.

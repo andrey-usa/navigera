@@ -28,6 +28,7 @@ pub mod import;
 mod login_window;
 pub mod logs;
 pub mod newtab;
+pub(crate) mod own_time;
 pub(crate) mod page;
 pub(crate) mod procjob;
 mod profile;

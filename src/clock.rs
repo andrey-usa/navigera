@@ -32,8 +32,11 @@ pub fn install_script(cfg: &serde_json::Value) -> String {
 /// document that has it was not yet open) starts it, `cfg.paused` holds it.
 /// Again in a document that has one: the clock is set to `cfg` (timers
 /// kept). Returns its state.
-pub const CLOCK_JS: &str = crate::page_js!(
-    r#"(cfg) => {
+pub const CLOCK_JS: &str = crate::page_js!(concat!(
+    "(cfg) => {
+    const real = ",
+    crate::cdp::own_time::real_time!(),
+    r#";
     const W = window;
     if (W.__nvClock) return W.__nvClock.configure(cfg);
     const RD = W.Date, rnow = RD.now.bind(RD), P = W.performance, rperf = P.now.bind(P);
@@ -42,8 +45,7 @@ pub const CLOCK_JS: &str = crate::page_js!(
     // originals are theirs, and their next arming wraps ours.
     const nv = W.__nvMut;
     if (nv && nv.unT) nv.unT();
-    const T = nv && nv.T ? { st: nv.T.st, ct: nv.T.ct, si: nv.T.si, ci: nv.T.ci }
-        : { st: W.setTimeout, ct: W.clearTimeout, si: W.setInterval, ci: W.clearInterval };
+    const T = (nv && nv.T) || real();
     const SRC = /:\d+:\d+\)?$/, CLOCK_URL = 'navigera-clock';
     // The page's call (a frame with a source location, or `eval`'s marked
     // code), not one of navigera's own scripts.
@@ -185,9 +187,9 @@ pub const CLOCK_JS: &str = crate::page_js!(
             }
         }
     }
-    if (nv) nv.T = { st: fakes.setTimeout, ct: fakes.clearTimeout, si: fakes.setInterval, ci: fakes.clearInterval };
     const state = () => ({ now: Math.floor(vnow()), time: new RD(vnow()).toISOString(), paused: k.paused, timers: k.timers.size });
     const api = {
+        T,
         state,
         paused: () => k.paused,
         configure(c) {
@@ -220,7 +222,7 @@ pub const CLOCK_JS: &str = crate::page_js!(
     Object.defineProperty(W, '__nvClock', { value: api, configurable: true, enumerable: false });
     return api.configure(cfg);
 }"#
-);
+));
 
 /// A `clock` length: `500ms`, `10s`, `30m`, `1h`, `2d`, `mm:ss`, `hh:mm:ss`,
 /// or a number of milliseconds.

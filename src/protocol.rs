@@ -3635,7 +3635,7 @@ pub struct Driver {
     /// does not pay the refused try again (cleared at [`REFUSED_MAX`]).
     refused_reads: std::collections::HashSet<u64>,
     /// The page's own viewport, read as `set viewport` or `set device`
-    /// first overrode it, for `off` to wait for ([`crate::emulate::VIEWPORT_BACK`]).
+    /// first overrode it, for `off` to wait for ([`crate::emulate::viewport_back`]).
     viewport_own: Option<Value>,
 }
 
@@ -7584,7 +7584,7 @@ impl Driver {
                 // A viewport override taken away reaches the page after the
                 // browser answers: the page's own size (read as the first
                 // override is set), or, unknown, what it shows under the
-                // override, for the wait below (`emulate::VIEWPORT_BACK`).
+                // override, for the wait below (`emulate::viewport_back`).
                 let sizes = plan.kind == "viewport" && !lightpanda;
                 let had = sizes && self.session.has_override("viewport");
                 let now = || self.session.evaluate::<Value>(crate::emulate::VIEWPORT_NOW).ok();
@@ -7611,7 +7611,7 @@ impl Driver {
                 if let Some((under, own)) = back {
                     let back = format!(
                         "({})({under}, {own}, {})",
-                        crate::emulate::VIEWPORT_BACK,
+                        crate::emulate::viewport_back(),
                         crate::emulate::VIEWPORT_BACK_MS
                     );
                     let _ = self.session.evaluate::<Value>(&back);

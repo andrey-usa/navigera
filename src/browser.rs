@@ -5290,10 +5290,11 @@ impl BrowserSession {
             tab.fresh_layout(timeout);
             let chunk = wait.saturating_sub(started.elapsed()).min(watch).as_millis();
             let watched = format!(
-                "(async () => {{ const __nvDeep = {}, __nvEnd = Date.now() + {chunk}; \
-                 for (;;) {{ if (await ({js_predicate}\n)) return true; const __nvLeft = __nvEnd - Date.now(); \
+                "(async () => {{ {} const __nvDeep = {}, __nvEnd = __nvT.D.now() + {chunk}; \
+                 for (;;) {{ if (await ({js_predicate}\n)) return true; const __nvLeft = __nvEnd - __nvT.D.now(); \
                  if (__nvLeft <= 0) return false; await __nvDeep.wake(Math.min(100, __nvLeft)); }} }})()",
-                crate::cdp::DEEP
+                crate::cdp::own_time::KEPT,
+                crate::cdp::own_time::deep()
             );
             match self.active_tab().check(&watched, timeout + WATCH) {
                 Ok(true) => return Ok((started.elapsed().as_secs_f64() * 1000.0).round()),
@@ -5494,7 +5495,7 @@ impl BrowserSession {
                     "[screenshot] --annotate: the capture came without the labels ({}); taking it again ({again})",
                     shot.as_deref().map_or_else(|_| String::new(), crate::annotate::content_census)
                 );
-                let _ = tab.evaluate(crate::annotate::NEXT_FRAME, timeout);
+                let _ = tab.evaluate(&crate::annotate::next_frame(), timeout);
                 shot = if full_page {
                     tab.screenshot_as(timeout, true, quality)
                 } else {
