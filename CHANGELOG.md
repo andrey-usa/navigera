@@ -4,9 +4,13 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+## [0.23.10] - 2027-01-02
+
+Fixes for pages whose clock stands still, for drags on Lightpanda, and for browsers that are slow to close.
+
 ### Fixed
 
-- On a page whose clock stands still from the start, as in a test with `@sinonjs/fake-timers` or Playwright's `clock`, `click`, `dblclick`, `hover` and `screenshot --annotate` failed after 35 seconds, and a `wait` for something that never came took longer than its time. They work there as on any other page now.
+- On a page whose clock stands still from the start, as in a test with `@sinonjs/fake-timers` or Playwright's `clock`, `click`, `dblclick`, `hover` and `screenshot --annotate` failed after 35 seconds, and a `wait` for something that never came took longer than its time. They work there as on any other page now. With Obscura a wait on such a page can still run over, because that engine makes its own timers of the page's.
 - With Lightpanda each `drag` of a draggable element took over 5 seconds: navigera waited for a report of the drag, which that engine never sends. It takes less than a tenth of a second now.
 - `quit --close-browser`, `show` and `hide` wait up to 30 seconds for a `--profile` browser to close, not 15, and when it still holds its profile then, the answer says what is left of it: its process, its DevTools port or its lock. A browser that crashed on its way out counts as closed at once on Linux and macOS; the lock it left behind was waited for before.
 
@@ -877,6 +881,7 @@ The first public release.
 - `serve` takes commands from a program, and the skill explains navigera to an agent.
 - For Linux, macOS and Windows, from GitHub, npm, PyPI, crates.io, Homebrew and Scoop.
 
+[0.23.10]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.10
 [0.23.9]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.9
 [0.23.8]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.8
 [0.23.7]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.7
