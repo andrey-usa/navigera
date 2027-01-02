@@ -308,6 +308,20 @@ pub const DEEP: &str = crate::page_js!(
         return out;
     };
     const roots = () => { const out = []; for (const d of topDocs()) { out.push(d); shadows(d, out); } return out; };
+    // Tells what a user can't act on now, though it shows: what is `inert`,
+    // as all the page behind an open modal dialog. Null: there is none.
+    const inert = () => {
+        const ds = topDocs(), modals = [];
+        for (const d of ds) try { modals.push(...d.querySelectorAll('dialog:modal')); } catch (_) {}
+        if (!modals.length && !ds.some((d) => d.querySelector('[inert]'))) return null;
+        return (el) => {
+            for (let n = el; n; n = n.parentElement || n.getRootNode().host) {
+                if (modals.includes(n)) return false;
+                if (n.hasAttribute('inert')) return true;
+            }
+            return modals.some((m) => m.ownerDocument === el.ownerDocument);
+        };
+    };
     // A wait's pause: until any of these roots changes, or
     // `ms` at most. A poll alone sees a change half an interval late on
     // average (25 ms of a 50 ms poll, 50 of 100); woken by the change it is
@@ -373,6 +387,7 @@ pub const DEEP: &str = crate::page_js!(
         roots,
         docs: topDocs,
         wake,
+        inert,
         // The top document's own answer first: a plain query costs nothing
         // extra when the element is where it usually is.
         first(sel) {
@@ -695,9 +710,17 @@ pub(crate) use element_index_js;
 /// (DevTools' `getEventListeners`, or navigera's store holding it: see
 /// [`Page::kept_gel`]), counted as the press comes.
 const CLICK_PREP: &str = crate::page_js!(concat!(
-    r#"async function (el, force, settleMs, strict, button, effects, youngMs, gel, enabledMs) {
+    r#"async function prep(el, force, settleMs, strict, button, mods, effects, youngMs, gel, enabledMs) {
     if (gel && typeof gel === 'object') gel = gel.gel;
     const deadline = Date.now() + (force ? 0 : settleMs);
+    const left = (until) => Math.max(0, until - Date.now());
+    // The same for the match a user can see, if this one is hidden.
+    const instead = async () => {
+        const n = await "#,
+    shown_instead_js!(),
+    r#"(el, this && this.__nvAgain);
+        return n && prep.call(this, n, force, left(deadline), strict, button, mods, effects, youngMs, gel, enabledMs == null ? enabledMs : left(enabledBy));
+    };
     // navigera's own listeners, told from the page's by PATH_LISTENERS.
     const ours = (f) => { f.__nv = true; return f; };
     // A frame (true), else 100 ms (false). A hidden page draws no frames,
@@ -1017,7 +1040,11 @@ const CLICK_PREP: &str = crate::page_js!(concat!(
     // moves (no layout: settleMs is 0): a "Load more" that reads "Loading…"
     // got the click while disabled there, which did nothing and counted.
     const enabledBy = Date.now() + (force ? 0 : (enabledMs ?? settleMs));
-    while (!force && disabled() && Date.now() < enabledBy) await new Promise((res) => setTimeout(res, 50));
+    while (!force && disabled() && Date.now() < enabledBy) {
+        const other = await instead();
+        if (other) return other;
+        await new Promise((res) => setTimeout(res, 50));
+    }
     if (!force && strict && disabled()) return { disabled: true };
     const describe = (n) => {
         if (!n) return null;
@@ -1325,6 +1352,8 @@ const CLICK_PREP: &str = crate::page_js!(concat!(
                 break;
             }
         } else cover = null;
+        const other = await instead();
+        if (other) return other;
         const st = (el.ownerDocument.defaultView || window).getComputedStyle(el);
         const pending = st.visibility === 'hidden' || st.pointerEvents === 'none';
         const onPurpose = hit ? hit.contains(el) && !pending : !!visibleFor();
@@ -1349,8 +1378,9 @@ const CLICK_PREP: &str = crate::page_js!(concat!(
     const types = b === 2 ? ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'contextmenu']
         : b === 1 ? ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'auxclick']
         : ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];
+    const keys = { altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
     for (const type of types) {
-        el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, composed: true, button: b, view }));
+        el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, composed: true, button: b, view, ...keys }));
     }
     return { synthetic: true, covered: !!hit && !force, covered_by: hit && hit !== el ? describe(hit) : null, nav: mayNavigate(el) };
 }"#
@@ -1388,7 +1418,11 @@ const SETTLE_ARM: &str = crate::page_js!(
     if (!c.arm) c.arm = () => {
     c.a = c.n;
     if (c.unT) c.unT();
-    const T = c.T || (c.T = { st: window.setTimeout, ct: window.clearTimeout, si: window.setInterval, ci: window.clearInterval });
+    // The page's timers as they are now, which the hooks call and are put
+    // back to: a page may have brought its own since the last action. `c.T`
+    // are the first ones seen, for navigera's own use.
+    const T = { st: window.setTimeout, ct: window.clearTimeout, si: window.setInterval, ci: window.clearInterval };
+    if (!c.T) c.T = T;
     const p = new Set();
     c.pp = c.p; c.p = p; c.e = null; c.lim = 100; c.q = 0;
     const done = (id) => { if (p.delete(id) && !p.size && c.p === p && c.e) { const e = c.e; c.e = null; e(); } };
@@ -1419,12 +1453,19 @@ const SETTLE_ARM: &str = crate::page_js!(
         for (const k in ours) if (window[k] === ours[k]) window[k] = orig[k];
         for (const [o, k, f, w] of posts) if (o[k] === w) o[k] = f;
     };
-    T.st.call(window, () => { if (c.g === g && c.unT) c.unT(); }, 10000);
+    c.T.st.call(window, () => { if (c.g === g && c.unT) c.unT(); }, 10000);
     return 0;
     };
     return c.arm();
 })()"#
 );
+
+/// First in a script of navigera's own that waits: the timers that were
+/// there at the first action (`c.T`, see [`SETTLE_ARM`]), for a page's own
+/// may stand still, as those of a test that sets the time.
+const OWN_TIMERS: &str = "const __nvT = window.__nvMut && window.__nvMut.T, \
+     setTimeout = (...a) => (__nvT ? __nvT.st : window.setTimeout).apply(window, a), \
+     clearTimeout = (...a) => (__nvT ? __nvT.ct : window.clearTimeout).apply(window, a);";
 
 /// The parameters to run [`SETTLE_ARM`] or [`SETTLE_REARM`] with: `[what it
 /// answers, whether the tab is hidden]`. An action begins with it, so that
@@ -2936,12 +2977,13 @@ enum Effect {
 
 /// The second half of a DOM-event double click (the first click's events
 /// were sent by CLICK_PREP).
-const DBLCLICK_REST: &str = r#"function (el) {
+const DBLCLICK_REST: &str = r#"function (el, mods) {
     const view = el.ownerDocument.defaultView;
+    const keys = { altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
     for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-        el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, composed: true, detail: 2, view }));
+        el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, composed: true, detail: 2, view, ...keys }));
     }
-    el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, composed: true, detail: 2, view }));
+    el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, composed: true, detail: 2, view, ...keys }));
     return true;
 }"#;
 
@@ -3098,9 +3140,32 @@ pub const IS_EL: &str = r#"function (el, state) {
     }
 }"#;
 
+/// Another match of the same target, when a user can't see `el` (or it left
+/// the page) and can see that one: what an action waits for may come as a
+/// second element beside a hidden first one. `again` finds the target anew,
+/// without a wait (see [`Page::on_element`]); null where there is none.
+macro_rules! shown_instead_js {
+    () => {
+        r#"(async (el, again) => {
+        const seen = (e) => {
+            const r = e.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && (e.ownerDocument.defaultView || window).getComputedStyle(e).visibility !== 'hidden';
+        };
+        if (!again || seen(el)) return null;
+        const n = await again(0).catch(() => null);
+        return n && n !== el && seen(n) ? n : null;
+    })"#
+    };
+}
+use shown_instead_js;
+
 /// Hover: like CLICK_PREP but the fallback only fires enter/over events.
-const HOVER_PREP: &str = r#"async function (el, settleMs) {
+const HOVER_PREP: &str = concat!(
+    r#"async function (el, settleMs, mods) {
     const deadline = Date.now() + settleMs;
+    const shownInstead = "#,
+    shown_instead_js!(),
+    r#";
     for (;;) {
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         const r = el.getBoundingClientRect();
@@ -3119,21 +3184,29 @@ const HOVER_PREP: &str = r#"async function (el, settleMs) {
             if (!Number.isNaN(ox)) return { x: x + ox, y: y + oy, w: r.width, h: r.height };
             return { xframe: true };
         }
+        const other = await shownInstead(el, this && this.__nvAgain);
+        if (other) { el = other; continue; }
         if (Date.now() >= deadline) break;
         await new Promise((res) => setTimeout(res, 100));
     }
+    const keys = { altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
     for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter']) {
-        el.dispatchEvent(new MouseEvent(type, { bubbles: true, composed: true, view: window }));
+        el.dispatchEvent(new MouseEvent(type, { bubbles: true, composed: true, view: window, ...keys }));
     }
     return { synthetic: true };
-}"#;
+}"#
+);
 
 /// What a user needs to type into a field: visible (a box, and not
 /// `visibility: hidden`; `opacity: 0` or a one-pixel box still count, as in
 /// Playwright), enabled and editable. Waits up to `settleMs` for all three,
 /// then throws naming the first that fails. `checkBox` is false where the
 /// engine has no layout (Lightpanda), so visibility can't be judged there.
-pub const FIELD_READY: &str = r#"async function (el, settleMs, checkBox) {
+pub const FIELD_READY: &str = concat!(
+    r#"async function (el, settleMs, checkBox) {
+    const shownInstead = "#,
+    shown_instead_js!(),
+    r#";
     const why = () => {
         if (checkBox) {
             const r = el.getBoundingClientRect();
@@ -3145,11 +3218,16 @@ pub const FIELD_READY: &str = r#"async function (el, settleMs, checkBox) {
         return '';
     };
     const end = Date.now() + (settleMs || 0);
-    while (why() && Date.now() < end) await new Promise((res) => setTimeout(res, 50));
+    while (why() && Date.now() < end) {
+        const other = await shownInstead(el, this && this.__nvAgain);
+        if (other) { el = other; continue; }
+        await new Promise((res) => setTimeout(res, 50));
+    }
     const bad = why();
     if (bad) throw new Error('fill: the field is ' + bad + "; a user can't type into it (waited " + (settleMs || 0) + ' ms; --force fills it anyway)');
     return true;
-}"#;
+}"#
+);
 
 /// Fill `el` with `value`: native value setter (so React & co. see it) plus
 /// `input`/`change` events. Contenteditable hosts get their text replaced.
@@ -3363,10 +3441,11 @@ const SCROLL_EL: &str = r#"async function (el, dy, to, grow) {
 pub(crate) const DRAG_IS_HTML5: &str = "function (el) { return !!el.closest('[draggable=true]'); }";
 
 /// dragstart on the drag source, with a DataTransfer kept for the drop.
-pub(crate) const DRAG_START: &str = r#"function (el) {
+pub(crate) const DRAG_START: &str = r#"function (el, mods) {
+  const keys = { altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
   const fire = (t, type, dt) => {
     const r = t.getBoundingClientRect();
-    const o = { bubbles: true, cancelable: true, composed: true, clientX: r.x + r.width / 2, clientY: r.y + r.height / 2 };
+    const o = { bubbles: true, cancelable: true, composed: true, clientX: r.x + r.width / 2, clientY: r.y + r.height / 2, ...keys };
     const real = typeof DataTransfer !== 'undefined' && dt instanceof DataTransfer;
     let ev = null;
     try { ev = new DragEvent(type, Object.assign({ dataTransfer: real ? dt : null }, o)); } catch (e) {}
@@ -3392,10 +3471,11 @@ pub(crate) const DRAG_START: &str = r#"function (el) {
 
 /// dragenter, dragover and (when the page allows it) drop on the target,
 /// then dragend on the source. True when the drop happened.
-pub(crate) const DRAG_DROP: &str = r#"function (el) {
+pub(crate) const DRAG_DROP: &str = r#"function (el, mods) {
+  const keys = { altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
   const fire = (t, type, dt) => {
     const r = t.getBoundingClientRect();
-    const o = { bubbles: true, cancelable: true, composed: true, clientX: r.x + r.width / 2, clientY: r.y + r.height / 2 };
+    const o = { bubbles: true, cancelable: true, composed: true, clientX: r.x + r.width / 2, clientY: r.y + r.height / 2, ...keys };
     const real = typeof DataTransfer !== 'undefined' && dt instanceof DataTransfer;
     let ev = null;
     try { ev = new DragEvent(type, Object.assign({ dataTransfer: real ? dt : null }, o)); } catch (e) {}
@@ -3597,8 +3677,11 @@ const WAIT_LOCATOR: &str = crate::page_js!(
             if (ok && spec.name) need(matches(accName(el), spec.name));
             if (ok && spec.label) need(matches(labelText(el), spec.label));
             if (ok && spec.placeholder) need(matches(el.getAttribute('placeholder') || el.getAttribute('aria-placeholder'), spec.placeholder));
-            if (ok) found.push({ el, score: score + (visible(el) ? 10 : 0) });
+            if (ok) found.push({ el, score: score + (visible(el) ? 20 : 0) });
         }
+        // (By number, they keep the order they have without it.)
+        const inert = found.length > 1 && !spec.all && spec.nth == null && deep.inert();
+        if (inert) for (const f of found) if (inert(f.el)) f.score -= 10;
         // Best score first; document order among equals.
         found = found.sort((a, b) => b.score - a.score).map((f) => f.el);
         // `locate` asks for every match.
@@ -3856,7 +3939,7 @@ const WAIT_TEXT: &str = crate::page_js!(
     const end = Date.now() + ms;
     for (;;) {
         labelMap = null;
-        let best = null, bestScore = -1, bestExact = false;
+        let best = null, bestScore = -1, bestExact = false, inert;
         // Every document this script reaches; for the same quality of match,
         // the top one first.
         deep.docs().forEach((d, di) => {
@@ -3866,7 +3949,10 @@ const WAIT_TEXT: &str = crate::page_js!(
                 if (!m || (mode === 1 && !m.exact)) continue;
                 // Visible beats everything: an exact match on a hidden element
                 // must not win over the button the agent can see.
-                const score = (visible(el) ? 8 : 0) + (m.exact ? 4 : 0) + (el.matches(ACTION) ? 2 : 0) - m.l.length / 1000 - di / 100000;
+                // And what can be acted on beats what is behind a dialog.
+                const shows = visible(el);
+                if (shows && inert === undefined) inert = deep.inert();
+                const score = (!shows ? 0 : inert && inert(el) ? 8 : 16) + (m.exact ? 4 : 0) + (el.matches(ACTION) ? 2 : 0) - m.l.length / 1000 - di / 100000;
                 if (score > bestScore) { best = el; bestScore = score; bestExact = m.exact; }
             }
         });
@@ -3885,6 +3971,20 @@ const WAIT_TEXT: &str = crate::page_js!(
 /// A key's `text` is a character it types (Enter's is a line's end).
 fn types_a_character(text: &Option<String>) -> bool {
     text.as_deref().is_some_and(|t| t != "\r")
+}
+
+/// The key and its text while `modifiers` are held. Shift on a single
+/// character types its shifted form (US layout): Shift+a is "A", Shift+1 is
+/// "!". With Control/Alt/Meta a key produces no text (a shortcut).
+fn with_modifiers(key: String, text: Option<String>, modifiers: u32) -> (String, Option<String>) {
+    let (key, text) = match (&text, modifiers & 8 != 0) {
+        (Some(t), true) if t.chars().count() == 1 && t != "\r" && t != " " => {
+            let shifted = shifted_char(t.chars().next().unwrap_or_default()).to_string();
+            (shifted.clone(), Some(shifted))
+        }
+        _ => (key, text),
+    };
+    (key, if modifiers & (1 | 2 | 4) != 0 { None } else { text })
 }
 
 /// Key name -> (key, code, windowsVirtualKeyCode, text) for `press`.
@@ -4603,7 +4703,8 @@ const FRAME_EL: &str = r#"function (chain) {
     return null;
 }"#;
 
-fn finder_expr_in(target: &Target, wait_ms: u128, what: &str, mode: TextMode) -> String {
+/// `wait_ms`: a number, or the name of what holds it where this runs.
+fn finder_expr_in(target: &Target, wait_ms: impl std::fmt::Display + Copy, what: &str, mode: TextMode) -> String {
     match target {
         // When nothing matches the frame itself, the error says so, not
         // that the element is missing.
@@ -4747,7 +4848,8 @@ fn text_key(text: &str) -> u64 {
 /// [`Page::event_loop_turn`]).
 fn turn_params(max: Duration) -> Value {
     let ms = max.as_millis();
-    let js = format!("new Promise(r => {{ setTimeout(() => r(true), 0); setTimeout(() => r(false), {ms}); }})");
+    let js =
+        format!("new Promise(r => {{ {OWN_TIMERS} setTimeout(() => r(true), 0); setTimeout(() => r(false), {ms}); }})");
     json!({ "expression": js, "awaitPromise": true, "returnByValue": true })
 }
 
@@ -5364,7 +5466,7 @@ impl Page {
     pub fn wait_frame(&self, max: Duration) -> bool {
         let ms = max.as_millis();
         let js = format!(
-            "new Promise(r => {{ setTimeout(() => r(false), {ms}); \
+            "new Promise(r => {{ {OWN_TIMERS} setTimeout(() => r(false), {ms}); \
              requestAnimationFrame(() => requestAnimationFrame(() => r(true))); }})"
         );
         self.send(
@@ -5616,7 +5718,7 @@ impl Page {
     /// [`Page::count_changes`]). False when nothing changed in time.
     pub fn next_change(&self, seen: u64, max: Duration) -> bool {
         let js = format!(
-            "new Promise((r) => {{ const c = window.__nvMut; if (!c || c.n > {seen}) return r(true); \
+            "new Promise((r) => {{ {OWN_TIMERS} const c = window.__nvMut; if (!c || c.n > {seen}) return r(true); \
              const t = setTimeout(() => {{ c.w = null; r(false); }}, {}); c.w = () => {{ clearTimeout(t); r(true); }}; }})",
             max.as_millis()
         );
@@ -6092,7 +6194,25 @@ impl Page {
         if method.starts_with("Input.") {
             self.shared.login_windows.input(&self.session_id);
         }
+        let params = match method {
+            "Input.dispatchMouseEvent" | "Input.dispatchDragEvent" => self.with_held(params),
+            _ => params,
+        };
         self.send_as(method, params, timeout, false)
+    }
+
+    /// The modifiers that `keydown` holds in the session, as bits.
+    fn held_modifiers(&self) -> u32 {
+        self.shared.held_keys(&self.session_id).iter().fold(0, |bits, (_, bit)| bits | bit)
+    }
+
+    /// An event of the mouse, with the modifiers held while it comes.
+    fn with_held(&self, mut params: Value) -> Value {
+        match self.held_modifiers() {
+            0 => {}
+            held => params["modifiers"] = json!(held),
+        }
+        params
     }
 
     /// A quick look at the page (see [`HELD_BACK`]).
@@ -7112,10 +7232,12 @@ impl Page {
         while self.shared.nav_state(&self.session_id).loading && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let js = "new Promise((r) => { \
+        let js = format!(
+            "new Promise((r) => {{ {OWN_TIMERS} \
              setTimeout(r, document.visibilityState === 'visible' ? 250 : 50); \
-             requestAnimationFrame(() => requestAnimationFrame(() => { \
-               const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(1); })); })";
+             requestAnimationFrame(() => requestAnimationFrame(() => {{ \
+               const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(1); }})); }})"
+        );
         let _ = self.send(
             "Runtime.evaluate",
             json!({ "expression": js, "awaitPromise": true, "returnByValue": true }),
@@ -7174,10 +7296,11 @@ impl Page {
         if self.shared.is_single_target() {
             // The engine's own timer, also where the page has put another in
             // its place: on `Window.prototype` up to Lightpanda 1.0.11, on the
-            // window alone from 1.0.12. There a page's own is no native
-            // function, and a message of a channel is a turn too.
+            // window alone from 1.0.12. A page's own doesn't read as the
+            // engine's does: its code is in the text, and a bound function or
+            // a proxy has no name there. A message of a channel is a turn too.
             let turn = "new Promise((r) => { const own = window.Window?.prototype?.setTimeout || setTimeout; \
-                if (/\\[native code\\]/.test(Function.prototype.toString.call(own))) return own.call(window, r, 0); \
+                if (/^function setTimeout\\(\\) \\{\\s*\\[native code\\]/.test(Function.prototype.toString.call(own))) return own.call(window, r, 0); \
                 const c = new MessageChannel(); c.port1.onmessage = () => r(); c.port2.postMessage(0); })";
             let params = json!({ "expression": turn, "awaitPromise": true, "returnByValue": true });
             let _ = self.send("Runtime.evaluate", params, timeout);
@@ -7192,7 +7315,7 @@ impl Page {
     /// and those of a page that fakes them may never come.
     pub fn one_turn(&self) -> bool {
         let turn = "new Promise((r) => { const c = new MessageChannel(); \
-            const real = !document.hidden && /\\[native code\\]/.test(Function.prototype.toString.call(setTimeout)); \
+            const real = !document.hidden && /^function setTimeout\\(\\) \\{\\s*\\[native code\\]/.test(Function.prototype.toString.call(setTimeout)); \
             c.port1.onmessage = () => real ? setTimeout(r) : r(); c.port2.postMessage(0); })";
         let params = json!({ "expression": turn, "awaitPromise": true, "returnByValue": true });
         self.send("Runtime.evaluate", params, Duration::from_secs(1)).is_ok()
@@ -7333,7 +7456,7 @@ impl Page {
         let finder = match target {
             Target::Ref(node) => {
                 let fn_on_this = format!(
-                    "function (...args) {{ const el = this.nodeType === 1 ? this : this.parentElement; \
+                    "function (...args) {{ {OWN_TIMERS} const el = this.nodeType === 1 ? this : this.parentElement; \
                      if (!el) throw new Error({}); if (!el.isConnected) throw new Error({}); \
                      return ({function})(el, ...args); }}",
                     json!(format!("{what}: ref is not inside an element")),
@@ -7346,8 +7469,9 @@ impl Page {
         let _ = finder;
         let expr_in = |ms: u128, mode: TextMode| {
             format!(
-                "(async () => {{ const el = await {}; return ({function})(el{extra}); }})()",
-                finder_expr_in(target, ms, what, mode)
+                "(async () => {{ {OWN_TIMERS} const __nvAgain = (ms) => {}; const el = await __nvAgain({ms}); \
+                 return ({function}).call({{ __nvAgain }}, el{extra}); }})()",
+                finder_expr_in(target, "ms", what, mode)
             )
         };
         if let Target::InFrame(chain, inner) = target {
@@ -7371,8 +7495,9 @@ impl Page {
             // Of another origin: in a world navigera makes inside it.
             let context = self.foreign_frame_context(chain, timeout)?;
             let inner_expr = format!(
-                "(async () => {{ const el = await {}; return ({function})(el{extra}); }})()",
-                finder_expr_in(inner, wait_ms, what, TextMode::Best)
+                "(async () => {{ {OWN_TIMERS} const __nvAgain = (ms) => {}; const el = await __nvAgain({wait_ms}); \
+                 return ({function}).call({{ __nvAgain }}, el{extra}); }})()",
+                finder_expr_in(inner, "ms", what, TextMode::Best)
             );
             let mut v = self.evaluate_in(context, &inner_expr, timeout)?;
             if let Some(obj) = v.as_object_mut() {
@@ -7389,21 +7514,25 @@ impl Page {
             let ms = json!(ms as u64);
             let (found, mut values) = match target {
                 Target::Selector(sel) => (
-                    format!("async function (sel, ms, what, ...args) {{ const el = await ({WAIT_FOR})(sel, ms, what, () => {DEEP});"),
+                    format!("async function (sel, ms, what, ...args) {{ {OWN_TIMERS} const __nvAgain = (ms) => ({WAIT_FOR})(sel, ms, what, () => {DEEP});"),
                     vec![json!(sel), ms, json!(what)],
                 ),
                 Target::Text(text) => (
-                    format!("async function (text, ms, what, mode, ...args) {{ const el = await ({WAIT_TEXT})(text, ms, what, {DEEP}, mode);"),
+                    format!("async function (text, ms, what, mode, ...args) {{ {OWN_TIMERS} const __nvAgain = (ms) => ({WAIT_TEXT})(text, ms, what, {DEEP}, mode);"),
                     vec![json!(text), ms, json!(what), json!(mode as u8)],
                 ),
                 Target::Locator(loc) => (
-                    format!("async function (spec, ms, what, ...args) {{ const el = await ({WAIT_LOCATOR})(spec, ms, what, {DEEP});"),
+                    format!("async function (spec, ms, what, ...args) {{ {OWN_TIMERS} const __nvAgain = (ms) => ({WAIT_LOCATOR})(spec, ms, what, {DEEP});"),
                     vec![json!(loc), ms, json!(what)],
                 ),
                 Target::InFrame(..) | Target::Ref(_) => return self.evaluate_raw(&expr_in(ms.as_u64().unwrap_or(0) as u128, mode), timeout),
             };
             values.extend(args.iter().cloned());
-            self.call_value(&format!("{found} return ({function})(el, ...args); }}"), &values, timeout)
+            self.call_value(
+                &format!("{found} return ({function}).call({{ __nvAgain }}, await __nvAgain(ms), ...args); }}"),
+                &values,
+                timeout,
+            )
         };
         // Most often the element is there: one round trip.
         match find(0, TextMode::FlagInexact) {
@@ -7684,12 +7813,13 @@ impl Page {
         let settle = json!(self.hit_settle_ms(wait));
         let strict = json!(!self.shared.is_single_target());
         let button = json!(opts.button);
+        let held = json!(self.held_modifiers());
         let dom = |page: &Self| {
             page.on_element(
                 target,
                 "click",
                 CLICK_PREP,
-                &[json!(true), settle.clone(), strict.clone(), button.clone()],
+                &[json!(true), settle.clone(), strict.clone(), button.clone(), held.clone()],
                 wait,
                 timeout,
             )
@@ -7729,6 +7859,7 @@ impl Page {
                     settle.clone(),
                     strict.clone(),
                     button.clone(),
+                    held.clone(),
                     json!(effects),
                     json!(young_ms),
                     gel.clone(),
@@ -8423,7 +8554,8 @@ impl Page {
             // tested), but no round trip waits for the move's frame-aligned
             // dispatch before the press goes out: one wait for the three.
             let session = Some(self.session_id.as_str());
-            let send = |params: Value| self.client.send("Input.dispatchMouseEvent", params, session, timeout);
+            let send =
+                |params: Value| self.client.send("Input.dispatchMouseEvent", self.with_held(params), session, timeout);
             self.shared.action_acts(&self.session_id);
             let (moved, pressed, released) = self.block_on(async {
                 tokio::join!(
@@ -8484,11 +8616,12 @@ impl Page {
     pub fn dblclick(&self, target: &Target, wait: Duration, timeout: Duration) -> Result<Value> {
         let settle = json!(self.hit_settle_ms(wait));
         let strict = json!(!self.shared.is_single_target());
+        let held = json!(self.held_modifiers());
         let mut point = self.on_element(
             target,
             "dblclick",
             CLICK_PREP,
-            &[json!(false), settle.clone(), strict.clone(), json!("left")],
+            &[json!(false), settle.clone(), strict.clone(), json!("left"), held.clone()],
             wait,
             timeout,
         )?;
@@ -8524,7 +8657,7 @@ impl Page {
         }
         if point.get("synthetic").and_then(Value::as_bool) == Some(true) {
             // CLICK_PREP already sent the first click's events.
-            self.on_element(target, "dblclick", DBLCLICK_REST, &[], wait, timeout)?;
+            self.on_element(target, "dblclick", DBLCLICK_REST, std::slice::from_ref(&held), wait, timeout)?;
             return Ok(point);
         }
         let (Some(x), Some(y)) = (point.get("x").and_then(Value::as_f64), point.get("y").and_then(Value::as_f64))
@@ -8551,11 +8684,11 @@ impl Page {
                         target,
                         "dblclick",
                         CLICK_PREP,
-                        &[json!(true), settle.clone(), strict.clone(), json!("left")],
+                        &[json!(true), settle.clone(), strict.clone(), json!("left"), held.clone()],
                         wait,
                         timeout,
                     )?;
-                    self.on_element(target, "dblclick", DBLCLICK_REST, &[], wait, timeout)?;
+                    self.on_element(target, "dblclick", DBLCLICK_REST, std::slice::from_ref(&held), wait, timeout)?;
                     return Ok(json!({ "synthetic": true }));
                 }
                 Err(e) => return Err(e),
@@ -8600,11 +8733,9 @@ impl Page {
         timeout: Duration,
     ) -> Result<Value> {
         let settle = json!(self.hit_settle_ms(wait));
-        let a = self.on_element(from, "drag", HOVER_PREP, std::slice::from_ref(&settle), wait, timeout)?;
-        let resolve_to = || {
-            self.on_element(to, "drag", HOVER_PREP, std::slice::from_ref(&settle), wait, timeout)
-                .map(|b| at_offset(b, to_at))
-        };
+        let prep = [settle, json!(self.held_modifiers())];
+        let a = self.on_element(from, "drag", HOVER_PREP, &prep, wait, timeout)?;
+        let resolve_to = || self.on_element(to, "drag", HOVER_PREP, &prep, wait, timeout).map(|b| at_offset(b, to_at));
         let a = at_offset(a, from_at);
         let Some((ax, ay)) = drag_point(&a) else {
             // No on-screen point for the source (a covered element, a frame
@@ -8663,8 +8794,9 @@ impl Page {
         if self.on_element(from, "drag", DRAG_IS_HTML5, &[], wait, timeout)? != Value::Bool(true) {
             return Ok(None);
         }
-        self.on_element(from, "drag", DRAG_START, &[], wait, timeout)?;
-        let dropped = self.on_element(to, "drag", DRAG_DROP, &[], wait, timeout)?;
+        let held = [json!(self.held_modifiers())];
+        self.on_element(from, "drag", DRAG_START, &held, wait, timeout)?;
+        let dropped = self.on_element(to, "drag", DRAG_DROP, &held, wait, timeout)?;
         Ok(Some(json!({ "html5": true, "dropped": dropped, "path": "synthetic" })))
     }
 
@@ -8979,15 +9111,27 @@ impl Page {
         let (key, code, vk, text) = key_info(name).ok_or_else(|| {
             anyhow::anyhow!("unknown key {name:?} (use Shift, Control, ArrowDown, a single character, …)")
         })?;
+        let mut held = self.shared.held_keys(&self.session_id);
+        // (Named by its place on the keyboard: `a` and `A` are one key.)
+        let this = (if code.is_empty() { key.clone() } else { code.clone() }, modifier_bit(&key).unwrap_or(0));
+        // Down already: what a key does that is not let go of.
+        let repeats = down && held.contains(&this);
+        held.retain(|key| *key != this);
+        if down {
+            held.push(this);
+        }
+        let modifiers = held.iter().fold(0, |bits, (_, bit)| bits | bit);
+        let (key, text) = with_modifiers(key, text, modifiers);
         let secret = types_a_character(&text) && self.focus_to_type(None, "keydown", timeout, timeout)?.1;
         let mut event = json!({
             "type": if !down { "keyUp" } else if text.is_some() { "keyDown" } else { "rawKeyDown" },
-            "key": key, "code": code, "windowsVirtualKeyCode": vk,
+            "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers, "autoRepeat": repeats,
         });
         if let (true, Some(t)) = (down, &text) {
             event["text"] = json!(t);
         }
         self.send("Input.dispatchKeyEvent", event, timeout)?;
+        self.shared.hold_keys(&self.session_id, held);
         Ok(secret)
     }
 
@@ -9003,7 +9147,8 @@ impl Page {
     /// Returns `{synthetic: true}` when only DOM events could be sent.
     pub fn hover(&self, target: &Target, wait: Duration, timeout: Duration) -> Result<Value> {
         let settle = json!(self.hit_settle_ms(wait));
-        let mut point = self.on_element(target, "hover", HOVER_PREP, &[settle], wait, timeout)?;
+        let mut point =
+            self.on_element(target, "hover", HOVER_PREP, &[settle, json!(self.held_modifiers())], wait, timeout)?;
         if point.get("xframe").and_then(Value::as_bool) == Some(true) {
             let center = match (target, point.get("__frame").and_then(Value::as_i64)) {
                 (_, Some(context)) => self.center_in_frame(context, target, &point, timeout),
@@ -9025,7 +9170,7 @@ impl Page {
             // :hover styles apply on the next frame; let two pass so an `ax`
             // right after sees the opened menu.
             self.evaluate_raw(
-                "new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(() => r(true))); setTimeout(() => r(false), 250); })",
+                &format!("new Promise((r) => {{ {OWN_TIMERS} requestAnimationFrame(() => requestAnimationFrame(() => r(true))); setTimeout(() => r(false), 250); }})"),
                 timeout,
             )?;
         }
@@ -9094,7 +9239,7 @@ impl Page {
             Some("top") => "window.scrollTo({ top: 0, behavior: 'instant' })".to_string(),
             // At the end already: wait for a page that loads more to grow.
             Some("bottom") => format!(
-                "const d = document.documentElement, h = d.scrollHeight, until = Date.now() + {}; \
+                "{OWN_TIMERS} const d = document.documentElement, h = d.scrollHeight, until = Date.now() + {}; \
                  if (window.scrollY + window.innerHeight >= h - 2) \
                    while (d.scrollHeight <= h && Date.now() < until) await new Promise((r) => setTimeout(r, 50)); \
                  window.scrollTo({{ top: d.scrollHeight, behavior: 'instant' }})",
@@ -9128,7 +9273,8 @@ impl Page {
         let Some((last, mods)) = parts.split_last() else {
             bail!("press needs a key, e.g. Enter, Tab, Control+a");
         };
-        let mut modifiers = 0;
+        // Those held with `keydown` apply, as on a real keyboard.
+        let mut modifiers = self.held_modifiers();
         for m in mods {
             modifiers |= modifier_bit(m)
                 .ok_or_else(|| anyhow::anyhow!("press: unknown modifier {m:?} (use Control, Shift, Alt, Meta)"))?;
@@ -9136,17 +9282,7 @@ impl Page {
         let (key, code, vk, text) = key_info(last).ok_or_else(|| {
             anyhow::anyhow!("press: unknown key {last:?} (use Enter, Tab, Escape, ArrowDown, a single character, …)")
         })?;
-        // Shift on a single character types its shifted form (US layout):
-        // Shift+a is "A", Shift+1 is "!".
-        let (key, text) = match (&text, modifiers & 8 != 0) {
-            (Some(t), true) if t.chars().count() == 1 && t != "\r" && t != " " => {
-                let shifted = shifted_char(t.chars().next().unwrap_or_default()).to_string();
-                (shifted.clone(), Some(shifted))
-            }
-            _ => (key, text),
-        };
-        // With Control/Alt/Meta held the key produces no text (a shortcut).
-        let text = if modifiers & (1 | 2 | 4) != 0 { None } else { text };
+        let (key, text) = with_modifiers(key, text, modifiers);
         // Which field gets a character is asked; any other key says nothing.
         let types = types_a_character(&text);
         let secret = (types || target.is_some()) && self.focus_to_type(target, "press", wait, timeout)?.1 && types;

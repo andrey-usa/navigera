@@ -984,6 +984,28 @@ fn wait_considers_every_match() {
     assert!(took < Duration::from_secs(3), "global --timeout-ms ignored: {took:?}");
 }
 
+/// Where the page breaks a line, or keeps two words together, is no matter to
+/// `wait --text`, as it is none to `click --text`. Words that touch are not
+/// parted.
+#[test]
+fn wait_text_reads_over_line_breaks() {
+    if !chrome_available() {
+        return;
+    }
+    let s = Session::start("breaks");
+    let wait = |text: &str| s.run(&["wait", "--text", text, "--timeout-ms", "400"]).0["ok"].clone();
+    for (body, text, there) in [
+        ("<p>Memory<br>416&nbsp;GiB</p>", "Memory 416 GiB", true),
+        ("<p>Memory<br>416&nbsp;GiB</p>", "Memory\n416 GiB", true),
+        ("<div>Memory</div><div>416 GiB</div>", "Memory 416 GiB", true),
+        ("<p>Memory<br>416&nbsp;GiB</p>", "Memory416", false),
+        ("<p>Memory416 GiB</p>", "Memory 416", false),
+    ] {
+        s.ok(&["goto", &format!("data:text/html,{body}")]);
+        assert_eq!(wait(text), there, "{body} {text:?}");
+    }
+}
+
 /// `wait --text` takes the name `ax` prints for a control, as `click --text`
 /// does: a visible element's label, not a hidden one's, and any characters.
 #[test]

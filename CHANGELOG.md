@@ -4,6 +4,21 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+## [0.23.9] - 2027-01-02
+
+Fixes for held keys, for buttons that exist twice, and for pages with timers of their own.
+
+### Fixed
+
+- A key held with `keydown` goes with everything until its `keyup`: clicks, double clicks, hovers, drags, the wheel and other keys, in every tab of the session. The page saw a click without Shift before, so selecting a range or adding to a selection could not be done. A second `keydown` of a key that is down counts as a repeat, and the `keydown` of Shift, Control, Alt or Meta itself says that the key is down, as on a keyboard. `reset` lets go of all keys.
+- A click with Control (Command on a Mac) or Shift held, or with the middle button, opens a link in a new tab, and that tab is now one of the session's, as with any other link that opens one. With the middle button navigera said that nothing had changed.
+- When a hidden element matched first and a visible one came later, `click`, `dblclick`, `hover`, `drag` and `fill` waited for the hidden one until their time was up. They take the visible one as soon as it shows.
+- `wait --text` takes a line break, an indent or a no-break space on the page for a space, as `click --text` does. It did not find "Memory 416 GiB" where the page shows that on two lines.
+- Of two elements that fit a role, a label or a text, the one in an open dialog is taken, not the one behind it that nobody can click. `--nth` counts as before.
+- A page that replaced `setTimeout`, `setInterval` or their `clear` functions after navigera's first action on it lost its own with the next action, and the browser's were back. It keeps them now.
+- With Lightpanda 1.0.12, each click still took about half a second longer where a page had replaced `setTimeout` with a bound function or a proxy. 0.23.8 fixed this for plain functions only.
+- `start` could fail with "the connection to the browser closed" when the browser that sessions share crashed or was killed just then. It starts a new browser and goes on.
+
 ## [0.23.8] - 2027-01-01
 
 Fixes for starts and crashes on a busy machine, and for `screenshot` right after a reload.
@@ -14,7 +29,7 @@ Fixes for starts and crashes on a busy machine, and for `screenshot` right after
 - `screenshot` right after a click that reloads the page could fail with "Not attached to an active page". It asks again a moment later now, as `goto` and `reload` always did.
 - After the browser that sessions share had crashed or was killed, the next command could take over ten seconds on a busy Windows machine. Its session had joined the old browser's host, which waits for the browser to end and gave no answer until then. The host now says at once that its browser is gone, and the session starts a new one.
 - On Windows `show`, `hide` or the start of a session could fail with "could not connect to the browser ... within 15 s" when Chrome had started and then stood still for a while, on a busy machine. It is waited for up to 30 s now.
-- With Lightpanda 1.0.12, on a page that has replaced `setTimeout` (a test's fake clock for example), each click took half a second longer. That version keeps the browser's own timer in another place, so navigera waited for the page's.
+- With Lightpanda 1.0.12, on a page that has replaced `setTimeout` (a test's fake clock for example), each click took up to a second longer. That version keeps the browser's own timer in another place, so navigera waited for the page's. (A bound function or a proxy in its place still took half a second: fixed in 0.23.9.)
 
 ## [0.23.7] - 2026-12-31
 
@@ -856,6 +871,7 @@ The first public release.
 - `serve` takes commands from a program, and the skill explains navigera to an agent.
 - For Linux, macOS and Windows, from GitHub, npm, PyPI, crates.io, Homebrew and Scoop.
 
+[0.23.9]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.9
 [0.23.8]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.8
 [0.23.7]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.7
 [0.23.6]: https://github.com/andrey-usa/navigera/releases/tag/v0.23.6

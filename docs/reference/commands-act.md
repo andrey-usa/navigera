@@ -87,7 +87,7 @@ ok
 
 ## keydown and keyup
 
-Holds a key down, and lets it go. What you press in between is pressed with it.
+Holds a key down, and lets it go. Clicks, drags, the wheel and other keys in between come with it. `type` writes its text as you gave it.
 
 ```sh
 navigera -s shop keydown Shift
@@ -207,7 +207,7 @@ $ navigera -s shop wait --text "Showing 12 of 60"
 
 | Option | It waits until |
 |---|---|
-| `--text <text>` | The page shows this text |
+| `--text <text>` | The page shows this text. A line break counts as a space |
 | `--selector <css>` | An element is there, and visible |
 | `--gone <css>` | An element is gone |
 | `--url <part>` | The address contains this |

@@ -9200,7 +9200,10 @@ fn with_change(command: &Command, short: &Value, change: String) -> String {
 /// `wait --text`: the page shows `text`, or a visible element is named by it
 /// (`button "Add Gear to cart"` in `ax`, where the button itself reads "Add
 /// to cart"). `click --text` finds an element by either; a wait for a name
-/// read off the tree used to run out beside the button it named.
+/// read off the tree used to run out beside the button it named. And as
+/// there, a line break, an indent or a no-break space is a space: where a
+/// line breaks is the layout's choice. The text as it is comes first, for
+/// the page is read at every change.
 fn text_or_name(deep: &str, visible: &str, text: &str) -> String {
     let quoted = text.chars().fold(String::new(), |mut q, c| {
         match c {
@@ -9211,7 +9214,12 @@ fn text_or_name(deep: &str, visible: &str, text: &str) -> String {
         q
     });
     let named = ["aria-label", "placeholder", "alt", "title"].map(|a| format!("[{a}*=\"{quoted}\"]")).join(",");
-    format!("({deep}.text().includes({}) || {deep}.all({}).some({visible}))", json!(text), json!(named))
+    let shows = if text.contains(char::is_whitespace) {
+        "((t, w) => t.includes(w) || ((s) => s(t).includes(s(w)))((x) => x.replace(/\\s+/g, ' ')))"
+    } else {
+        "((t, w) => t.includes(w))"
+    };
+    format!("({shows}({deep}.text(), {}) || {deep}.all({}).some({visible}))", json!(text), json!(named))
 }
 
 /// Which steps of a compact batch leave their change report to a later
