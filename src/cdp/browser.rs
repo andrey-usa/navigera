@@ -1076,6 +1076,14 @@ impl Browser {
         Ok(r.get("others").and_then(Value::as_u64).unwrap_or(0) as usize)
     }
 
+    /// The pid of the browser's own process, where it says.
+    pub fn browser_pid(&self) -> Option<u32> {
+        let ask = self.client.send("SystemInfo.getProcessInfo", json!({}), None, Duration::from_secs(2));
+        let said = self.block_on(ask).ok()?;
+        let of = |p: &&Value| p["type"] == "browser";
+        said["processInfo"].as_array()?.iter().find(of)?["id"].as_u64()?.try_into().ok()
+    }
+
     /// `Browser.close`: the browser shuts down gracefully (profile saved).
     /// The reply may never come: the connection drops as it exits.
     pub fn close_remote(&self) -> Result<()> {

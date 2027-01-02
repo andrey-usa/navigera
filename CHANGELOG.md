@@ -7,6 +7,7 @@ What changed in each release of navigera, newest first. A speed links to the ben
 ### Fixed
 
 - With Lightpanda each `drag` of a draggable element took over 5 seconds: navigera waited for a report of the drag, which that engine never sends. It takes less than a tenth of a second now.
+- `quit --close-browser`, `show` and `hide` wait up to 30 seconds for a `--profile` browser to close, not 15, and when it still holds its profile then, the answer says what is left of it: its process, its DevTools port or its lock. A browser that crashed on its way out counts as closed at once on Linux and macOS; the lock it left behind was waited for before.
 
 ## [0.23.9] - 2027-01-02
 

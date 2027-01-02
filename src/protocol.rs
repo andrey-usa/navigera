@@ -5141,9 +5141,9 @@ impl Driver {
         };
         let new = match self.session.profile_dir() {
             Some(dir) => {
-                if !self.session.close_browser()? {
+                if let Some(left) = self.session.close_browser()? {
                     anyhow::bail!(
-                        "{what}: the browser of profile {} still holds it 15 s after it was asked to close; \
+                        "{what}: the browser of profile {} still holds it 30 s after it was asked to close ({left}); \
                          run {what} again once it has exited",
                         dir.display()
                     );
@@ -7909,15 +7909,14 @@ impl Driver {
             // Attached: the browser stays open, and so do the user's tabs;
             // navigera's own close (all of them stay with `--keep-tabs`).
             Command::Quit { close_browser: true, .. } if s.is_attached() => {
-                if s.close_browser()? {
-                    Ok(json!({ "bye": true, "browser": "closed" }))
-                } else {
-                    Ok(json!({
-                        "bye": true,
-                        "browser": "closing: it still holds its profile 15 s after it was asked to close; \
-                                    wait for it to exit before a start or --from on that profile",
-                    }))
-                }
+                let browser = match s.close_browser()? {
+                    None => "closed".to_string(),
+                    Some(left) => format!(
+                        "closing: it still holds its profile 30 s after it was asked to close ({left}); \
+                         wait for it to exit before a start or --from on that profile"
+                    ),
+                };
+                Ok(json!({ "bye": true, "browser": browser }))
             }
             Command::Quit { keep_tabs, .. } if s.is_attached() => {
                 let mut bye = json!({ "bye": true, "browser": "left open" });
