@@ -1,0 +1,28 @@
+[package]
+name = "case_insensitive_string"
+version = "0.2.11"
+authors = ["Jeff Mendez <jeff@spider.cloud>"]
+edition = "2021"
+description = "A case insensitive string struct."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/spider-rs/case_insensitive_string"
+keywords = ["case-insensitive", "string"]
+categories = ["config", "data-structures"]
+include = ["src/*", "LICENSE", "README.md"]
+
+[dependencies]
+compact_str = { version = "0.8", optional = true }
+serde = { version = "1", optional = true, features = ["derive"] }
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "hash_bench"
+harness = false
+
+[features]
+default = []
+compact = ["dep:compact_str"]
+serde = ["dep:serde", "compact_str/serde"]
