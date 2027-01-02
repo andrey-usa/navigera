@@ -4,6 +4,10 @@ What changed in each release of navigera, newest first. A speed links to the ben
 
 ## [Unreleased]
 
+### Fixed
+
+- With Lightpanda each `drag` of a draggable element took over 5 seconds: navigera waited for a report of the drag, which that engine never sends. It takes less than a tenth of a second now.
+
 ## [0.23.9] - 2027-01-02
 
 Fixes for held keys, for buttons that exist twice, and for pages with timers of their own.

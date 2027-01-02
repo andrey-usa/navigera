@@ -8878,7 +8878,9 @@ impl Page {
             .ok()
             .and_then(|v| v["result"]["value"].as_bool())
             .unwrap_or(false);
-        let patience = if expecting { Duration::from_millis(400) } else { Duration::from_millis(0) };
+        // Lightpanda takes the command and never reports a drag: each of the
+        // moves below waited its time out there, 5 s in all.
+        let patience = Duration::from_millis(if expecting && !self.shared.is_single_target() { 400 } else { 0 });
         // One move: the drag Chrome started on it, if any, waited for when
         // the source is draggable.
         let step = |x: f64, y: f64, events: &mut tokio::sync::broadcast::Receiver<Value>| -> Result<Option<Value>> {
